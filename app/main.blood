@@ -1,11 +1,325 @@
 namespace app
 
-fn version() -> str {
+pub const EXIT_SUCCESS: u8 = 0
+pub const EXIT_RUNTIME: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_INTERNAL: u8 = 101
+
+pub fn version() -> str {
     "0.1.0"
 }
 
-pub fn main() {
-    let _ = version()
+@derive(Copy, Eq)
+priv enum Mode {
+    Download
+    Transcript
+    Capabilities
+}
+
+@derive(std.Json)
+priv struct ModeCapability {
+    name: str
+    default_mode: bool
+    implemented: bool
+}
+
+@derive(std.Json)
+priv struct CommandCapability {
+    name: str
+    implemented: bool
+}
+
+@derive(std.Json)
+priv struct ExitCodeInfo {
+    code: u64
+    meaning: str
+}
+
+@derive(Copy, std.Json)
+priv struct FeatureCapabilities {
+    download: bool
+    transcript: bool
+    format_selection: bool
+    playlist_selection: bool
+    networking: bool
+    cookies: bool
+    javascript_challenges: bool
+    hls_dash: bool
+    media_postprocessing: bool
+    plugins: bool
+}
+
+@derive(std.Json)
+priv struct CapabilityReport {
+    name: str
+    version: str
+    phase: str
+    status: str
+    pipeline: Vec<str>
+    modes: Vec<ModeCapability>
+    commands: Vec<CommandCapability>
+    global_flags: Vec<str>
+    exit_codes: Vec<ExitCodeInfo>
+    features: FeatureCapabilities
+}
+
+priv fn capabilities_report() -> CapabilityReport {
+    CapabilityReport {
+        name: "yt-blood",
+        version: version(),
+        phase: "P01",
+        status: "cli-shell",
+        pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
+        modes: [
+            ModeCapability { name: "download", default_mode: true, implemented: false },
+            ModeCapability { name: "transcript", default_mode: false, implemented: false },
+        ],
+        commands: [
+            CommandCapability { name: "capabilities", implemented: true },
+            CommandCapability { name: "transcript", implemented: false },
+        ],
+        global_flags: ["-h", "--help", "--version", "--json"],
+        exit_codes: [
+            ExitCodeInfo { code: 0, meaning: "success" },
+            ExitCodeInfo { code: 1, meaning: "expected runtime or partial failure" },
+            ExitCodeInfo { code: 2, meaning: "usage or configuration error" },
+            ExitCodeInfo { code: 101, meaning: "internal invariant failure" },
+        ],
+        features: FeatureCapabilities {
+            download: false,
+            transcript: false,
+            format_selection: false,
+            playlist_selection: false,
+            networking: false,
+            cookies: false,
+            javascript_challenges: false,
+            hls_dash: false,
+            media_postprocessing: false,
+            plugins: false,
+        },
+    }
+}
+
+priv fn capabilities_json() -> str {
+    "${std.json.encode(capabilities_report())}\n"
+}
+
+priv fn capabilities_human() -> str {
+    "yt-blood ${version()} capabilities\nstatus: CLI shell (P01); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+}
+
+priv fn version_line() -> str {
+    "yt-blood ${version()}\n"
+}
+
+priv fn help_text() -> str {
+    r#"yt-blood - download media and fetch transcripts with one binary
+
+Pipeline (both modes):
+  1. Normalize input     URLs, video IDs, and playlists
+  2. Resolve metadata    titles, formats or caption tracks, availability
+  3. Select              best format or preferred transcript track
+  4. Fetch               bounded, resumable downloads or caption payloads
+  5. Postprocess/format  merge, remux, or format transcript text
+  6. Render result       files on disk or deterministic text on stdout
+
+Usage:
+  yt-blood [OPTIONS] URL...
+  yt-blood transcript [OPTIONS] URL_OR_ID...
+  yt-blood capabilities [--json]
+
+Commands:
+  transcript      Fetch captions and transcripts instead of media
+  capabilities    Report version, modes, flags, exits, and feature status
+
+Global options:
+  -h, --help      Show this help
+      --version   Show version
+      --json      Emit deterministic JSON on stdout (capabilities now)
+
+Streams:
+  stdout          Result data only
+  stderr          Progress, diagnostics, and errors
+
+Exit codes:
+  0 success, 1 runtime or partial failure, 2 usage/configuration error, 101 internal error
+
+Current limits:
+  The CLI shell (P01) is implemented. Download and transcript pipelines are
+  planned phases; see README parity gaps. Invoking them now fails clearly.
+
+Examples:
+  yt-blood https://www.youtube.com/watch?v=example
+  yt-blood transcript https://youtu.be/example
+  yt-blood capabilities --json
+"#
+}
+
+priv fn transcript_help_text() -> str {
+    r#"yt-blood transcript - fetch captions and transcripts
+
+Usage:
+  yt-blood transcript [OPTIONS] URL_OR_ID...
+
+Pipeline:
+  1. Normalize input     URL or YouTube ID
+  2. Resolve metadata    caption tracks and availability
+  3. Select              preferred language, manual before auto
+  4. Fetch               bounded transcript payload
+  5. Format              text, timestamps, JSON, SRT, or VTT
+  6. Render result       transcript on stdout
+
+Global options:
+  -h, --help      Show transcript help
+      --version   Show version
+      --json      Emit deterministic JSON on stdout
+
+Current limits:
+  Transcript selection, fetching, and formatting are planned P23-P26 and are
+  not implemented yet. See README parity gaps.
+"#
+}
+
+priv fn capabilities_help_text() -> str {
+    r#"yt-blood capabilities - report machine-readable feature status
+
+Usage:
+  yt-blood capabilities [--json]
+
+Options:
+  --json          Print the deterministic JSON capability report
+  -h, --help      Show this help
+      --version   Show version
+
+The report lists modes, commands, global flags, exit codes, and planned features.
+Undocumented or unimplemented areas are listed as parity gaps in README.md.
+"#
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        EXIT_SUCCESS
+    } catch {
+        std.sys.IoError { .. } => EXIT_RUNTIME,
+    }
+}
+
+priv fn usage_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $message")
+    std.sys.Stdio.eprintln("Usage: yt-blood [OPTIONS] URL...")
+    std.sys.Stdio.eprintln("       yt-blood transcript [OPTIONS] URL_OR_ID...")
+    std.sys.Stdio.eprintln("       yt-blood capabilities [--json]")
+    std.sys.Stdio.eprintln("Run 'yt-blood --help' for the pipeline and options.")
+    EXIT_USAGE
+}
+
+priv fn gap_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $message; see README parity gaps")
+    EXIT_RUNTIME
+}
+
+priv fn is_youtube_id(text: str) -> bool {
+    if text.len() != 11 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn looks_like_target(text: str) -> bool {
+    text.contains("://") || text.contains(".") || is_youtube_id(text)
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let mode = Mode.Download
+    let saw_command = false
+    let json = false
+    let after_separator = false
+    let targets = Vec.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let token = args[i].clone()
+        i += 1
+        if !after_separator {
+            if token == "--" {
+                after_separator = true
+                continue
+            }
+            if token == "-h" || token == "--help" {
+                let text = match mode {
+                    .Transcript => transcript_help_text(),
+                    .Capabilities => capabilities_help_text(),
+                    .Download => help_text(),
+                }
+                return write_stdout(text)
+            }
+            if token == "--version" {
+                return write_stdout(version_line())
+            }
+            if token == "--json" {
+                json = true
+                continue
+            }
+            if token.starts_with("-") {
+                return usage_error("unknown option '$token'")
+            }
+            if !saw_command && targets.is_empty() {
+                if token == "transcript" {
+                    mode = Mode.Transcript
+                    saw_command = true
+                    continue
+                }
+                if token == "capabilities" {
+                    mode = Mode.Capabilities
+                    saw_command = true
+                    continue
+                }
+                if !looks_like_target(token) {
+                    return usage_error("unknown command '$token'")
+                }
+            }
+        }
+        targets.push(token)
+    }
+
+    match mode {
+        .Capabilities => {
+            if !targets.is_empty() {
+                return usage_error("unexpected argument '${targets[0]}' for capabilities")
+            }
+            if json {
+                return write_stdout(capabilities_json())
+            }
+            write_stdout(capabilities_human())
+        },
+        .Transcript => {
+            if targets.is_empty() {
+                return usage_error("transcript requires at least one URL or ID")
+            }
+            let _ = json
+            gap_error("transcript pipeline is not implemented yet (planned P23-P26)")
+        },
+        .Download => {
+            if targets.is_empty() {
+                return usage_error("no URL provided")
+            }
+            let _ = json
+            gap_error("download pipeline is not implemented yet (planned P07-P33)")
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    run(std.os.args())
 }
 
 test "version is set" {
