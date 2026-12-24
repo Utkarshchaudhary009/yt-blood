@@ -67,7 +67,7 @@ test "no arguments is a usage error on stderr" {
     }
 }
 
-test "unknown command is a usage error with the token" {
+test "unknown command is a usage error without echoing argv" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -75,12 +75,13 @@ test "unknown command is a usage error with the token" {
         assert code == EXIT_USAGE
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
-        assert err.contains("error: unknown command 'frobnicate'")
+        assert err.contains("error: unknown command")
+        assert !err.contains("frobnicate")
         assert err.contains("Run 'yt-blood --help'")
     }
 }
 
-test "unknown option is a usage error with the flag" {
+test "unknown option is a usage error without echoing argv" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -88,8 +89,36 @@ test "unknown option is a usage error with the flag" {
         assert code == EXIT_USAGE
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
-        assert err.contains("error: unknown option '--nope'")
+        assert err.contains("error: unknown option")
+        assert !err.contains("--nope")
         assert err.contains("Run 'yt-blood --help'")
+    }
+}
+
+test "usage errors never leak argv values or control lines" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--token=SECRET123"])
+        assert code == EXIT_USAGE
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("error: unknown option")
+        assert !err.contains("SECRET123")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let spoof = run(["SECRET\nSPOOFED-LINE"])
+        assert spoof == EXIT_USAGE
+        let spoof_err = std.sys.Stdio.Capture.stderr_text()?
+        assert spoof_err.contains("error: unknown command")
+        assert !spoof_err.contains("SECRET")
+        assert !spoof_err.contains("SPOOFED-LINE")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let extra = run(["capabilities", "signed?token=SECRET456"])
+        assert extra == EXIT_USAGE
+        let extra_err = std.sys.Stdio.Capture.stderr_text()?
+        assert extra_err.contains("error: unexpected argument for capabilities")
+        assert !extra_err.contains("SECRET456")
     }
 }
 
@@ -153,7 +182,9 @@ test "capabilities rejects extra arguments" {
         let code = run(["capabilities", "extra"])
         assert code == EXIT_USAGE
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("unexpected argument 'extra'")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("unexpected argument for capabilities")
+        assert !err.contains("extra")
     }
 }
 
@@ -168,6 +199,7 @@ test "transcript help is specific to the transcript mode" {
         assert out.contains("yt-blood transcript - fetch captions and transcripts")
         assert out.contains("Usage:")
         assert out.contains("yt-blood transcript [OPTIONS] URL_OR_ID...")
+        assert out.contains("--json      Emit deterministic JSON on stdout (not available until the transcript pipeline is implemented)")
         assert out.contains("P23-P26")
     }
 }

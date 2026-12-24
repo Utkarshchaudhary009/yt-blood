@@ -172,7 +172,7 @@ Pipeline:
 Global options:
   -h, --help      Show transcript help
       --version   Show version
-      --json      Emit deterministic JSON on stdout
+      --json      Emit deterministic JSON on stdout (not available until the transcript pipeline is implemented)
 
 Current limits:
   Transcript selection, fetching, and formatting are planned P23-P26 and are
@@ -270,7 +270,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
                 continue
             }
             if token.starts_with("-") {
-                return usage_error("unknown option '$token'")
+                return usage_error("unknown option")
             }
             if !saw_command && targets.is_empty() {
                 if token == "transcript" {
@@ -284,7 +284,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
                     continue
                 }
                 if !looks_like_target(token) {
-                    return usage_error("unknown command '$token'")
+                    return usage_error("unknown command")
                 }
             }
         }
@@ -294,7 +294,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     match mode {
         .Capabilities => {
             if !targets.is_empty() {
-                return usage_error("unexpected argument '${targets[0]}' for capabilities")
+                return usage_error("unexpected argument for capabilities")
             }
             if json {
                 return write_stdout(capabilities_json())
