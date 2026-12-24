@@ -1,0 +1,13 @@
+namespace app
+
+fn version() -> str {
+    "0.1.0"
+}
+
+pub fn main() {
+    let _ = version()
+}
+
+test "version is set" {
+    assert version() == "0.1.0"
+}
