@@ -1,0 +1,258 @@
+namespace app
+
+test "help prints self-explanatory pipeline to stdout" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--help"])
+        assert code == EXIT_SUCCESS
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        assert out.contains("yt-blood - download media and fetch transcripts")
+        assert out.contains("Pipeline (both modes):")
+        assert out.contains("Normalize input")
+        assert out.contains("Resolve metadata")
+        assert out.contains("Select")
+        assert out.contains("Fetch")
+        assert out.contains("Postprocess/format")
+        assert out.contains("Render result")
+        assert out.contains("yt-blood transcript [OPTIONS] URL_OR_ID...")
+        assert out.contains("yt-blood capabilities [--json]")
+        assert out.contains("stdout")
+        assert out.contains("stderr")
+        assert out.contains("Exit codes:")
+        assert out.contains("2 usage/configuration error")
+        assert out.contains("README parity gaps")
+    }
+}
+
+test "short help matches long help" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--help"]) == EXIT_SUCCESS
+        let long = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["-h"]) == EXIT_SUCCESS
+        let short = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        assert short == long
+    }
+}
+
+test "version prints cleanly to stdout" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--version"])
+        assert code == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == "yt-blood 0.1.0\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "no arguments is a usage error on stderr" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(Vec.new())
+        assert code == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("error: no URL provided")
+        assert err.contains("Usage: yt-blood [OPTIONS] URL...")
+        assert err.contains("Run 'yt-blood --help'")
+    }
+}
+
+test "unknown command is a usage error without echoing argv" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["frobnicate"])
+        assert code == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("error: unknown command")
+        assert !err.contains("frobnicate")
+        assert err.contains("Run 'yt-blood --help'")
+    }
+}
+
+test "unknown option is a usage error without echoing argv" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--nope"])
+        assert code == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("error: unknown option")
+        assert !err.contains("--nope")
+        assert err.contains("Run 'yt-blood --help'")
+    }
+}
+
+test "usage errors never leak argv values or control lines" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--token=SECRET123"])
+        assert code == EXIT_USAGE
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("error: unknown option")
+        assert !err.contains("SECRET123")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let spoof = run(["SECRET\nSPOOFED-LINE"])
+        assert spoof == EXIT_USAGE
+        let spoof_err = std.sys.Stdio.Capture.stderr_text()?
+        assert spoof_err.contains("error: unknown command")
+        assert !spoof_err.contains("SECRET")
+        assert !spoof_err.contains("SPOOFED-LINE")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let extra = run(["capabilities", "signed?token=SECRET456"])
+        assert extra == EXIT_USAGE
+        let extra_err = std.sys.Stdio.Capture.stderr_text()?
+        assert extra_err.contains("error: unexpected argument for capabilities")
+        assert !extra_err.contains("SECRET456")
+    }
+}
+
+test "capabilities --json is deterministic typed JSON" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["capabilities", "--json"])
+        assert code == EXIT_SUCCESS
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert out.ends_with("\n")
+        assert out.starts_with("{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P01\",\"status\":\"cli-shell\"")
+        let report = std.json.decode<CapabilityReport>(out)?
+        assert report.name == "yt-blood"
+        assert report.version == version()
+        assert report.pipeline.len() == 6
+        assert report.pipeline[0] == "normalize"
+        assert report.pipeline[5] == "render"
+        assert report.modes.len() == 2
+        assert report.modes[0].name == "download"
+        assert report.modes[0].default_mode
+        assert !report.modes[0].implemented
+        assert report.commands.len() == 2
+        assert report.commands[0].name == "capabilities"
+        assert report.commands[0].implemented
+        assert !report.commands[1].implemented
+        assert report.exit_codes.len() == 4
+        assert report.exit_codes[0].code == 0
+        assert report.exit_codes[2].code == 2
+        assert report.exit_codes[3].code == 101
+        assert !report.features.download
+        assert !report.features.transcript
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let again = run(["--json", "capabilities"])
+        assert again == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == out
+    }
+}
+
+test "capabilities human output is concise and honest" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["capabilities"])
+        assert code == EXIT_SUCCESS
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert out.contains("yt-blood 0.1.0 capabilities")
+        assert out.contains("download (default, planned)")
+        assert out.contains("transcript (planned)")
+        assert out.contains("capabilities --json")
+    }
+}
+
+test "capabilities rejects extra arguments" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["capabilities", "extra"])
+        assert code == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("unexpected argument for capabilities")
+        assert !err.contains("extra")
+    }
+}
+
+test "transcript help is specific to the transcript mode" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["transcript", "--help"])
+        assert code == EXIT_SUCCESS
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert out.contains("yt-blood transcript - fetch captions and transcripts")
+        assert out.contains("Usage:")
+        assert out.contains("yt-blood transcript [OPTIONS] URL_OR_ID...")
+        assert out.contains("--json      Emit deterministic JSON on stdout (not available until the transcript pipeline is implemented)")
+        assert out.contains("P23-P26")
+    }
+}
+
+test "transcript without targets is a usage error" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["transcript"])
+        assert code == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("transcript requires at least one URL or ID")
+    }
+}
+
+test "unimplemented pipelines fail clearly with runtime exit" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["https://www.youtube.com/watch?v=example"])
+        assert code == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet (planned P07-P33); see README parity gaps")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let tcode = run(["transcript", "dQw4w9WgXcQ"])
+        assert tcode == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript pipeline is not implemented yet (planned P23-P26); see README parity gaps")
+    }
+}
+
+test "double dash treats following tokens as targets" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--", "not-a-url"])
+        assert code == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
+    }
+}
+
+test "main reads arguments from env without a program name" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("--version")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = main()
+        assert code == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == "yt-blood 0.1.0\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}

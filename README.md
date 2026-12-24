@@ -9,9 +9,11 @@ below and updated in every phase PR.
 
 ## Status
 
-P00 (plan and workspace gate) is implemented. The repository currently contains a
-minimal Blood package that builds a smoke binary; it has no download or transcript
-features yet.
+P00 (plan and workspace gate) and P01 (CLI contract) are implemented. The binary
+`yt-blood` provides pipeline-oriented help, version output, deterministic
+`capabilities --json`, top-level download/transcript routing, and stable exit
+codes. Media download and transcript pipelines are still planned; invoking them
+now fails with a clear gap error.
 
 - Implementation plan: [`TODO/plan.md`](TODO/plan.md)
 - Unplanned ideas: [`TODO/ideas.md`](TODO/ideas.md)
@@ -44,12 +46,15 @@ yt-blood URL...                         # download with smart defaults
 yt-blood transcript URL_OR_ID...        # fetch transcript with smart defaults
 yt-blood --json ...                     # deterministic JSON on stdout
 yt-blood --help                         # pipeline-oriented help
+yt-blood --version                      # print version
+yt-blood capabilities --json            # machine-readable feature report
 ```
 
-Result data goes to stdout; progress and diagnostics go to stderr. Stable exit codes
-are `0` success, `1` expected runtime or partial failure, `2` usage or configuration
-error, and `101` internal invariant failure. The P01 phase adds the real CLI surface;
-the current smoke entry intentionally has no user-facing commands yet.
+Result data goes to stdout; progress, diagnostics, and errors go to stderr. Stable
+exit codes are `0` success, `1` expected runtime or partial failure, `2` usage or
+configuration error, and `101` internal invariant failure. The P01 CLI shell
+implements these streams, exits, help, version, and capabilities; the download and
+transcript pipelines are planned and currently fail with an explicit gap error.
 
 ## Parity gaps
 
@@ -58,12 +63,12 @@ implemented is a gap.
 
 | Area | Status | Gaps and risks |
 | --- | --- | --- |
-| Download CLI and options | Planned P01-P16, P33, P38 | No options or download pipeline are implemented yet. |
+| Download CLI and options | P01 CLI shell; planned P02-P16, P33, P38 | Top-level modes, global flags, help, version, capabilities JSON, and exit codes exist. Option parser, config, and download pipeline are not implemented; invoking a download target fails with a clear gap error. |
 | Networking, cookies, proxy, TLS | Planned P07-P11, P34 | No HTTP, config, cookie, or auth behavior is implemented. Blood TLS/crypto APIs are pre-alpha and unaudited in the 0.0.22 docs; P09 and P28 must validate them before depending on them. |
 | Format selection, filtering, templates | Planned P12-P16 | No selectors, templates, playlist filters, or output naming exist yet. |
 | Extractors | Planned P17-P23, P35-P37 | No extractor is implemented. Only pilot extractor waves are scheduled so far; the long-tail catalog must be added wave by wave with offline fixtures and documented gaps. |
 | JavaScript challenges | Planned P19-P20 | No bounded JS interpreter or signature/n-parameter handling exists yet. |
-| Transcripts | Planned P23-P26 | No transcript selection, fetch, parsing, translation, or formatters exist yet. Browser-only or otherwise unsupported transcript sources will stay documented gaps until proven. |
+| Transcripts | P01 transcript shell; planned P23-P26 | The `transcript` mode and help exist, but transcript selection, fetch, parsing, translation, and formatters are not implemented; invoking it fails with a clear gap error. |
 | HLS, DASH, fragments, media processing | Planned P27-P33 | No manifest parsing, fragment fetching, ffmpeg integration, sidecars, or postprocessing exists yet. |
 | Plugins, library facade, automation, updates | Planned P35, P38 | No extension boundary, library usage, batch mode, compatibility aliases, or update behavior exists yet. |
 
