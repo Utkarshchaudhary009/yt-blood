@@ -1,0 +1,255 @@
+namespace app.config
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuietMode {
+    Default
+    Quiet
+    Verbose
+}
+
+pub const CONFIG_LOCATION_ENV: str = "YT_BLOOD_CONFIG_LOCATION"
+
+priv fn config_error(message: str) -> ConfigError {
+    ConfigError { message: message.clone() }
+}
+
+priv fn parse_bool(value: str) -> Option<bool> {
+    if value == "true" || value == "1" {
+        .Some(true)
+    } else if value == "false" || value == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_number(value: str) -> bool {
+    try {
+        let _ = std.num.parse_u64(value)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
+    }
+}
+
+priv fn push_bool(mut out: Vec<str>, key: str, value: bool) {
+    if key == "progress" {
+        out.push(if value { "--progress" } else { "--no-progress" })
+    } else if key == "check-certificates" {
+        out.push(if value { "--check-certificates" } else { "--no-check-certificates" })
+    } else if key == "json" {
+        out.push(if value { "--json" } else { "--no-json" })
+    } else if key == "quiet" {
+        out.push(if value { "--quiet" } else { "--no-quiet" })
+    } else if key == "verbose" {
+        out.push(if value { "--verbose" } else { "--no-verbose" })
+    }
+}
+
+priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails { ConfigError } {
+    if key.is_empty() {
+        fail config_error("config line ${line_no}: missing key")
+    }
+    if value.is_empty() {
+        fail config_error("config line ${line_no}: key '${key}' requires a value")
+    }
+    if key == "output" {
+        out.push("--output=${value}")
+        return
+    }
+    if key == "format" {
+        out.push("--format=${value}")
+        return
+    }
+    if key == "header" {
+        out.push("--header=${value}")
+        return
+    }
+    if key == "cookies" {
+        out.push("--cookies=${value}")
+        return
+    }
+    if key == "proxy" {
+        out.push("--proxy=${value}")
+        return
+    }
+    if key == "retries" || key == "timeout" || key == "max-redirects" || key == "max-filesize" {
+        if !parse_number(value) {
+            fail config_error("config line ${line_no}: invalid value for '${key}'; expected a non-negative integer")
+        }
+        let flag = if key == "retries" {
+            "--retries"
+        } else if key == "timeout" {
+            "--timeout"
+        } else if key == "max-redirects" {
+            "--max-redirects"
+        } else {
+            "--max-filesize"
+        }
+        out.push("${flag}=${value}")
+        return
+    }
+    if key == "progress" || key == "check-certificates" || key == "json" || key == "quiet" || key == "verbose" {
+        if parse_bool(value) is .Some(flag_value) {
+            push_bool(mut out, key, flag_value)
+            return
+        }
+        fail config_error("config line ${line_no}: invalid boolean for '${key}'; expected true or false")
+    }
+    fail config_error("config line ${line_no}: unknown config key")
+}
+
+pub fn parse_text(text: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let eq_pos = try {
+            line.find("=")?
+        } catch {
+            _ => fail config_error("config line ${line_no}: expected key = value"),
+        }
+        let key = line[..eq_pos].trim().clone()
+        let value = line[eq_pos + 1..].trim().clone()
+        parse_entry(key, value, line_no, mut out)?
+    }
+    out
+}
+
+priv fn push_env_string(env: std.sys.EnvMap, var: str, flag: str, mut out: Vec<str>) fails { ConfigError } {
+    if env.get(var) is .Some(value) {
+        if value.trim().is_empty() {
+            fail config_error("invalid value for ${var}; expected a non-empty string")
+        }
+        out.push("${flag}=${value}")
+    }
+}
+
+priv fn env_bool(env: std.sys.EnvMap, var: str, key: str, mut out: Vec<str>) fails { ConfigError } {
+    if env.get(var) is .Some(raw) {
+        let value = raw.trim().clone()
+        if parse_bool(value) is .Some(flag_value) {
+            push_bool(mut out, key, flag_value)
+            return
+        }
+        fail config_error("invalid boolean for ${var}; expected true or false")
+    }
+}
+
+pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    push_env_string(env, "YT_BLOOD_OUTPUT", "--output", mut out)?
+    push_env_string(env, "YT_BLOOD_FORMAT", "--format", mut out)?
+    push_env_string(env, "YT_BLOOD_HEADER", "--header", mut out)?
+    push_env_string(env, "YT_BLOOD_COOKIES", "--cookies", mut out)?
+    push_env_string(env, "YT_BLOOD_PROXY", "--proxy", mut out)?
+    let ints = [
+        ("YT_BLOOD_RETRIES", "--retries"),
+        ("YT_BLOOD_TIMEOUT", "--timeout"),
+        ("YT_BLOOD_MAX_REDIRECTS", "--max-redirects"),
+        ("YT_BLOOD_MAX_FILESIZE", "--max-filesize"),
+    ]
+    for (var, flag) in ints {
+        if env.get(var) is .Some(value) {
+            let trimmed = value.trim().clone()
+            if !parse_number(trimmed) {
+                fail config_error("invalid value for ${var}; expected a non-negative integer")
+            }
+            out.push("${flag}=${trimmed}")
+        }
+    }
+    env_bool(env, "YT_BLOOD_PROGRESS", "progress", mut out)?
+    env_bool(env, "YT_BLOOD_CHECK_CERTIFICATES", "check-certificates", mut out)?
+    env_bool(env, "YT_BLOOD_JSON", "json", mut out)?
+    env_bool(env, "YT_BLOOD_QUIET", "quiet", mut out)?
+    env_bool(env, "YT_BLOOD_VERBOSE", "verbose", mut out)?
+    if env.get(CONFIG_LOCATION_ENV) is .Some(value) {
+        if value.trim().is_empty() {
+            fail config_error("invalid value for ${CONFIG_LOCATION_ENV}; expected a non-empty path")
+        }
+    }
+    out
+}
+
+pub fn default_path(env: std.sys.EnvMap) -> Option<str> {
+    if env.get("XDG_CONFIG_HOME") is .Some(xdg) {
+        let base = xdg.trim().clone()
+        if !base.is_empty() {
+            return .Some(std.path.join(base, "yt-blood/config"))
+        }
+    }
+    if env.get("HOME") is .Some(home) {
+        let base = home.trim().clone()
+        if !base.is_empty() {
+            return .Some(std.path.join(base, ".config/yt-blood/config"))
+        }
+    }
+    .None
+}
+
+pub fn select_path(cli_location: Option<str>, env: std.sys.EnvMap) -> Option<str> {
+    if cli_location is .Some(path) {
+        return .Some(path.clone())
+    }
+    if env.get(CONFIG_LOCATION_ENV) is .Some(path) {
+        let value = path.trim().clone()
+        if !value.is_empty() {
+            return .Some(value)
+        }
+    }
+    default_path(env)
+}
+
+pub fn has_explicit_location(cli_location: Option<str>, env: std.sys.EnvMap) -> bool {
+    if cli_location.is_some() {
+        return true
+    }
+    if env.get(CONFIG_LOCATION_ENV) is .Some(path) {
+        return !path.trim().is_empty()
+    }
+    false
+}
+
+priv fn without_quiet_verbose(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        if arg == "--quiet" || arg == "-q" || arg == "--no-quiet"
+            || arg == "--verbose" || arg == "-v" || arg == "--no-verbose" {
+            continue
+        }
+        out.push(arg.clone())
+    }
+    out
+}
+
+pub fn merged_argv(file_text: Option<str>, env: std.sys.EnvMap, cli_args: [str], quiet_mode: QuietMode) -> Vec<str> fails { ConfigError } {
+    let file_args: Vec<str> = match file_text {
+        .Some(text) => parse_text(text)?,
+        .None => [],
+    }
+    let from_env = env_args(env)?
+    let override_quiet = quiet_mode != .Default
+    let stripped_file = if override_quiet { without_quiet_verbose(file_args) } else { file_args }
+    let stripped_env = if override_quiet { without_quiet_verbose(from_env) } else { from_env }
+    let out: Vec<str> = []
+    for arg in stripped_file {
+        out.push(arg.clone())
+    }
+    for arg in stripped_env {
+        out.push(arg.clone())
+    }
+    for arg in cli_args {
+        out.push(arg.clone())
+    }
+    out
+}
