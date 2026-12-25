@@ -5,14 +5,22 @@ test "new download writes temp then atomically renames" {
         let plan = plan_download("/out.bin", default_options(.Some(5)))?
         assert plan.decision == .Fresh
         assert plan.temp_path == "/out.bin.part"
+        let seen_part: bool = false
+        let seen_final: bool = false
         let result = write_download(
             plan,
             ["he", "llo"],
             .None,
+            .Some(RateLimit { bytes_per_sec: 1 }),
             { => false },
-            { _ms => {} },
+            { _ms => {
+                seen_part = std.sys.Fs.exists("/out.bin.part") ?? false
+                seen_final = std.sys.Fs.exists("/out.bin") ?? false
+            } },
             { => 0 },
         )?
+        assert seen_part
+        assert !seen_final
         assert result.final_path == "/out.bin"
         assert result.bytes_written == 5
         assert result.resumed_from == 0
@@ -30,6 +38,7 @@ test "existing complete file is skipped without touching it" {
         let result = write_download(
             plan,
             ["ignored"],
+            .None,
             .None,
             { => false },
             { _ms => {} },
@@ -51,6 +60,7 @@ test "resume appends to a partial file and validates ranges" {
         let result = write_download(
             plan,
             ["def"],
+            .Some(3),
             .None,
             { => false },
             { _ms => {} },
@@ -62,6 +72,13 @@ test "resume appends to a partial file and validates ranges" {
         assert !std.sys.Fs.exists("/out.bin.part")?
 
         assert validate_resume_range(3, .Some(6), .Some(3))?
+        let missing = try {
+            let _ = validate_resume_range(3, .Some(6), .None)?
+            false
+        } catch {
+            e => e.kind == .InvalidResume
+        }
+        assert missing
         let mismatch = try {
             let _ = validate_resume_range(3, .Some(6), .Some(0))?
             false
@@ -76,6 +93,30 @@ test "resume appends to a partial file and validates ranges" {
             e => e.kind == .InvalidResume
         }
         assert beyond
+    }
+}
+
+test "resume rejects a response without a matching content range and keeps the partial file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/out.bin.part", std.bytes.of_str("abc"))?
+        let plan = plan_download("/out.bin", default_options(.Some(6)))?
+        let err = try {
+            let _ = write_download(
+                plan,
+                ["abcdef"],
+                .None,
+                .None,
+                { => false },
+                { _ms => {} },
+                { => 0 },
+            )?
+            DownloadError { kind: .Io, message: "expected failure" }
+        } catch {
+            e => e
+        }
+        assert err.kind == .InvalidResume
+        assert std.sys.Fs.read_text("/out.bin.part")? == "abc"
+        assert !std.sys.Fs.exists("/out.bin")?
     }
 }
 
@@ -117,13 +158,43 @@ test "collisions fail or choose a deterministic suffix" {
     }
 }
 
-test "cancellation removes the temporary file and never exposes a final file" {
+test "cancellation after a partial chunk removes the temporary file" {
     provide { std.sys.MemFs } {
+        let checks: u64 = 0
         let plan = plan_download("/out.bin", default_options(.Some(5)))?
         let err = try {
             let _ = write_download(
                 plan,
-                ["hello"],
+                ["he", "llo"],
+                .None,
+                .None,
+                { => {
+                    checks += 1
+                    checks >= 3
+                } },
+                { _ms => {} },
+                { => 0 },
+            )?
+            DownloadError { kind: .Io, message: "expected failure" }
+        } catch {
+            e => e
+        }
+        assert err.kind == .Cancelled
+        assert checks == 3
+        assert !std.sys.Fs.exists("/out.bin")?
+        assert !std.sys.Fs.exists("/out.bin.part")?
+    }
+}
+
+test "initial cancellation removes an existing partial file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/out.bin.part", std.bytes.of_str("abc"))?
+        let plan = plan_download("/out.bin", default_options(.Some(6)))?
+        let err = try {
+            let _ = write_download(
+                plan,
+                ["def"],
+                .Some(3),
                 .None,
                 { => true },
                 { _ms => {} },
@@ -139,6 +210,48 @@ test "cancellation removes the temporary file and never exposes a final file" {
     }
 }
 
+test "expected size mismatch fails before rename and cleans the temp file" {
+    provide { std.sys.MemFs } {
+        let short_plan = plan_download("/short.bin", default_options(.Some(5)))?
+        let short_err = try {
+            let _ = write_download(
+                short_plan,
+                ["he"],
+                .None,
+                .None,
+                { => false },
+                { _ms => {} },
+                { => 0 },
+            )?
+            DownloadError { kind: .Io, message: "expected failure" }
+        } catch {
+            e => e
+        }
+        assert short_err.kind == .Incomplete
+        assert !std.sys.Fs.exists("/short.bin")?
+        assert !std.sys.Fs.exists("/short.bin.part")?
+
+        let long_plan = plan_download("/long.bin", default_options(.Some(2)))?
+        let long_err = try {
+            let _ = write_download(
+                long_plan,
+                ["hello"],
+                .None,
+                .None,
+                { => false },
+                { _ms => {} },
+                { => 0 },
+            )?
+            DownloadError { kind: .Io, message: "expected failure" }
+        } catch {
+            e => e
+        }
+        assert long_err.kind == .TooLarge
+        assert !std.sys.Fs.exists("/long.bin")?
+        assert !std.sys.Fs.exists("/long.bin.part")?
+    }
+}
+
 test "rate limit delays chunks using injected clock and sleep" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let sleeps: Vec<u64> = []
@@ -146,6 +259,7 @@ test "rate limit delays chunks using injected clock and sleep" {
         let result = write_download(
             plan,
             ["12345", "67890"],
+            .None,
             .Some(RateLimit { bytes_per_sec: 10 }),
             { => false },
             { ms => {
