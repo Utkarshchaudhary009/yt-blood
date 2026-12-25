@@ -338,6 +338,9 @@ priv fn is_inside_root(root: str, path: str) -> bool {
             if bytes == root_bytes {
                 return true
             }
+            if bytes == current.view_of() {
+                return false
+            }
             current = std.path.OsPath.from_bytes(bytes)
         } else {
             return false
@@ -397,10 +400,17 @@ priv fn render_path(template: str, context: TemplateContext, config: TemplateCon
     if !is_inside_root(normalized_root, absolute) {
         fail template_error(.UnsafePath, "output path escapes the output root")
     }
-    let resolved_root = resolved_path(normalized_root)?
-    let resolved_absolute = resolved_path(absolute)?
-    if !is_inside_root(resolved_root, resolved_absolute) {
-        fail template_error(.UnsafePath, "output path escapes the output root after resolving symlinks")
+    let root_exists = try {
+        std.sys.Fs.exists(normalized_root)?
+    } catch {
+        std.sys.IoError { .. } => fail template_error(.UnsafePath, "cannot inspect the output root safely"),
+    }
+    if root_exists {
+        let resolved_root = resolved_path(normalized_root)?
+        let resolved_absolute = resolved_path(absolute)?
+        if !is_inside_root(resolved_root, resolved_absolute) {
+            fail template_error(.UnsafePath, "output path escapes the output root after resolving symlinks")
+        }
     }
     RenderedPath { relative, absolute }
 }
@@ -436,11 +446,12 @@ priv fn collision_path(path: str, index: u64, max_filename_bytes: u64) -> str fa
     } else {
         ""
     }
-    let base_name = if base_name.len() + suffix.len() + ext.len() > max_filename_bytes {
-        let room = max_filename_bytes - suffix.len() - ext.len()
-        if room == 0 {
+    let suffix_ext = suffix.len() + ext.len()
+    let base_name = if base_name.len() + suffix_ext > max_filename_bytes {
+        if suffix_ext >= max_filename_bytes {
             fail template_error(.TooLong, "collision suffix cannot fit within the filename limit")
         }
+        let room = max_filename_bytes - suffix_ext
         let cut = base_name.floor_char_boundary(room)
         let trimmed = trim_trailing_dots_and_spaces(base_name[..cut].clone())
         if trimmed.is_empty() {

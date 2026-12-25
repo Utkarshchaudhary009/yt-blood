@@ -436,3 +436,43 @@ test "collision suffixes fail when the path limit cannot fit" {
         assert rejected
     }
 }
+
+test "render_path accepts a missing output root on the host filesystem" {
+    provide { std.sys.Host } {
+        let ws = std.test.TempDir.with_prefix("template-missing-root")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = std.path.join(std.path.join(ws.path(), "missing"), "out")
+        let result = render_path("%(title)s.%(ext)s", context_full(), default_config(root))?
+        assert result.relative == "My Video.mp4"
+        assert result.absolute == std.path.join(root, "My Video.mp4")
+    }
+}
+
+test "collision suffix fails safely when the extension leaves no room" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.m", std.bytes.of_str("existing"))?
+        let context = TemplateContext {
+            id: .None,
+            title: .Some("a"),
+            ext: .Some("mp4"),
+            uploader: .None,
+            upload_date: .None,
+            duration: .None,
+        }
+        let config = TemplateConfig {
+            output_root: "/",
+            max_filename_bytes: 3,
+            max_path_bytes: DEFAULT_MAX_PATH_BYTES,
+            missing: .NA,
+            allow_collision_suffix: true,
+            max_collision_suffix: 10,
+        }
+        let rejected = try {
+            let _ = render_unique("%(title)s.%(ext)s", context, config)?
+            false
+        } catch {
+            e => e.kind == .TooLong
+        }
+        assert rejected
+    }
+}
