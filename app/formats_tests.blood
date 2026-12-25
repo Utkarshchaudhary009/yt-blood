@@ -76,9 +76,8 @@ priv fn parse_formats_table(table: str) -> Vec<Format> {
             continue
         }
         let columns = line.split("\t")
-        if columns.len() == 21 {
-            formats.push(parse_format_row(columns))
-        }
+        assert columns.len() == 21
+        formats.push(parse_format_row(columns))
     }
     formats
 }
@@ -145,7 +144,7 @@ test "format selector fixture table matches upstream yt-dlp behavior" {
             }
             checked += 1
         }
-        assert checked == 130
+        assert checked == 131
     }
 }
 
@@ -293,6 +292,20 @@ test "fractional numeric fields preserve precision in filters" {
         e => e.kind == .NoMatch
     }
     assert fractional
+    let fractional_ceiling = try {
+        let _ = select_formats("best[fps>=29.99]", formats)?
+        false
+    } catch {
+        e => e.kind == .NoMatch
+    }
+    assert fractional_ceiling
+    let tbr_ceiling = try {
+        let _ = select_formats("best[tbr>=1234.55]", formats)?
+        false
+    } catch {
+        e => e.kind == .NoMatch
+    }
+    assert tbr_ceiling
 }
 
 test "selector complexity bounds reject oversized hostile selectors" {
@@ -329,6 +342,15 @@ test "selector complexity bounds reject oversized hostile selectors" {
         e => e.kind == .TooComplex
     }
     assert rejected_filters
+
+    let many_tokens = "()".repeat(MAX_SELECTOR_TOKENS / 2 + 1)
+    let rejected_tokens = try {
+        let _ = select_formats(many_tokens, formats)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert rejected_tokens
 
     let deep = std.bytes.Bytes.with_capacity(64)
     let depth_index: u64 = 0
