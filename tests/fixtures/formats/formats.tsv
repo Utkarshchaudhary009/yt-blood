@@ -1,0 +1,12 @@
+# format_id	ext	protocol	vcodec	acodec	width	height	fps	tbr	abr	vbr	filesize	filesize_approx	asr	audio_channels	language	format_note	dynamic_range	preference	quality	source_preference
+18	mp4	https	avc1	mp4a	640	360	30	500	96	none	25000000	none	44100	2	none	360p	none	none	none	none
+22	mp4	https	avc1	mp4a	1280	720	30	1500	128	none	70000000	none	44100	2	en	720p	SDR	5	7	1
+hls-720	mp4	m3u8_native	avc1	none	1280	720	30	2000	none	none	none	none	none	none	none	720p	SDR	none	none	none
+248	webm	https	vp9	none	1920	1080	30	2500	none	none	1500000000	none	none	none	none	1080p	SDR	none	none	none
+247	webm	https	vp9	none	1280	720	30	1200	none	none	600000000	none	none	none	none	720p	SDR	none	none	none
+136	mp4	https	avc1	none	1280	720	30	1400	none	none	800000000	none	none	none	none	720p	SDR	none	none	none
+140	m4a	https	none	mp4a	none	none	none	none	128	none	4000000	none	44100	2	en	audio only	none	none	none	none
+139	m4a	https	none	mp4a	none	none	none	none	48	none	1500000	none	44100	2	en	audio only	none	none	none	none
+137	mp4	https	avc1	none	1920	1080	30	4500	none	none	1610612736	none	none	none	none	1080p	SDR	none	none	none
+251	webm	https	none	opus	none	none	none	none	160	none	5000000	none	48000	2	en	audio only	none	none	none	none
+sb0	mhtml	mhtml	none	none	none	none	none	none	none	none	none	none	none	none	none	Storyboard	none	none	none	none

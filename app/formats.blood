@@ -1,0 +1,1293 @@
+namespace app.formats
+
+@derive(Eq, Show)
+pub struct Format {
+    pub format_id: str
+    pub ext: str
+    pub protocol: str
+    pub vcodec: str
+    pub acodec: str
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub fps: Option<u64> = .None
+    pub tbr: Option<u64> = .None
+    pub abr: Option<u64> = .None
+    pub vbr: Option<u64> = .None
+    pub filesize: Option<u64> = .None
+    pub filesize_approx: Option<u64> = .None
+    pub asr: Option<u64> = .None
+    pub audio_channels: Option<u64> = .None
+    pub language: Option<str> = .None
+    pub format_note: Option<str> = .None
+    pub dynamic_range: Option<str> = .None
+    pub preference: Option<i64> = .None
+    pub quality: Option<i64> = .None
+    pub source_preference: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct SelectedFormat {
+    pub format_id: str
+    pub formats: Vec<Format>
+    pub ext: str
+    pub protocol: str
+    pub merged: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum FormatErrorKind {
+    EmptySelector
+    UnclosedBracket
+    UnclosedGroup
+    UnexpectedToken
+    MissingSelector
+    InvalidFilter
+    UnsupportedFilterOperator
+    InvalidFilterValue
+    TooComplex
+    NoMatch
+}
+
+@derive(Eq, Show)
+pub struct FormatError {
+    pub kind: FormatErrorKind
+    pub message: str
+}
+
+pub const DEFAULT_FORMAT_SELECTOR: str = "bestvideo*+bestaudio/best"
+pub const MAX_SELECTOR_BYTES: u64 = 1024
+pub const MAX_SELECTOR_TOKENS: u64 = 512
+pub const MAX_FILTER_BYTES: u64 = 256
+pub const MAX_FILTERS_PER_SELECTOR: u64 = 16
+pub const MAX_SELECTOR_DEPTH: u64 = 16
+pub const MAX_SELECTION_RESULTS: u64 = 64
+pub const MAX_REPORTED_FORMAT_IDS: u64 = 12
+
+@derive(Copy, Eq, Show)
+priv enum TokenKind {
+    Atom
+    Comma
+    Slash
+    Plus
+    LParen
+    RParen
+    Filter
+}
+
+priv struct Token {
+    kind: TokenKind
+    text: str
+    position: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum NumericOp {
+    Lt
+    Le
+    Gt
+    Ge
+    Eq
+    Ne
+}
+
+@derive(Copy, Eq, Show)
+priv enum TextOp {
+    Eq
+    Prefix
+    Suffix
+    Contains
+}
+
+priv enum Filter {
+    Numeric { field: str, op: NumericOp, value: f64, none_inclusive: bool }
+    Text { field: str, op: TextOp, value: str, none_inclusive: bool, negated: bool }
+}
+
+@derive(Copy, Eq, Show)
+priv enum MediaType {
+    Video
+    Audio
+}
+
+priv enum Node {
+    Atom { text: str, filters: Vec<Filter> }
+    Group { items: Vec<Node>, filters: Vec<Filter> }
+    PickFirst { first: Node, second: Vec<Node>, filters: Vec<Filter> }
+    Merge { first: Node, second: Vec<Node>, filters: Vec<Filter> }
+}
+
+priv struct Parser {
+    tokens: Vec<Token>
+    index: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct BestAtom {
+    reverse: bool
+    media: Option<MediaType>
+    modified: bool
+    index: u64
+}
+
+priv fn format_error(kind: FormatErrorKind, message: str) -> FormatError {
+    FormatError { kind, message: message.clone() }
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_filter_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '.'
+        || b == '-'
+}
+
+priv fn is_filter_value_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '.'
+        || b == '-'
+}
+
+priv fn is_audio_extension(ext: str) -> bool {
+    ext == "aiff"
+        || ext == "alac"
+        || ext == "flac"
+        || ext == "m4a"
+        || ext == "mka"
+        || ext == "mp3"
+        || ext == "ogg"
+        || ext == "opus"
+        || ext == "wav"
+}
+
+priv fn is_video_extension(ext: str) -> bool {
+    ext == "avi"
+        || ext == "flv"
+        || ext == "mkv"
+        || ext == "mov"
+        || ext == "mp4"
+        || ext == "webm"
+        || ext == "3gp"
+}
+
+priv fn is_storyboard_extension(ext: str) -> bool {
+    ext == "mhtml"
+}
+
+priv fn tokenize_filter(text: str, mut i: u64) -> (Token, u64) fails { FormatError } {
+    let start = i
+    i += 1
+    let raw = std.bytes.Bytes.with_capacity(64)
+    let quote: u8 = 0
+    let closed = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if quote != 0 {
+            raw.push_byte(b)
+            if b == '\\' && i + 1 < text.len() {
+                i += 1
+                raw.push_byte(text.byte(i))
+            } else if b == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            raw.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == ']' {
+            closed = true
+            i += 1
+            break
+        }
+        if b == '[' {
+            fail format_error(.InvalidFilter, "nested format filter brackets are not supported at byte ${i}")
+        }
+        raw.push_byte(b)
+        i += 1
+    }
+    if !closed {
+        fail format_error(.UnclosedBracket, "unclosed format filter starting at byte ${start}")
+    }
+    if raw.len() > MAX_FILTER_BYTES {
+        fail format_error(.TooComplex, "format filter exceeds ${MAX_FILTER_BYTES} bytes at byte ${start}")
+    }
+    let token = Token {
+        kind: .Filter,
+        text: raw.to_str() ?? "",
+        position: start,
+    }
+    (token, i)
+}
+
+priv fn tokenize_selector(text: str) -> Vec<Token> fails { FormatError } {
+    if text.len() > MAX_SELECTOR_BYTES {
+        fail format_error(.TooComplex, "format selector exceeds ${MAX_SELECTOR_BYTES} bytes")
+    }
+    let tokens: Vec<Token> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if is_space_byte(b) {
+            i += 1
+            continue
+        }
+        if b == ',' || b == '/' || b == '+' || b == '(' || b == ')' {
+            let kind: TokenKind = if b == ',' {
+                .Comma
+            } else if b == '/' {
+                .Slash
+            } else if b == '+' {
+                .Plus
+            } else if b == '(' {
+                .LParen
+            } else {
+                .RParen
+            }
+            tokens.push(Token { kind, text: "", position: i })
+            i += 1
+            if tokens.len() > MAX_SELECTOR_TOKENS {
+                fail format_error(.TooComplex, "format selector has more than ${MAX_SELECTOR_TOKENS} tokens")
+            }
+            continue
+        }
+        if b == '[' {
+            let (token, next) = tokenize_filter(text, mut i)?
+            tokens.push(token)
+            i = next
+            if tokens.len() > MAX_SELECTOR_TOKENS {
+                fail format_error(.TooComplex, "format selector has more than ${MAX_SELECTOR_TOKENS} tokens")
+            }
+            continue
+        }
+        if b == ']' {
+            fail format_error(.UnexpectedToken, "unexpected ']' at byte ${i}")
+        }
+        let start = i
+        let atom = std.bytes.Bytes.with_capacity(16)
+        while i < text.len() {
+            let c = text.byte(i)
+            if c == ','
+                || c == '/'
+                || c == '+'
+                || c == '('
+                || c == ')'
+                || c == '['
+                || c == ']'
+            {
+                break
+            }
+            if is_space_byte(c) {
+                i += 1
+                continue
+            }
+            atom.push_byte(c)
+            i += 1
+        }
+        if atom.len() > 0 {
+            if atom.len() > MAX_FILTER_BYTES {
+                fail format_error(.TooComplex, "format atom exceeds ${MAX_FILTER_BYTES} bytes at byte ${start}")
+            }
+            tokens.push(Token { kind: .Atom, text: atom.to_str() ?? "", position: start })
+            if tokens.len() > MAX_SELECTOR_TOKENS {
+                fail format_error(.TooComplex, "format selector has more than ${MAX_SELECTOR_TOKENS} tokens")
+            }
+        }
+    }
+    tokens
+}
+
+priv fn unquote_filter_value(raw: str, spec: str) -> str fails { FormatError } {
+    if raw.len() == 0 {
+        fail format_error(.InvalidFilter, "missing filter value in '${spec}'")
+    }
+    let first = raw.byte(0)
+    if first == '"' || first == '\'' {
+        if raw.len() < 2 || raw.byte(raw.len() - 1) != first {
+            fail format_error(.InvalidFilter, "unclosed quoted value in format filter '${spec}'")
+        }
+        let inner = raw[1..raw.len() - 1].clone()
+        let out = std.bytes.Bytes.with_capacity(inner.len())
+        let i: u64 = 0
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if b == '\\' && i + 1 < inner.len() {
+                let next = inner.byte(i + 1)
+                if next == '\\' || next == '"' || next == '\'' {
+                    out.push_byte(next)
+                    i += 2
+                    continue
+                }
+            }
+            out.push_byte(b)
+            i += 1
+        }
+        return out.to_str() ?? ""
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        if !is_filter_value_byte(raw.byte(i)) {
+            fail format_error(.InvalidFilter, "invalid unquoted filter value in '${spec}'; quote values with spaces or symbols")
+        }
+        i += 1
+    }
+    raw.clone()
+}
+
+priv fn size_multiplier(suffix: str) -> Option<f64> {
+    if suffix == "B" || suffix == "b" {
+        return .Some(1.0)
+    }
+    if suffix == "K" || suffix == "KB" || suffix == "Kb" || suffix == "kb" {
+        return .Some(1000.0)
+    }
+    if suffix == "kB" || suffix == "KiB" {
+        return .Some(1024.0)
+    }
+    if suffix == "M" || suffix == "MB" || suffix == "Mb" || suffix == "mb" {
+        return .Some(1000000.0)
+    }
+    if suffix == "mB" || suffix == "MiB" {
+        return .Some(1048576.0)
+    }
+    if suffix == "G" || suffix == "GB" || suffix == "Gb" || suffix == "gb" {
+        return .Some(1000000000.0)
+    }
+    if suffix == "gB" || suffix == "GiB" {
+        return .Some(1073741824.0)
+    }
+    if suffix == "T" || suffix == "TB" || suffix == "Tb" || suffix == "tb" {
+        return .Some(1000000000000.0)
+    }
+    if suffix == "tB" || suffix == "TiB" {
+        return .Some(1099511627776.0)
+    }
+    if suffix == "P" || suffix == "PB" || suffix == "Pb" || suffix == "pb" {
+        return .Some(1000000000000000.0)
+    }
+    if suffix == "pB" || suffix == "PiB" {
+        return .Some(1125899906842624.0)
+    }
+    if suffix == "E" || suffix == "EB" || suffix == "Eb" || suffix == "eb" {
+        return .Some(1000000000000000000.0)
+    }
+    if suffix == "eB" || suffix == "EiB" {
+        return .Some(1152921504606846976.0)
+    }
+    .None
+}
+
+priv fn parse_numeric_value(value: str, spec: str) -> f64 fails { FormatError } {
+    let i: u64 = 0
+    let dots: u64 = 0
+    let digits: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if is_digit_byte(b) {
+            digits += 1
+            i += 1
+        } else if b == '.' && dots == 0 {
+            dots += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        fail format_error(.InvalidFilterValue, "invalid numeric value '${value}' in format filter '${spec}'")
+    }
+    let number_text = value[..i].clone()
+    let suffix = value[i..].clone()
+    let base = try {
+        std.num.parse_f64(number_text)?
+    } catch {
+        std.Malformed { .. } => fail format_error(.InvalidFilterValue, "invalid numeric value '${value}' in format filter '${spec}'"),
+    }
+    if suffix.is_empty() {
+        return base
+    }
+    let multiplier = match size_multiplier(suffix) {
+        .Some(factor) => factor,
+        .None => fail format_error(.InvalidFilterValue, "invalid size suffix '${suffix}' in format filter '${spec}'"),
+    }
+    base * multiplier
+}
+
+priv fn parse_filter(raw: str, position: u64) -> Filter fails { FormatError } {
+    let spec = std.text.trim(raw)
+    if spec.is_empty() {
+        fail format_error(.InvalidFilter, "empty format filter at byte ${position}")
+    }
+    let i: u64 = 0
+    while i < spec.len() && is_filter_key_byte(spec.byte(i)) {
+        i += 1
+    }
+    if i == 0 {
+        fail format_error(.InvalidFilter, "format filter is missing a field name: '${spec}'")
+    }
+    let field = spec[..i].clone()
+    while i < spec.len() && is_space_byte(spec.byte(i)) {
+        i += 1
+    }
+    if i >= spec.len() {
+        fail format_error(.InvalidFilter, "format filter is missing an operator: '${spec}'")
+    }
+    let b = spec.byte(i)
+    let negated = false
+    let op: str = ""
+    if b == '!' {
+        negated = true
+        if i + 1 >= spec.len() {
+            fail format_error(.InvalidFilter, "format filter has an incomplete operator: '${spec}'")
+        }
+        let next = spec.byte(i + 1)
+        if next == '=' {
+            op = "="
+            i += 2
+        } else if next == '^' || next == '$' || next == '*' || next == '~' {
+            if i + 2 >= spec.len() || spec.byte(i + 2) != '=' {
+                fail format_error(.InvalidFilter, "format filter has an incomplete operator: '${spec}'")
+            }
+            op = "${spec[i + 1..i + 3]}"
+            i += 3
+        } else {
+            fail format_error(.InvalidFilter, "format filter has an unsupported operator: '${spec}'")
+        }
+    } else if b == '<' {
+        if i + 1 < spec.len() && spec.byte(i + 1) == '=' {
+            op = "<="
+            i += 2
+        } else {
+            op = "<"
+            i += 1
+        }
+    } else if b == '>' {
+        if i + 1 < spec.len() && spec.byte(i + 1) == '=' {
+            op = ">="
+            i += 2
+        } else {
+            op = ">"
+            i += 1
+        }
+    } else if b == '=' {
+        op = "="
+        i += 1
+    } else if b == '^' || b == '$' || b == '*' || b == '~' {
+        if i + 1 >= spec.len() || spec.byte(i + 1) != '=' {
+            fail format_error(.InvalidFilter, "format filter has an incomplete operator: '${spec}'")
+        }
+        op = "${spec[i..i + 2]}"
+        i += 2
+    } else {
+        fail format_error(.InvalidFilter, "format filter has an unsupported operator: '${spec}'")
+    }
+    while i < spec.len() && is_space_byte(spec.byte(i)) {
+        i += 1
+    }
+    let none_inclusive = false
+    if i < spec.len() && spec.byte(i) == '?' {
+        none_inclusive = true
+        i += 1
+    }
+    while i < spec.len() && is_space_byte(spec.byte(i)) {
+        i += 1
+    }
+    if op == "~=" {
+        fail format_error(.UnsupportedFilterOperator, "regex format filters (~=) are not implemented yet")
+    }
+    let raw_value = std.text.trim(spec[i..].clone())
+    let numeric_op = op == "<" || op == "<=" || op == ">" || op == ">=" || op == "="
+    if is_numeric_field(field) {
+        if !numeric_op {
+            fail format_error(.InvalidFilter, "numeric format field ${field} does not support operator ${op}")
+        }
+        if raw_value.is_empty() {
+            fail format_error(.InvalidFilter, "missing filter value in '${spec}'")
+        }
+        let quoted = raw_value.byte(0) == '"' || raw_value.byte(0) == '\''
+        if !quoted {
+            let first = raw_value.byte(0)
+            if first == '=' || first == '<' || first == '>' || first == '!' || first == '^' || first == '$' || first == '*' || first == '~' {
+                fail format_error(.InvalidFilter, "unexpected operator character in format filter '${spec}'")
+            }
+        }
+        let numeric_text = if quoted {
+            unquote_filter_value(raw_value, spec)?
+        } else {
+            raw_value.clone()
+        }
+        let numeric_op: NumericOp = if op == "<" {
+            .Lt
+        } else if op == "<=" {
+            .Le
+        } else if op == ">" {
+            .Gt
+        } else if op == ">=" {
+            .Ge
+        } else if negated {
+            .Ne
+        } else {
+            .Eq
+        }
+        let number = parse_numeric_value(numeric_text, spec)?
+        return .Numeric {
+            field,
+            op: numeric_op,
+            value: number,
+            none_inclusive,
+        }
+    }
+    let value = unquote_filter_value(raw_value, spec)?
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        fail format_error(.InvalidFilter, "text format field ${field} does not support numeric operator ${op}")
+    }
+    let text_op: TextOp = if op == "^=" {
+        .Prefix
+    } else if op == "$=" {
+        .Suffix
+    } else if op == "*=" {
+        .Contains
+    } else {
+        .Eq
+    }
+    .Text {
+        field,
+        op: text_op,
+        value,
+        none_inclusive,
+        negated,
+    }
+}
+
+priv fn parse_selection(
+    mut parser: Parser,
+    inside_merge: bool,
+    inside_choice: bool,
+    inside_group: bool,
+    depth: u64,
+) -> Vec<Node> fails { FormatError } {
+    if depth > MAX_SELECTOR_DEPTH {
+        fail format_error(.TooComplex, "format selector nesting exceeds ${MAX_SELECTOR_DEPTH} levels")
+    }
+    let selectors: Vec<Node> = []
+    let current: Option<Node> = .None
+    let closed_group = false
+    while parser.index < parser.tokens.len() {
+        let kind = parser.tokens[parser.index].kind
+        let text = parser.tokens[parser.index].text.clone()
+        let position = parser.tokens[parser.index].position
+        if kind == .RParen {
+            if inside_group {
+                parser.index += 1
+                closed_group = true
+            }
+            break
+        }
+        if inside_merge && (kind == .Slash || kind == .Comma) {
+            break
+        }
+        if inside_choice && kind == .Comma {
+            break
+        }
+        parser.index += 1
+        if kind == .Atom {
+            current = .Some(.Atom { text, filters: [] })
+            continue
+        }
+        if kind == .Filter {
+            let filter = parse_filter(text, position)?
+            let base = match current {
+                .Some(node) => node,
+                .None => Node.Atom { text: "best", filters: [] },
+            }
+            current = .Some(switch_free_add_filter(base, filter)?)
+            continue
+        }
+        if kind == .Comma {
+            let node = match current {
+                .Some(value) => value,
+                .None => fail format_error(.MissingSelector, "\",\" must follow a format selector at byte ${position}"),
+            }
+            selectors.push(node)
+            current = .None
+            continue
+        }
+        if kind == .Slash {
+            let first = match current {
+                .Some(value) => value,
+                .None => fail format_error(.MissingSelector, "\"/\" must follow a format selector at byte ${position}"),
+            }
+            let second = parse_selection(mut parser, false, true, false, depth + 1)?
+            current = .Some(.PickFirst { first, second, filters: [] })
+            continue
+        }
+        if kind == .Plus {
+            let first = match current {
+                .Some(value) => value,
+                .None => fail format_error(.MissingSelector, "unexpected \"+\" at byte ${position}"),
+            }
+            let second = parse_selection(mut parser, true, false, false, depth + 1)?
+            if second.is_empty() {
+                fail format_error(.MissingSelector, "expected a selector after \"+\" at byte ${position}")
+            }
+            current = .Some(.Merge { first, second, filters: [] })
+            continue
+        }
+        if kind == .LParen {
+            if current.is_some() {
+                fail format_error(.UnexpectedToken, "unexpected \"(\" at byte ${position}")
+            }
+            let items = parse_selection(mut parser, false, false, true, depth + 1)?
+            current = .Some(.Group { items, filters: [] })
+            continue
+        }
+        fail format_error(.UnexpectedToken, "unexpected format selector token at byte ${position}")
+    }
+    if inside_group && !closed_group {
+        fail format_error(.UnclosedGroup, "unclosed \"(\" in format selector")
+    }
+    if current is .Some(node) {
+        selectors.push(node)
+    }
+    selectors
+}
+
+priv fn switch_free_add_filter(node: Node, filter: Filter) -> Node fails { FormatError } {
+    match node {
+        .Atom { text, filters } => {
+            if filters.len() >= MAX_FILTERS_PER_SELECTOR {
+                fail format_error(.TooComplex, "format selector has more than ${MAX_FILTERS_PER_SELECTOR} filters")
+            }
+            let updated = filters.clone()
+            updated.push(filter.clone())
+            .Atom { text: text.clone(), filters: updated }
+        },
+        .Group { items, filters } => {
+            if filters.len() >= MAX_FILTERS_PER_SELECTOR {
+                fail format_error(.TooComplex, "format selector has more than ${MAX_FILTERS_PER_SELECTOR} filters")
+            }
+            let updated = filters.clone()
+            updated.push(filter.clone())
+            .Group { items: items.clone(), filters: updated }
+        },
+        .PickFirst { first, second, filters } => {
+            if filters.len() >= MAX_FILTERS_PER_SELECTOR {
+                fail format_error(.TooComplex, "format selector has more than ${MAX_FILTERS_PER_SELECTOR} filters")
+            }
+            let updated = filters.clone()
+            updated.push(filter.clone())
+            .PickFirst { first: first.clone(), second: second.clone(), filters: updated }
+        },
+        .Merge { first, second, filters } => {
+            if filters.len() >= MAX_FILTERS_PER_SELECTOR {
+                fail format_error(.TooComplex, "format selector has more than ${MAX_FILTERS_PER_SELECTOR} filters")
+            }
+            let updated = filters.clone()
+            updated.push(filter.clone())
+            .Merge { first: first.clone(), second: second.clone(), filters: updated }
+        },
+    }
+}
+
+priv fn parse_selector(selector: str) -> Vec<Node> fails { FormatError } {
+    let tokens = tokenize_selector(selector)?
+    if tokens.is_empty() {
+        fail format_error(.EmptySelector, "format selector is empty")
+    }
+    let parser = Parser { tokens, index: 0 }
+    let nodes = parse_selection(mut parser, false, false, false, 0)?
+    if parser.index < parser.tokens.len() {
+        let token = parser.tokens[parser.index].clone()
+        fail format_error(.UnexpectedToken, "unexpected '${token.text}' at byte ${token.position}")
+    }
+    if nodes.is_empty() {
+        fail format_error(.EmptySelector, "format selector produced no selectors")
+    }
+    nodes
+}
+
+priv fn opt_u64_f64(value: Option<u64>) -> Option<f64> {
+    match value {
+        .Some(v) => .Some(v.to_f64()),
+        .None => .None,
+    }
+}
+
+priv fn opt_i64_f64(value: Option<i64>) -> Option<f64> {
+    match value {
+        .Some(v) => .Some(v.to_f64()),
+        .None => .None,
+    }
+}
+
+priv fn is_numeric_field(field: str) -> bool {
+    field == "width"
+        || field == "height"
+        || field == "fps"
+        || field == "tbr"
+        || field == "abr"
+        || field == "vbr"
+        || field == "filesize"
+        || field == "filesize_approx"
+        || field == "asr"
+        || field == "audio_channels"
+        || field == "preference"
+        || field == "quality"
+        || field == "source_preference"
+}
+
+priv fn numeric_field(format: Format, field: str) -> Option<f64> {
+    match field {
+        "width" => opt_u64_f64(format.width),
+        "height" => opt_u64_f64(format.height),
+        "fps" => opt_u64_f64(format.fps),
+        "tbr" => opt_u64_f64(format.tbr),
+        "abr" => opt_u64_f64(format.abr),
+        "vbr" => opt_u64_f64(format.vbr),
+        "filesize" => opt_u64_f64(format.filesize),
+        "filesize_approx" => opt_u64_f64(format.filesize_approx),
+        "asr" => opt_u64_f64(format.asr),
+        "audio_channels" => opt_u64_f64(format.audio_channels),
+        "preference" => opt_i64_f64(format.preference),
+        "quality" => opt_i64_f64(format.quality),
+        "source_preference" => opt_i64_f64(format.source_preference),
+        _ => .None,
+    }
+}
+
+priv fn string_field(format: Format, field: str) -> Option<str> {
+    match field {
+        "format_id" => .Some(format.format_id.clone()),
+        "ext" => .Some(format.ext.clone()),
+        "protocol" => .Some(format.protocol.clone()),
+        "vcodec" => .Some(format.vcodec.clone()),
+        "acodec" => .Some(format.acodec.clone()),
+        "language" => format.language.clone(),
+        "format_note" => format.format_note.clone(),
+        "dynamic_range" => format.dynamic_range.clone(),
+        _ => .None,
+    }
+}
+
+priv fn compare_numeric(actual: f64, op: NumericOp, value: f64) -> bool {
+    match op {
+        .Lt => actual < value,
+        .Le => actual <= value,
+        .Gt => actual > value,
+        .Ge => actual >= value,
+        .Eq => actual == value,
+        .Ne => actual != value,
+    }
+}
+
+priv fn matches_filter(filter: Filter, format: Format) -> bool {
+    match filter {
+        .Numeric { field, op, value, none_inclusive } => {
+            match numeric_field(format, field) {
+                .Some(actual) => compare_numeric(actual, op, value),
+                .None => none_inclusive,
+            }
+        },
+        .Text { field, op, value, none_inclusive, negated } => {
+            match string_field(format, field) {
+                .None => none_inclusive,
+                .Some(actual) => {
+                    let matched = match op {
+                        .Eq => actual == value,
+                        .Prefix => actual.starts_with(value),
+                        .Suffix => actual.ends_with(value),
+                        .Contains => actual.contains(value),
+                    }
+                    if negated {
+                        !matched
+                    } else {
+                        matched
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn apply_filters(filters: Vec<Filter>, formats: Vec<Format>) -> Vec<Format> {
+    let out: Vec<Format> = []
+    for format in formats {
+        let keep = true
+        for filter in filters {
+            if keep && !matches_filter(filter, format) {
+                keep = false
+            }
+        }
+        if keep {
+            out.push(format.clone())
+        }
+    }
+    out
+}
+
+priv fn has_video(format: Format) -> bool {
+    format.vcodec != "none"
+}
+
+priv fn has_audio(format: Format) -> bool {
+    format.acodec != "none"
+}
+
+priv fn has_merged_formats(formats: Vec<Format>) -> bool {
+    for format in formats {
+        if has_video(format) && has_audio(format) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn incomplete_formats(formats: Vec<Format>) -> bool {
+    let any_video = false
+    let any_audio = false
+    for format in formats {
+        if has_video(format) {
+            any_video = true
+        }
+        if has_audio(format) {
+            any_audio = true
+        }
+    }
+    !any_video || !any_audio
+}
+
+priv fn parse_best_atom(text: str) -> Option<BestAtom> {
+    let i: u64 = 0
+    let reverse = false
+    if text.starts_with("best") {
+        reverse = true
+        i = 4
+    } else if text.starts_with("worst") {
+        reverse = false
+        i = 5
+    } else if text.starts_with("b") {
+        reverse = true
+        i = 1
+    } else if text.starts_with("w") {
+        reverse = false
+        i = 1
+    } else {
+        return .None
+    }
+    let media: Option<MediaType> = .None
+    if i < text.len() && text[i..].starts_with("video") {
+        media = .Some(.Video)
+        i += 5
+    } else if i < text.len() && text[i..].starts_with("audio") {
+        media = .Some(.Audio)
+        i += 5
+    } else if i < text.len() && text.byte(i) == 'v' {
+        media = .Some(.Video)
+        i += 1
+    } else if i < text.len() && text.byte(i) == 'a' {
+        media = .Some(.Audio)
+        i += 1
+    }
+    let modified = false
+    if i < text.len() && text.byte(i) == '*' {
+        modified = true
+        i += 1
+    }
+    let index: u64 = 1
+    if i < text.len() && text.byte(i) == '.' {
+        i += 1
+        let start = i
+        if i >= text.len() || text.byte(i) < '1' || text.byte(i) > '9' {
+            return .None
+        }
+        while i < text.len() && is_digit_byte(text.byte(i)) {
+            i += 1
+        }
+        let parsed = try {
+            std.num.parse_u64(text[start..i].clone())?
+        } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if parsed == 0 {
+            return .None
+        }
+        index = parsed
+    }
+    if i != text.len() {
+        return .None
+    }
+    .Some(BestAtom { reverse, media, modified, index })
+}
+
+priv fn best_atom_matches(atom: BestAtom, format: Format) -> bool {
+    let video = has_video(format)
+    let audio = has_audio(format)
+    let filtered = match atom.media {
+        .Some(.Video) => {
+            if atom.modified {
+                video
+            } else {
+                !audio
+            }
+        },
+        .Some(.Audio) => {
+            if atom.modified {
+                audio
+            } else {
+                !video
+            }
+        },
+        .None => {
+            if atom.modified {
+                true
+            } else {
+                video && audio
+            }
+        },
+    }
+    filtered && (video || audio)
+}
+
+priv fn single_selected(format: Format) -> SelectedFormat {
+    SelectedFormat {
+        format_id: format.format_id.clone(),
+        formats: [format.clone()],
+        ext: format.ext.clone(),
+        protocol: format.protocol.clone(),
+        merged: false,
+    }
+}
+
+priv fn push_result(mut out: Vec<SelectedFormat>, result: SelectedFormat) fails { FormatError } {
+    if out.len() >= MAX_SELECTION_RESULTS {
+        fail format_error(.TooComplex, "format selector produced more than ${MAX_SELECTION_RESULTS} results")
+    }
+    out.push(result.clone())
+}
+
+priv fn evaluate_atom(text: str, formats: Vec<Format>, has_merged: bool, incomplete: bool) -> Vec<SelectedFormat> fails { FormatError } {
+    if text == "all" {
+        let out: Vec<SelectedFormat> = []
+        let i = formats.len()
+        while i > 0 {
+            i -= 1
+            push_result(mut out, single_selected(formats[i]))?
+        }
+        return out
+    }
+    if text == "mergeall" {
+        let nonempty: Vec<Format> = []
+        for format in formats {
+            if has_video(format) || has_audio(format) {
+                nonempty.push(format.clone())
+            }
+        }
+        if nonempty.is_empty() {
+            return []
+        }
+        let last = nonempty.len() - 1
+        let merged = single_selected(nonempty[last])
+        let i: u64 = last
+        while i > 0 {
+            i -= 1
+            merged = merge_selected(merged, single_selected(nonempty[i]))
+        }
+        return [merged]
+    }
+    let best = parse_best_atom(text)
+    if best is .Some(atom) {
+        let matches: Vec<Format> = []
+        for format in formats.clone() {
+            if best_atom_matches(atom, format) {
+                matches.push(format.clone())
+            }
+        }
+        if matches.is_empty()
+            && atom.media is .None
+            && !atom.modified
+            && incomplete
+        {
+            for format in formats {
+                if has_video(format) || has_audio(format) {
+                    matches.push(format.clone())
+                }
+            }
+        }
+        let offset = atom.index - 1
+        if offset >= matches.len() {
+            return []
+        }
+        let index = if atom.reverse {
+            matches.len() - 1 - offset
+        } else {
+            offset
+        }
+        return [single_selected(matches[index])]
+    }
+    let audio_ext = is_audio_extension(text)
+    let video_ext = is_video_extension(text)
+    let storyboard_ext = is_storyboard_extension(text)
+    let matches: Vec<Format> = []
+    for format in formats.clone() {
+        let matched = if audio_ext {
+            format.ext == text && has_audio(format)
+        } else if video_ext {
+            format.ext == text && has_audio(format) && has_video(format)
+        } else if storyboard_ext {
+            format.ext == text && !has_audio(format) && !has_video(format)
+        } else {
+            format.format_id == text
+        }
+        if matched {
+            matches.push(format.clone())
+        }
+    }
+    if matches.is_empty() && video_ext && !has_merged {
+        for format in formats {
+            if format.ext == text && has_video(format) {
+                matches.push(format.clone())
+            }
+        }
+    }
+    if matches.is_empty() {
+        return []
+    }
+    [single_selected(matches[matches.len() - 1])]
+}
+
+priv fn evaluate_node(node: Node, formats: Vec<Format>, has_merged: bool, incomplete: bool) -> Vec<SelectedFormat> fails { FormatError } {
+    match node {
+        .Atom { text, filters } => {
+            let filtered = apply_filters(filters, formats)
+            evaluate_atom(text, filtered, has_merged, incomplete)?
+        },
+        .Group { items, filters } => {
+            let filtered = apply_filters(filters, formats)
+            evaluate_nodes(items, filtered, has_merged, incomplete)?
+        },
+        .PickFirst { first, second, filters } => {
+            let filtered = apply_filters(filters, formats)
+            let picked = evaluate_node(first, filtered, has_merged, incomplete)?
+            if !picked.is_empty() {
+                return picked
+            }
+            evaluate_nodes(second, filtered, has_merged, incomplete)?
+        },
+        .Merge { first, second, filters } => {
+            let filtered = apply_filters(filters, formats)
+            let left = evaluate_node(first, filtered, has_merged, incomplete)?
+            let right = evaluate_nodes(second, filtered, has_merged, incomplete)?
+            let out: Vec<SelectedFormat> = []
+            let li: u64 = 0
+            while li < left.len() {
+                let ri: u64 = 0
+                while ri < right.len() {
+                    let merged = merge_selected(left[li], right[ri])
+                    push_result(mut out, merged)?
+                    ri += 1
+                }
+                li += 1
+            }
+            out
+        },
+    }
+}
+
+priv fn evaluate_nodes(nodes: Vec<Node>, formats: Vec<Format>, has_merged: bool, incomplete: bool) -> Vec<SelectedFormat> fails { FormatError } {
+    let out: Vec<SelectedFormat> = []
+    for node in nodes {
+        let results = evaluate_node(node, formats, has_merged, incomplete)?
+        for result in results {
+            push_result(mut out, result)?
+        }
+    }
+    out
+}
+
+priv fn sanitize_codec(codec: str) -> str {
+    let end = codec.find(".") ?? codec.len()
+    let out = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 0
+    while i < end {
+        let b = codec.byte(i)
+        if b != '0' {
+            if b >= 'A' && b <= 'Z' {
+                out.push_byte(b + 32)
+            } else {
+                out.push_byte(b)
+            }
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mp4_codec(codec: str) -> bool {
+    codec == "av1"
+        || codec == "hevc"
+        || codec == "avc1"
+        || codec == "mp4a"
+        || codec == "ac-4"
+        || codec == "h264"
+        || codec == "aacl"
+        || codec == "ec-3"
+}
+
+priv fn webm_codec(codec: str) -> bool {
+    codec == "av1"
+        || codec == "vp9"
+        || codec == "vp8"
+        || codec == "opus"
+        || codec == "vrbs"
+        || codec == "vp9x"
+        || codec == "vp8x"
+}
+
+priv fn merge_output_ext(formats: Vec<Format>) -> str {
+    let video_formats: Vec<Format> = []
+    let audio_formats: Vec<Format> = []
+    let exts: Vec<str> = []
+    for format in formats {
+        if has_video(format) {
+            video_formats.push(format.clone())
+        }
+        if has_audio(format) {
+            audio_formats.push(format.clone())
+        }
+        exts.push(format.ext.clone())
+    }
+    if video_formats.len() > 1 || audio_formats.len() > 1 {
+        return "mkv"
+    }
+    let video_codec = if video_formats.len() == 1 {
+        sanitize_codec(video_formats[0].vcodec)
+    } else {
+        ""
+    }
+    let audio_codec = if audio_formats.len() == 1 {
+        sanitize_codec(audio_formats[0].acodec)
+    } else {
+        ""
+    }
+    if video_formats.len() == 1 && audio_formats.len() == 1 {
+        if mp4_codec(video_codec) && mp4_codec(audio_codec) {
+            return "mp4"
+        }
+        if webm_codec(video_codec) && webm_codec(audio_codec) {
+            return "webm"
+        }
+    }
+    if !exts.is_empty() {
+        let same = true
+        for ext in exts.clone() {
+            if ext != exts[0] {
+                same = false
+            }
+        }
+        if same {
+            return exts[0].clone()
+        }
+    }
+    "mkv"
+}
+
+priv fn merge_selected(left: SelectedFormat, right: SelectedFormat) -> SelectedFormat {
+    let combined: Vec<Format> = []
+    for format in left.formats {
+        combined.push(format.clone())
+    }
+    for format in right.formats {
+        combined.push(format.clone())
+    }
+    let kept: Vec<Format> = []
+    let seen_video = false
+    let seen_audio = false
+    for format in combined {
+        let video = has_video(format)
+        let audio = has_audio(format)
+        if !video && !audio {
+            continue
+        }
+        let duplicate = (video && seen_video) || (audio && seen_audio)
+        if duplicate {
+            continue
+        }
+        if video {
+            seen_video = true
+        }
+        if audio {
+            seen_audio = true
+        }
+        kept.push(format.clone())
+    }
+    if kept.is_empty() {
+        return single_selected(left.formats[0])
+    }
+    if kept.len() == 1 {
+        return single_selected(kept[0])
+    }
+    let ids: Vec<str> = []
+    let protocols: Vec<str> = []
+    let ki: u64 = 0
+    while ki < kept.len() {
+        ids.push(kept[ki].format_id.clone())
+        protocols.push(kept[ki].protocol.clone())
+        ki += 1
+    }
+    SelectedFormat {
+        format_id: std.text.join(ids, "+"),
+        ext: merge_output_ext(kept),
+        protocol: std.text.join(protocols, "+"),
+        formats: kept,
+        merged: true,
+    }
+}
+
+priv fn format_ids_summary(formats: Vec<Format>) -> str {
+    let ids: Vec<str> = []
+    let i: u64 = 0
+    while i < formats.len() && i < MAX_REPORTED_FORMAT_IDS {
+        ids.push(formats[i].format_id.clone())
+        i += 1
+    }
+    let listed = std.text.join(ids, ", ")
+    if formats.len() > MAX_REPORTED_FORMAT_IDS {
+        " (available: ${listed}, ...)"
+    } else if formats.len() > 0 {
+        " (available: ${listed})"
+    } else {
+        " (no formats available)"
+    }
+}
+
+priv fn select_formats(selector: str, formats: Vec<Format>) -> Vec<SelectedFormat> fails { FormatError } {
+    let nodes = parse_selector(selector)?
+    let has_merged = has_merged_formats(formats)
+    let incomplete = incomplete_formats(formats)
+    let results = evaluate_nodes(nodes, formats, has_merged, incomplete)?
+    if results.is_empty() {
+        let summary = format_ids_summary(formats)
+        fail format_error(.NoMatch, "format selector '${selector}' matched no formats${summary}")
+    }
+    results
+}
+
+priv fn select_default(formats: Vec<Format>) -> Vec<SelectedFormat> fails { FormatError } {
+    select_formats(DEFAULT_FORMAT_SELECTOR, formats)?
+}
