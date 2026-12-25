@@ -1,0 +1,329 @@
+namespace app.options
+
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Download
+    Transcript
+    Capabilities
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParseErrorKind {
+    UnknownOption
+    UnknownCommand
+    MissingValue
+    InvalidValue
+    UnexpectedValue
+    Conflict
+}
+
+@derive(Eq, Show)
+pub struct ParseError {
+    pub kind: ParseErrorKind
+    pub message: str
+}
+
+pub struct Options {
+    pub command: Command
+    pub json: bool
+    pub help: bool
+    pub version: bool
+    pub quiet: bool
+    pub verbose: bool
+    pub progress: bool
+    pub check_certificates: bool
+    pub ignore_config: bool
+    pub config_location: Option<str>
+    pub output: Option<str>
+    pub format: Option<str>
+    pub headers: Vec<str>
+    pub cookies: Option<str>
+    pub proxy: Option<str>
+    pub retries: u64
+    pub timeout_secs: u64
+    pub max_redirects: u64
+    pub max_filesize: Option<u64>
+    pub targets: Vec<str>
+}
+
+pub const DEFAULT_RETRIES: u64 = 3
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30
+pub const DEFAULT_MAX_REDIRECTS: u64 = 10
+
+priv fn is_youtube_id(text: str) -> bool {
+    if text.len() != 11 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn looks_like_target(text: str) -> bool {
+    text.contains("://") || text.contains(".") || is_youtube_id(text)
+}
+
+priv fn parse_error(kind: ParseErrorKind, message: str) -> ParseError {
+    ParseError { kind, message: message.clone() }
+}
+
+priv fn parse_u64_value(name: str, value: str) -> u64 fails { ParseError } {
+    let parsed = try {
+        std.num.parse_u64(value)?
+    } catch {
+        std.Malformed { .. } => fail parse_error(.InvalidValue, "invalid value for ${name}; expected a non-negative integer"),
+        std.Overflow { .. } => fail parse_error(.InvalidValue, "invalid value for ${name}; expected a non-negative integer"),
+    }
+    parsed
+}
+
+pub fn parse(args: [str]) -> Options fails { ParseError } {
+    let command = Command.Download
+    let json = false
+    let help = false
+    let version = false
+    let quiet = false
+    let verbose = false
+    let progress = true
+    let check_certificates = true
+    let ignore_config = false
+    let config_location: Option<str> = .None
+    let output: Option<str> = .None
+    let format: Option<str> = .None
+    let headers: Vec<str> = []
+    let cookies: Option<str> = .None
+    let proxy: Option<str> = .None
+    let retries: u64 = DEFAULT_RETRIES
+    let timeout_secs: u64 = DEFAULT_TIMEOUT_SECS
+    let max_redirects: u64 = DEFAULT_MAX_REDIRECTS
+    let max_filesize: Option<u64> = .None
+    let targets: Vec<str> = []
+    let saw_command = false
+    let after_separator = false
+    let i: u64 = 0
+    while i < args.len() {
+        let token = args[i].clone()
+        i += 1
+        if after_separator {
+            targets.push(token)
+            continue
+        }
+        if token == "--" {
+            after_separator = true
+            continue
+        }
+        if token.starts_with("-") {
+            let eq: u64 = token.find("=") ?? token.len()
+            let name: str = token[..eq].clone()
+            let has_value = eq < token.len()
+            let raw_value: str = if has_value { token[eq + 1..].clone() } else { "" }
+
+            if name == "-h" || name == "--help" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
+                }
+                help = true
+                continue
+            }
+            if name == "--version" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --version does not take a value")
+                }
+                version = true
+                continue
+            }
+            if name == "--json" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --json does not take a value")
+                }
+                json = true
+                continue
+            }
+            if name == "--no-json" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-json does not take a value")
+                }
+                json = false
+                continue
+            }
+            if name == "-q" || name == "--quiet" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
+                }
+                quiet = true
+                continue
+            }
+            if name == "-v" || name == "--verbose" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
+                }
+                verbose = true
+                continue
+            }
+            if name == "--progress" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --progress does not take a value")
+                }
+                progress = true
+                continue
+            }
+            if name == "--no-progress" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-progress does not take a value")
+                }
+                progress = false
+                continue
+            }
+            if name == "--check-certificates" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --check-certificates does not take a value")
+                }
+                check_certificates = true
+                continue
+            }
+            if name == "--no-check-certificates" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-check-certificates does not take a value")
+                }
+                check_certificates = false
+                continue
+            }
+            if name == "--ignore-config" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --ignore-config does not take a value")
+                }
+                ignore_config = true
+                continue
+            }
+
+            let is_value_option = name == "-o" || name == "--output" || name == "-f" || name == "--format"
+                || name == "-H" || name == "--header" || name == "--add-header"
+                || name == "--cookies" || name == "--cookie"
+                || name == "--proxy" || name == "--retries" || name == "--timeout"
+                || name == "--max-redirects" || name == "--max-filesize" || name == "--config-location"
+            if !is_value_option {
+                fail parse_error(.UnknownOption, "unknown option")
+            }
+
+            let value: str = if has_value {
+                if raw_value.is_empty() {
+                    fail parse_error(.InvalidValue, "option ${name} requires a non-empty value")
+                }
+                raw_value
+            } else {
+                if i >= args.len() {
+                    fail parse_error(.MissingValue, "option ${name} requires a value")
+                }
+                let candidate = args[i]
+                let is_negative_number = candidate.starts_with("-") && candidate.len() > 1
+                    && candidate.byte(1) >= '0' && candidate.byte(1) <= '9'
+                let looks_like_flag = candidate.starts_with("-") && candidate != "-" && !is_negative_number
+                if looks_like_flag {
+                    fail parse_error(.MissingValue, "option ${name} requires a value")
+                }
+                let next = args[i].clone()
+                i += 1
+                if next.is_empty() {
+                    fail parse_error(.InvalidValue, "option ${name} requires a non-empty value")
+                }
+                next
+            }
+
+            if name == "-o" || name == "--output" {
+                output = .Some(value)
+                continue
+            }
+            if name == "-f" || name == "--format" {
+                format = .Some(value)
+                continue
+            }
+            if name == "-H" || name == "--header" || name == "--add-header" {
+                headers.push(value)
+                continue
+            }
+            if name == "--cookies" || name == "--cookie" {
+                cookies = .Some(value)
+                continue
+            }
+            if name == "--proxy" {
+                proxy = .Some(value)
+                continue
+            }
+            if name == "--config-location" {
+                config_location = .Some(value)
+                continue
+            }
+            if name == "--retries" {
+                retries = parse_u64_value(name, value)?
+                continue
+            }
+            if name == "--timeout" {
+                timeout_secs = parse_u64_value(name, value)?
+                continue
+            }
+            if name == "--max-redirects" {
+                max_redirects = parse_u64_value(name, value)?
+                continue
+            }
+            if name == "--max-filesize" {
+                max_filesize = .Some(parse_u64_value(name, value)?)
+                continue
+            }
+            fail parse_error(.UnknownOption, "unknown option")
+        }
+
+        if !saw_command && targets.is_empty() {
+            if token == "transcript" {
+                command = Command.Transcript
+                saw_command = true
+                continue
+            }
+            if token == "capabilities" {
+                command = Command.Capabilities
+                saw_command = true
+                continue
+            }
+            if !looks_like_target(token) {
+                fail parse_error(.UnknownCommand, "unknown command")
+            }
+        }
+        targets.push(token)
+    }
+
+    if quiet && verbose {
+        fail parse_error(.Conflict, "options --quiet and --verbose cannot be combined")
+    }
+    if ignore_config && config_location.is_some() {
+        fail parse_error(.Conflict, "options --config-location and --ignore-config cannot be combined")
+    }
+
+    Options {
+        command,
+        json,
+        help,
+        version,
+        quiet,
+        verbose,
+        progress,
+        check_certificates,
+        ignore_config,
+        config_location,
+        output,
+        format,
+        headers,
+        cookies,
+        proxy,
+        retries,
+        timeout_secs,
+        max_redirects,
+        max_filesize,
+        targets,
+    }
+}

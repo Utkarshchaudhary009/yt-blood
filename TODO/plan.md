@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: P00 and P01 are complete; P02-P39 are pending.
+Status: P00-P02 are complete; P03-P39 are pending.
 
 Every phase is one PR off up-to-date `main`, budgeted at 1 hour or less, and ticks its
 checkbox in the same PR. If a phase exceeds that budget, split it and update this file
@@ -83,7 +83,7 @@ Add packages only when a phase needs them; do not create empty stubs.
 | --- | --- | --- | --- | --- |
 | [x] P00 Plan and workspace gate | 1h | - | Write `TODO/plan.md`, `README.md`, `TODO/ideas.md`, `decisions.tsv`, `.gitignore`, and minimal `package.blood` plus `app/main.blood` smoke entry. | Run all four Blood gate commands and `git diff --cached --check`. Done when docs are complete, the smoke binary builds, and `.blood/` and built binaries are ignored. |
 | [x] P01 CLI contract, help, version, exits | 1h | P00 | Parse top-level modes and global flags; add `--help`, `-h`, `--version`, `capabilities --json`; implement exit mapping and pipeline help text. | Test help, version, no-arg usage error, unknown command, and JSON capability output. Done when stdout/stderr separation, exit codes, and self-explanatory pipeline help match the contract. |
-| [ ] P02 Typed option parser | 1h | P01 | Parse long/short flags, `--flag=value`, repeatable flags, negations, `--` separator, positional URLs/IDs, and unknown/invalid option errors without network or filesystem work. | Unit tests cover each grammar form, missing values, conflicts, and repeatable accumulation. Done when parsed options are typed and every failure is an actionable exit-2 error. |
+| [x] P02 Typed option parser | 1h | P01 | Parse long/short flags, `--flag=value`, repeatable flags, negations, `--` separator, positional URLs/IDs, and unknown/invalid option errors without network or filesystem work. | Unit tests cover each grammar form, missing values, conflicts, and repeatable accumulation. Done when parsed options are typed and every failure is an actionable exit-2 error. |
 | [ ] P03 Error model, exits, redaction | 45m | P01 | Define stable error categories, human formatting, JSON error shape, internal-trap boundary, and secret redaction for headers, cookies, tokens, and query signatures. | Tests inject each category and secret-bearing inputs. Done when exits map to 0/1/2/101 and no secret reaches stdout, stderr, or JSON. |
 | [ ] P04 Output contract and JSON envelope | 1h | P01 | Define result versus progress streams, JSON envelope/versioning, stable field order, empty states, and single-document behavior per command. | Golden tests run human and `--json` success/empty/error paths. Done when JSON parses deterministically, progress stays on stderr, and human output is concise. |
 | [ ] P05 Progress and cancellation | 1h | P03 P04 | Add progress model for determinate and indeterminate work, non-TTY concise mode, cancellation handling, and cleanup reporting. | Tests drive fake clock/writer and cancellation at each state. Done when long work is cancellable, output does not interleave, and partial state is cleaned or resumable. |
