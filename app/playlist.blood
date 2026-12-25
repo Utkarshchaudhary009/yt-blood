@@ -15,7 +15,7 @@ pub struct PlaylistEntry {
 @derive(Eq, Show)
 pub struct SelectedEntry {
     pub index: u64
-    pub position: u64
+    pub selection_position: u64
     pub entry: PlaylistEntry
 }
 
@@ -109,6 +109,8 @@ pub const MAX_ITEM_SEGMENTS: u64 = 64
 pub const MAX_ITEM_INDEX_MAGNITUDE: u64 = 1000000000
 pub const MAX_FILTER_BYTES: u64 = 256
 pub const MAX_TITLE_BYTES: u64 = 4096
+pub const MAX_ID_BYTES: u64 = 256
+pub const MAX_UPLOADER_BYTES: u64 = 4096
 pub const MAX_DATE_OFFSET: u64 = 1000000
 
 @derive(Copy)
@@ -228,7 +230,7 @@ priv fn parse_date_parts(value: u64) -> Option<DateParts> {
     let year = value / 10000
     let month = (value / 100) % 100
     let day = value % 100
-    if year < 1 || year > 9999 || month < 1 || month > 12 {
+    if year < 1000 || year > 9999 || month < 1 || month > 12 {
         return .None
     }
     if day < 1 || day > days_in_month(year, month) {
@@ -293,11 +295,20 @@ priv fn date_with_offset(base: DateParts, total: u64, unit: str, raw: str) -> i6
         fail invalid_date("date offset in '${raw}' exceeds ${MAX_DATE_OFFSET}")
     }
     if unit == "day" || unit == "days" {
-        return date_to_days(base) - total.to_i64()
+        let base_days = date_to_days(base)
+        let offset = total.to_i64()
+        if offset > base_days {
+            fail invalid_date("date offset in '${raw}' moves outside the supported calendar")
+        }
+        return base_days - offset
     }
     if unit == "week" || unit == "weeks" {
-        let days = total.to_i64() * 7
-        return date_to_days(base) - days
+        let base_days = date_to_days(base)
+        let offset = total.to_i64() * 7
+        if offset > base_days {
+            fail invalid_date("date offset in '${raw}' moves outside the supported calendar")
+        }
+        return base_days - offset
     }
     if unit == "month" || unit == "months" {
         match shift_months(base, -(total.to_i64())) {
@@ -639,6 +650,17 @@ priv fn validate_entries(entries: Vec<PlaylistEntry>) fails { PlaylistError } {
         if entry.title.len() > MAX_TITLE_BYTES {
             fail playlist_error(.TooComplex, "playlist entry ${i + 1} title exceeds ${MAX_TITLE_BYTES} bytes")
         }
+        if entry.id.len() > MAX_ID_BYTES {
+            fail playlist_error(.TooComplex, "playlist entry ${i + 1} id exceeds ${MAX_ID_BYTES} bytes")
+        }
+        match entry.uploader {
+            .Some(name) => {
+                if name.len() > MAX_UPLOADER_BYTES {
+                    fail playlist_error(.TooComplex, "playlist entry ${i + 1} uploader exceeds ${MAX_UPLOADER_BYTES} bytes")
+                }
+            },
+            .None => {}
+        }
         match entry.upload_date {
             .Some(value) => {
                 if parse_date_parts(value) is .None {
@@ -878,7 +900,7 @@ priv fn compare_u64(left: u64, right: u64, descending: bool) -> std.Ordering {
 
 priv fn compare_entries(left: SelectedEntry, right: SelectedEntry, sort_by: PlaylistSort, descending: bool) -> std.Ordering {
     let primary = match sort_by {
-        .Original => compare_u64(left.position, right.position, descending),
+        .Original => compare_u64(left.selection_position, right.selection_position, descending),
         .Title => invert_ordering(compare_title(left.entry.title, right.entry.title), descending),
         .UploadDate => compare_optional_u64(left.entry.upload_date, right.entry.upload_date, descending),
         .Duration => compare_optional_u64(left.entry.duration, right.entry.duration, descending),
@@ -886,7 +908,7 @@ priv fn compare_entries(left: SelectedEntry, right: SelectedEntry, sort_by: Play
         .ViewCount => compare_optional_u64(left.entry.view_count, right.entry.view_count, descending),
     }
     match primary {
-        .Equal => compare_u64(left.position, right.position, false),
+        .Equal => compare_u64(left.selection_position, right.selection_position, false),
         _ => primary,
     }
 }
@@ -934,7 +956,7 @@ priv fn select_playlist(entries: Vec<PlaylistEntry>, options: PlaylistOptions) -
             .None => {
                 selected.push(SelectedEntry {
                     index,
-                    position: i,
+                    selection_position: i,
                     entry,
                 })
             },

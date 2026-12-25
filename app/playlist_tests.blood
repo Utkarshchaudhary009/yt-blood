@@ -1,14 +1,14 @@
 namespace app.playlist
 
-priv fn optional_u64(text: str) -> Option<u64> {
+priv fn optional_u64(text: str) -> Option<u64> fails { PlaylistError } {
     if text == "none" {
         return .None
     }
     try {
         .Some(std.num.parse_u64(text)?)
     } catch {
-        std.Malformed { .. } => .None,
-        std.Overflow { .. } => .None,
+        std.Malformed { .. } => fail playlist_error(.InvalidRange, "invalid numeric fixture value '${text}'"),
+        std.Overflow { .. } => fail playlist_error(.InvalidRange, "invalid numeric fixture value '${text}'"),
     }
 }
 
@@ -20,20 +20,20 @@ priv fn optional_text(text: str) -> Option<str> {
     }
 }
 
-priv fn parse_entry_row(columns: Vec<str>) -> PlaylistEntry {
+priv fn parse_entry_row(columns: Vec<str>) -> PlaylistEntry fails { PlaylistError } {
     PlaylistEntry {
         id: columns[0].clone(),
         title: columns[1].clone(),
-        upload_date: optional_u64(columns[2].clone()),
-        duration: optional_u64(columns[3].clone()),
-        filesize: optional_u64(columns[4].clone()),
-        view_count: optional_u64(columns[5].clone()),
-        age_limit: optional_u64(columns[6].clone()),
+        upload_date: optional_u64(columns[2].clone())?,
+        duration: optional_u64(columns[3].clone())?,
+        filesize: optional_u64(columns[4].clone())?,
+        view_count: optional_u64(columns[5].clone())?,
+        age_limit: optional_u64(columns[6].clone())?,
         uploader: optional_text(columns[7].clone()),
     }
 }
 
-priv fn parse_entries_table(table: str) -> Vec<PlaylistEntry> {
+priv fn parse_entries_table(table: str) -> Vec<PlaylistEntry> fails { PlaylistError } {
     let entries: Vec<PlaylistEntry> = Vec.new()
     for line in table.split("\n") {
         if line.is_empty() || line.starts_with("#") {
@@ -41,7 +41,7 @@ priv fn parse_entries_table(table: str) -> Vec<PlaylistEntry> {
         }
         let columns = line.split("\t")
         assert columns.len() == 8
-        entries.push(parse_entry_row(columns))
+        entries.push(parse_entry_row(columns)?)
     }
     entries
 }
@@ -235,7 +235,7 @@ priv fn recorded_skip(pass: PlaylistEntry, fail: PlaylistEntry, options: Playlis
 test "playlist fixture table covers ranges, filters, sorting, limits, and errors" {
     provide { std.sys.Host } {
         let entries_table = std.sys.Fs.read_text("tests/fixtures/playlists/entries.tsv")?
-        let entries = parse_entries_table(entries_table)
+        let entries = parse_entries_table(entries_table)?
         assert entries.len() == 6
         let cases_table = std.sys.Fs.read_text("tests/fixtures/playlists/cases.tsv")?
         let checked: u64 = 0
@@ -255,14 +255,14 @@ test "playlist fixture table covers ranges, filters, sorting, limits, and errors
             assert actual == columns[2]
             checked += 1
         }
-        assert checked == 61
+        assert checked == 65
     }
 }
 
 test "empty playlists and invalid options report distinct states" {
     provide { std.sys.Host } {
         let empty_table = std.sys.Fs.read_text("tests/fixtures/playlists/empty.tsv")?
-        let empty_entries = parse_entries_table(empty_table)
+        let empty_entries = parse_entries_table(empty_table)?
         assert empty_entries.is_empty()
         assert selection_error(empty_entries, base_options()) == .Some(.EmptyPlaylist)
         let bad_items = PlaylistOptions { items: .Some("1,,2") }
@@ -291,6 +291,7 @@ test "item specs match upstream edge cases" {
         ("-2:", "v5,v6"),
         ("-1:1", "error:EmptySelection"),
         ("3:1:-1", "v3,v2,v1"),
+        ("3:0:-1", "v3,v2,v1"),
         ("1:5:2", "v1,v3,v5"),
         ("1:5:-1", "error:EmptySelection"),
         ("1:-1:2", "v1,v3,v5"),
@@ -354,6 +355,22 @@ test "date filters support strict absolute and relative dates with clamped calen
         e => .Some(e.kind)
     }
     assert invalid == .Some(.InvalidDate)
+    let short_date = parse_date_parts(10101)
+    assert short_date == .None
+    let missing_days: Option<PlaylistErrorKind> = try {
+        let _ = parse_date_spec("now-1000000days", .Some(DateParts { year: 2026, month: 3, day: 15 }))?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert missing_days == .Some(.InvalidDate)
+    let missing_weeks: Option<PlaylistErrorKind> = try {
+        let _ = parse_date_spec("now-200000weeks", .Some(DateParts { year: 2026, month: 3, day: 15 }))?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert missing_weeks == .Some(.InvalidDate)
 }
 
 test "errors and diagnostics carry actionable deterministic details" {
@@ -405,7 +422,7 @@ test "errors and diagnostics carry actionable deterministic details" {
     let selection = select_playlist(entries, PlaylistOptions { title_contains: .Some("tutorial") })?
     assert selection.entries.len() == 1
     assert selection.entries[0].index == 1
-    assert selection.entries[0].position == 0
+    assert selection.entries[0].selection_position == 0
     assert selection.entries[0].entry.id == "v1"
 }
 
@@ -511,6 +528,27 @@ test "complexity guards bound specs, filters, items, entries, and occurrences" {
     let invalid_date: Vec<PlaylistEntry> = []
     invalid_date.push(PlaylistEntry { id: "bad", title: "Bad", upload_date: .Some(20260230) })
     assert selection_error(invalid_date, base_options()) == .Some(.InvalidEntryDate)
+    let short_date: Vec<PlaylistEntry> = []
+    short_date.push(PlaylistEntry { id: "short", title: "Short", upload_date: .Some(10101) })
+    assert selection_error(short_date, base_options()) == .Some(.InvalidEntryDate)
+    let oversized_id: Vec<PlaylistEntry> = []
+    oversized_id.push(PlaylistEntry { id: repeat_text("i", MAX_ID_BYTES + 1), title: "Big ID" })
+    assert selection_error(oversized_id, base_options()) == .Some(.TooComplex)
+    let oversized_uploader: Vec<PlaylistEntry> = []
+    oversized_uploader.push(PlaylistEntry {
+        id: "big-uploader",
+        title: "Big Uploader",
+        uploader: .Some(repeat_text("u", MAX_UPLOADER_BYTES + 1)),
+    })
+    assert selection_error(oversized_uploader, base_options()) == .Some(.TooComplex)
+    assert optional_u64("none")? == .None
+    let bad_fixture_value: Option<PlaylistErrorKind> = try {
+        let _ = optional_u64("bad")?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert bad_fixture_value == .Some(.InvalidRange)
     assert selection_error(entries, PlaylistOptions { date_after: .Some("now-1000001days"), today: .Some(20260315) }) == .Some(.InvalidDate)
     let big_playlist: Vec<PlaylistEntry> = Vec.with_capacity(MAX_PLAYLIST_ENTRIES + 1)
     let i: u64 = 1
