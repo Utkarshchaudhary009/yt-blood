@@ -1,0 +1,417 @@
+namespace app.info
+
+priv fn sample_info() -> MediaInfo {
+    MediaInfo {
+        id: "dQw4w9WgXcQ",
+        extractor: "Youtube",
+        title: .Some("A/B: Cafe & more"),
+        uploader: .Some("Demo Uploader"),
+        upload_date: .Some("20240229"),
+        duration: .Some(213),
+        view_count: .Some(123456789),
+        filesize: .Some(1048576),
+        ext: .Some("mp4"),
+        webpage_url: .Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+        playlist_id: .Some("PL123"),
+        playlist_title: .Some("Demo Playlist"),
+        playlist_index: .Some(2),
+        playlist_count: .Some(5),
+    }
+}
+
+priv fn info_error_kind(info: MediaInfo) -> Option<InfoErrorKind> {
+    try {
+        let _ = project_info(info)?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+}
+
+priv fn archive_error_kind(text: str) -> Option<InfoErrorKind> {
+    try {
+        let _ = parse_archive_text(text)?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+}
+
+priv fn decode_escapes(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\\' && i + 1 < text.len() {
+            let next = text.byte(i + 1)
+            if next == 's' {
+                out.push_byte(' ')
+                i += 2
+                continue
+            }
+            if next == 't' {
+                out.push_byte('\t')
+                i += 2
+                continue
+            }
+            if next == 'n' {
+                out.push_byte('\n')
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+test "metadata JSON golden is stable and typed" {
+    provide { std.sys.Host } {
+        let info = sample_info()
+        let expected = std.sys.Fs.read_text("tests/fixtures/info/metadata.json")?
+        let actual = dump_json_line(info)?
+        assert actual == expected
+        assert encode_info(info)? == expected.trim()
+        assert !actual.contains("\n\n")
+        let projection = project_info(info)?
+        assert projection.id == "dQw4w9WgXcQ"
+        assert projection.extractor == "Youtube"
+        assert (projection.title ?? "") == "A/B: Cafe & more"
+        assert (projection.duration ?? 0) == 213
+        assert (projection.playlist_index ?? 0) == 2
+        let minimal = MediaInfo { id: "abc", extractor: "Generic" }
+        assert encode_info(minimal)? == "{\"id\":\"abc\",\"extractor\":\"Generic\",\"title\":null,\"uploader\":null,\"upload_date\":null,\"duration\":null,\"view_count\":null,\"filesize\":null,\"ext\":null,\"webpage_url\":null,\"playlist_id\":null,\"playlist_title\":null,\"playlist_index\":null,\"playlist_count\":null}"
+    }
+}
+
+test "print template fixture table renders raw metadata text" {
+    provide { std.sys.Host } {
+        let table = std.sys.Fs.read_text("tests/fixtures/info/print_cases.tsv")?
+        let info = sample_info()
+        let checked: u64 = 0
+        for line in table.split("\n") {
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            let columns = line.split("\t")
+            assert columns.len() == 2
+            let spec = parse_print_arg(columns[0])?
+            let rendered = render_print(info, spec)?
+            assert rendered == columns[1]
+            checked += 1
+        }
+        assert checked == 11
+    }
+}
+
+test "print specs honor WHEN prefixes, raw colon templates, and missing policies" {
+    let info = sample_info()
+    let pre = parse_print_arg("pre_process:%(id)s")?
+    assert pre.when == .PreProcess
+    assert pre.template == "%(id)s"
+    let video = parse_print_arg("video:%(title)s")?
+    assert video.when == .Video
+    assert render_print(info, video)? == "A/B: Cafe & more"
+    let literal_colon = parse_print_arg("%(title)s: %(id)s")?
+    assert literal_colon.when == .Video
+    assert literal_colon.template == "%(title)s: %(id)s"
+    assert render_print(info, literal_colon)? == "A/B: Cafe & more: dQw4w9WgXcQ"
+    let context = template_context(info)?
+    assert app.template.render_text("%(collection)s", context, .NA)? == "NA"
+    assert app.template.render_text("%(collection)s", context, .Empty)? == ""
+    let missing_error = try {
+        let _ = app.template.render_text("%(collection)s", context, .Error)?
+        false
+    } catch {
+        e => e.kind == .MissingField
+    }
+    assert missing_error
+    let empty: Option<InfoErrorKind> = try {
+        let _ = parse_print_arg("")?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert empty == .Some(.InvalidPrintTemplate)
+    let empty_after_when: Option<InfoErrorKind> = try {
+        let _ = parse_print_arg("video:")?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert empty_after_when == .Some(.InvalidPrintTemplate)
+    let invalid_template: Option<InfoErrorKind> = try {
+        let _ = parse_print_arg("%(nope)s")?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert invalid_template == .Some(.InvalidPrintTemplate)
+}
+
+test "metadata validation bounds identity, text, dates, and playlist numbers" {
+    let base = sample_info()
+    assert info_error_kind(MediaInfo { id: "", extractor: "Generic" }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "" }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo { id: "has space", extractor: "Generic" }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "bad/ext" }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo { id: "x".repeat(MAX_ID_BYTES + 1), extractor: "Generic" }) == .Some(.FieldTooLong)
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", title: .Some("t".repeat(MAX_TITLE_BYTES + 1)) }) == .Some(.FieldTooLong)
+    let nul_text = std.bytes.Bytes.with_capacity(12)
+    nul_text.push_str("bad")
+    nul_text.push_byte(0)
+    nul_text.push_str("title")
+    let nul_title = nul_text.to_str() ?? ""
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", title: .Some(nul_title) }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", upload_date: .Some("20260230") }) == .Some(.InvalidDate)
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", upload_date: .Some("20241301") }) == .Some(.InvalidDate)
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", upload_date: .Some("2024011") }) == .Some(.InvalidDate)
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", upload_date: .Some("20240229") }) == .None
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", playlist_index: .Some(0), playlist_count: .Some(1) }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", playlist_index: .Some(3), playlist_count: .Some(2) }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", playlist_count: .Some(0) }) == .Some(.InvalidMetadata)
+    assert archive_id(base)? == "youtube dQw4w9WgXcQ"
+    assert archive_id(MediaInfo { id: "AbC-1", extractor: "Generic" })? == "generic AbC-1"
+}
+
+test "archive parser is strict, deduplicating, and fixture checked" {
+    provide { std.sys.Host } {
+        let valid = std.sys.Fs.read_text("tests/fixtures/info/archive_valid.txt")?
+        let archive = parse_archive_text(valid)?
+        assert archive.entries.len() == 2
+        assert archive.entries[0] == "youtube dQw4w9WgXcQ"
+        assert archive.entries[1] == "generic item-1"
+        assert archive_contains(archive, "youtube dQw4w9WgXcQ")
+        assert !archive_contains(archive, "youtube other")
+        let deduped = parse_archive_text("youtube a\n\nyoutube a\r\ngeneric b\n")?
+        assert deduped.entries.len() == 2
+        assert deduped.entries[0] == "youtube a"
+        assert deduped.entries[1] == "generic b"
+
+        let table = std.sys.Fs.read_text("tests/fixtures/info/archive_invalid.tsv")?
+        let checked: u64 = 0
+        for line in table.split("\n") {
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            let columns = line.split("\t")
+            assert columns.len() == 3
+            let content = decode_escapes(columns[1])
+            let expected_substring = columns[2]
+            let actual_message = try {
+                let _ = parse_archive_text(content)?
+                "none"
+            } catch {
+                e => {
+                    assert e.kind == .InvalidArchiveLine
+                    e.message
+                },
+            }
+            assert actual_message.contains(expected_substring)
+            checked += 1
+        }
+        assert checked == 9
+    }
+}
+
+test "archive load and atomic record skip duplicates and leave no temp" {
+    provide { std.sys.MemFs } {
+        let info = sample_info()
+        let first = record_archive("/archive.txt", info)?
+        assert first.archive_id == "youtube dQw4w9WgXcQ"
+        assert first.path == "/archive.txt"
+        assert !first.already_present
+        assert first.written
+        assert std.sys.Fs.read_text("/archive.txt")? == "youtube dQw4w9WgXcQ\n"
+        assert !std.sys.Fs.exists("/archive.txt.tmp")?
+
+        let second = record_archive("/archive.txt", info)?
+        assert second.already_present
+        assert !second.written
+        assert std.sys.Fs.read_text("/archive.txt")? == "youtube dQw4w9WgXcQ\n"
+        assert !std.sys.Fs.exists("/archive.txt.tmp")?
+
+        let other = MediaInfo { id: "item-2", extractor: "Generic" }
+        let third = record_archive("/archive.txt", other)?
+        assert !third.already_present && third.written
+        assert std.sys.Fs.read_text("/archive.txt")? == "youtube dQw4w9WgXcQ\ngeneric item-2\n"
+        assert !std.sys.Fs.exists("/archive.txt.tmp")?
+
+        let loaded = load_archive("/archive.txt")?
+        assert loaded.entries.len() == 2
+        assert archive_contains(loaded, "generic item-2")
+        let missing = load_archive("/missing-archive.txt")?
+        assert missing.entries.is_empty()
+
+        let write_failed: Option<InfoErrorKind> = try {
+            let _ = record_archive("/missing-dir/archive.txt", other)?
+            .None
+        } catch {
+            e => .Some(e.kind)
+        }
+        assert write_failed == .Some(.ArchiveWrite)
+        assert !std.sys.Fs.exists("/missing-dir/archive.txt")?
+        assert !std.sys.Fs.exists("/missing-dir/archive.txt.tmp")?
+
+        std.sys.Fs.write("/bad.txt", std.bytes.of_str("not-an-entry"))?
+        let bad_read: Option<InfoErrorKind> = try {
+            let _ = load_archive("/bad.txt")?
+            .None
+        } catch {
+            e => .Some(e.kind)
+        }
+        assert bad_read == .Some(.InvalidArchiveLine)
+    }
+}
+
+test "simulation golden checks archive skip with zero file writes" {
+    provide { std.sys.Host } {
+        let ws = std.test.TempDir.with_prefix("info-simulate")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let archive_path = std.path.join(ws.path().clone(), "archive.txt")
+        std.sys.write_text(archive_path, "youtube dQw4w9WgXcQ\n")?
+        let before = std.sys.Fs.read_text(archive_path)?
+        let specs: Vec<PrintSpec> = []
+        specs.push(parse_print_arg("video:%(id)s")?)
+        specs.push(parse_print_arg("%(title)s")?)
+        let result = simulate(sample_info(), SimulateOptions {
+            archive_path: .Some(archive_path.clone()),
+            dump_json: true,
+            print_templates: specs,
+        })?
+        assert result.archive_id == "youtube dQw4w9WgXcQ"
+        assert result.archived
+        assert !result.would_download
+        assert result.prints.len() == 2
+        assert result.prints[0] == "dQw4w9WgXcQ"
+        assert result.prints[1] == "A/B: Cafe & more"
+        if result.metadata is .Some(projection) {
+            assert projection.id == "dQw4w9WgXcQ"
+        } else {
+            assert false
+        }
+        assert std.sys.Fs.read_text(archive_path)? == before
+        assert !std.sys.Fs.exists("${archive_path}.tmp")?
+        let actual = "${std.json.encode(result)}\n"
+        let expected = std.sys.Fs.read_text("tests/fixtures/info/simulation.json")?
+        assert actual == expected
+        let root_entries = std.sys.Fs.list(ws.path().clone())?
+        assert root_entries.len() == 1
+        assert root_entries[0].name == "archive.txt"
+    }
+}
+
+test "simulation for an unarchived video reports would download without writes" {
+    provide { std.sys.MemFs } {
+        let result = simulate(sample_info(), SimulateOptions {
+            archive_path: .Some("/archive.txt"),
+            dump_json: false,
+            print_templates: Vec.new(),
+        })?
+        assert !result.archived
+        assert result.would_download
+        assert result.metadata == .None
+        assert result.prints.is_empty()
+        assert !std.sys.Fs.exists("/archive.txt")?
+        assert !std.sys.Fs.exists("/archive.txt.tmp")?
+
+        let raw = "youtube dQw4w9WgXcQ\r\n\r\nyoutube dQw4w9WgXcQ\n"
+        std.sys.Fs.write("/raw.txt", std.bytes.of_str(raw))?
+        let skipped = simulate(sample_info(), SimulateOptions {
+            archive_path: .Some("/raw.txt"),
+            dump_json: false,
+            print_templates: Vec.new(),
+        })?
+        assert skipped.archived && !skipped.would_download
+        assert std.sys.Fs.read_text("/raw.txt")? == raw
+        assert !std.sys.Fs.exists("/raw.txt.lock")?
+        assert !std.sys.Fs.exists("/raw.txt.tmp")?
+    }
+}
+
+test "archive bounds reject oversized files, lines, and entry counts" {
+    assert archive_error_kind("youtube ${"a".repeat(MAX_ARCHIVE_LINE_BYTES + 1)}") == .Some(.ArchiveTooLarge)
+    assert archive_error_kind("a".repeat(MAX_ARCHIVE_BYTES + 1)) == .Some(.ArchiveTooLarge)
+    let out = std.bytes.Bytes.with_capacity((MAX_ARCHIVE_ENTRIES + 1) * 16)
+    let i: u64 = 0
+    while i <= MAX_ARCHIVE_ENTRIES {
+        out.push_str("g id${i}\n")
+        i += 1
+    }
+    let many = out.to_str() ?? ""
+    assert archive_error_kind(many) == .Some(.ArchiveTooManyEntries)
+}
+
+test "archive writes reject generated archives beyond byte and entry limits" {
+    provide { std.sys.MemFs } {
+        let entries: Vec<str> = Vec.new()
+        let i: u64 = 0
+        while i < 4200 {
+            entries.push("g ${"a".repeat(250)}${i}")
+            i += 1
+        }
+        let too_big = Archive { entries }
+        let write_kind: Option<InfoErrorKind> = try {
+            write_archive("/oversized.txt", too_big)?
+            .None
+        } catch {
+            e => .Some(e.kind)
+        }
+        assert write_kind == .Some(.ArchiveTooLarge)
+        assert !std.sys.Fs.exists("/oversized.txt")?
+        assert !std.sys.Fs.exists("/oversized.txt.lock")?
+
+        let out = std.bytes.Bytes.with_capacity(MAX_ARCHIVE_ENTRIES * 16)
+        let j: u64 = 0
+        while j < MAX_ARCHIVE_ENTRIES {
+            out.push_str("g id${j}\n")
+            j += 1
+        }
+        let full_text = out.to_str() ?? ""
+        std.sys.Fs.write("/full.txt", std.bytes.of_str(full_text))?
+        let record_kind: Option<InfoErrorKind> = try {
+            let _ = record_archive("/full.txt", sample_info())?
+            .None
+        } catch {
+            e => .Some(e.kind)
+        }
+        assert record_kind == .Some(.ArchiveTooManyEntries)
+        assert std.sys.Fs.read_text("/full.txt")? == full_text
+
+        std.sys.Fs.write("/too-big.txt", std.bytes.of_str("a".repeat(MAX_ARCHIVE_BYTES + 1)))?
+        let load_kind: Option<InfoErrorKind> = try {
+            let _ = load_archive("/too-big.txt")?
+            .None
+        } catch {
+            e => .Some(e.kind)
+        }
+        assert load_kind == .Some(.ArchiveTooLarge)
+    }
+}
+
+test "simulation does not write when archive directory and file are read-only" {
+    provide { std.sys.Host } {
+        let ws = std.test.TempDir.with_prefix("info-readonly")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let archive_path = std.path.join(ws.path().clone(), "archive.txt")
+        std.sys.write_text(archive_path, "youtube dQw4w9WgXcQ\r\n")?
+        let file_fd = std.sys.Fs.open(archive_path, .Read)?
+        defer std.sys.Fs.close_quiet(move file_fd)
+        std.sys.set_file_mode(file_fd, 0o444)?
+        let dir_fd = std.sys.Fs.open(ws.path().clone(), .Read)?
+        defer std.sys.Fs.close_quiet(move dir_fd)
+        std.sys.set_file_mode(dir_fd, 0o555)?
+        let result = simulate(sample_info(), SimulateOptions {
+            archive_path: .Some(archive_path.clone()),
+            dump_json: false,
+            print_templates: Vec.new(),
+        })?
+        assert result.archived && !result.would_download
+        let restore_dir = std.sys.Fs.open(ws.path().clone(), .Read)?
+        defer std.sys.Fs.close_quiet(move restore_dir)
+        std.sys.set_file_mode(restore_dir, 0o755)?
+        let restore_file = std.sys.Fs.open(archive_path, .Read)?
+        defer std.sys.Fs.close_quiet(move restore_file)
+        std.sys.set_file_mode(restore_file, 0o644)?
+    }
+}

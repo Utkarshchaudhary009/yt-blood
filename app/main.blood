@@ -67,8 +67,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P10",
-        status: "request-options",
+        phase: "P16",
+        status: "metadata-output",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: false },
@@ -94,6 +94,13 @@ priv fn capabilities_report() -> CapabilityReport {
             "--output",
             "-f",
             "--format",
+            "--dump-json",
+            "--no-dump-json",
+            "-O",
+            "--print",
+            "--simulate",
+            "--no-simulate",
+            "--download-archive",
             "-H",
             "--header",
             "--add-header",
@@ -143,7 +150,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: HTTP request options (P10); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: metadata projection, print, simulate, and archive helpers (P16); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -190,6 +197,12 @@ Global options:
       --ignore-config        Ignore default config files
   -o, --output TEMPLATE      Output name template (planned P12-P13)
   -f, --format SELECTOR      Format selector (planned P14)
+      --dump-json            Emit selected metadata as JSON (requires extractor wiring)
+      --no-dump-json         Disable JSON metadata output (default)
+  -O, --print TEMPLATE       Print metadata with a template; repeatable
+      --simulate             Simulate without writing files
+      --no-simulate          Disable simulation (default)
+      --download-archive FILE Record downloaded IDs and skip archived items
   -H, --header LINE          Add request header; repeatable
       --add-header LINE      Alias for --header
       --cookies FILE         Netscape cookie file
@@ -209,19 +222,22 @@ Exit codes:
 
 Current limits:
   HTTP request options (P10), the bounded HTTP client (P09), config loading and precedence (P08), target
-  normalization (P07), option parsing (P02), the error model (P03), and the
-  output contract (P04) are implemented. Download and transcript pipelines are
-  planned phases; see README parity gaps. Invoking them now fails clearly.
+  normalization (P07), option parsing (P02), the error model (P03), the
+  output contract (P04), and metadata projection, print, simulate, and archive
+  helpers (P16) are implemented. Download and transcript pipelines, including
+  extractor wiring for those helpers, are planned phases; see README parity gaps.
+  Invoking them now fails clearly.
 
 Configuration:
   File: --config-location FILE, else $YT_BLOOD_CONFIG_LOCATION, else
         $XDG_CONFIG_HOME/yt-blood/config or $HOME/.config/yt-blood/config.
         --ignore-config skips file loading. A missing default file is ignored.
   Format: one key = value per line; blank lines and # comments are ignored.
-        Keys: output, format, header (repeatable), cookies, proxy, retries,
-        timeout, max-redirects, max-filesize, progress, check-certificates,
-        geo-bypass, geo-bypass-country, geo-bypass-ip-block, force-ip,
-        json, quiet, verbose. Booleans accept true/false.
+        Keys: output, format, print (repeatable), download-archive, header
+        (repeatable), cookies, proxy, retries, timeout, max-redirects,
+        max-filesize, progress, check-certificates, geo-bypass,
+        geo-bypass-country, geo-bypass-ip-block, force-ip, json, dump-json,
+        simulate, quiet, verbose. Booleans accept true/false.
   Env:   YT_BLOOD_<KEY> (for example YT_BLOOD_RETRIES or YT_BLOOD_HEADER)
         overrides the file; CLI flags override both. Secrets are redacted.
 
@@ -408,6 +424,15 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
         app.options.parse(merged)?
     } catch {
         app.options.ParseError { message, .. } => return config_error(message, cli.json),
+    }
+    let print_index: u64 = 0
+    while print_index < opts.print_templates.len() {
+        try {
+            let _ = app.info.parse_print_arg(opts.print_templates[print_index])?
+        } catch {
+            e => return usage_error(e.message, opts.json),
+        }
+        print_index += 1
     }
 
     match opts.command {
