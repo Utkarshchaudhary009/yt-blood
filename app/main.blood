@@ -67,8 +67,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P01",
-        status: "cli-shell",
+        phase: "P02",
+        status: "option-parser",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: false },
@@ -78,7 +78,35 @@ priv fn capabilities_report() -> CapabilityReport {
             CommandCapability { name: "capabilities", implemented: true },
             CommandCapability { name: "transcript", implemented: false },
         ],
-        global_flags: ["-h", "--help", "--version", "--json"],
+        global_flags: [
+            "-h",
+            "--help",
+            "--version",
+            "--json",
+            "--no-json",
+            "-q",
+            "--quiet",
+            "-v",
+            "--verbose",
+            "--progress",
+            "--no-progress",
+            "-o",
+            "--output",
+            "-f",
+            "--format",
+            "-H",
+            "--header",
+            "--cookies",
+            "--proxy",
+            "--retries",
+            "--timeout",
+            "--max-redirects",
+            "--max-filesize",
+            "--config-location",
+            "--ignore-config",
+            "--check-certificates",
+            "--no-check-certificates",
+        ],
         exit_codes: [
             ExitCodeInfo { code: 0, meaning: "success" },
             ExitCodeInfo { code: 1, meaning: "expected runtime or partial failure" },
@@ -105,7 +133,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: CLI shell (P01); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: option parser (P02); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -133,9 +161,26 @@ Commands:
   capabilities    Report version, modes, flags, exits, and feature status
 
 Global options:
-  -h, --help      Show this help
-      --version   Show version
-      --json      Emit deterministic JSON on stdout (capabilities now)
+  -h, --help                 Show this help
+      --version              Show version
+      --json, --no-json      Emit deterministic JSON on stdout (capabilities now)
+  -q, --quiet                Suppress non-error diagnostics
+  -v, --verbose              Emit extra diagnostics
+      --progress             Show progress on stderr (default)
+      --no-progress          Disable progress output
+      --check-certificates   Verify TLS certificates (default)
+      --no-check-certificates  Do not verify TLS certificates
+      --config-location FILE Read options from FILE
+      --ignore-config        Ignore default config files
+  -o, --output TEMPLATE      Output name template (planned P12-P13)
+  -f, --format SELECTOR      Format selector (planned P14)
+  -H, --header LINE          Add request header; repeatable
+      --cookies FILE         Netscape cookie file
+      --proxy URL            HTTP/SOCKS proxy URL
+      --retries N            Retry attempts for transient failures (default 3)
+      --timeout SECONDS      Connect/read timeout in seconds (default 30)
+      --max-redirects N      Redirect limit (default 10)
+      --max-filesize BYTES   Reject responses larger than BYTES
 
 Streams:
   stdout          Result data only
@@ -145,7 +190,7 @@ Exit codes:
   0 success, 1 runtime or partial failure, 2 usage/configuration error, 101 internal error
 
 Current limits:
-  The CLI shell (P01) is implemented. Download and transcript pipelines are
+  Option parsing (P02) is implemented. Download and transcript pipelines are
   planned phases; see README parity gaps. Invoking them now fails clearly.
 
 Examples:
@@ -169,10 +214,16 @@ Pipeline:
   5. Format              text, timestamps, JSON, SRT, or VTT
   6. Render result       transcript on stdout
 
-Global options:
-  -h, --help      Show transcript help
-      --version   Show version
-      --json      Emit deterministic JSON on stdout (not available until the transcript pipeline is implemented)
+Options:
+  -h, --help                 Show transcript help
+      --version              Show version
+      --json, --no-json      Emit deterministic JSON on stdout (not available until the transcript pipeline is implemented)
+  -q, --quiet                Suppress non-error diagnostics
+  -v, --verbose              Emit extra diagnostics
+      --progress             Show progress on stderr (default)
+      --no-progress          Disable progress output
+      --config-location FILE Read options from FILE
+      --ignore-config        Ignore default config files
 
 Current limits:
   Transcript selection, fetching, and formatting are planned P23-P26 and are
@@ -219,100 +270,44 @@ priv fn gap_error(message: str) -> u8 needs { std.sys.Stdio } {
     EXIT_RUNTIME
 }
 
-priv fn is_youtube_id(text: str) -> bool {
-    if text.len() != 11 {
-        return false
-    }
-    let i: u64 = 0
-    while i < text.len() {
-        let b = text.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-        if !ok {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
-priv fn looks_like_target(text: str) -> bool {
-    text.contains("://") || text.contains(".") || is_youtube_id(text)
-}
-
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    let mode = Mode.Download
-    let saw_command = false
-    let json = false
-    let after_separator = false
-    let targets = Vec.new()
-    let i: u64 = 0
-    while i < args.len() {
-        let token = args[i].clone()
-        i += 1
-        if !after_separator {
-            if token == "--" {
-                after_separator = true
-                continue
-            }
-            if token == "-h" || token == "--help" {
-                let text = match mode {
-                    .Transcript => transcript_help_text(),
-                    .Capabilities => capabilities_help_text(),
-                    .Download => help_text(),
-                }
-                return write_stdout(text)
-            }
-            if token == "--version" {
-                return write_stdout(version_line())
-            }
-            if token == "--json" {
-                json = true
-                continue
-            }
-            if token.starts_with("-") {
-                return usage_error("unknown option")
-            }
-            if !saw_command && targets.is_empty() {
-                if token == "transcript" {
-                    mode = Mode.Transcript
-                    saw_command = true
-                    continue
-                }
-                if token == "capabilities" {
-                    mode = Mode.Capabilities
-                    saw_command = true
-                    continue
-                }
-                if !looks_like_target(token) {
-                    return usage_error("unknown command")
-                }
-            }
+    let opts = try {
+        app.options.parse(args)?
+    } catch {
+        app.options.ParseError { message, .. } => return usage_error(message),
+    }
+    if opts.help {
+        let text = match opts.command {
+            .Transcript => transcript_help_text(),
+            .Capabilities => capabilities_help_text(),
+            .Download => help_text(),
         }
-        targets.push(token)
+        return write_stdout(text)
+    }
+    if opts.version {
+        return write_stdout(version_line())
     }
 
-    match mode {
+    match opts.command {
         .Capabilities => {
-            if !targets.is_empty() {
+            if !opts.targets.is_empty() {
                 return usage_error("unexpected argument for capabilities")
             }
-            if json {
+            if opts.json {
                 return write_stdout(capabilities_json())
             }
             write_stdout(capabilities_human())
         },
         .Transcript => {
-            if targets.is_empty() {
+            if opts.targets.is_empty() {
                 return usage_error("transcript requires at least one URL or ID")
             }
-            let _ = json
             gap_error("transcript pipeline is not implemented yet (planned P23-P26)")
         },
         .Download => {
-            if targets.is_empty() {
+            if opts.targets.is_empty() {
                 return usage_error("no URL provided")
             }
-            let _ = json
             gap_error("download pipeline is not implemented yet (planned P07-P33)")
         },
     }

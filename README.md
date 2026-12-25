@@ -9,11 +9,13 @@ below and updated in every phase PR.
 
 ## Status
 
-P00 (plan and workspace gate) and P01 (CLI contract) are implemented. The binary
-`yt-blood` provides pipeline-oriented help, version output, deterministic
-`capabilities --json`, top-level download/transcript routing, and stable exit
-codes. Media download and transcript pipelines are still planned; invoking them
-now fails with a clear gap error.
+P00 (plan and workspace gate), P01 (CLI contract), and P02 (typed option parser)
+are implemented. The binary `yt-blood` provides pipeline-oriented help, version
+output, deterministic `capabilities --json`, top-level download/transcript
+routing, typed parsing for long/short flags, `--flag=value`, repeatable headers,
+negations, and the `--` separator, plus stable exit codes. Media download and
+transcript pipelines are still planned; invoking them now fails with a clear
+gap error.
 
 - Implementation plan: [`TODO/plan.md`](TODO/plan.md)
 - Unplanned ideas: [`TODO/ideas.md`](TODO/ideas.md)
@@ -63,7 +65,7 @@ implemented is a gap.
 
 | Area | Status | Gaps and risks |
 | --- | --- | --- |
-| Download CLI and options | P01 CLI shell; planned P02-P16, P33, P38 | Top-level modes, global flags, help, version, capabilities JSON, and exit codes exist. Option parser, config, and download pipeline are not implemented; invoking a download target fails with a clear gap error. |
+| Download CLI and options | P01 CLI shell; P02 option parser; planned P03-P16, P33, P38 | Top-level modes, global flags, help, version, capabilities JSON, and exit codes exist. Typed option parsing covers long/short flags, `--flag=value`, repeatable headers, boolean negations, conflicts, numeric validation, and `--`. Config and the download pipeline are not implemented; invoking a download target fails with a clear gap error. |
 | Networking, cookies, proxy, TLS | Planned P07-P11, P34 | No HTTP, config, cookie, or auth behavior is implemented. Blood TLS/crypto APIs are pre-alpha and unaudited in the 0.0.22 docs; P09 and P28 must validate them before depending on them. |
 | Format selection, filtering, templates | Planned P12-P16 | No selectors, templates, playlist filters, or output naming exist yet. |
 | Extractors | Planned P17-P23, P35-P37 | No extractor is implemented. Only pilot extractor waves are scheduled so far; the long-tail catalog must be added wave by wave with offline fixtures and documented gaps. |

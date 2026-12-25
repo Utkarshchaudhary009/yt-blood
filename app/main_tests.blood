@@ -131,7 +131,7 @@ test "capabilities --json is deterministic typed JSON" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert out.ends_with("\n")
-        assert out.starts_with("{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P01\",\"status\":\"cli-shell\"")
+        assert out.starts_with("{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P02\",\"status\":\"option-parser\"")
         let report = std.json.decode<CapabilityReport>(out)?
         assert report.name == "yt-blood"
         assert report.version == version()
@@ -199,7 +199,7 @@ test "transcript help is specific to the transcript mode" {
         assert out.contains("yt-blood transcript - fetch captions and transcripts")
         assert out.contains("Usage:")
         assert out.contains("yt-blood transcript [OPTIONS] URL_OR_ID...")
-        assert out.contains("--json      Emit deterministic JSON on stdout (not available until the transcript pipeline is implemented)")
+        assert out.contains("--json, --no-json      Emit deterministic JSON on stdout (not available until the transcript pipeline is implemented)")
         assert out.contains("P23-P26")
     }
 }
@@ -254,5 +254,40 @@ test "main reads arguments from env without a program name" {
         assert code == EXIT_SUCCESS
         assert std.sys.Stdio.Capture.stdout_text()? == "yt-blood 0.1.0\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "option parser failures exit 2 on stderr without leaking values" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let missing = run(["--output"])
+        assert missing == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let missing_err = std.sys.Stdio.Capture.stderr_text()?
+        assert missing_err.contains("error: option --output requires a value")
+        assert missing_err.contains("Run 'yt-blood --help'")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let invalid = run(["--retries=SECRET999"])
+        assert invalid == EXIT_USAGE
+        let invalid_err = std.sys.Stdio.Capture.stderr_text()?
+        assert invalid_err.contains("error: invalid value for --retries")
+        assert !invalid_err.contains("SECRET999")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let conflict = run(["--quiet", "--verbose", "https://example.com/v"])
+        assert conflict == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be combined")
+    }
+}
+
+test "typed options flow into mode routing" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--no-progress", "--header", "X-Test: 1", "transcript", "dQw4w9WgXcQ"])
+        assert code == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript pipeline is not implemented yet")
     }
 }

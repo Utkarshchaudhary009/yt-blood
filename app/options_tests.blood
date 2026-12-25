@@ -1,0 +1,181 @@
+namespace app.options_tests
+
+priv fn expect_error(args: [str]) -> app.options.ParseError {
+    try {
+        let _ = app.options.parse(args)?
+        app.options.ParseError { kind: .UnknownCommand, message: "expected failure" }
+    } catch {
+        e => e
+    }
+}
+
+test "defaults are typed and complete" {
+    let opts = app.options.parse([])?
+    assert opts.command == .Download
+    assert !opts.json && !opts.help && !opts.version
+    assert !opts.quiet && !opts.verbose
+    assert opts.progress && opts.check_certificates
+    assert !opts.ignore_config
+    assert opts.config_location.is_none()
+    assert opts.output.is_none() && opts.format.is_none()
+    assert opts.headers.is_empty()
+    assert opts.cookies.is_none() && opts.proxy.is_none()
+    assert opts.retries == 3 && opts.timeout_secs == 30 && opts.max_redirects == 10
+    assert opts.max_filesize.is_none()
+    assert opts.targets.is_empty()
+}
+
+test "long and short value options accept space and equals forms" {
+    let opts = app.options.parse([
+        "--output=out/%(id)s.%(ext)s",
+        "-f", "best[height<=720]",
+        "--format=worst",
+        "--retries=5",
+        "--timeout", "12",
+        "--max-redirects=4",
+        "--max-filesize=1048576",
+        "--proxy=http://127.0.0.1:8080",
+        "--cookies=cookies.txt",
+        "--config-location=cfg",
+    ])?
+    assert (opts.output ?? "") == "out/%(id)s.%(ext)s"
+    assert (opts.format ?? "") == "worst"
+    assert opts.retries == 5
+    assert opts.timeout_secs == 12
+    assert opts.max_redirects == 4
+    assert (opts.max_filesize ?? 0) == 1048576
+    assert (opts.proxy ?? "") == "http://127.0.0.1:8080"
+    assert (opts.cookies ?? "") == "cookies.txt"
+    assert (opts.config_location ?? "") == "cfg"
+}
+
+test "short output equals form works" {
+    let opts = app.options.parse(["-o=file.mp4"])?
+    assert (opts.output ?? "") == "file.mp4"
+}
+
+test "repeatable headers accumulate in order" {
+    let opts = app.options.parse([
+        "-H", "X-One: 1",
+        "--add-header=X-Two: 2",
+        "--header", "X-One: 3",
+    ])?
+    assert opts.headers.len() == 3
+    assert opts.headers[0] == "X-One: 1"
+    assert opts.headers[1] == "X-Two: 2"
+    assert opts.headers[2] == "X-One: 3"
+}
+
+test "negations toggle boolean flags" {
+    let opts = app.options.parse([
+        "--json", "--no-json",
+        "--progress", "--no-progress",
+        "--no-check-certificates",
+        "--no-progress",
+    ])?
+    assert !opts.json
+    assert !opts.progress
+    assert !opts.check_certificates
+    let back = app.options.parse(["--no-json", "--json", "--no-progress", "--progress", "--check-certificates"])?
+    assert back.json && back.progress && back.check_certificates
+}
+
+test "double dash treats remaining tokens as positional targets in order" {
+    let opts = app.options.parse([
+        "--json",
+        "https://youtu.be/dQw4w9WgXcQ",
+        "--",
+        "--output",
+        "transcript",
+        "-",
+    ])?
+    assert opts.json
+    assert opts.command == .Download
+    assert opts.targets.len() == 4
+    assert opts.targets[0] == "https://youtu.be/dQw4w9WgXcQ"
+    assert opts.targets[1] == "--output"
+    assert opts.targets[2] == "transcript"
+    assert opts.targets[3] == "-"
+}
+
+test "commands are detected after global flags and keep mixed targets" {
+    let t = app.options.parse(["--json", "transcript", "abc123def45", "https://youtu.be/xyz123abc45"])?
+    assert t.command == .Transcript
+    assert t.targets.len() == 2
+    assert t.targets[0] == "abc123def45"
+    assert t.targets[1] == "https://youtu.be/xyz123abc45"
+    let c = app.options.parse(["--no-progress", "capabilities"])?
+    assert c.command == .Capabilities
+    assert c.targets.is_empty()
+}
+
+test "unknown option errors never echo argv values" {
+    let err = expect_error(["--token=SECRET123"])
+    assert err.kind == .UnknownOption
+    assert !err.message.contains("SECRET123")
+    assert !err.message.contains("--token")
+    let short = expect_error(["-Z=SECRET456"])
+    assert short.kind == .UnknownOption
+    assert !short.message.contains("SECRET456")
+}
+
+test "unknown command errors do not echo the command" {
+    let err = expect_error(["frobnicate-SECRET"])
+    assert err.kind == .UnknownCommand
+    assert !err.message.contains("frobnicate")
+    assert !err.message.contains("SECRET")
+}
+
+test "missing values name only the option and never consume the next flag" {
+    let err = expect_error(["-o"])
+    assert err.kind == .MissingValue
+    assert err.message.contains("-o")
+    let secret = expect_error(["--output", "--token=SECRET789"])
+    assert secret.kind == .MissingValue
+    assert secret.message.contains("--output")
+    assert !secret.message.contains("SECRET789")
+    let empty = expect_error(["--format="])
+    assert empty.kind == .InvalidValue
+    assert empty.message.contains("--format")
+}
+
+test "invalid numeric values are actionable usage errors" {
+    let cases = [
+        ["--retries=abc"],
+        ["--retries=-1"],
+        ["--timeout=1.5"],
+        ["--max-redirects=10x"],
+        ["--max-filesize=999999999999999999999999999"],
+    ]
+    for case in cases {
+        let err = expect_error(case)
+        assert err.kind == .InvalidValue
+        assert err.message.contains("non-negative integer")
+    }
+}
+
+test "boolean options reject attached values" {
+    let err = expect_error(["--json=true"])
+    assert err.kind == .UnexpectedValue
+    assert err.message.contains("--json")
+    let neg = expect_error(["--no-progress=1"])
+    assert neg.kind == .UnexpectedValue
+    assert neg.message.contains("--no-progress")
+}
+
+test "conflicting options report a usage error without values" {
+    let quiet = expect_error(["--quiet", "--verbose"])
+    assert quiet.kind == .Conflict
+    assert quiet.message.contains("--quiet")
+    assert quiet.message.contains("--verbose")
+    let cfg = expect_error(["--config-location", "secret.cfg", "--ignore-config"])
+    assert cfg.kind == .Conflict
+    assert cfg.message.contains("--config-location")
+    assert !cfg.message.contains("secret.cfg")
+}
+
+test "parse never touches host services" {
+    let opts = app.options.parse(["https://example.com/video"])?
+    assert opts.command == .Download
+    assert opts.targets.len() == 1
+}
