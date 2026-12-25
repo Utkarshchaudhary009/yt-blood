@@ -13,8 +13,8 @@ P00 (plan and workspace gate), P01 (CLI contract), P02 (typed option parser),
 P03 (error model, exits, redaction), P04 (output contract), P05 (progress and
 cancellation model), P06 (test harness, fixtures, CI), P07 (URL and ID
 normalization), P08 (config, environment, precedence), P09 (bounded HTTP
-client and retries), and P10 (headers, cookies, netrc, geo/IP/TLS boundaries) are
-implemented. The binary `yt-blood` provides pipeline-oriented
+client and retries), P10 (headers, cookies, netrc, geo/IP/TLS boundaries), and
+P11 (atomic download writer and resume) are implemented. The binary `yt-blood` provides pipeline-oriented
 help, version output,
 deterministic `capabilities --json`, top-level download/transcript routing, typed
 parsing for long/short flags, `--flag=value`, repeatable headers, negations, and
@@ -29,7 +29,9 @@ redirects, ranges, body caps, timeout mapping, and cancellation over an injected
 transport boundary; no live socket/TLS adapter is wired into the CLI yet. P10 adds
 explicit request-option boundaries: Netscape cookie and netrc parsing, case-insensitive
 header precedence, Basic authorization, proxy/geo/IP validation, and clear failure
-for unsupported disabled TLS verification.
+for unsupported disabled TLS verification. P11 adds an atomic download writer with
+temporary-file renames, validated resume offsets, collision handling, rate-limit
+delays, and cancellation cleanup.
 
 - Implementation plan: [`TODO/plan.md`](TODO/plan.md)
 - Unplanned ideas: [`TODO/ideas.md`](TODO/ideas.md)
@@ -84,10 +86,10 @@ implemented is a gap.
 
 | Area | Status | Gaps and risks |
 | --- | --- | --- |
-| Download CLI and options | P01-P10 implemented; P11-P16, P33, P38 planned | Top-level modes, global flags, help, version, capabilities JSON, exit codes, structured JSON errors, and a versioned single-document result/empty/error envelope exist. Typed option parsing covers long/short flags, `--flag=value`, repeatable headers, boolean negations, conflicts, numeric validation, geo/IP options, and `--`. Config/env layering, target normalization, and request-option validation (cookies, netrc, headers, proxy, geo, IP, TLS boundary) exist; error categories map to exits 1/2/101 and redact secrets. Progress and diagnostics stay on stderr. The download pipeline is not implemented; invoking a download target fails with a clear gap error. |
+| Download CLI and options | P01-P11 implemented; P12-P16, P33, P38 planned | Top-level modes, global flags, help, version, capabilities JSON, exit codes, structured JSON errors, and a versioned single-document result/empty/error envelope exist. Typed option parsing covers long/short flags, `--flag=value`, repeatable headers, boolean negations, conflicts, numeric validation, geo/IP options, and `--`. Config/env layering, target normalization, and request-option validation (cookies, netrc, headers, proxy, geo, IP, TLS boundary) exist; error categories map to exits 1/2/101 and redact secrets. Progress and diagnostics stay on stderr. P11 adds an atomic download writer with temporary-file renames, resume-offset validation, collision suffixes, rate-limit delays, and cancellation cleanup. The download pipeline is not implemented; invoking a download target fails with a clear gap error. |
 | Config, environment, precedence | P08 config | Key = value config discovery (`--config-location`, `YT_BLOOD_CONFIG_LOCATION`, XDG/HOME default), `YT_BLOOD_*` environment overrides, and CLI precedence are deterministic. `--ignore-config` skips the file; missing default files are ignored; missing explicit files and invalid keys/values fail as redacted config errors. Secret values never appear in diagnostics. |
 | URL and ID normalization | P07 targets | Normalizes YouTube video IDs and watch/youtu.be/shorts/live/embed URLs, playlist URLs and list parameters, and non-YouTube http(s) URLs to deterministic canonical targets while preserving the original input and order. Malformed targets fail as usage errors before the pipeline gap. Host extraction and metadata resolution remain planned. |
-| Progress and cancellation | P05 model; planned wiring in P09-P11 | A determinate/indeterminate progress model with TTY throttling, non-TTY concise transition lines, cancellation states, cleanup reporting, and fake-clock tests exists. It is not wired into the download or transcript pipelines yet because those pipelines are still planned. |
+| Progress and cancellation | P05 model + P11 writer cleanup | A determinate/indeterminate progress model with TTY throttling, non-TTY concise transition lines, cancellation states, cleanup reporting, and fake-clock tests exists. P11 uses cancellation callbacks to remove temporary files and never expose partial files as final. It is not wired into the download or transcript pipelines yet because those pipelines are still planned. |
 | Test harness and CI | P06 fixtures, workspaces, boundaries, CI | Fixture discovery, exact golden comparison, temp workspace helpers, and fake clock/filesystem/network/process boundaries have self-tests proving no real home or network dependency. CI runs the global gate and PR diff-range check. Simulators are focused boundaries; later phases extend them for HTTP retries, extraction, and subprocess runs. |
 | HTTP client and retries | P09 engine + P10 request options; live transport/TLS gap | Bounded client engine maps options to timeouts/retries/redirects/body caps, adds User-Agent and Range headers, retries retryable statuses and transient failures with capped exponential backoff and Retry-After, resolves relative redirects, stops on redirect loops/limits, and returns typed timeout/network/status/oversize/cancel errors. P10 parses Netscape cookies (including HttpOnly domain, path, secure, expiry filtering) and netrc entries, merges default/option/per-request headers case-insensitively, derives Cookie and Basic Authorization headers, validates proxy/geo/IP boundaries, and fails clearly when TLS certificate verification is disabled. Tests are offline and deterministic. A live socket/TLS transport adapter is not implemented or wired into the CLI yet; P11/P25 extend the boundary. |
 | Networking, geo, IP, TLS | P10 request boundaries; live adapter planned P11/P25/P34 | Config/env layering, bounded HTTP engine, cookie/netrc parsing, header precedence, proxy URL validation, geo country/IP-block validation, IPv4/IPv6 selection flags, and the TLS verification boundary exist. No live HTTP/TLS adapter, proxy dialing, geo bypass request behavior, or browser cookie import is implemented. Blood TLS/crypto APIs are pre-alpha and unaudited in the 0.0.22 docs; a live TLS adapter must validate them before depending on them. |

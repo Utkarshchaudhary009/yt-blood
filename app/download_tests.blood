@@ -1,0 +1,172 @@
+namespace app.download
+
+test "new download writes temp then atomically renames" {
+    provide { std.sys.MemFs } {
+        let plan = plan_download("/out.bin", default_options(.Some(5)))?
+        assert plan.decision == .Fresh
+        assert plan.temp_path == "/out.bin.part"
+        let result = write_download(
+            plan,
+            ["he", "llo"],
+            .None,
+            { => false },
+            { _ms => {} },
+            { => 0 },
+        )?
+        assert result.final_path == "/out.bin"
+        assert result.bytes_written == 5
+        assert result.resumed_from == 0
+        assert !result.skipped
+        assert std.sys.Fs.read_text("/out.bin")? == "hello"
+        assert !std.sys.Fs.exists("/out.bin.part")?
+    }
+}
+
+test "existing complete file is skipped without touching it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/out.bin", std.bytes.of_str("hello"))?
+        let plan = plan_download("/out.bin", default_options(.Some(5)))?
+        assert plan.decision == .AlreadyComplete
+        let result = write_download(
+            plan,
+            ["ignored"],
+            .None,
+            { => false },
+            { _ms => {} },
+            { => 0 },
+        )?
+        assert result.skipped
+        assert result.bytes_written == 0
+        assert std.sys.Fs.read_text("/out.bin")? == "hello"
+        assert !std.sys.Fs.exists("/out.bin.part")?
+    }
+}
+
+test "resume appends to a partial file and validates ranges" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/out.bin.part", std.bytes.of_str("abc"))?
+        let plan = plan_download("/out.bin", default_options(.Some(6)))?
+        assert plan.decision == .Resume { offset: 3 }
+        assert plan.offset == 3
+        let result = write_download(
+            plan,
+            ["def"],
+            .None,
+            { => false },
+            { _ms => {} },
+            { => 0 },
+        )?
+        assert result.resumed_from == 3
+        assert result.bytes_written == 3
+        assert std.sys.Fs.read_text("/out.bin")? == "abcdef"
+        assert !std.sys.Fs.exists("/out.bin.part")?
+
+        assert validate_resume_range(3, .Some(6), .Some(3))?
+        let mismatch = try {
+            let _ = validate_resume_range(3, .Some(6), .Some(0))?
+            false
+        } catch {
+            e => e.kind == .InvalidResume
+        }
+        assert mismatch
+        let beyond = try {
+            let _ = validate_resume_range(7, .Some(6), .None)?
+            false
+        } catch {
+            e => e.kind == .InvalidResume
+        }
+        assert beyond
+    }
+}
+
+test "oversized partial file is rejected as invalid resume" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/out.bin.part", std.bytes.of_str("abcdef"))?
+        let err = try {
+            let _ = plan_download("/out.bin", default_options(.Some(3)))?
+            DownloadError { kind: .Io, message: "expected failure" }
+        } catch {
+            e => e
+        }
+        assert err.kind == .InvalidResume
+        assert err.message.contains("larger")
+    }
+}
+
+test "collisions fail or choose a deterministic suffix" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/out.bin", std.bytes.of_str("old"))?
+        let err = try {
+            let _ = plan_download("/out.bin", default_options(.Some(5)))?
+            DownloadError { kind: .Io, message: "expected failure" }
+        } catch {
+            e => e
+        }
+        assert err.kind == .Collision
+
+        let options = DownloadOptions {
+            expected_size: .Some(5),
+            rate_limit: .None,
+            allow_collision_suffix: true,
+            max_collision_suffix: 10,
+        }
+        let plan = plan_download("/out.bin", options)?
+        assert plan.final_path == "/out.bin.1"
+        assert plan.temp_path == "/out.bin.1.part"
+        assert plan.decision == .Fresh
+    }
+}
+
+test "cancellation removes the temporary file and never exposes a final file" {
+    provide { std.sys.MemFs } {
+        let plan = plan_download("/out.bin", default_options(.Some(5)))?
+        let err = try {
+            let _ = write_download(
+                plan,
+                ["hello"],
+                .None,
+                { => true },
+                { _ms => {} },
+                { => 0 },
+            )?
+            DownloadError { kind: .Io, message: "expected failure" }
+        } catch {
+            e => e
+        }
+        assert err.kind == .Cancelled
+        assert !std.sys.Fs.exists("/out.bin")?
+        assert !std.sys.Fs.exists("/out.bin.part")?
+    }
+}
+
+test "rate limit delays chunks using injected clock and sleep" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let sleeps: Vec<u64> = []
+        let plan = plan_download("/out.bin", default_options(.Some(10)))?
+        let result = write_download(
+            plan,
+            ["12345", "67890"],
+            .Some(RateLimit { bytes_per_sec: 10 }),
+            { => false },
+            { ms => {
+                sleeps.push(ms)
+                std.sys.Clock.TestControl.advance(std.time.nanos(ms * 1_000_000))
+            } },
+            { => std.sys.Clock.now() / 1_000_000 },
+        )?
+        assert result.bytes_written == 10
+        assert sleeps.len() == 2
+        assert sleeps[0] == 500
+        assert sleeps[1] == 500
+        assert std.sys.Fs.read_text("/out.bin")? == "1234567890"
+    }
+}
+
+test "rate delay helper is pure and bounded" {
+    let rate = RateLimit { bytes_per_sec: 10 }
+    assert rate_delay_ms(rate, 0, 0) == 0
+    assert rate_delay_ms(rate, 5, 0) == 500
+    assert rate_delay_ms(rate, 5, 500) == 0
+    assert rate_delay_ms(rate, 10, 400) == 600
+    assert rate_delay_ms(RateLimit { bytes_per_sec: 0 }, 100, 0) == 0
+}
