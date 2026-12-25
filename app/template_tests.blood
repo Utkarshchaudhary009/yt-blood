@@ -639,10 +639,10 @@ test "advanced template bounds reject oversized templates and field counts" {
     assert too_long_template
 }
 
-test "replacement expansion is bounded before filename and path limits" {
+test "long field, default, and replacement values truncate after segment limits" {
     let context = TemplateContext {
         id: .None,
-        title: .Some("My Video"),
+        title: .Some("abcdefghijklmnop"),
         ext: .Some("mp4"),
         uploader: .None,
         upload_date: .None,
@@ -650,14 +650,32 @@ test "replacement expansion is bounded before filename and path limits" {
     }
     let config = TemplateConfig {
         output_root: "/out",
-        max_filename_bytes: DEFAULT_MAX_FILENAME_BYTES,
-        max_path_bytes: 16,
+        max_filename_bytes: 8,
+        max_path_bytes: 12,
         missing: .NA,
         allow_collision_suffix: false,
         max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
     }
+    let field = render_path_fs("%(title)s.%(ext)s", context, config)?
+    assert field.relative == "abcd.mp4"
+    let defaulted = render_path_fs("%(duration|abcdefghijklmnop)s.%(ext)s", context, config)?
+    assert defaulted.relative == "abcd.mp4"
+    let replaced = render_path_fs("%(title&{})s.%(ext)s", context, config)?
+    assert replaced.relative == "abcd.mp4"
+}
+
+test "replacement expansion is bounded independently of path truncation" {
+    let huge = "x".repeat(MAX_EXPANDED_FIELD_BYTES + 1)
+    let context = TemplateContext {
+        id: .None,
+        title: .Some(huge),
+        ext: .Some("mp4"),
+        uploader: .None,
+        upload_date: .None,
+        duration: .None,
+    }
     let rejected = try {
-        let _ = render_path_fs("%(title&{}{}{})s", context, config)?
+        let _ = render_path_fs("%(title&{})s", context, default_config("/out"))?
         false
     } catch {
         e => e.kind == .TooLong

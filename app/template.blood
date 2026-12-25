@@ -78,6 +78,7 @@ pub const MAX_TEMPLATE_BYTES: u64 = 4096
 pub const MAX_TEMPLATE_FIELDS: u64 = 64
 pub const MAX_FIELD_ALTERNATIVES: u64 = 8
 pub const MAX_REPLACEMENT_BYTES: u64 = 256
+pub const MAX_EXPANDED_FIELD_BYTES: u64 = 65536
 pub const MAX_FIELD_NAME_BYTES: u64 = 64
 
 priv enum Part {
@@ -488,23 +489,17 @@ priv fn resolve_field(
         let sanitized = sanitize_text(raw)
         if replacement is .Some(template_text) {
             let count = count_placeholders(template_text)
-            if !replacement_fits(sanitized.len(), template_text, count, config.max_path_bytes) {
-                fail template_error(.TooLong, "template replacement exceeds ${config.max_path_bytes} bytes")
+            if count > 0
+                && !replacement_fits(sanitized.len(), template_text, count, MAX_EXPANDED_FIELD_BYTES) {
+                fail template_error(.TooLong, "template replacement expansion exceeds ${MAX_EXPANDED_FIELD_BYTES} bytes")
             }
             let expanded = template_text.replace("{}", sanitized)
             return sanitize_text(expanded)
         }
-        if sanitized.len() > config.max_path_bytes {
-            fail template_error(.TooLong, "template field exceeds ${config.max_path_bytes} bytes")
-        }
         return sanitized
     }
     if default is .Some(text) {
-        let sanitized_default = sanitize_text(text)
-        if sanitized_default.len() > config.max_path_bytes {
-            fail template_error(.TooLong, "template default exceeds ${config.max_path_bytes} bytes")
-        }
-        return sanitized_default
+        return sanitize_text(text)
     }
     let first_name = choices[0].clone()
     match config.missing {
