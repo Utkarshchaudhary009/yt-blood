@@ -226,23 +226,60 @@ priv fn trim_trailing_dots_and_spaces(text: str) -> str {
     text[..end].clone()
 }
 
+priv fn last_dot(text: str) -> Option<u64> {
+    let i: u64 = 0
+    let found: Option<u64> = .None
+    while i < text.len() {
+        if text.byte(i) == '.' {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn truncate_filename(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    if max_bytes == 0 {
+        return ""
+    }
+    if last_dot(text) is .Some(dot) {
+        if dot > 0 && dot + 1 < text.len() {
+            let ext = text[dot..].clone()
+            if ext.len() < max_bytes {
+                let budget = max_bytes - ext.len()
+                let cut = text[..dot].floor_char_boundary(budget)
+                let base = trim_trailing_dots_and_spaces(text[..cut].clone())
+                if !base.is_empty() {
+                    return "${base}${ext}"
+                }
+            }
+        }
+    }
+    let cut = text.floor_char_boundary(max_bytes)
+    trim_trailing_dots_and_spaces(text[..cut].clone())
+}
+
 priv fn sanitize_segment(raw: str, max_bytes: u64) -> str fails { TemplateError } {
     let clean = trim_trailing_dots_and_spaces(sanitize_text(raw))
     if clean.is_empty() {
         fail template_error(.EmptyFilename, "output template produced an empty file name segment")
     }
-    let limited = if clean.len() > max_bytes {
-        let cut = clean.floor_char_boundary(max_bytes)
-        clean[..cut].clone()
-    } else {
-        clean
-    }
+    let limited = truncate_filename(clean, max_bytes)
     let trimmed = trim_trailing_dots_and_spaces(limited)
     if trimmed.is_empty() {
         fail template_error(.EmptyFilename, "output template produced an empty file name segment")
     }
     if is_reserved_name(trimmed) {
-        return "_${trimmed}"
+        let prefixed = "_${trimmed}"
+        let limited_prefixed = truncate_filename(prefixed, max_bytes)
+        let safe = trim_trailing_dots_and_spaces(limited_prefixed)
+        if safe.is_empty() {
+            fail template_error(.EmptyFilename, "output template produced an empty file name segment")
+        }
+        return safe
     }
     trimmed
 }
@@ -287,13 +324,37 @@ priv fn is_inside_root(root: str, path: str) -> bool {
     if root == "" || root == "." {
         return !path.starts_with("/") && path != ".." && !path.starts_with("../")
     }
-    if root == "/" {
-        return path.starts_with("/")
+    let flavor = std.path.host_flavor()
+    let root_path = std.path.OsPath.from_str(root).normalize_in(flavor)
+    let path_path = std.path.OsPath.from_str(path).normalize_in(flavor)
+    let root_bytes = root_path.view_of()
+    if path_path.view_of() == root_bytes {
+        return true
     }
-    path == root || path.starts_with("${root}/")
+    let current = path_path
+    while true {
+        let parent = current.parent_in(flavor)
+        if parent is .Some(bytes) {
+            if bytes == root_bytes {
+                return true
+            }
+            current = std.path.OsPath.from_bytes(bytes)
+        } else {
+            return false
+        }
+    }
+    false
 }
 
-priv fn render_path(template: str, context: TemplateContext, config: TemplateConfig) -> RenderedPath fails { TemplateError } {
+priv fn resolved_path(path: str) -> str needs { std.sys.Fs } fails { TemplateError } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => fail template_error(.UnsafePath, "cannot resolve output path safely"),
+    }
+}
+
+priv fn render_path(template: str, context: TemplateContext, config: TemplateConfig) -> RenderedPath needs { std.sys.Fs } fails { TemplateError } {
     let parts = parse_template(template)?
     let rendered = std.bytes.Bytes.with_capacity(template.len())
     for part in parts {
@@ -336,10 +397,15 @@ priv fn render_path(template: str, context: TemplateContext, config: TemplateCon
     if !is_inside_root(normalized_root, absolute) {
         fail template_error(.UnsafePath, "output path escapes the output root")
     }
+    let resolved_root = resolved_path(normalized_root)?
+    let resolved_absolute = resolved_path(absolute)?
+    if !is_inside_root(resolved_root, resolved_absolute) {
+        fail template_error(.UnsafePath, "output path escapes the output root after resolving symlinks")
+    }
     RenderedPath { relative, absolute }
 }
 
-priv fn collision_path(path: str, index: u64) -> str {
+priv fn collision_path(path: str, index: u64, max_filename_bytes: u64) -> str fails { TemplateError } {
     let slash: u64 = 0
     let i: u64 = 0
     while i < path.len() {
@@ -348,12 +414,43 @@ priv fn collision_path(path: str, index: u64) -> str {
         }
         i += 1
     }
-    let dot = path.find_from(".", slash) ?? path.len()
-    if dot > slash && dot < path.len() {
-        "${path[..dot]}.${index}${path[dot..]}"
+    let directory = path[..slash].clone()
+    let basename = path[slash..].clone()
+    let suffix = ".${index}"
+    let dot = last_dot(basename)
+    let base_name = if dot is .Some(at) {
+        if at > 0 && at + 1 < basename.len() {
+            basename[..at].clone()
+        } else {
+            basename.clone()
+        }
     } else {
-        "${path}.${index}"
+        basename.clone()
     }
+    let ext = if dot is .Some(at) {
+        if at > 0 && at + 1 < basename.len() {
+            basename[at..].clone()
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    let base_name = if base_name.len() + suffix.len() + ext.len() > max_filename_bytes {
+        let room = max_filename_bytes - suffix.len() - ext.len()
+        if room == 0 {
+            fail template_error(.TooLong, "collision suffix cannot fit within the filename limit")
+        }
+        let cut = base_name.floor_char_boundary(room)
+        let trimmed = trim_trailing_dots_and_spaces(base_name[..cut].clone())
+        if trimmed.is_empty() {
+            fail template_error(.TooLong, "collision suffix cannot fit within the filename limit")
+        }
+        trimmed
+    } else {
+        base_name
+    }
+    "${directory}${base_name}${suffix}${ext}"
 }
 
 priv fn render_unique(template: str, context: TemplateContext, config: TemplateConfig) -> RenderedPath needs { std.sys.Fs } fails { TemplateError } {
@@ -371,7 +468,10 @@ priv fn render_unique(template: str, context: TemplateContext, config: TemplateC
     }
     let index: u64 = 1
     while index <= config.max_collision_suffix {
-        let candidate_relative = collision_path(rendered.relative, index)
+        let candidate_relative = collision_path(rendered.relative, index, config.max_filename_bytes)?
+        if candidate_relative.len() > config.max_path_bytes {
+            fail template_error(.TooLong, "output path exceeds ${config.max_path_bytes} bytes")
+        }
         let candidate_absolute = std.path.normalize(std.path.join(config.output_root, candidate_relative))
         let candidate_exists = try {
             std.sys.Fs.exists(candidate_absolute)?

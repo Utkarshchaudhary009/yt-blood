@@ -33,7 +33,8 @@ for unsupported disabled TLS verification. P11 adds an atomic download writer wi
 temporary-file renames, validated resume offsets, Content-Range checks,
 expected-size enforcement, collision handling, rate-limit delays, and cancellation
 cleanup. P12 adds core output templates with %(field)s/%% parsing, sanitization,
-missing-field policy, traversal prevention, length limits, and deterministic
+missing-field policy, traversal prevention, lexical and filesystem-resolved
+containment checks, extension-preserving length limits, and deterministic bounded
 collision suffixes; templates are not wired into the CLI yet.
 
 - Implementation plan: [`TODO/plan.md`](TODO/plan.md)

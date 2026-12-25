@@ -11,9 +11,15 @@ priv fn context_full() -> TemplateContext {
     }
 }
 
+priv fn render_path_fs(template: str, context: TemplateContext, config: TemplateConfig) -> RenderedPath fails { TemplateError } {
+    provide { std.sys.MemFs } {
+        render_path(template, context, config)?
+    }
+}
+
 test "core fields render under the output root" {
     let config = default_config("/out")
-    let result = render_path("%(uploader)s/%(title)s [%(id)s].%(ext)s", context_full(), config)?
+    let result = render_path_fs("%(uploader)s/%(title)s [%(id)s].%(ext)s", context_full(), config)?
     assert result.relative == "Channel/My Video [abc123].mp4"
     assert result.absolute == "/out/Channel/My Video [abc123].mp4"
 }
@@ -28,7 +34,7 @@ test "literal percent and all core fields render deterministically" {
         duration: .Some("42"),
     }
     let config = default_config("/out")
-    let result = render_path("%% %(id)s %(title)s %(ext)s %(uploader)s %(upload_date)s %(duration)s", context, config)?
+    let result = render_path_fs("%% %(id)s %(title)s %(ext)s %(uploader)s %(upload_date)s %(duration)s", context, config)?
     assert result.relative == "% id title webm creator 20260102 42"
     assert result.absolute == "/out/% id title webm creator 20260102 42"
 }
@@ -43,7 +49,7 @@ test "path separators and forbidden characters are sanitized" {
         duration: .None,
     }
     let config = default_config("/out")
-    let result = render_path("%(title)s.%(ext)s", context, config)?
+    let result = render_path_fs("%(title)s.%(ext)s", context, config)?
     assert result.relative == "a_b_c_d_e_f_g_h_i_j.mp4"
     assert result.absolute == "/out/a_b_c_d_e_f_g_h_i_j.mp4"
 }
@@ -51,16 +57,23 @@ test "path separators and forbidden characters are sanitized" {
 test "traversal and absolute templates are rejected" {
     let config = default_config("/out")
     let context = context_full()
-    let cases = ["../x", "a/../b", "/etc/passwd", "a//b", "./x"]
-    for template in cases {
+    let unsafe_cases = ["../x", "a/../b", "/etc/passwd", "./x"]
+    for template in unsafe_cases {
         let rejected = try {
-            let _ = render_path(template, context, config)?
+            let _ = render_path_fs(template, context, config)?
             false
         } catch {
-            e => e.kind == .UnsafePath || e.kind == .EmptyFilename
+            e => e.kind == .UnsafePath
         }
         assert rejected
     }
+    let empty_segment = try {
+        let _ = render_path_fs("a//b", context, config)?
+        false
+    } catch {
+        e => e.kind == .EmptyFilename
+    }
+    assert empty_segment
     let dot_context = TemplateContext {
         id: .Some("id"),
         title: .Some(".."),
@@ -70,7 +83,7 @@ test "traversal and absolute templates are rejected" {
         duration: .None,
     }
     let rejected_dot = try {
-        let _ = render_path("%(title)s", dot_context, config)?
+        let _ = render_path_fs("%(title)s", dot_context, config)?
         false
     } catch {
         e => e.kind == .UnsafePath
@@ -88,7 +101,7 @@ test "reserved Windows names are prefixed and trailing dots are trimmed" {
         upload_date: .None,
         duration: .None,
     }
-    let result = render_path("%(title)s.%(ext)s", con, config)?
+    let result = render_path_fs("%(title)s.%(ext)s", con, config)?
     assert result.relative == "_CON.mp4"
 
     let com = TemplateContext {
@@ -99,7 +112,7 @@ test "reserved Windows names are prefixed and trailing dots are trimmed" {
         upload_date: .None,
         duration: .None,
     }
-    let result = render_path("%(title)s", com, config)?
+    let result = render_path_fs("%(title)s", com, config)?
     assert result.relative == "_com1.txt"
 
     let trailing = TemplateContext {
@@ -110,8 +123,19 @@ test "reserved Windows names are prefixed and trailing dots are trimmed" {
         upload_date: .None,
         duration: .None,
     }
-    let result = render_path("%(title)s", trailing, config)?
+    let result = render_path_fs("%(title)s", trailing, config)?
     assert result.relative == "name"
+
+    let short_config = TemplateConfig {
+        output_root: "/out",
+        max_filename_bytes: 3,
+        max_path_bytes: DEFAULT_MAX_PATH_BYTES,
+        missing: .NA,
+        allow_collision_suffix: false,
+        max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
+    }
+    let result = render_path_fs("%(title)s", con, short_config)?
+    assert result.relative == "_CO"
 }
 
 test "missing fields follow the configured policy" {
@@ -124,7 +148,7 @@ test "missing fields follow the configured policy" {
         duration: .None,
     }
     let na_config = default_config("/out")
-    let result = render_path("%(title)s-%(id)s.%(ext)s", context, na_config)?
+    let result = render_path_fs("%(title)s-%(id)s.%(ext)s", context, na_config)?
     assert result.relative == "NA-abc.mp4"
 
     let empty_config = TemplateConfig {
@@ -135,7 +159,7 @@ test "missing fields follow the configured policy" {
         allow_collision_suffix: false,
         max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
     }
-    let result = render_path("%(title)s-%(id)s.%(ext)s", context, empty_config)?
+    let result = render_path_fs("%(title)s-%(id)s.%(ext)s", context, empty_config)?
     assert result.relative == "-abc.mp4"
 
     let error_config = TemplateConfig {
@@ -147,7 +171,7 @@ test "missing fields follow the configured policy" {
         max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
     }
     let rejected = try {
-        let _ = render_path("%(title)s.%(ext)s", context, error_config)?
+        let _ = render_path_fs("%(title)s.%(ext)s", context, error_config)?
         false
     } catch {
         e => e.kind == .MissingField
@@ -159,42 +183,42 @@ test "unknown fields and malformed templates fail with actionable kinds" {
     let context = context_full()
     let config = default_config("/out")
     let unknown = try {
-        let _ = render_path("%(missing)s", context, config)?
+        let _ = render_path_fs("%(missing)s", context, config)?
         false
     } catch {
         e => e.kind == .UnknownField
     }
     assert unknown
     let unclosed = try {
-        let _ = render_path("%(title", context, config)?
+        let _ = render_path_fs("%(title", context, config)?
         false
     } catch {
         e => e.kind == .UnclosedField
     }
     assert unclosed
     let empty = try {
-        let _ = render_path("%()s", context, config)?
+        let _ = render_path_fs("%()s", context, config)?
         false
     } catch {
         e => e.kind == .EmptyField
     }
     assert empty
     let invalid = try {
-        let _ = render_path("%(bad-name)s", context, config)?
+        let _ = render_path_fs("%(bad-name)s", context, config)?
         false
     } catch {
         e => e.kind == .InvalidFieldName
     }
     assert invalid
     let spec = try {
-        let _ = render_path("%(title)j", context, config)?
+        let _ = render_path_fs("%(title)j", context, config)?
         false
     } catch {
         e => e.kind == .UnsupportedSpec
     }
     assert spec
     let syntax = try {
-        let _ = render_path("%title", context, config)?
+        let _ = render_path_fs("%title", context, config)?
         false
     } catch {
         e => e.kind == .UnsupportedSyntax
@@ -219,9 +243,9 @@ test "filename and path length limits truncate or reject deterministically" {
         allow_collision_suffix: false,
         max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
     }
-    let result = render_path("%(title)s.%(ext)s", context, short_config)?
+    let result = render_path_fs("%(title)s.%(ext)s", context, short_config)?
     assert result.relative.len() <= 10
-    assert result.relative == "abcdefghij"
+    assert result.relative == "abcdef.mp4"
 
     let long_path = TemplateConfig {
         output_root: "/out",
@@ -232,7 +256,7 @@ test "filename and path length limits truncate or reject deterministically" {
         max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
     }
     let rejected = try {
-        let _ = render_path("%(title)s/%(id)s", context, long_path)?
+        let _ = render_path_fs("%(title)s/%(id)s", context, long_path)?
         false
     } catch {
         e => e.kind == .TooLong
@@ -257,7 +281,7 @@ test "UTF-8 truncation keeps valid boundaries" {
         allow_collision_suffix: false,
         max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
     }
-    let result = render_path("%(title)s", context, config)?
+    let result = render_path_fs("%(title)s", context, config)?
     assert result.relative == "éé"
     assert result.relative.len() == 4
 }
@@ -314,5 +338,101 @@ test "render_unique returns the plain path when no collision exists" {
         let result = render_unique("%(title)s.%(ext)s", context, default_config("/out"))?
         assert result.relative == "clip.mp4"
         assert result.absolute == "/out/clip.mp4"
+    }
+}
+
+test "symlinked directory escaping output root is rejected" {
+    provide { std.sys.Host } {
+        let ws = std.test.TempDir.with_prefix("template-symlink")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = std.path.join(ws.path(), "out")
+        let outside = std.path.join(ws.path(), "outside")
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir(outside)?
+        std.test.make_dir_link(std.path.join(root, "link"), outside)?
+        let rejected = try {
+            let _ = render_path("link/%(title)s.%(ext)s", context_full(), default_config(root))?
+            false
+        } catch {
+            e => e.kind == .UnsafePath
+        }
+        assert rejected
+    }
+}
+
+test "collision suffixes stay within filename limits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/abcdef.mp4", std.bytes.of_str("existing"))?
+        let context = TemplateContext {
+            id: .None,
+            title: .Some("abcdefghij"),
+            ext: .Some("mp4"),
+            uploader: .None,
+            upload_date: .None,
+            duration: .None,
+        }
+        let config = TemplateConfig {
+            output_root: "/",
+            max_filename_bytes: 10,
+            max_path_bytes: DEFAULT_MAX_PATH_BYTES,
+            missing: .NA,
+            allow_collision_suffix: true,
+            max_collision_suffix: 10,
+        }
+        let result = render_unique("%(title)s.%(ext)s", context, config)?
+        assert result.relative == "abcd.1.mp4"
+    }
+}
+
+test "collision suffixes preserve multi-dot extensions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/clip.final.mp4", std.bytes.of_str("existing"))?
+        let context = TemplateContext {
+            id: .None,
+            title: .Some("clip.final"),
+            ext: .Some("mp4"),
+            uploader: .None,
+            upload_date: .None,
+            duration: .None,
+        }
+        let config = TemplateConfig {
+            output_root: "/",
+            max_filename_bytes: DEFAULT_MAX_FILENAME_BYTES,
+            max_path_bytes: DEFAULT_MAX_PATH_BYTES,
+            missing: .NA,
+            allow_collision_suffix: true,
+            max_collision_suffix: 10,
+        }
+        let result = render_unique("%(title)s.%(ext)s", context, config)?
+        assert result.relative == "clip.final.1.mp4"
+    }
+}
+
+test "collision suffixes fail when the path limit cannot fit" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/abcdef.mp4", std.bytes.of_str("existing"))?
+        let context = TemplateContext {
+            id: .None,
+            title: .Some("abcdef"),
+            ext: .Some("mp4"),
+            uploader: .None,
+            upload_date: .None,
+            duration: .None,
+        }
+        let config = TemplateConfig {
+            output_root: "/",
+            max_filename_bytes: DEFAULT_MAX_FILENAME_BYTES,
+            max_path_bytes: 10,
+            missing: .NA,
+            allow_collision_suffix: true,
+            max_collision_suffix: 10,
+        }
+        let rejected = try {
+            let _ = render_unique("%(title)s.%(ext)s", context, config)?
+            false
+        } catch {
+            e => e.kind == .TooLong
+        }
+        assert rejected
     }
 }
