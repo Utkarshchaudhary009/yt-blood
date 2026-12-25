@@ -1,0 +1,369 @@
+namespace app.targets
+
+@derive(Copy, Eq, Show)
+pub enum TargetKind {
+    Video
+    Playlist
+    Url
+}
+
+@derive(Eq, Show)
+pub struct Target {
+    pub original: str
+    pub canonical: str
+    pub kind: TargetKind
+    pub id: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum TargetError {
+    Empty
+    MalformedUrl
+    InvalidVideoId
+    InvalidPlaylistId
+    UnsupportedYoutubeUrl
+}
+
+pub fn error_message(err: TargetError) -> str {
+    match err {
+        .Empty => "target is empty",
+        .MalformedUrl => "target must be an http(s) URL or YouTube ID",
+        .InvalidVideoId => "invalid YouTube video ID",
+        .InvalidPlaylistId => "invalid YouTube playlist ID",
+        .UnsupportedYoutubeUrl => "unsupported YouTube URL",
+    }
+}
+
+priv struct UrlParts {
+    host: str
+    path: str
+    query: str
+    protocol_relative: bool
+}
+
+priv fn ascii_lower_str(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_allowed_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+priv fn all_allowed_from(text: str, start: u64) -> bool {
+    let i = start
+    while i < text.len() {
+        if !is_allowed_id_byte(text.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_video_id(text: str) -> bool {
+    text.len() == 11 && all_allowed_from(text, 0)
+}
+
+priv fn is_playlist_id(text: str) -> bool {
+    if text == "RDMM" || text == "WL" || text == "LL" || text == "LM" {
+        return true
+    }
+    let prefixes = ["PL", "LL", "EC", "UU", "FL", "RD", "UL", "TL", "PU", "OLAK5uy_"]
+    for prefix in prefixes {
+        if text.starts_with(prefix) {
+            return text.len() >= prefix.len() + 10 && all_allowed_from(text, prefix.len())
+        }
+    }
+    false
+}
+
+priv fn has_space_or_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn query_value(query: str, key: str) -> Option<str> {
+    let start: u64 = 0
+    while start <= query.len() {
+        let end = {
+            let i = start
+            while i < query.len() && query.byte(i) != '&' {
+                i += 1
+            }
+            i
+        }
+        let pair = query[start..end]
+        let eq: u64 = 0
+        while eq < pair.len() && pair.byte(eq) != '=' {
+            eq += 1
+        }
+        if eq < pair.len() && eq == key.len() && pair[0..eq] == key {
+            return .Some(pair[eq + 1..pair.len()].clone())
+        }
+        if end >= query.len() {
+            return .None
+        }
+        start = end + 1
+    }
+    .None
+}
+
+priv fn parse_url(text: str) -> UrlParts fails { TargetError } {
+    let offset: u64 = 0
+    let protocol_relative = false
+    if text.starts_with("https://") {
+        offset = 8
+    } else if text.starts_with("http://") {
+        offset = 7
+    } else if text.starts_with("//") {
+        offset = 2
+        protocol_relative = true
+    } else {
+        fail .MalformedUrl
+    }
+    let rest = text[offset..text.len()]
+    if rest.is_empty() {
+        fail .MalformedUrl
+    }
+    let auth_end: u64 = 0
+    while auth_end < rest.len() {
+        let b = rest.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        auth_end += 1
+    }
+    if auth_end == 0 {
+        fail .MalformedUrl
+    }
+    let authority = rest[0..auth_end]
+    let host_start: u64 = 0
+    let i: u64 = 0
+    while i < authority.len() {
+        if authority.byte(i) == '@' {
+            host_start = i + 1
+        }
+        i += 1
+    }
+    if host_start >= authority.len() {
+        fail .MalformedUrl
+    }
+    let host_port = authority[host_start..authority.len()]
+    let host_end: u64 = 0
+    while host_end < host_port.len() && host_port.byte(host_end) != ':' {
+        host_end += 1
+    }
+    let host_raw = host_port[0..host_end]
+    if host_raw.is_empty() {
+        fail .MalformedUrl
+    }
+    let host = ascii_lower_str(host_raw)
+    let path_end: u64 = auth_end
+    while path_end < rest.len() {
+        let b = rest.byte(path_end)
+        if b == '?' || b == '#' {
+            break
+        }
+        path_end += 1
+    }
+    let path = rest[auth_end..path_end].clone()
+    let query = ""
+    if path_end < rest.len() && rest.byte(path_end) == '?' {
+        let query_end = path_end + 1
+        while query_end < rest.len() && rest.byte(query_end) != '#' {
+            query_end += 1
+        }
+        query = rest[path_end + 1..query_end].clone()
+    }
+    UrlParts { host, path, query, protocol_relative }
+}
+
+priv fn is_youtube_host(host: str) -> bool {
+    host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com")
+        || host == "youtu.be"
+        || host == "www.youtu.be"
+        || host == "youtube.googleapis.com"
+}
+
+priv fn is_youtu_be(host: str) -> bool {
+    host == "youtu.be" || host == "www.youtu.be"
+}
+
+priv fn path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = {
+        if path.starts_with("/") {
+            1
+        } else {
+            0
+        }
+    }
+    let segment_start = start
+    let i = start
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            if i > segment_start {
+                out.push(path[segment_start..i].clone())
+            }
+            segment_start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn video_target(raw: str, id: str) -> Target {
+    Target {
+        original: raw.clone(),
+        canonical: "https://www.youtube.com/watch?v=${id}",
+        kind: .Video,
+        id: id.clone(),
+    }
+}
+
+priv fn playlist_target(raw: str, id: str) -> Target {
+    Target {
+        original: raw.clone(),
+        canonical: "https://www.youtube.com/playlist?list=${id}",
+        kind: .Playlist,
+        id: id.clone(),
+    }
+}
+
+priv fn url_target(raw: str, canonical: str) -> Target {
+    Target {
+        original: raw.clone(),
+        canonical: canonical.clone(),
+        kind: .Url,
+        id: "",
+    }
+}
+
+priv fn video_with_optional_list(raw: str, parts: UrlParts, id: str) -> Target fails { TargetError } {
+    if query_value(parts.query, "list") is .Some(list) {
+        if !is_playlist_id(list) {
+            fail .InvalidPlaylistId
+        }
+        return playlist_target(raw, list)
+    }
+    video_target(raw, id)
+}
+
+priv fn parse_youtube(parts: UrlParts, raw: str) -> Target fails { TargetError } {
+    let segments = path_segments(parts.path)
+    if is_youtu_be(parts.host) {
+        if segments.len() != 1 {
+            fail .UnsupportedYoutubeUrl
+        }
+        let id = segments[0]
+        if !is_video_id(id) {
+            fail .InvalidVideoId
+        }
+        return video_with_optional_list(raw, parts, id)?
+    }
+    if segments.is_empty() {
+        fail .UnsupportedYoutubeUrl
+    }
+    let head = segments[0]
+    if head == "watch" {
+        if segments.len() != 1 {
+            fail .UnsupportedYoutubeUrl
+        }
+        if query_value(parts.query, "list") is .Some(list) {
+            if !is_playlist_id(list) {
+                fail .InvalidPlaylistId
+            }
+            return playlist_target(raw, list)
+        }
+        if query_value(parts.query, "v") is .Some(v) {
+            if !is_video_id(v) {
+                fail .InvalidVideoId
+            }
+            return video_target(raw, v)
+        }
+        fail .InvalidVideoId
+    }
+    if head == "playlist" {
+        if segments.len() != 1 {
+            fail .UnsupportedYoutubeUrl
+        }
+        if query_value(parts.query, "list") is .Some(list) {
+            if !is_playlist_id(list) {
+                fail .InvalidPlaylistId
+            }
+            return playlist_target(raw, list)
+        }
+        fail .InvalidPlaylistId
+    }
+    if head == "shorts" || head == "live" || head == "embed" || head == "v" || head == "e" {
+        if segments.len() != 2 {
+            fail .UnsupportedYoutubeUrl
+        }
+        let id = segments[1]
+        if !is_video_id(id) {
+            fail .InvalidVideoId
+        }
+        return video_with_optional_list(raw, parts, id)?
+    }
+    fail .UnsupportedYoutubeUrl
+}
+
+pub fn normalize(raw: str) -> Target fails { TargetError } {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        fail .Empty
+    }
+    if has_space_or_control(trimmed) {
+        fail .MalformedUrl
+    }
+    if is_video_id(trimmed) {
+        return video_target(raw, trimmed)
+    }
+    if is_playlist_id(trimmed) {
+        return playlist_target(raw, trimmed)
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("//") {
+        let parts = parse_url(trimmed)?
+        if is_youtube_host(parts.host) {
+            return parse_youtube(parts, raw)?
+        }
+        if parts.protocol_relative {
+            fail .MalformedUrl
+        }
+        return url_target(raw, trimmed)
+    }
+    fail .MalformedUrl
+}
+
+pub fn normalize_all(raws: Vec<str>) -> Vec<Target> fails { TargetError } {
+    let out: Vec<Target> = []
+    for raw in raws {
+        out.push(normalize(raw)?)
+    }
+    out
+}

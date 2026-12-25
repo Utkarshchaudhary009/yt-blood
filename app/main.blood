@@ -67,8 +67,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P04",
-        status: "output-contract",
+        phase: "P07",
+        status: "target-normalization",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: false },
@@ -135,7 +135,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: output contract (P04); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: target normalization (P07); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -194,9 +194,9 @@ Exit codes:
   0 success, 1 runtime or partial failure, 2 usage/configuration error, 101 internal error
 
 Current limits:
-  Option parsing (P02), the error model (P03), and the output contract (P04) are
-  implemented. Download and transcript pipelines are planned phases; see
-  README parity gaps. Invoking them now fails clearly.
+  Target normalization (P07), option parsing (P02), the error model (P03), and
+  the output contract (P04) are implemented. Download and transcript pipelines
+  are planned phases; see README parity gaps. Invoking them now fails clearly.
 
 Examples:
   yt-blood https://www.youtube.com/watch?v=example
@@ -341,13 +341,23 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
             if opts.targets.is_empty() {
                 return usage_error("transcript requires at least one URL or ID", opts.json)
             }
+            try {
+                let _ = app.targets.normalize_all(opts.targets)?
+            } catch {
+                e => return usage_error(app.targets.error_message(e), opts.json),
+            }
             gap_error("transcript pipeline is not implemented yet (planned P23-P26)", .Transcript, opts.json)
         },
         .Download => {
             if opts.targets.is_empty() {
                 return usage_error("no URL provided", opts.json)
             }
-            gap_error("download pipeline is not implemented yet (planned P07-P33)", .Download, opts.json)
+            try {
+                let _ = app.targets.normalize_all(opts.targets)?
+            } catch {
+                e => return usage_error(app.targets.error_message(e), opts.json),
+            }
+            gap_error("download pipeline is not implemented yet (planned P08-P33)", .Download, opts.json)
         },
     }
 }
