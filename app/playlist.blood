@@ -112,6 +112,7 @@ pub const MAX_TITLE_BYTES: u64 = 4096
 pub const MAX_ID_BYTES: u64 = 256
 pub const MAX_UPLOADER_BYTES: u64 = 4096
 pub const MAX_DATE_OFFSET: u64 = 1000000
+pub const MIN_SUPPORTED_YEAR: u64 = 1000
 
 @derive(Copy)
 priv struct ItemSlice {
@@ -230,7 +231,7 @@ priv fn parse_date_parts(value: u64) -> Option<DateParts> {
     let year = value / 10000
     let month = (value / 100) % 100
     let day = value % 100
-    if year < 1000 || year > 9999 || month < 1 || month > 12 {
+    if year < MIN_SUPPORTED_YEAR || year > 9999 || month < 1 || month > 12 {
         return .None
     }
     if day < 1 || day > days_in_month(year, month) {
@@ -263,7 +264,7 @@ priv fn previous_day(date: DateParts) -> Option<DateParts> {
         let month = date.month - 1
         return .Some(DateParts { year: date.year, month, day: days_in_month(date.year, month) })
     }
-    if date.year <= 1 {
+    if date.year <= MIN_SUPPORTED_YEAR {
         return .None
     }
     let year = date.year - 1
@@ -272,11 +273,12 @@ priv fn previous_day(date: DateParts) -> Option<DateParts> {
 
 priv fn shift_months(date: DateParts, delta: i64) -> Option<DateParts> {
     let total = date.year.to_i64() * 12 + (date.month.to_i64() - 1) + delta
-    if total < 1 {
+    let min_total = MIN_SUPPORTED_YEAR.to_i64() * 12
+    if total < min_total {
         return .None
     }
     let year_i = total / 12
-    if year_i < 1 || year_i > 9999 {
+    if year_i < MIN_SUPPORTED_YEAR.to_i64() || year_i > 9999 {
         return .None
     }
     let month_i = total % 12 + 1
@@ -296,16 +298,18 @@ priv fn date_with_offset(base: DateParts, total: u64, unit: str, raw: str) -> i6
     }
     if unit == "day" || unit == "days" {
         let base_days = date_to_days(base)
+        let min_days = date_to_days(DateParts { year: MIN_SUPPORTED_YEAR, month: 1, day: 1 })
         let offset = total.to_i64()
-        if offset > base_days {
+        if offset > base_days - min_days {
             fail invalid_date("date offset in '${raw}' moves outside the supported calendar")
         }
         return base_days - offset
     }
     if unit == "week" || unit == "weeks" {
         let base_days = date_to_days(base)
+        let min_days = date_to_days(DateParts { year: MIN_SUPPORTED_YEAR, month: 1, day: 1 })
         let offset = total.to_i64() * 7
-        if offset > base_days {
+        if offset > base_days - min_days {
             fail invalid_date("date offset in '${raw}' moves outside the supported calendar")
         }
         return base_days - offset

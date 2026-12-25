@@ -371,6 +371,34 @@ test "date filters support strict absolute and relative dates with clamped calen
         e => .Some(e.kind)
     }
     assert missing_weeks == .Some(.InvalidDate)
+    let before_min_year: Option<PlaylistErrorKind> = try {
+        let _ = parse_date_spec("now-700000days", .Some(DateParts { year: 2026, month: 3, day: 15 }))?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert before_min_year == .Some(.InvalidDate)
+    let before_min_month: Option<PlaylistErrorKind> = try {
+        let _ = parse_date_spec("now-20000months", .Some(DateParts { year: 2026, month: 3, day: 15 }))?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert before_min_month == .Some(.InvalidDate)
+    let before_min_year_shift: Option<PlaylistErrorKind> = try {
+        let _ = parse_date_spec("now-2000years", .Some(DateParts { year: 2026, month: 3, day: 15 }))?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert before_min_year_shift == .Some(.InvalidDate)
+    let before_min_yesterday: Option<PlaylistErrorKind> = try {
+        let _ = parse_date_spec("yesterday", .Some(DateParts { year: 1000, month: 1, day: 1 }))?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert before_min_yesterday == .Some(.InvalidDate)
 }
 
 test "errors and diagnostics carry actionable deterministic details" {
