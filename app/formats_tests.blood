@@ -134,7 +134,7 @@ test "format selector fixture table matches upstream yt-dlp behavior" {
             }
             checked += 1
         }
-        assert checked == 130
+        assert checked == 129
     }
 }
 
@@ -172,6 +172,13 @@ test "malformed selectors and filters return actionable errors" {
         acodec: "none",
         height: .Some(1080),
     })
+    let whitespace_only = try {
+        let _ = select_formats("   ", formats)?
+        false
+    } catch {
+        e => e.kind == .EmptySelector
+    }
+    assert whitespace_only
     let no_match = try {
         let _ = select_formats("does-not-exist", formats)?
         false

@@ -109,7 +109,6 @@ best[language=?en]	22|mp4|https|false|22
 18,	18|mp4|https|false|18
 18/	18|mp4|https|false|18
 	error:EmptySelector
-   	error:EmptySelector
 ,	error:MissingSelector
 ,18	error:MissingSelector
 /18	error:MissingSelector
