@@ -377,5 +377,41 @@ test "archive writes reject generated archives beyond byte and entry limits" {
         }
         assert record_kind == .Some(.ArchiveTooManyEntries)
         assert std.sys.Fs.read_text("/full.txt")? == full_text
+
+        std.sys.Fs.write("/too-big.txt", std.bytes.of_str("a".repeat(MAX_ARCHIVE_BYTES + 1)))?
+        let load_kind: Option<InfoErrorKind> = try {
+            let _ = load_archive("/too-big.txt")?
+            .None
+        } catch {
+            e => .Some(e.kind)
+        }
+        assert load_kind == .Some(.ArchiveTooLarge)
+    }
+}
+
+test "simulation does not write when archive directory and file are read-only" {
+    provide { std.sys.Host } {
+        let ws = std.test.TempDir.with_prefix("info-readonly")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let archive_path = std.path.join(ws.path().clone(), "archive.txt")
+        std.sys.write_text(archive_path, "youtube dQw4w9WgXcQ\r\n")?
+        let file_fd = std.sys.Fs.open(archive_path, .Read)?
+        defer std.sys.Fs.close_quiet(move file_fd)
+        std.sys.set_file_mode(file_fd, 0o444)?
+        let dir_fd = std.sys.Fs.open(ws.path().clone(), .Read)?
+        defer std.sys.Fs.close_quiet(move dir_fd)
+        std.sys.set_file_mode(dir_fd, 0o555)?
+        let result = simulate(sample_info(), SimulateOptions {
+            archive_path: .Some(archive_path.clone()),
+            dump_json: false,
+            print_templates: Vec.new(),
+        })?
+        assert result.archived && !result.would_download
+        let restore_dir = std.sys.Fs.open(ws.path().clone(), .Read)?
+        defer std.sys.Fs.close_quiet(move restore_dir)
+        std.sys.set_file_mode(restore_dir, 0o755)?
+        let restore_file = std.sys.Fs.open(archive_path, .Read)?
+        defer std.sys.Fs.close_quiet(move restore_file)
+        std.sys.set_file_mode(restore_file, 0o644)?
     }
 }

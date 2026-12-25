@@ -163,6 +163,8 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.exit_codes[0].code == 0
         assert report.exit_codes[2].code == 2
         assert report.exit_codes[3].code == 101
+        assert report.global_flags.contains("--dump-json")
+        assert report.global_flags.contains("--no-dump-json")
         assert !report.features.download
         assert !report.features.transcript
 

@@ -95,6 +95,7 @@ priv fn capabilities_report() -> CapabilityReport {
             "-f",
             "--format",
             "--dump-json",
+            "--no-dump-json",
             "-O",
             "--print",
             "--simulate",

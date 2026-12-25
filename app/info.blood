@@ -480,10 +480,22 @@ priv fn load_archive(path: str) -> Archive needs { std.sys.Fs } fails { InfoErro
     if !exists {
         return Archive { entries: [] }
     }
-    let text = try {
-        std.sys.Fs.read_text(path)?
+    let size = try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        std.sys.IoError { .. } => fail info_error(.ArchiveRead, "archive file could not be inspected"),
+    }
+    if size > MAX_ARCHIVE_BYTES {
+        fail info_error(.ArchiveTooLarge, "archive file exceeds ${MAX_ARCHIVE_BYTES} bytes")
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_ARCHIVE_BYTES)?
     } catch {
         std.sys.IoError { .. } => fail info_error(.ArchiveRead, "archive file could not be read"),
+    }
+    let text = try {
+        bytes.into_str()?
+    } catch {
         std.Malformed { .. } => fail info_error(.ArchiveRead, "archive file is not valid UTF-8"),
     }
     parse_archive_text(text)?
