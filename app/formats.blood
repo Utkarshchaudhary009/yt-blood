@@ -119,6 +119,7 @@ priv enum Node {
 priv struct Parser {
     tokens: Vec<Token>
     index: u64
+    filter_count: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -610,7 +611,11 @@ priv fn parse_selection(
             continue
         }
         if kind == .Filter {
+            if parser.filter_count >= MAX_FILTERS_PER_SELECTOR {
+                fail format_error(.TooComplex, "format selector has more than ${MAX_FILTERS_PER_SELECTOR} filters")
+            }
             let filter = parse_filter(text, position)?
+            parser.filter_count += 1
             let base = match current {
                 .Some(node) => node,
                 .None => Node.Atom { text: "best", filters: [] },
@@ -709,7 +714,7 @@ priv fn parse_selector(selector: str) -> Vec<Node> fails { FormatError } {
     if tokens.is_empty() {
         fail format_error(.EmptySelector, "format selector is empty")
     }
-    let parser = Parser { tokens, index: 0 }
+    let parser = Parser { tokens, index: 0, filter_count: 0 }
     let nodes = parse_selection(mut parser, false, false, false, 0)?
     if parser.index < parser.tokens.len() {
         let token = parser.tokens[parser.index].clone()

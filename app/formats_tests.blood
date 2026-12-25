@@ -145,24 +145,52 @@ test "format selector fixture table matches upstream yt-dlp behavior" {
             }
             checked += 1
         }
-        assert checked == 129
+        assert checked == 130
     }
 }
 
-test "default format selector falls back to merging best separate streams" {
+test "default format selector selects ranked best and merges separate streams" {
     provide { std.sys.Host } {
         let table = std.sys.Fs.read_text("tests/fixtures/formats/formats.tsv")?
         let formats = parse_formats_table(table)
+        assert formats[0].format_id == "sb0"
+        assert formats[10].format_id == "22"
         let results = select_default(formats)?
         assert results.len() == 1
         let selected = results[0].clone()
         assert DEFAULT_FORMAT_SELECTOR == "bestvideo*+bestaudio/best"
-        assert selected.format_id == "137+251"
-        assert selected.ext == "mkv"
-        assert selected.protocol == "https+https"
-        assert selected.merged
-        assert selected.formats.len() == 2
+        assert selected.format_id == "22"
+        assert selected.ext == "mp4"
+        assert selected.protocol == "https"
+        assert !selected.merged
+        assert selected.formats.len() == 1
     }
+    let separate: Vec<Format> = Vec.new()
+    separate.push(Format {
+        format_id: "137",
+        ext: "mp4",
+        protocol: "https",
+        vcodec: "avc1",
+        acodec: "none",
+        height: .Some(1080),
+        tbr: .Some(4500.0),
+    })
+    separate.push(Format {
+        format_id: "251",
+        ext: "webm",
+        protocol: "https",
+        vcodec: "none",
+        acodec: "opus",
+        abr: .Some(160.0),
+    })
+    let merged = select_default(separate)?
+    assert merged.len() == 1
+    let selected_merge = merged[0].clone()
+    assert selected_merge.format_id == "137+251"
+    assert selected_merge.ext == "mkv"
+    assert selected_merge.protocol == "https+https"
+    assert selected_merge.merged
+    assert selected_merge.formats.len() == 2
 }
 
 test "malformed selectors and filters return actionable errors" {
@@ -207,6 +235,13 @@ test "malformed selectors and filters return actionable errors" {
         e => e.kind == .UnsupportedFilterOperator && e.message.contains("~=")
     }
     assert regex
+    let signed = try {
+        let _ = select_formats("best[preference<-1]", formats)?
+        false
+    } catch {
+        e => e.kind == .InvalidFilterValue
+    }
+    assert signed
     let numeric_text_op = try {
         let _ = select_formats("best[height*=720]", formats)?
         false
@@ -279,10 +314,12 @@ test "selector complexity bounds reject oversized hostile selectors" {
     assert rejected_long
 
     let many_filters = std.bytes.Bytes.with_capacity(512)
-    many_filters.push_str("best")
     let filter_index: u64 = 0
     while filter_index <= MAX_FILTERS_PER_SELECTOR {
-        many_filters.push_str("[height<=1080]")
+        if filter_index > 0 {
+            many_filters.push_str(",")
+        }
+        many_filters.push_str("18[height<=1080]")
         filter_index += 1
     }
     let rejected_filters = try {
