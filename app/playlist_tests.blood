@@ -1,0 +1,551 @@
+namespace app.playlist
+
+priv fn optional_u64(text: str) -> Option<u64> {
+    if text == "none" {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn optional_text(text: str) -> Option<str> {
+    if text == "none" {
+        .None
+    } else {
+        .Some(text.clone())
+    }
+}
+
+priv fn parse_entry_row(columns: Vec<str>) -> PlaylistEntry {
+    PlaylistEntry {
+        id: columns[0].clone(),
+        title: columns[1].clone(),
+        upload_date: optional_u64(columns[2].clone()),
+        duration: optional_u64(columns[3].clone()),
+        filesize: optional_u64(columns[4].clone()),
+        view_count: optional_u64(columns[5].clone()),
+        age_limit: optional_u64(columns[6].clone()),
+        uploader: optional_text(columns[7].clone()),
+    }
+}
+
+priv fn parse_entries_table(table: str) -> Vec<PlaylistEntry> {
+    let entries: Vec<PlaylistEntry> = Vec.new()
+    for line in table.split("\n") {
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let columns = line.split("\t")
+        assert columns.len() == 8
+        entries.push(parse_entry_row(columns))
+    }
+    entries
+}
+
+priv fn base_options() -> PlaylistOptions {
+    PlaylistOptions {
+        items: .None,
+        title_contains: .None,
+        title_excludes: .None,
+        date_after: .None,
+        date_before: .None,
+        min_views: .None,
+        max_views: .None,
+        viewer_age_limit: .None,
+        min_filesize: .None,
+        max_filesize: .None,
+        min_duration: .None,
+        max_duration: .None,
+        sort_by: .Original,
+        descending: false,
+        reverse: false,
+        limit: .None,
+        today: .None,
+    }
+}
+
+priv fn fixture_u64(key: str, value: str) -> u64 fails { PlaylistError } {
+    try {
+        std.num.parse_u64(value)?
+    } catch {
+        std.Malformed { .. } => fail playlist_error(.InvalidRange, "invalid numeric fixture value '${value}' for ${key}"),
+        std.Overflow { .. } => fail playlist_error(.InvalidRange, "invalid numeric fixture value '${value}' for ${key}"),
+    }
+}
+
+priv fn fixture_bool(key: str, value: str) -> bool fails { PlaylistError } {
+    if value == "true" {
+        return true
+    }
+    if value == "false" {
+        return false
+    }
+    fail playlist_error(.InvalidSort, "invalid boolean fixture value '${value}' for ${key}")
+}
+
+priv fn parse_case_options(spec: str) -> PlaylistOptions fails { PlaylistError } {
+    let options = base_options()
+    if spec.is_empty() || spec == "default" {
+        return options
+    }
+    for pair in spec.split(";") {
+        let eq = pair.find("=") ?? pair.len()
+        assert eq < pair.len()
+        let key = pair[..eq]
+        let value = pair[eq + 1..pair.len()]
+        if key == "items" {
+            options.items = .Some(value.clone())
+        } else if key == "title_contains" {
+            options.title_contains = .Some(value.clone())
+        } else if key == "title_excludes" {
+            options.title_excludes = .Some(value.clone())
+        } else if key == "date_after" {
+            options.date_after = .Some(value.clone())
+        } else if key == "date_before" {
+            options.date_before = .Some(value.clone())
+        } else if key == "min_views" {
+            options.min_views = .Some(fixture_u64(key, value)?)
+        } else if key == "max_views" {
+            options.max_views = .Some(fixture_u64(key, value)?)
+        } else if key == "viewer_age_limit" {
+            options.viewer_age_limit = .Some(fixture_u64(key, value)?)
+        } else if key == "min_filesize" {
+            options.min_filesize = .Some(fixture_u64(key, value)?)
+        } else if key == "max_filesize" {
+            options.max_filesize = .Some(fixture_u64(key, value)?)
+        } else if key == "min_duration" {
+            options.min_duration = .Some(fixture_u64(key, value)?)
+        } else if key == "max_duration" {
+            options.max_duration = .Some(fixture_u64(key, value)?)
+        } else if key == "sort" {
+            options.sort_by = parse_sort_field(value)?
+        } else if key == "descending" {
+            options.descending = fixture_bool(key, value)?
+        } else if key == "reverse" {
+            options.reverse = fixture_bool(key, value)?
+        } else if key == "limit" {
+            options.limit = .Some(fixture_u64(key, value)?)
+        } else if key == "today" {
+            options.today = .Some(fixture_u64(key, value)?)
+        } else {
+            fail playlist_error(.InvalidRange, "unknown playlist fixture option '${key}'")
+        }
+    }
+    options
+}
+
+priv fn error_kind_name(kind: PlaylistErrorKind) -> str {
+    match kind {
+        .EmptyPlaylist => "EmptyPlaylist",
+        .EmptySelection => "EmptySelection",
+        .NoMatches => "NoMatches",
+        .EmptyLimit => "EmptyLimit",
+        .InvalidItemSpec => "InvalidItemSpec",
+        .ZeroStep => "ZeroStep",
+        .InvalidDate => "InvalidDate",
+        .InvalidEntryDate => "InvalidEntryDate",
+        .InvalidDateRange => "InvalidDateRange",
+        .MissingReferenceDate => "MissingReferenceDate",
+        .InvalidRange => "InvalidRange",
+        .InvalidSort => "InvalidSort",
+        .TooComplex => "TooComplex",
+    }
+}
+
+priv fn skip_reason_name(reason: SkipReason) -> str {
+    match reason {
+        .TitleMismatch => "TitleMismatch",
+        .TitleRejected => "TitleRejected",
+        .BeforeDate => "BeforeDate",
+        .AfterDate => "AfterDate",
+        .AgeRestricted => "AgeRestricted",
+        .BelowMinFilesize => "BelowMinFilesize",
+        .AboveMaxFilesize => "AboveMaxFilesize",
+        .BelowMinDuration => "BelowMinDuration",
+        .AboveMaxDuration => "AboveMaxDuration",
+        .BelowMinViews => "BelowMinViews",
+        .AboveMaxViews => "AboveMaxViews",
+        .LimitExceeded => "LimitExceeded",
+    }
+}
+
+priv fn format_selection(selection: PlaylistSelection) -> str {
+    let selected_parts: Vec<str> = Vec.with_capacity(selection.entries.len())
+    for selected in selection.entries {
+        selected_parts.push("${selected.index}:${selected.entry.id}")
+    }
+    let skipped_parts: Vec<str> = Vec.with_capacity(selection.skipped.len())
+    for skipped in selection.skipped {
+        skipped_parts.push("${skipped.index}:${skipped.id}:${skip_reason_name(skipped.reason)}")
+    }
+    "${std.text.join(selected_parts, ",")}|${std.text.join(skipped_parts, ",")}"
+}
+
+priv fn selection_error(entries: Vec<PlaylistEntry>, options: PlaylistOptions) -> Option<PlaylistErrorKind> {
+    try {
+        let _ = select_playlist(entries, options)?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+}
+
+priv fn repeat_text(text: str, times: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * times)
+    let i: u64 = 0
+    while i < times {
+        out.push_str(text)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn simple_entry(index: u64) -> PlaylistEntry {
+    PlaylistEntry { id: "v${index}", title: "item ${index}" }
+}
+
+priv fn filter_entry(id: str, title: str, date: u64, age: u64, filesize: u64, duration: u64, views: u64) -> PlaylistEntry {
+    PlaylistEntry {
+        id: id.clone(),
+        title: title.clone(),
+        upload_date: .Some(date),
+        duration: .Some(duration),
+        filesize: .Some(filesize),
+        view_count: .Some(views),
+        age_limit: .Some(age),
+    }
+}
+
+priv fn recorded_skip(pass: PlaylistEntry, fail: PlaylistEntry, options: PlaylistOptions) -> SkipReason fails { PlaylistError } {
+    let entries: Vec<PlaylistEntry> = []
+    entries.push(pass.clone())
+    entries.push(fail.clone())
+    let selection = select_playlist(entries, options)?
+    assert selection.entries.len() == 1
+    assert selection.entries[0].entry.id == "pass"
+    assert selection.skipped.len() == 1
+    assert selection.skipped[0].id == "fail"
+    selection.skipped[0].reason
+}
+
+test "playlist fixture table covers ranges, filters, sorting, limits, and errors" {
+    provide { std.sys.Host } {
+        let entries_table = std.sys.Fs.read_text("tests/fixtures/playlists/entries.tsv")?
+        let entries = parse_entries_table(entries_table)
+        assert entries.len() == 6
+        let cases_table = std.sys.Fs.read_text("tests/fixtures/playlists/cases.tsv")?
+        let checked: u64 = 0
+        for line in cases_table.split("\n") {
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            let columns = line.split("\t")
+            assert columns.len() == 3
+            let actual = try {
+                let options = parse_case_options(columns[1])?
+                let selection = select_playlist(entries, options)?
+                format_selection(selection)
+            } catch {
+                e => "error:${error_kind_name(e.kind)}"
+            }
+            assert actual == columns[2]
+            checked += 1
+        }
+        assert checked == 61
+    }
+}
+
+test "empty playlists and invalid options report distinct states" {
+    provide { std.sys.Host } {
+        let empty_table = std.sys.Fs.read_text("tests/fixtures/playlists/empty.tsv")?
+        let empty_entries = parse_entries_table(empty_table)
+        assert empty_entries.is_empty()
+        assert selection_error(empty_entries, base_options()) == .Some(.EmptyPlaylist)
+        let bad_items = PlaylistOptions { items: .Some("1,,2") }
+        assert selection_error(empty_entries, bad_items) == .Some(.InvalidItemSpec)
+        let empty = simple_entry(1)
+        let entries: Vec<PlaylistEntry> = []
+        entries.push(empty)
+        let no_matches = PlaylistOptions { title_contains: .Some("missing") }
+        assert selection_error(entries, no_matches) == .Some(.NoMatches)
+        let no_items = PlaylistOptions { items: .Some("5") }
+        assert selection_error(entries, no_items) == .Some(.EmptySelection)
+        let zero_limit = PlaylistOptions { limit: .Some(0) }
+        assert selection_error(entries, zero_limit) == .Some(.EmptyLimit)
+    }
+}
+
+test "item specs match upstream edge cases" {
+    let entries: Vec<PlaylistEntry> = Vec.new()
+    let i: u64 = 1
+    while i <= 6 {
+        entries.push(simple_entry(i))
+        i += 1
+    }
+    let cases: [(str, str)] = [
+        ("-1", "v6"),
+        ("-2:", "v5,v6"),
+        ("-1:1", "error:EmptySelection"),
+        ("3:1:-1", "v3,v2,v1"),
+        ("1:5:2", "v1,v3,v5"),
+        ("1:5:-1", "error:EmptySelection"),
+        ("1:-1:2", "v1,v3,v5"),
+        ("-3:-1", "v4,v5,v6"),
+        ("+2:+4", "v2,v3,v4"),
+        ("1:inf", "v1,v2,v3,v4,v5,v6"),
+        ("-inf:1", "v1,v2,v3,v4,v5,v6"),
+        ("1::2", "v1,v3,v5"),
+        ("::2", "v1,v3,v5"),
+        (":", "v1,v2,v3,v4,v5,v6"),
+        ("-", "v1,v2,v3,v4,v5,v6"),
+        ("1:", "v1,v2,v3,v4,v5,v6"),
+        ("1-3", "v1,v2,v3"),
+        ("0:2", "v1,v2"),
+        ("0", "error:EmptySelection"),
+        ("1:0", "error:EmptySelection"),
+        ("2:0", "error:EmptySelection"),
+        ("1:-0", "error:EmptySelection"),
+        ("-1:-1", "v6"),
+        ("-0:-0", "error:EmptySelection"),
+    ]
+    for (spec, expected) in cases {
+        let actual = try {
+            let options = PlaylistOptions { items: .Some(spec.clone()) }
+            let selection = select_playlist(entries, options)?
+            let ids: Vec<str> = Vec.with_capacity(selection.entries.len())
+            for selected in selection.entries {
+                ids.push(selected.entry.id.clone())
+            }
+            std.text.join(ids, ",")
+        } catch {
+            e => "error:${error_kind_name(e.kind)}"
+        }
+        assert actual == expected
+    }
+}
+
+test "date filters support strict absolute and relative dates with clamped calendar shifts" {
+    let today = DateParts { year: 2026, month: 3, day: 31 }
+    assert parse_date_spec("20260101", .None)? == date_to_days(DateParts { year: 2026, month: 1, day: 1 })
+    assert parse_date_spec("now", .Some(today))? == date_to_days(today)
+    assert parse_date_spec("today", .Some(today))? == date_to_days(today)
+    assert parse_date_spec("yesterday", .Some(today))? == date_to_days(DateParts { year: 2026, month: 3, day: 30 })
+    assert parse_date_spec("today-1month", .Some(today))? == date_to_days(DateParts { year: 2026, month: 2, day: 28 })
+    assert parse_date_spec("today-1year", .Some(today))? == date_to_days(DateParts { year: 2025, month: 3, day: 31 })
+    assert parse_date_spec("today-2weeks", .Some(today))? == date_to_days(DateParts { year: 2026, month: 3, day: 17 })
+    assert parse_date_spec("now-0day", .Some(today))? == date_to_days(today)
+    let leap_today = DateParts { year: 2024, month: 3, day: 31 }
+    assert parse_date_spec("today-1month", .Some(leap_today))? == date_to_days(DateParts { year: 2024, month: 2, day: 29 })
+    let need_reference: Option<PlaylistErrorKind> = try {
+        let _ = parse_date_spec("now-1day", .None)?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert need_reference == .Some(.MissingReferenceDate)
+    let invalid: Option<PlaylistErrorKind> = try {
+        let _ = parse_date_spec("20260230", .None)?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert invalid == .Some(.InvalidDate)
+}
+
+test "errors and diagnostics carry actionable deterministic details" {
+    let entries: Vec<PlaylistEntry> = []
+    entries.push(PlaylistEntry {
+        id: "v1",
+        title: "Tutorial",
+        upload_date: .Some(20260101),
+        duration: .Some(60),
+        filesize: .Some(100),
+        view_count: .Some(10),
+        age_limit: .Some(18),
+    })
+    let invalid = try {
+        let options = PlaylistOptions { items: .Some("1,,2") }
+        let _ = select_playlist(entries, options)?
+        ""
+    } catch {
+        e => e.message
+    }
+    assert invalid.contains("empty segment")
+    let no_match = try {
+        let options = PlaylistOptions {
+            title_contains: .Some("Tutorial"),
+            date_after: .Some("20260201"),
+        }
+        let _ = select_playlist(entries, options)?
+        ""
+    } catch {
+        e => e.message
+    }
+    assert no_match.contains("removed all")
+    let range = try {
+        let options = PlaylistOptions { min_views: .Some(20), max_views: .Some(10) }
+        let _ = select_playlist(entries, options)?
+        ""
+    } catch {
+        e => e.message
+    }
+    assert range.contains("minimum 20 exceeds maximum 10")
+    let date_range = try {
+        let options = PlaylistOptions { date_after: .Some("20260301"), date_before: .Some("20260101") }
+        let _ = select_playlist(entries, options)?
+        ""
+    } catch {
+        e => e.message
+    }
+    assert date_range.contains("date after")
+    let selection = select_playlist(entries, PlaylistOptions { title_contains: .Some("tutorial") })?
+    assert selection.entries.len() == 1
+    assert selection.entries[0].index == 1
+    assert selection.entries[0].position == 0
+    assert selection.entries[0].entry.id == "v1"
+}
+
+test "filter precedence records the first failing condition" {
+    let pass = filter_entry("pass", "match ok", 20260301, 0, 1000, 100, 100)
+    let fail = filter_entry("fail", "match bad", 20250301, 18, 100, 10, 10)
+    let title_fail = filter_entry("fail", "other", 20250301, 18, 100, 10, 10)
+    let old_pass = filter_entry("pass", "match ok", 20250301, 0, 1000, 100, 100)
+    let new_fail = filter_entry("fail", "match ok", 20260301, 0, 100, 10, 10)
+    let small_pass = filter_entry("pass", "match ok", 20250301, 0, 100, 100, 100)
+    let large_fail = filter_entry("fail", "match ok", 20250301, 0, 1000, 10, 10)
+    let short_pass = filter_entry("pass", "match ok", 20250301, 0, 1000, 10, 100)
+    let long_fail = filter_entry("fail", "match ok", 20250301, 0, 1000, 100, 10)
+    let few_pass = filter_entry("pass", "match ok", 20250301, 0, 1000, 100, 10)
+    let many_fail = filter_entry("fail", "match ok", 20250301, 0, 1000, 100, 100)
+    assert recorded_skip(pass, title_fail, PlaylistOptions { title_contains: .Some("match ok") })? == .TitleMismatch
+    assert recorded_skip(pass, fail, PlaylistOptions { title_excludes: .Some("bad") })? == .TitleRejected
+    assert recorded_skip(pass, fail, PlaylistOptions { date_after: .Some("20260101") })? == .BeforeDate
+    assert recorded_skip(old_pass, new_fail, PlaylistOptions { date_before: .Some("20260101") })? == .AfterDate
+    assert recorded_skip(pass, fail, PlaylistOptions { viewer_age_limit: .Some(17) })? == .AgeRestricted
+    assert recorded_skip(pass, fail, PlaylistOptions { min_filesize: .Some(1000) })? == .BelowMinFilesize
+    assert recorded_skip(small_pass, large_fail, PlaylistOptions { max_filesize: .Some(500) })? == .AboveMaxFilesize
+    assert recorded_skip(pass, fail, PlaylistOptions { min_duration: .Some(100) })? == .BelowMinDuration
+    assert recorded_skip(short_pass, long_fail, PlaylistOptions { max_duration: .Some(50) })? == .AboveMaxDuration
+    assert recorded_skip(pass, fail, PlaylistOptions { min_views: .Some(100) })? == .BelowMinViews
+    assert recorded_skip(few_pass, many_fail, PlaylistOptions { max_views: .Some(50) })? == .AboveMaxViews
+    let chained_pass = filter_entry("pass", "match bad", 20260301, 0, 1000, 100, 100)
+    let chained_fail = filter_entry("fail", "match bad", 20250301, 18, 100, 10, 10)
+    let caught: Option<PlaylistErrorKind> = try {
+        let entries: Vec<PlaylistEntry> = []
+        entries.push(chained_pass)
+        entries.push(chained_fail)
+        let _ = select_playlist(entries, PlaylistOptions {
+            title_excludes: .Some("bad"),
+            date_after: .Some("20260101"),
+            viewer_age_limit: .Some(17),
+            min_views: .Some(100),
+        })?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert caught == .Some(.NoMatches)
+    let diagnostics_pass = filter_entry("pass", "match ok", 20260301, 0, 1000, 100, 100)
+    let diagnostics_fail = filter_entry("fail", "match ok", 20250301, 18, 100, 10, 10)
+    let keep: Vec<PlaylistEntry> = []
+    keep.push(diagnostics_pass)
+    keep.push(diagnostics_fail)
+    let diagnostics = select_playlist(keep, PlaylistOptions {
+        title_contains: .Some("match ok"),
+        date_after: .Some("20260101"),
+        viewer_age_limit: .Some(17),
+        min_views: .Some(100),
+    })?
+    assert diagnostics.entries.len() == 1
+    assert diagnostics.entries[0].entry.id == "pass"
+    assert diagnostics.skipped.len() == 1
+    assert diagnostics.skipped[0].index == 2
+    assert diagnostics.skipped[0].id == "fail"
+    assert diagnostics.skipped[0].reason == .BeforeDate
+}
+
+test "sorting preserves position ties and places missing values last" {
+    let entries: Vec<PlaylistEntry> = []
+    entries.push(PlaylistEntry { id: "z", title: "beta", duration: .Some(10), upload_date: .Some(20260101) })
+    entries.push(PlaylistEntry { id: "a", title: "Beta", duration: .None })
+    entries.push(PlaylistEntry { id: "m", title: "alpha", duration: .Some(10), upload_date: .Some(20260101) })
+    let title_sorted = select_playlist(entries, PlaylistOptions { sort_by: .Title })?
+    assert title_sorted.entries[0].entry.id == "m"
+    assert title_sorted.entries[1].entry.id == "z"
+    assert title_sorted.entries[2].entry.id == "a"
+    let duration_desc = select_playlist(entries, PlaylistOptions { sort_by: .Duration, descending: true })?
+    assert duration_desc.entries[0].entry.id == "z"
+    assert duration_desc.entries[1].entry.id == "m"
+    assert duration_desc.entries[2].entry.id == "a"
+    let date_desc = select_playlist(entries, PlaylistOptions { sort_by: .UploadDate, descending: true })?
+    assert date_desc.entries[0].entry.id == "z"
+    assert date_desc.entries[1].entry.id == "m"
+    assert date_desc.entries[2].entry.id == "a"
+    let limited = select_playlist(entries, PlaylistOptions { sort_by: .Title, reverse: true, limit: .Some(2) })?
+    assert limited.entries.len() == 2
+    assert limited.entries[0].entry.id == "a"
+    assert limited.entries[1].entry.id == "z"
+    assert limited.skipped.len() == 1
+    assert limited.skipped[0].id == "m"
+    assert limited.skipped[0].reason == .LimitExceeded
+}
+
+test "complexity guards bound specs, filters, items, entries, and occurrences" {
+    let entries: Vec<PlaylistEntry> = []
+    entries.push(simple_entry(1))
+    let long_spec = repeat_text("1", MAX_ITEM_SPEC_BYTES + 1)
+    assert selection_error(entries, PlaylistOptions { items: .Some(long_spec) }) == .Some(.TooComplex)
+    let many_segments_parts: Vec<str> = Vec.filled(MAX_ITEM_SEGMENTS + 1, "1")
+    let many_segments = std.text.join(many_segments_parts, ",")
+    assert selection_error(entries, PlaylistOptions { items: .Some(many_segments) }) == .Some(.TooComplex)
+    let long_filter = repeat_text("a", MAX_FILTER_BYTES + 1)
+    assert selection_error(entries, PlaylistOptions { title_contains: .Some(long_filter) }) == .Some(.TooComplex)
+    let oversized_title = repeat_text("a", MAX_TITLE_BYTES + 1)
+    let long_title: Vec<PlaylistEntry> = []
+    long_title.push(PlaylistEntry { id: "big", title: oversized_title })
+    assert selection_error(long_title, base_options()) == .Some(.TooComplex)
+    let invalid_date: Vec<PlaylistEntry> = []
+    invalid_date.push(PlaylistEntry { id: "bad", title: "Bad", upload_date: .Some(20260230) })
+    assert selection_error(invalid_date, base_options()) == .Some(.InvalidEntryDate)
+    assert selection_error(entries, PlaylistOptions { date_after: .Some("now-1000001days"), today: .Some(20260315) }) == .Some(.InvalidDate)
+    let big_playlist: Vec<PlaylistEntry> = Vec.with_capacity(MAX_PLAYLIST_ENTRIES + 1)
+    let i: u64 = 1
+    while i <= MAX_PLAYLIST_ENTRIES + 1 {
+        big_playlist.push(simple_entry(i))
+        i += 1
+    }
+    assert selection_error(big_playlist, base_options()) == .Some(.TooComplex)
+    let occurrence_entries: Vec<PlaylistEntry> = Vec.with_capacity(1000)
+    let j: u64 = 1
+    while j <= 1000 {
+        occurrence_entries.push(simple_entry(j))
+        j += 1
+    }
+    let range_groups: Vec<str> = Vec.filled(51, ":")
+    let repeated_ranges = std.text.join(range_groups, ",")
+    assert selection_error(occurrence_entries, PlaylistOptions { items: .Some(repeated_ranges) }) == .Some(.TooComplex)
+}
+
+test "parse sort field accepts documented names and rejects unknown values" {
+    assert parse_sort_field("original")? == .Original
+    assert parse_sort_field("index")? == .Original
+    assert parse_sort_field("title")? == .Title
+    assert parse_sort_field("upload_date")? == .UploadDate
+    assert parse_sort_field("date")? == .UploadDate
+    assert parse_sort_field("duration")? == .Duration
+    assert parse_sort_field("filesize")? == .Filesize
+    assert parse_sort_field("size")? == .Filesize
+    assert parse_sort_field("view_count")? == .ViewCount
+    assert parse_sort_field("views")? == .ViewCount
+    let unknown: Option<PlaylistErrorKind> = try {
+        let _ = parse_sort_field("unknown")?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+    assert unknown == .Some(.InvalidSort)
+}

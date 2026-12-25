@@ -1,0 +1,7 @@
+# id	title	upload_date	duration	filesize	view_count	age_limit	uploader
+v1	alpha Tutorial	20260115	120	1000000	1000	0	alice
+v2	Beta Stream	20260220	300	5000000	250	18	bob
+v3	Gamma Tutorial	20260310	600	12000000	5000	0	carol
+v4	delta Music	none	none	none	none	none	dave
+v5	Epsilon tutorial	20250101	60	500000	50	21	erin
+v6	Zeta Tutorial	20260115	120	1000000	1000	0	frank
