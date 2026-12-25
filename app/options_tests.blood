@@ -24,6 +24,9 @@ test "defaults are typed and complete" {
     assert opts.force_ip == .Any
     assert opts.retries == 3 && opts.timeout_secs == 30 && opts.max_redirects == 10
     assert opts.max_filesize.is_none()
+    assert !opts.dump_json && !opts.simulate
+    assert opts.download_archive.is_none()
+    assert opts.print_templates.is_empty()
     assert opts.targets.is_empty()
 }
 
@@ -67,6 +70,35 @@ test "lone dash is accepted as a value and negative numbers are invalid values" 
 test "short output equals form works" {
     let opts = app.options.parse(["-o=file.mp4"])?
     assert (opts.output ?? "") == "file.mp4"
+}
+
+test "P16 metadata flags parse repeatable prints and negations" {
+    let opts = app.options.parse([
+        "--dump-json",
+        "-O", "%(id)s",
+        "--print", "after_move:%(filepath)s",
+        "--print=%(title)s",
+        "--simulate",
+        "--download-archive=archive.txt",
+    ])?
+    assert opts.dump_json
+    assert opts.simulate
+    assert (opts.download_archive ?? "") == "archive.txt"
+    assert opts.print_templates.len() == 3
+    assert opts.print_templates[0] == "%(id)s"
+    assert opts.print_templates[1] == "after_move:%(filepath)s"
+    assert opts.print_templates[2] == "%(title)s"
+    let off = app.options.parse(["--simulate", "--no-simulate", "--download-archive", "a b.txt"])?
+    assert !off.simulate && !off.dump_json
+    assert (off.download_archive ?? "") == "a b.txt"
+    let later = app.options.parse(["--no-simulate", "--simulate"])?
+    assert later.simulate
+    let bad = expect_error(["--simulate=true"])
+    assert bad.kind == .UnexpectedValue
+    let missing = expect_error(["--print"])
+    assert missing.kind == .MissingValue
+    let missing_archive = expect_error(["--download-archive", "--print", "id"])
+    assert missing_archive.kind == .MissingValue
 }
 
 test "repeatable headers accumulate in order" {

@@ -26,6 +26,11 @@ test "help prints self-explanatory pipeline to stdout" {
         assert out.contains("Configuration:")
         assert out.contains("YT_BLOOD_<KEY>")
         assert out.contains("--ignore-config skips file loading")
+        assert out.contains("--dump-json")
+        assert out.contains("--print TEMPLATE")
+        assert out.contains("--simulate")
+        assert out.contains("--no-simulate")
+        assert out.contains("--download-archive FILE")
         assert out.contains("README parity gaps")
     }
 }
@@ -134,7 +139,7 @@ test "capabilities --json is deterministic typed JSON" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert out.ends_with("\n")
-        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P10\",\"status\":\"request-options\"")
+        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P16\",\"status\":\"metadata-output\"")
         let envelope = std.json.decode<app.output.ResultEnvelope<CapabilityReport>>(out)?
         assert envelope.schema_version == 1
         assert envelope.ok
@@ -239,6 +244,38 @@ test "unimplemented pipelines fail clearly with runtime exit" {
         assert tcode == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript pipeline is not implemented yet (planned P23-P26); see README parity gaps")
+    }
+}
+
+test "P16 flags validate prints before reaching the pipeline gap" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad = run(["--print", "%(nope)s", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+        assert bad == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("error:")
+        assert err.contains("invalid print template")
+        assert !err.contains("%(nope)s")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let empty = run(["-O", "", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+        assert empty == EXIT_USAGE
+        let empty_err = std.sys.Stdio.Capture.stderr_text()?
+        assert empty_err.contains("requires a non-empty value")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let valid = run([
+            "--dump-json",
+            "--simulate",
+            "--download-archive", "archive.txt",
+            "-O", "%(id)s",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ])
+        assert valid == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
     }
 }
 

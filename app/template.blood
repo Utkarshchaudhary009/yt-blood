@@ -531,6 +531,75 @@ priv fn resolve_field(
     }
 }
 
+priv fn resolve_text_field(
+    context: TemplateContext,
+    choices: Vec<str>,
+    replacement: Option<str>,
+    default: Option<str>,
+    missing: MissingFieldPolicy,
+) -> str fails { TemplateError } {
+    let selected: Option<str> = .None
+    for name in choices {
+        let value = field_value(context, name)
+        if value is .Some(raw) {
+            if !raw.is_empty() {
+                selected = .Some(raw)
+                break
+            }
+        }
+    }
+    if selected is .Some(raw) {
+        let bounded = bounded_field_text(raw, MAX_FIELD_VALUE_BYTES)
+        if replacement is .Some(template_text) {
+            let count = count_placeholders(template_text)
+            if count > 0
+                && !replacement_fits(bounded.len(), template_text, count, MAX_FIELD_VALUE_BYTES) {
+                fail template_error(.TooLong, "template replacement expansion exceeds ${MAX_FIELD_VALUE_BYTES} bytes")
+            }
+            return template_text.replace("{}", bounded)
+        }
+        return bounded
+    }
+    if default is .Some(text) {
+        return text.clone()
+    }
+    let first_name = choices[0].clone()
+    match missing {
+        .Error => fail template_error(.MissingField, "missing template field: ${first_name}"),
+        .Empty => "",
+        .NA => "NA",
+    }
+}
+
+pub fn validate_template(template: str) -> () fails { TemplateError } {
+    let empty = TemplateContext {
+        id: .None,
+        title: .None,
+        ext: .None,
+        uploader: .None,
+        upload_date: .None,
+        duration: .None,
+    }
+    let _ = render_text(template, empty, .NA)?
+}
+
+pub fn render_text(template: str, context: TemplateContext, missing: MissingFieldPolicy) -> str fails { TemplateError } {
+    let parts = parse_template(template)?
+    let rendered = std.bytes.Bytes.with_capacity(template.len())
+    for part in parts {
+        match part {
+            .Literal { text } => {
+                rendered.push_str(text)
+            },
+            .Field { choices, replacement, default } => {
+                let value = resolve_text_field(context, choices, replacement, default, missing)?
+                rendered.push_str(value)
+            },
+        }
+    }
+    rendered.to_str() ?? ""
+}
+
 priv fn is_inside_root(root: str, path: str) -> bool {
     if root == "" || root == "." {
         return !path.starts_with("/") && path != ".." && !path.starts_with("../")

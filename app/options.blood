@@ -54,6 +54,10 @@ pub struct Options {
     pub timeout_secs: u64
     pub max_redirects: u64
     pub max_filesize: Option<u64>
+    pub dump_json: bool
+    pub simulate: bool
+    pub download_archive: Option<str>
+    pub print_templates: Vec<str>
     pub targets: Vec<str>
 }
 
@@ -119,6 +123,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let timeout_secs: u64 = DEFAULT_TIMEOUT_SECS
     let max_redirects: u64 = DEFAULT_MAX_REDIRECTS
     let max_filesize: Option<u64> = .None
+    let dump_json = false
+    let simulate = false
+    let download_archive: Option<str> = .None
+    let print_templates: Vec<str> = []
     let targets: Vec<str> = []
     let saw_command = false
     let after_separator = false
@@ -265,6 +273,27 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 ignore_config = true
                 continue
             }
+            if name == "--dump-json" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --dump-json does not take a value")
+                }
+                dump_json = true
+                continue
+            }
+            if name == "--simulate" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --simulate does not take a value")
+                }
+                simulate = true
+                continue
+            }
+            if name == "--no-simulate" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-simulate does not take a value")
+                }
+                simulate = false
+                continue
+            }
 
             let is_value_option = name == "-o" || name == "--output" || name == "-f" || name == "--format"
                 || name == "-H" || name == "--header" || name == "--add-header"
@@ -272,6 +301,7 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 || name == "--proxy" || name == "--retries" || name == "--timeout"
                 || name == "--max-redirects" || name == "--max-filesize" || name == "--config-location"
                 || name == "--geo-bypass-country" || name == "--geo-bypass-ip-block"
+                || name == "-O" || name == "--print" || name == "--download-archive"
             if !is_value_option {
                 fail parse_error(.UnknownOption, "unknown option")
             }
@@ -348,6 +378,14 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 max_filesize = .Some(parse_u64_value(name, value)?)
                 continue
             }
+            if name == "-O" || name == "--print" {
+                print_templates.push(value)
+                continue
+            }
+            if name == "--download-archive" {
+                download_archive = .Some(value)
+                continue
+            }
             fail parse_error(.UnknownOption, "unknown option")
         }
 
@@ -400,6 +438,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         timeout_secs,
         max_redirects,
         max_filesize,
+        dump_json,
+        simulate,
+        download_archive,
+        print_templates,
         targets,
     }
 }

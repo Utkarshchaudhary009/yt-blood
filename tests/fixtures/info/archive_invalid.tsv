@@ -1,0 +1,9 @@
+missing_separator	youtube	expected '<extractor> <id>'
+empty_id	youtube\s	invalid media id
+empty_extractor	\syoutube	lowercase extractor
+leading_space	\syoutube abc	lowercase extractor
+extra_field	youtube abc def	invalid media id
+uppercase_extractor	YouTube abc	lowercase extractor
+tab_separator	youtube\tabc	expected '<extractor> <id>'
+bad_extractor_char	you/tube abc	lowercase extractor
+control_in_id	youtube ab\tc	invalid media id

@@ -57,6 +57,26 @@ verbose = true
     assert opts.json && !opts.quiet && opts.verbose
 }
 
+test "P16 config keys map to metadata flags" {
+    let text = "dump-json = true\nsimulate = false\nprint = %(id)s\nprint = after_move:%(filepath)s\ndownload-archive = archive.txt\n"
+    let args = app.config.parse_text(text)?
+    assert args.len() == 5
+    assert args[0] == "--dump-json"
+    assert args[1] == "--no-simulate"
+    assert args[2] == "--print=%(id)s"
+    assert args[3] == "--print=after_move:%(filepath)s"
+    assert args[4] == "--download-archive=archive.txt"
+    let opts = app.options.parse(args)?
+    assert opts.dump_json && !opts.simulate
+    assert opts.print_templates.len() == 2
+    assert opts.print_templates[0] == "%(id)s"
+    assert opts.print_templates[1] == "after_move:%(filepath)s"
+    assert (opts.download_archive ?? "") == "archive.txt"
+    let bad_bool = expect_config_error("simulate = SECRET_BOOL")
+    assert bad_bool.message.contains("invalid boolean for 'simulate'")
+    assert !bad_bool.message.contains("SECRET_BOOL")
+}
+
 test "invalid config lines fail without echoing values" {
     let malformed = expect_config_error("retries")
     assert malformed.message.contains("line 1")
@@ -120,6 +140,28 @@ test "environment overrides map to argv and reject invalid values safely" {
         e => e
     }
     assert err.message.contains("YT_BLOOD_RETRIES")
+    assert !err.message.contains("SECRET_ENV")
+}
+
+test "P16 environment keys map through and hide invalid values" {
+    let map = env([
+        ("YT_BLOOD_DUMP_JSON", "true"),
+        ("YT_BLOOD_SIMULATE", "false"),
+        ("YT_BLOOD_PRINT", "video:%(id)s"),
+        ("YT_BLOOD_DOWNLOAD_ARCHIVE", "env-archive.txt"),
+    ])
+    let opts = app.options.parse(app.config.env_args(map)?)?
+    assert opts.dump_json && !opts.simulate
+    assert opts.print_templates.len() == 1 && opts.print_templates[0] == "video:%(id)s"
+    assert (opts.download_archive ?? "") == "env-archive.txt"
+    let hidden = env([("YT_BLOOD_SIMULATE", "SECRET_ENV")])
+    let err = try {
+        let _ = app.config.env_args(hidden)?
+        app.config.ConfigError { message: "expected failure" }
+    } catch {
+        e => e
+    }
+    assert err.message.contains("YT_BLOOD_SIMULATE")
     assert !err.message.contains("SECRET_ENV")
 }
 

@@ -1,0 +1,11 @@
+%(title)s|%(id)s|%(duration)s|%(upload_date)s	A/B: Cafe & more|dQw4w9WgXcQ|213|20240229
+%(collection)s	NA
+%(playlist)s #%(playlist_index)s/%(playlist_count)s [%(playlist_id)s]	Demo Playlist #2/5 [PL123]
+%(uploader,title)s - %(playlist)s	Demo Uploader - Demo Playlist
+%(ext)s.%(title)s	mp4.A/B: Cafe & more
+literal %% %(id)s	literal % dQw4w9WgXcQ
+%(collection|none)s	none
+%(title&[{}])s	[A/B: Cafe & more]
+%(title&x{}y)s	xA/B: Cafe & morey
+%(duration,title)s	213
+%(upload_date)s/%(id)s	20240229/dQw4w9WgXcQ

@@ -1,0 +1,590 @@
+namespace app.info
+
+@derive(Eq, Show)
+pub struct MediaInfo {
+    pub id: str
+    pub extractor: str
+    pub title: Option<str> = .None
+    pub uploader: Option<str> = .None
+    pub upload_date: Option<str> = .None
+    pub duration: Option<u64> = .None
+    pub view_count: Option<u64> = .None
+    pub filesize: Option<u64> = .None
+    pub ext: Option<str> = .None
+    pub webpage_url: Option<str> = .None
+    pub playlist_id: Option<str> = .None
+    pub playlist_title: Option<str> = .None
+    pub playlist_index: Option<u64> = .None
+    pub playlist_count: Option<u64> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct InfoProjection {
+    pub id: str
+    pub extractor: str
+    pub title: Option<str>
+    pub uploader: Option<str>
+    pub upload_date: Option<str>
+    pub duration: Option<u64>
+    pub view_count: Option<u64>
+    pub filesize: Option<u64>
+    pub ext: Option<str>
+    pub webpage_url: Option<str>
+    pub playlist_id: Option<str>
+    pub playlist_title: Option<str>
+    pub playlist_index: Option<u64>
+    pub playlist_count: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum InfoErrorKind {
+    InvalidMetadata
+    FieldTooLong
+    InvalidDate
+    InvalidPrintTemplate
+    InvalidArchiveLine
+    ArchiveTooLarge
+    ArchiveTooManyEntries
+    ArchiveRead
+    ArchiveWrite
+}
+
+@derive(Eq, Show)
+pub struct InfoError {
+    pub kind: InfoErrorKind
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrintWhen {
+    PreProcess
+    AfterFilter
+    Video
+    BeforeDownload
+    PostProcess
+    AfterMove
+    AfterVideo
+    Playlist
+}
+
+@derive(Eq, Show)
+pub struct PrintSpec {
+    pub when: PrintWhen
+    pub template: str
+}
+
+@derive(Eq, Show)
+pub struct Archive {
+    pub entries: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct ArchiveRecord {
+    pub archive_id: str
+    pub path: str
+    pub already_present: bool
+    pub written: bool
+}
+
+@derive(Eq, Show)
+pub struct SimulateOptions {
+    pub archive_path: Option<str>
+    pub dump_json: bool
+    pub print_templates: Vec<PrintSpec>
+}
+
+@derive(Eq, std.Json)
+pub struct SimulationResult {
+    pub archive_id: str
+    pub archived: bool
+    pub would_download: bool
+    pub metadata: Option<InfoProjection>
+    pub prints: Vec<str>
+}
+
+pub const MAX_ID_BYTES: u64 = 256
+pub const MAX_EXTRACTOR_BYTES: u64 = 128
+pub const MAX_TITLE_BYTES: u64 = 4096
+pub const MAX_UPLOADER_BYTES: u64 = 4096
+pub const MAX_URL_BYTES: u64 = 2048
+pub const MAX_EXT_BYTES: u64 = 64
+pub const MAX_ARCHIVE_BYTES: u64 = 1048576
+pub const MAX_ARCHIVE_ENTRIES: u64 = 10000
+pub const MAX_ARCHIVE_LINE_BYTES: u64 = 512
+
+priv fn info_error(kind: InfoErrorKind, message: str) -> InfoError {
+    InfoError { kind, message: message.clone() }
+}
+
+priv fn lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_extractor_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+}
+
+priv fn is_lower_extractor_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+}
+
+priv fn has_control_or_space(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn valid_extractor(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_EXTRACTOR_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_extractor_byte(text.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn valid_lower_extractor(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_EXTRACTOR_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_lower_extractor_byte(text.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn validate_identity(id: str, extractor: str) -> () fails { InfoError } {
+    if id.is_empty() {
+        fail info_error(.InvalidMetadata, "media id must not be empty")
+    }
+    if id.len() > MAX_ID_BYTES {
+        fail info_error(.FieldTooLong, "media id exceeds ${MAX_ID_BYTES} bytes")
+    }
+    if has_control_or_space(id) {
+        fail info_error(.InvalidMetadata, "media id must not contain whitespace or control bytes")
+    }
+    if extractor.is_empty() {
+        fail info_error(.InvalidMetadata, "extractor must not be empty")
+    }
+    if extractor.len() > MAX_EXTRACTOR_BYTES {
+        fail info_error(.FieldTooLong, "extractor exceeds ${MAX_EXTRACTOR_BYTES} bytes")
+    }
+    if !valid_extractor(extractor) {
+        fail info_error(.InvalidMetadata, "extractor contains unsupported characters")
+    }
+}
+
+priv fn validate_optional_text(value: Option<str>, max_bytes: u64, label: str) -> () fails { InfoError } {
+    if value is .Some(text) {
+        if text.len() > max_bytes {
+            fail info_error(.FieldTooLong, "${label} exceeds ${max_bytes} bytes")
+        }
+        let i: u64 = 0
+        while i < text.len() {
+            if text.byte(i) == 0 {
+                fail info_error(.InvalidMetadata, "${label} must not contain NUL bytes")
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn is_leap_year(year: u64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(year) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+priv fn digit_at(text: str, index: u64) -> Option<u64> {
+    let b = text.byte(index)
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn validate_upload_date(value: Option<str>) -> () fails { InfoError } {
+    if value is .Some(text) {
+        if text.len() != 8 {
+            fail info_error(.InvalidDate, "upload_date must use eight-digit YYYYMMDD")
+        }
+        let d0 = digit_at(text, 0) ?? 10
+        let d1 = digit_at(text, 1) ?? 10
+        let d2 = digit_at(text, 2) ?? 10
+        let d3 = digit_at(text, 3) ?? 10
+        let d4 = digit_at(text, 4) ?? 10
+        let d5 = digit_at(text, 5) ?? 10
+        let d6 = digit_at(text, 6) ?? 10
+        let d7 = digit_at(text, 7) ?? 10
+        if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 || d4 > 9 || d5 > 9 || d6 > 9 || d7 > 9 {
+            fail info_error(.InvalidDate, "upload_date must use eight-digit YYYYMMDD")
+        }
+        let year = d0 * 1000 + d1 * 100 + d2 * 10 + d3
+        let month = d4 * 10 + d5
+        let day = d6 * 10 + d7
+        if year < 1000 || year > 9999 || month < 1 || month > 12 {
+            fail info_error(.InvalidDate, "upload_date is not a valid calendar date")
+        }
+        if day < 1 || day > days_in_month(year, month) {
+            fail info_error(.InvalidDate, "upload_date is not a valid calendar date")
+        }
+    }
+}
+
+priv fn validate_playlist_numbers(index: Option<u64>, count: Option<u64>) -> () fails { InfoError } {
+    if count is .Some(total) {
+        if total == 0 {
+            fail info_error(.InvalidMetadata, "playlist_count must be positive")
+        }
+    }
+    if index is .Some(pos) {
+        if pos == 0 {
+            fail info_error(.InvalidMetadata, "playlist_index must be positive")
+        }
+    }
+    if index is .Some(pos) && count is .Some(total) {
+        if pos > total {
+            fail info_error(.InvalidMetadata, "playlist_index exceeds playlist_count")
+        }
+    }
+}
+
+priv fn project_info(info: MediaInfo) -> InfoProjection fails { InfoError } {
+    validate_identity(info.id, info.extractor)?
+    validate_optional_text(info.title, MAX_TITLE_BYTES, "title")?
+    validate_optional_text(info.uploader, MAX_UPLOADER_BYTES, "uploader")?
+    validate_optional_text(info.ext, MAX_EXT_BYTES, "ext")?
+    validate_optional_text(info.webpage_url, MAX_URL_BYTES, "webpage_url")?
+    validate_optional_text(info.playlist_id, MAX_ID_BYTES, "playlist_id")?
+    validate_optional_text(info.playlist_title, MAX_TITLE_BYTES, "playlist_title")?
+    validate_upload_date(info.upload_date)?
+    validate_playlist_numbers(info.playlist_index, info.playlist_count)?
+    InfoProjection {
+        id: info.id.clone(),
+        extractor: info.extractor.clone(),
+        title: info.title.clone(),
+        uploader: info.uploader.clone(),
+        upload_date: info.upload_date.clone(),
+        duration: info.duration,
+        view_count: info.view_count,
+        filesize: info.filesize,
+        ext: info.ext.clone(),
+        webpage_url: info.webpage_url.clone(),
+        playlist_id: info.playlist_id.clone(),
+        playlist_title: info.playlist_title.clone(),
+        playlist_index: info.playlist_index,
+        playlist_count: info.playlist_count,
+    }
+}
+
+priv fn encode_info(info: MediaInfo) -> str fails { InfoError } {
+    std.json.encode(project_info(info)?)
+}
+
+priv fn dump_json_line(info: MediaInfo) -> str fails { InfoError } {
+    "${encode_info(info)?}\n"
+}
+
+priv fn uint_option_text(value: Option<u64>) -> Option<str> {
+    match value {
+        .Some(number) => .Some("${number}"),
+        .None => .None,
+    }
+}
+
+priv fn template_context(info: MediaInfo) -> app.template.TemplateContext fails { InfoError } {
+    let p = project_info(info)?
+    app.template.TemplateContext {
+        id: .Some(p.id.clone()),
+        title: p.title.clone(),
+        ext: p.ext.clone(),
+        uploader: p.uploader.clone(),
+        upload_date: p.upload_date.clone(),
+        duration: uint_option_text(p.duration),
+        playlist: p.playlist_title.clone(),
+        playlist_index: uint_option_text(p.playlist_index),
+        playlist_count: uint_option_text(p.playlist_count),
+        playlist_id: p.playlist_id.clone(),
+        playlist_title: p.playlist_title.clone(),
+        collection: .None,
+        collection_index: .None,
+        collection_count: .None,
+    }
+}
+
+priv fn print_when_for(name: str) -> Option<PrintWhen> {
+    if name == "pre_process" {
+        .Some(.PreProcess)
+    } else if name == "after_filter" {
+        .Some(.AfterFilter)
+    } else if name == "video" {
+        .Some(.Video)
+    } else if name == "before_dl" {
+        .Some(.BeforeDownload)
+    } else if name == "post_process" {
+        .Some(.PostProcess)
+    } else if name == "after_move" {
+        .Some(.AfterMove)
+    } else if name == "after_video" {
+        .Some(.AfterVideo)
+    } else if name == "playlist" {
+        .Some(.Playlist)
+    } else {
+        .None
+    }
+}
+
+pub fn parse_print_arg(raw: str) -> PrintSpec fails { InfoError } {
+    if raw.is_empty() {
+        fail info_error(.InvalidPrintTemplate, "print template must not be empty")
+    }
+    let when: PrintWhen = .Video
+    let template = raw.clone()
+    let colon = raw.find(":") ?? raw.len()
+    if colon < raw.len() {
+        let prefix = raw[..colon]
+        if print_when_for(prefix) is .Some(parsed_when) {
+            when = parsed_when
+            template = raw[colon + 1..].clone()
+        }
+    }
+    if template.is_empty() {
+        fail info_error(.InvalidPrintTemplate, "print template must not be empty")
+    }
+    try {
+        app.template.validate_template(template)?
+    } catch {
+        e => fail info_error(.InvalidPrintTemplate, "invalid print template: ${e.message}"),
+    }
+    PrintSpec { when, template }
+}
+
+priv fn render_print(info: MediaInfo, spec: PrintSpec) -> str fails { InfoError } {
+    let context = template_context(info)?
+    try {
+        app.template.render_text(spec.template, context, .NA)?
+    } catch {
+        e => fail info_error(.InvalidPrintTemplate, "invalid print template: ${e.message}"),
+    }
+}
+
+priv fn archive_id(info: MediaInfo) -> str fails { InfoError } {
+    validate_identity(info.id, info.extractor)?
+    "${lower_ascii(info.extractor)} ${info.id}"
+}
+
+priv fn parse_archive_line(line: str, line_no: u64) -> str fails { InfoError } {
+    if line.len() > MAX_ARCHIVE_LINE_BYTES {
+        fail info_error(.ArchiveTooLarge, "archive line ${line_no} exceeds ${MAX_ARCHIVE_LINE_BYTES} bytes")
+    }
+    let sep = line.find(" ") ?? line.len()
+    if sep >= line.len() {
+        fail info_error(.InvalidArchiveLine, "archive line ${line_no}: expected '<extractor> <id>'")
+    }
+    let extractor = line[..sep]
+    let id = line[sep + 1..]
+    if !valid_lower_extractor(extractor) {
+        fail info_error(.InvalidArchiveLine, "archive line ${line_no}: expected a lowercase extractor")
+    }
+    if id.is_empty() || id.len() > MAX_ID_BYTES || has_control_or_space(id) {
+        fail info_error(.InvalidArchiveLine, "archive line ${line_no}: invalid media id")
+    }
+    line.clone()
+}
+
+priv fn contains_entry(entries: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn parse_archive_text(text: str) -> Archive fails { InfoError } {
+    if text.len() > MAX_ARCHIVE_BYTES {
+        fail info_error(.ArchiveTooLarge, "archive file exceeds ${MAX_ARCHIVE_BYTES} bytes")
+    }
+    let entries: Vec<str> = []
+    let lines = text.split("\n")
+    let line_no: u64 = 0
+    for raw in lines {
+        line_no += 1
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        if line.is_empty() {
+            continue
+        }
+        let entry = parse_archive_line(line, line_no)?
+        if !contains_entry(entries, entry) {
+            entries.push(entry)
+            if entries.len() > MAX_ARCHIVE_ENTRIES {
+                fail info_error(.ArchiveTooManyEntries, "archive file exceeds ${MAX_ARCHIVE_ENTRIES} entries")
+            }
+        }
+    }
+    Archive { entries }
+}
+
+priv fn load_archive(path: str) -> Archive needs { std.sys.Fs } fails { InfoError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail info_error(.ArchiveRead, "archive file could not be inspected"),
+    }
+    if !exists {
+        return Archive { entries: [] }
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail info_error(.ArchiveRead, "archive file could not be read"),
+        std.Malformed { .. } => fail info_error(.ArchiveRead, "archive file is not valid UTF-8"),
+    }
+    parse_archive_text(text)?
+}
+
+priv fn cleanup_temp(path: str) -> bool needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !exists {
+        return true
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn archive_temp_path(path: str) -> str {
+    "${path}.tmp"
+}
+
+priv fn write_archive(path: str, archive: Archive) -> () needs { std.sys.Fs } fails { InfoError } {
+    let out = std.bytes.Bytes.with_capacity(archive.entries.len() * 32)
+    let index: u64 = 0
+    while index < archive.entries.len() {
+        let entry = parse_archive_line(archive.entries[index], index + 1)?
+        out.push_str(entry)
+        out.push_byte('\n')
+        index += 1
+    }
+    let text = out.to_str() ?? ""
+    let temp = archive_temp_path(path)
+    try {
+        std.sys.write_text(temp, text)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = cleanup_temp(temp)
+            fail info_error(.ArchiveWrite, "archive file could not be written")
+        },
+    }
+    try {
+        std.sys.Fs.rename(temp, path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = cleanup_temp(temp)
+            fail info_error(.ArchiveWrite, "archive file could not be replaced atomically")
+        },
+    }
+}
+
+priv fn archive_contains(archive: Archive, entry: str) -> bool {
+    contains_entry(archive.entries, entry)
+}
+
+priv fn record_archive(path: str, info: MediaInfo) -> ArchiveRecord needs { std.sys.Fs } fails { InfoError } {
+    let id = archive_id(info)?
+    let archive = load_archive(path)?
+    if contains_entry(archive.entries, id) {
+        return ArchiveRecord {
+            archive_id: id,
+            path: path.clone(),
+            already_present: true,
+            written: false,
+        }
+    }
+    archive.entries.push(id.clone())
+    write_archive(path, archive)?
+    ArchiveRecord {
+        archive_id: id,
+        path: path.clone(),
+        already_present: false,
+        written: true,
+    }
+}
+
+priv fn simulate(info: MediaInfo, options: SimulateOptions) -> SimulationResult needs { std.sys.Fs } fails { InfoError } {
+    let id = archive_id(info)?
+    let archived = if options.archive_path is .Some(path) {
+        let archive = load_archive(path)?
+        contains_entry(archive.entries, id)
+    } else {
+        false
+    }
+    let metadata: Option<InfoProjection> = if options.dump_json {
+        .Some(project_info(info)?)
+    } else {
+        .None
+    }
+    let prints: Vec<str> = []
+    for spec in options.print_templates {
+        prints.push(render_print(info, spec)?)
+    }
+    SimulationResult {
+        archive_id: id,
+        archived,
+        would_download: !archived,
+        metadata,
+        prints,
+    }
+}
