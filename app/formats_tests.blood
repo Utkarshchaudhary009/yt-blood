@@ -1,0 +1,403 @@
+namespace app.formats
+
+priv fn optional_text(text: str) -> Option<str> {
+    if text == "none" {
+        .None
+    } else {
+        .Some(text.clone())
+    }
+}
+
+priv fn optional_u64(text: str) -> Option<u64> {
+    if text == "none" {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn optional_f64(text: str) -> Option<f64> {
+    if text == "none" {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn optional_i64(text: str) -> Option<i64> {
+    if text == "none" {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_format_row(columns: Vec<str>) -> Format {
+    Format {
+        format_id: columns[0].clone(),
+        ext: columns[1].clone(),
+        protocol: columns[2].clone(),
+        vcodec: columns[3].clone(),
+        acodec: columns[4].clone(),
+        width: optional_u64(columns[5].clone()),
+        height: optional_u64(columns[6].clone()),
+        fps: optional_f64(columns[7].clone()),
+        tbr: optional_f64(columns[8].clone()),
+        abr: optional_f64(columns[9].clone()),
+        vbr: optional_f64(columns[10].clone()),
+        filesize: optional_u64(columns[11].clone()),
+        filesize_approx: optional_u64(columns[12].clone()),
+        asr: optional_u64(columns[13].clone()),
+        audio_channels: optional_u64(columns[14].clone()),
+        language: optional_text(columns[15].clone()),
+        format_note: optional_text(columns[16].clone()),
+        dynamic_range: optional_text(columns[17].clone()),
+        preference: optional_i64(columns[18].clone()),
+        quality: optional_i64(columns[19].clone()),
+        source_preference: optional_i64(columns[20].clone()),
+    }
+}
+
+priv fn parse_formats_table(table: str) -> Vec<Format> {
+    let formats: Vec<Format> = []
+    for line in table.split("\n") {
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let columns = line.split("\t")
+        assert columns.len() == 21
+        formats.push(parse_format_row(columns))
+    }
+    formats
+}
+
+priv fn error_kind_name(kind: FormatErrorKind) -> str {
+    match kind {
+        .EmptySelector => "EmptySelector",
+        .UnclosedBracket => "UnclosedBracket",
+        .UnclosedGroup => "UnclosedGroup",
+        .UnexpectedToken => "UnexpectedToken",
+        .MissingSelector => "MissingSelector",
+        .InvalidFilter => "InvalidFilter",
+        .UnsupportedFilterOperator => "UnsupportedFilterOperator",
+        .InvalidFilterValue => "InvalidFilterValue",
+        .TooComplex => "TooComplex",
+        .NoMatch => "NoMatch",
+    }
+}
+
+test "format selector fixture table matches upstream yt-dlp behavior" {
+    provide { std.sys.Host } {
+        let formats_table = std.sys.Fs.read_text("tests/fixtures/formats/formats.tsv")?
+        let formats = parse_formats_table(formats_table)
+        assert formats.len() == 11
+        let selector_table = std.sys.Fs.read_text("tests/fixtures/formats/selectors.tsv")?
+        let checked: u64 = 0
+        for line in selector_table.split("\n") {
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            let columns = line.split("\t")
+            assert columns.len() == 2
+            let selector = columns[0]
+            let expected = columns[1]
+            if expected.starts_with("error:") {
+                let expected_kind = expected["error:".len()..].clone()
+                let actual_kind = try {
+                    let _ = select_formats(selector, formats)?
+                    "none"
+                } catch {
+                    e => error_kind_name(e.kind)
+                }
+                assert actual_kind == expected_kind
+            } else {
+                let results = select_formats(selector, formats)?
+                let expected_results = expected.split(";")
+                assert results.len() == expected_results.len()
+                let i: u64 = 0
+                while i < results.len() {
+                    let fields = expected_results[i].split("|")
+                    assert fields.len() == 5
+                    let result = results[i].clone()
+                    assert result.format_id == fields[0]
+                    assert result.ext == fields[1]
+                    assert result.protocol == fields[2]
+                    assert result.merged == (fields[3] == "true")
+                    let ids: Vec<str> = []
+                    for format in result.formats {
+                        ids.push(format.format_id.clone())
+                    }
+                    assert std.text.join(ids, "+") == fields[4]
+                    i += 1
+                }
+            }
+            checked += 1
+        }
+        assert checked == 131
+    }
+}
+
+test "default format selector selects ranked best and merges separate streams" {
+    provide { std.sys.Host } {
+        let table = std.sys.Fs.read_text("tests/fixtures/formats/formats.tsv")?
+        let formats = parse_formats_table(table)
+        assert formats[0].format_id == "sb0"
+        assert formats[10].format_id == "22"
+        let results = select_default(formats)?
+        assert results.len() == 1
+        let selected = results[0].clone()
+        assert DEFAULT_FORMAT_SELECTOR == "bestvideo*+bestaudio/best"
+        assert selected.format_id == "22"
+        assert selected.ext == "mp4"
+        assert selected.protocol == "https"
+        assert !selected.merged
+        assert selected.formats.len() == 1
+    }
+    let separate: Vec<Format> = Vec.new()
+    separate.push(Format {
+        format_id: "137",
+        ext: "mp4",
+        protocol: "https",
+        vcodec: "avc1",
+        acodec: "none",
+        height: .Some(1080),
+        tbr: .Some(4500.0),
+    })
+    separate.push(Format {
+        format_id: "251",
+        ext: "webm",
+        protocol: "https",
+        vcodec: "none",
+        acodec: "opus",
+        abr: .Some(160.0),
+    })
+    let merged = select_default(separate)?
+    assert merged.len() == 1
+    let selected_merge = merged[0].clone()
+    assert selected_merge.format_id == "137+251"
+    assert selected_merge.ext == "mkv"
+    assert selected_merge.protocol == "https+https"
+    assert selected_merge.merged
+    assert selected_merge.formats.len() == 2
+}
+
+test "malformed selectors and filters return actionable errors" {
+    let formats: Vec<Format> = Vec.new()
+    formats.push(Format {
+        format_id: "18",
+        ext: "mp4",
+        protocol: "https",
+        vcodec: "avc1",
+        acodec: "mp4a",
+        height: .Some(360),
+    })
+    formats.push(Format {
+        format_id: "137",
+        ext: "mp4",
+        protocol: "https",
+        vcodec: "avc1",
+        acodec: "none",
+        height: .Some(1080),
+    })
+    let whitespace_only = try {
+        let _ = select_formats("   ", formats)?
+        false
+    } catch {
+        e => e.kind == .EmptySelector
+    }
+    assert whitespace_only
+    let no_match = try {
+        let _ = select_formats("does-not-exist", formats)?
+        false
+    } catch {
+        e => e.kind == .NoMatch
+            && e.message.contains("does-not-exist")
+            && e.message.contains("available")
+            && e.message.contains("18")
+    }
+    assert no_match
+    let regex = try {
+        let _ = select_formats("best[format_id~=.*]", formats)?
+        false
+    } catch {
+        e => e.kind == .UnsupportedFilterOperator && e.message.contains("~=")
+    }
+    assert regex
+    let signed = try {
+        let _ = select_formats("best[preference<-1]", formats)?
+        false
+    } catch {
+        e => e.kind == .InvalidFilterValue
+    }
+    assert signed
+    let numeric_text_op = try {
+        let _ = select_formats("best[height*=720]", formats)?
+        false
+    } catch {
+        e => e.kind == .InvalidFilter && e.message.contains("height")
+    }
+    assert numeric_text_op
+    let unclosed = try {
+        let _ = select_formats("18[height<=720", formats)?
+        false
+    } catch {
+        e => e.kind == .UnclosedBracket && e.message.contains("unclosed")
+    }
+    assert unclosed
+    let group = try {
+        let _ = select_formats("(18", formats)?
+        false
+    } catch {
+        e => e.kind == .UnclosedGroup && e.message.contains("unclosed")
+    }
+    assert group
+    let suffix = try {
+        let _ = select_formats("18[height<=720?]", formats)?
+        false
+    } catch {
+        e => e.kind == .InvalidFilterValue && e.message.contains("720?")
+    }
+    assert suffix
+}
+
+test "fractional numeric fields preserve precision in filters" {
+    let formats: Vec<Format> = Vec.new()
+    formats.push(Format {
+        format_id: "fr",
+        ext: "mp4",
+        protocol: "https",
+        vcodec: "avc1",
+        acodec: "mp4a",
+        fps: .Some(29.97),
+        tbr: .Some(1234.5),
+    })
+    let results = select_formats("best[fps>=29.97][tbr>=1234.5]", formats)?
+    assert results.len() == 1
+    assert results[0].format_id == "fr"
+    let fractional = try {
+        let _ = select_formats("best[fps>29.971]", formats)?
+        false
+    } catch {
+        e => e.kind == .NoMatch
+    }
+    assert fractional
+    let fractional_ceiling = try {
+        let _ = select_formats("best[fps>=29.99]", formats)?
+        false
+    } catch {
+        e => e.kind == .NoMatch
+    }
+    assert fractional_ceiling
+    let tbr_ceiling = try {
+        let _ = select_formats("best[tbr>=1234.55]", formats)?
+        false
+    } catch {
+        e => e.kind == .NoMatch
+    }
+    assert tbr_ceiling
+}
+
+test "selector complexity bounds reject oversized hostile selectors" {
+    let formats: Vec<Format> = Vec.new()
+    formats.push(Format {
+        format_id: "18",
+        ext: "mp4",
+        protocol: "https",
+        vcodec: "avc1",
+        acodec: "mp4a",
+    })
+    let too_long = "1".repeat(MAX_SELECTOR_BYTES + 1)
+    let rejected_long = try {
+        let _ = select_formats(too_long, formats)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert rejected_long
+
+    let many_filters = std.bytes.Bytes.with_capacity(512)
+    let filter_index: u64 = 0
+    while filter_index <= MAX_FILTERS_PER_SELECTOR {
+        if filter_index > 0 {
+            many_filters.push_str(",")
+        }
+        many_filters.push_str("18[height<=1080]")
+        filter_index += 1
+    }
+    let rejected_filters = try {
+        let _ = select_formats(many_filters.to_str() ?? "", formats)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert rejected_filters
+
+    let many_tokens = "()".repeat(MAX_SELECTOR_TOKENS / 2 + 1)
+    let rejected_tokens = try {
+        let _ = select_formats(many_tokens, formats)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert rejected_tokens
+
+    let deep = std.bytes.Bytes.with_capacity(64)
+    let depth_index: u64 = 0
+    while depth_index <= MAX_SELECTOR_DEPTH {
+        deep.push_str("(")
+        depth_index += 1
+    }
+    deep.push_str("18")
+    depth_index = 0
+    while depth_index <= MAX_SELECTOR_DEPTH {
+        deep.push_str(")")
+        depth_index += 1
+    }
+    let rejected_depth = try {
+        let _ = select_formats(deep.to_str() ?? "", formats)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert rejected_depth
+
+    let many_results = std.bytes.Bytes.with_capacity(256)
+    let result_index: u64 = 0
+    while result_index <= MAX_SELECTION_RESULTS {
+        if result_index > 0 {
+            many_results.push_str(",")
+        }
+        many_results.push_str("18")
+        result_index += 1
+    }
+    let rejected_results = try {
+        let _ = select_formats(many_results.to_str() ?? "", formats)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert rejected_results
+
+    let long_filter = std.bytes.Bytes.with_capacity(MAX_FILTER_BYTES + 16)
+    long_filter.push_str("best[format_note='")
+    long_filter.push_str("x".repeat(MAX_FILTER_BYTES))
+    long_filter.push_str("']")
+    let rejected_filter = try {
+        let _ = select_formats(long_filter.to_str() ?? "", formats)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert rejected_filter
+}
