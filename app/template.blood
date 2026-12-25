@@ -8,6 +8,12 @@ pub enum MissingFieldPolicy {
 }
 
 @derive(Copy, Eq, Show)
+pub enum FilenameMode {
+    Unicode
+    Restricted
+}
+
+@derive(Copy, Eq, Show)
 pub enum TemplateErrorKind {
     UnclosedField
     EmptyField
@@ -16,6 +22,8 @@ pub enum TemplateErrorKind {
     UnsupportedSpec
     UnknownField
     MissingField
+    EmptyAlternative
+    TooComplex
     UnsafePath
     EmptyFilename
     TooLong
@@ -36,6 +44,14 @@ pub struct TemplateContext {
     pub uploader: Option<str>
     pub upload_date: Option<str>
     pub duration: Option<str>
+    pub playlist: Option<str> = .None
+    pub playlist_index: Option<str> = .None
+    pub playlist_count: Option<str> = .None
+    pub playlist_id: Option<str> = .None
+    pub playlist_title: Option<str> = .None
+    pub collection: Option<str> = .None
+    pub collection_index: Option<str> = .None
+    pub collection_count: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -46,6 +62,7 @@ pub struct TemplateConfig {
     pub missing: MissingFieldPolicy
     pub allow_collision_suffix: bool
     pub max_collision_suffix: u64
+    pub filename_mode: FilenameMode = .Unicode
 }
 
 @derive(Eq, Show)
@@ -57,10 +74,16 @@ pub struct RenderedPath {
 pub const DEFAULT_MAX_FILENAME_BYTES: u64 = 255
 pub const DEFAULT_MAX_PATH_BYTES: u64 = 1024
 pub const DEFAULT_MAX_COLLISION_SUFFIX: u64 = 1000
+pub const MAX_TEMPLATE_BYTES: u64 = 4096
+pub const MAX_TEMPLATE_FIELDS: u64 = 64
+pub const MAX_FIELD_ALTERNATIVES: u64 = 8
+pub const MAX_REPLACEMENT_BYTES: u64 = 256
+pub const MAX_FIELD_VALUE_BYTES: u64 = 65536
+pub const MAX_FIELD_NAME_BYTES: u64 = 64
 
 priv enum Part {
     Literal { text: str }
-    Field { name: str }
+    Field { choices: Vec<str>, replacement: Option<str>, default: Option<str> }
 }
 
 priv fn template_error(kind: TemplateErrorKind, message: str) -> TemplateError {
@@ -75,6 +98,7 @@ priv fn default_config(output_root: str) -> TemplateConfig {
         missing: .NA,
         allow_collision_suffix: false,
         max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
+        filename_mode: .Unicode,
     }
 }
 
@@ -86,7 +110,7 @@ priv fn is_field_byte(b: u8) -> bool {
 }
 
 priv fn valid_field_name(name: str) -> bool {
-    if name.is_empty() {
+    if name.is_empty() || name.len() > MAX_FIELD_NAME_BYTES {
         return false
     }
     let i: u64 = 0
@@ -99,9 +123,69 @@ priv fn valid_field_name(name: str) -> bool {
     true
 }
 
+priv fn parse_choice_name(raw: str) -> str fails { TemplateError } {
+    if raw.is_empty() {
+        fail template_error(.EmptyAlternative, "template field alternative is empty")
+    }
+    if !valid_field_name(raw) {
+        fail template_error(.InvalidFieldName, "invalid template field name: ${raw}")
+    }
+    if !known_field(raw) {
+        fail template_error(.UnknownField, "unsupported template field: ${raw}")
+    }
+    raw.clone()
+}
+
+priv fn parse_field_expression(content: str) -> (Vec<str>, Option<str>, Option<str>) fails { TemplateError } {
+    let backslash = content.find("\\") ?? content.len()
+    if backslash < content.len() {
+        fail template_error(.UnsupportedSyntax, "escaped template delimiters are not supported")
+    }
+    let pipe = content.find("|") ?? content.len()
+    let has_pipe = pipe < content.len()
+    let before_default = if has_pipe { content[..pipe].clone() } else { content.clone() }
+    let default: Option<str> = if has_pipe {
+        let value = content[pipe + 1 ..].clone()
+        if value.len() > MAX_REPLACEMENT_BYTES {
+            fail template_error(.TooComplex, "template default exceeds ${MAX_REPLACEMENT_BYTES} bytes")
+        }
+        .Some(value)
+    } else {
+        .None
+    }
+    let amp = before_default.find("&") ?? before_default.len()
+    let has_amp = amp < before_default.len()
+    let expression = if has_amp { before_default[..amp].clone() } else { before_default.clone() }
+    let replacement: Option<str> = if has_amp {
+        let value = before_default[amp + 1 ..].clone()
+        if value.len() > MAX_REPLACEMENT_BYTES {
+            fail template_error(.TooComplex, "template replacement exceeds ${MAX_REPLACEMENT_BYTES} bytes")
+        }
+        .Some(value)
+    } else {
+        .None
+    }
+    if expression.is_empty() {
+        fail template_error(.EmptyField, "template field expression is empty")
+    }
+    let raw_choices = expression.split(",")
+    if raw_choices.len() > MAX_FIELD_ALTERNATIVES {
+        fail template_error(.TooComplex, "template field has more than ${MAX_FIELD_ALTERNATIVES} alternatives")
+    }
+    let choices: Vec<str> = []
+    for raw_choice in raw_choices {
+        choices.push(parse_choice_name(raw_choice)?)
+    }
+    (choices, replacement, default)
+}
+
 priv fn parse_template(template: str) -> Vec<Part> fails { TemplateError } {
+    if template.len() > MAX_TEMPLATE_BYTES {
+        fail template_error(.TooComplex, "template exceeds ${MAX_TEMPLATE_BYTES} bytes")
+    }
     let parts: Vec<Part> = []
     let lit_start: u64 = 0
+    let field_count: u64 = 0
     let i: u64 = 0
     while i < template.len() {
         if template.byte(i) != '%' {
@@ -120,6 +204,10 @@ priv fn parse_template(template: str) -> Vec<Part> fails { TemplateError } {
         if i + 1 >= template.len() || template.byte(i + 1) != '(' {
             fail template_error(.UnsupportedSyntax, "unsupported template syntax; use %(name)s or %%")
         }
+        field_count += 1
+        if field_count > MAX_TEMPLATE_FIELDS {
+            fail template_error(.TooComplex, "template has more than ${MAX_TEMPLATE_FIELDS} fields")
+        }
         let name_start = i + 2
         let close: u64 = name_start
         while close < template.len() && template.byte(close) != ')' {
@@ -128,22 +216,21 @@ priv fn parse_template(template: str) -> Vec<Part> fails { TemplateError } {
         if close >= template.len() {
             fail template_error(.UnclosedField, "unclosed template field starting at byte ${i}")
         }
-        let name = template[name_start..close].clone()
-        if name.is_empty() {
+        let content = template[name_start..close].clone()
+        if content.is_empty() {
             fail template_error(.EmptyField, "template field name is empty")
         }
-        if !valid_field_name(name) {
-            fail template_error(.InvalidFieldName, "invalid template field name: ${name}")
-        }
+        let (choices, replacement, default) = parse_field_expression(content)?
+        let first_name = choices[0].clone()
         let spec_index = close + 1
         if spec_index >= template.len() {
-            fail template_error(.UnclosedField, "template field ${name} is missing a format specifier")
+            fail template_error(.UnclosedField, "template field ${first_name} is missing a format specifier")
         }
         let spec = template.byte(spec_index)
         if spec != 's' {
-            fail template_error(.UnsupportedSpec, "unsupported format specifier for field ${name}; only s is supported")
+            fail template_error(.UnsupportedSpec, "unsupported format specifier for field ${first_name}; only s is supported")
         }
-        parts.push(.Field { name: name.clone() })
+        parts.push(.Field { choices, replacement, default })
         i = spec_index + 1
         lit_start = i
     }
@@ -191,6 +278,34 @@ priv fn sanitize_text(text: str) -> str {
             out.push_byte('_')
         } else {
             out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_restricted_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+}
+
+priv fn sanitize_restricted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 128 {
+            if is_restricted_byte(b) {
+                out.push_byte(b)
+            } else {
+                out.push_byte('_')
+            }
+        } else if (b & 0xC0) != 0x80 {
+            out.push_byte('_')
         }
         i += 1
     }
@@ -262,8 +377,12 @@ priv fn truncate_filename(text: str, max_bytes: u64) -> str {
     trim_trailing_dots_and_spaces(text[..cut].clone())
 }
 
-priv fn sanitize_segment(raw: str, max_bytes: u64) -> str fails { TemplateError } {
-    let clean = trim_trailing_dots_and_spaces(sanitize_text(raw))
+priv fn sanitize_segment(raw: str, max_bytes: u64, mode: FilenameMode) -> str fails { TemplateError } {
+    let sanitized = match mode {
+        .Unicode => sanitize_text(raw),
+        .Restricted => sanitize_restricted(raw),
+    }
+    let clean = trim_trailing_dots_and_spaces(sanitized)
     if clean.is_empty() {
         fail template_error(.EmptyFilename, "output template produced an empty file name segment")
     }
@@ -292,6 +411,14 @@ priv fn field_value(context: TemplateContext, name: str) -> Option<str> {
         "uploader" => context.uploader.clone(),
         "upload_date" => context.upload_date.clone(),
         "duration" => context.duration.clone(),
+        "playlist" => context.playlist.clone(),
+        "playlist_index" => context.playlist_index.clone(),
+        "playlist_count" => context.playlist_count.clone(),
+        "playlist_id" => context.playlist_id.clone(),
+        "playlist_title" => context.playlist_title.clone(),
+        "collection" => context.collection.clone(),
+        "collection_index" => context.collection_index.clone(),
+        "collection_count" => context.collection_count.clone(),
         _ => .None,
     }
 }
@@ -303,18 +430,102 @@ priv fn known_field(name: str) -> bool {
         || name == "uploader"
         || name == "upload_date"
         || name == "duration"
+        || name == "playlist"
+        || name == "playlist_index"
+        || name == "playlist_count"
+        || name == "playlist_id"
+        || name == "playlist_title"
+        || name == "collection"
+        || name == "collection_index"
+        || name == "collection_count"
 }
 
-priv fn resolve_field(context: TemplateContext, name: str, config: TemplateConfig) -> str fails { TemplateError } {
-    if !known_field(name) {
-        fail template_error(.UnknownField, "unsupported template field: ${name}")
+priv fn bounded_field_text(raw: str, max_bytes: u64) -> str {
+    if raw.len() <= max_bytes {
+        return raw.clone()
     }
-    let value = field_value(context, name)
-    if value is .Some(text) {
+    let head_budget = max_bytes / 2
+    let tail_budget = max_bytes - head_budget
+    let head_end = raw.floor_char_boundary(head_budget)
+    let tail_start = raw.len() - tail_budget
+    while tail_start < raw.len() {
+        let b = raw.byte(tail_start)
+        if (b & 0xC0) != 0x80 {
+            break
+        }
+        tail_start += 1
+    }
+    if head_end == 0 || tail_start >= raw.len() {
+        return raw[..head_end].clone()
+    }
+    "${raw[..head_end]}${raw[tail_start..]}"
+}
+
+priv fn count_placeholders(replacement: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + 1 < replacement.len() {
+        if replacement.byte(i) == '{' && replacement.byte(i + 1) == '}' {
+            count += 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+priv fn replacement_fits(value_len: u64, replacement: str, count: u64, limit: u64) -> bool {
+    if count == 0 {
+        return replacement.len() <= limit
+    }
+    if value_len > limit / count {
+        return false
+    }
+    let fixed = replacement.len() - count * 2
+    if fixed > limit {
+        return false
+    }
+    value_len * count <= limit - fixed
+}
+
+priv fn resolve_field(
+    context: TemplateContext,
+    choices: Vec<str>,
+    replacement: Option<str>,
+    default: Option<str>,
+    config: TemplateConfig,
+) -> str fails { TemplateError } {
+    let selected: Option<str> = .None
+    for name in choices {
+        let value = field_value(context, name)
+        if value is .Some(raw) {
+            if !raw.is_empty() {
+                selected = .Some(raw)
+                break
+            }
+        }
+    }
+    if selected is .Some(raw) {
+        let bounded = bounded_field_text(raw, MAX_FIELD_VALUE_BYTES)
+        let sanitized = sanitize_text(bounded)
+        if replacement is .Some(template_text) {
+            let count = count_placeholders(template_text)
+            if count > 0
+                && !replacement_fits(sanitized.len(), template_text, count, MAX_FIELD_VALUE_BYTES) {
+                fail template_error(.TooLong, "template replacement expansion exceeds ${MAX_FIELD_VALUE_BYTES} bytes")
+            }
+            let expanded = template_text.replace("{}", sanitized)
+            return sanitize_text(expanded)
+        }
+        return sanitized
+    }
+    if default is .Some(text) {
         return sanitize_text(text)
     }
+    let first_name = choices[0].clone()
     match config.missing {
-        .Error => fail template_error(.MissingField, "missing template field: ${name}"),
+        .Error => fail template_error(.MissingField, "missing template field: ${first_name}"),
         .Empty => "",
         .NA => "NA",
     }
@@ -365,8 +576,8 @@ priv fn render_path(template: str, context: TemplateContext, config: TemplateCon
             .Literal { text } => {
                 rendered.push_str(text)
             },
-            .Field { name } => {
-                let value = resolve_field(context, name, config)?
+            .Field { choices, replacement, default } => {
+                let value = resolve_field(context, choices, replacement, default, config)?
                 rendered.push_str(value)
             },
         }
@@ -385,7 +596,7 @@ priv fn render_path(template: str, context: TemplateContext, config: TemplateCon
         if raw_segment == "." || raw_segment == ".." {
             fail template_error(.UnsafePath, "output template contains a traversal segment")
         }
-        let segment = sanitize_segment(raw_segment, config.max_filename_bytes)?
+        let segment = sanitize_segment(raw_segment, config.max_filename_bytes, config.filename_mode)?
         segments.push(segment)
     }
     if segments.is_empty() {

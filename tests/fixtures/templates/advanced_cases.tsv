@@ -1,0 +1,32 @@
+# template	mode	missing	expected-or-error
+%(playlist)s/%(playlist_index)s - %(title)s.%(ext)s	unicode	na	Playlist/2 - My Video.mp4
+%(collection)s/%(collection_index)s/%(collection_count)s/%(playlist_id)s/%(playlist_title)s/%(title)s.%(ext)s	unicode	na	Collection/3/4/PL1/Playlist Title/My Video.mp4
+%(title,uploader|Unknown)s/%(ext)s	unicode	na	My Video/mp4
+%(duration,uploader|Unknown)s/%(ext)s	unicode	na	Channel/mp4
+%(duration,collection|Fallback)s/%(title)s.%(ext)s	unicode	na	Collection/My Video.mp4
+%(duration,playlist_title|Fallback)s/%(title)s.%(ext)s	unicode	na	Playlist Title/My Video.mp4
+%(duration|Fallback)s/%(title)s.%(ext)s	unicode	error	Fallback/My Video.mp4
+%(playlist&[{}]|none)s/%(title)s.%(ext)s	unicode	na	[Playlist]/My Video.mp4
+%(duration&present|none)s/%(title)s.%(ext)s	unicode	na	none/My Video.mp4
+%(playlist&has{}|none)s	unicode	na	hasPlaylist
+%(duration)s-%(title)s.%(ext)s	unicode	na	NA-My Video.mp4
+%(duration)s-%(title)s.%(ext)s	unicode	empty	-My Video.mp4
+%(duration)s-%(title)s.%(ext)s	unicode	error	error:MissingField
+%(title)s.%(ext)s	restricted	na	My_Video.mp4
+%(title)03d	unicode	na	error:UnsupportedSpec
+%(title)j	unicode	na	error:UnsupportedSpec
+%(,title)s	unicode	na	error:EmptyAlternative
+%(title,,uploader)s	unicode	na	error:EmptyAlternative
+%(title,missing)s	unicode	na	error:UnknownField
+%(title|Unknown	unicode	na	error:UnclosedField
+%(title)	unicode	na	error:UnclosedField
+%title	unicode	na	error:UnsupportedSyntax
+%(bad-name)s	unicode	na	error:InvalidFieldName
+%()s	unicode	na	error:EmptyField
+%(duration|a/b)s	unicode	na	a_b
+%(duration|..)s	unicode	na	error:UnsafePath
+%(title,uploader&has {})s	unicode	na	has My Video
+%(duration,uploader&has {})s	unicode	na	has Channel
+%(title&x/{}y)s	unicode	na	x_My Videoy
+%(duration|a\|b)s	unicode	na	error:UnsupportedSyntax
+%(duration&a\&b)s	unicode	na	error:UnsupportedSyntax
