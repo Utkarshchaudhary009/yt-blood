@@ -664,8 +664,30 @@ test "long field, default, and replacement values truncate after segment limits"
     assert replaced.relative == "abcd.mp4"
 }
 
+test "oversized field values are bounded before rendering with head and tail preserved" {
+    let body = "a".repeat(MAX_FIELD_VALUE_BYTES * 2)
+    let context = TemplateContext {
+        id: .None,
+        title: .Some("${body}.mp4"),
+        ext: .None,
+        uploader: .None,
+        upload_date: .None,
+        duration: .None,
+    }
+    let config = TemplateConfig {
+        output_root: "/out",
+        max_filename_bytes: 8,
+        max_path_bytes: 12,
+        missing: .NA,
+        allow_collision_suffix: false,
+        max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
+    }
+    let result = render_path_fs("%(title)s", context, config)?
+    assert result.relative == "aaaa.mp4"
+}
+
 test "replacement expansion is bounded independently of path truncation" {
-    let huge = "x".repeat(MAX_EXPANDED_FIELD_BYTES + 1)
+    let huge = "x".repeat(MAX_FIELD_VALUE_BYTES / 2 + 1)
     let context = TemplateContext {
         id: .None,
         title: .Some(huge),
@@ -675,7 +697,7 @@ test "replacement expansion is bounded independently of path truncation" {
         duration: .None,
     }
     let rejected = try {
-        let _ = render_path_fs("%(title&{})s", context, default_config("/out"))?
+        let _ = render_path_fs("%(title&{}{})s", context, default_config("/out"))?
         false
     } catch {
         e => e.kind == .TooLong

@@ -78,7 +78,7 @@ pub const MAX_TEMPLATE_BYTES: u64 = 4096
 pub const MAX_TEMPLATE_FIELDS: u64 = 64
 pub const MAX_FIELD_ALTERNATIVES: u64 = 8
 pub const MAX_REPLACEMENT_BYTES: u64 = 256
-pub const MAX_EXPANDED_FIELD_BYTES: u64 = 65536
+pub const MAX_FIELD_VALUE_BYTES: u64 = 65536
 pub const MAX_FIELD_NAME_BYTES: u64 = 64
 
 priv enum Part {
@@ -440,6 +440,27 @@ priv fn known_field(name: str) -> bool {
         || name == "collection_count"
 }
 
+priv fn bounded_field_text(raw: str, max_bytes: u64) -> str {
+    if raw.len() <= max_bytes {
+        return raw.clone()
+    }
+    let head_budget = max_bytes / 2
+    let tail_budget = max_bytes - head_budget
+    let head_end = raw.floor_char_boundary(head_budget)
+    let tail_start = raw.len() - tail_budget
+    while tail_start < raw.len() {
+        let b = raw.byte(tail_start)
+        if (b & 0xC0) != 0x80 {
+            break
+        }
+        tail_start += 1
+    }
+    if head_end == 0 || tail_start >= raw.len() {
+        return raw[..head_end].clone()
+    }
+    "${raw[..head_end]}${raw[tail_start..]}"
+}
+
 priv fn count_placeholders(replacement: str) -> u64 {
     let count: u64 = 0
     let i: u64 = 0
@@ -486,12 +507,13 @@ priv fn resolve_field(
         }
     }
     if selected is .Some(raw) {
-        let sanitized = sanitize_text(raw)
+        let bounded = bounded_field_text(raw, MAX_FIELD_VALUE_BYTES)
+        let sanitized = sanitize_text(bounded)
         if replacement is .Some(template_text) {
             let count = count_placeholders(template_text)
             if count > 0
-                && !replacement_fits(sanitized.len(), template_text, count, MAX_EXPANDED_FIELD_BYTES) {
-                fail template_error(.TooLong, "template replacement expansion exceeds ${MAX_EXPANDED_FIELD_BYTES} bytes")
+                && !replacement_fits(sanitized.len(), template_text, count, MAX_FIELD_VALUE_BYTES) {
+                fail template_error(.TooLong, "template replacement expansion exceeds ${MAX_FIELD_VALUE_BYTES} bytes")
             }
             let expanded = template_text.replace("{}", sanitized)
             return sanitize_text(expanded)
