@@ -67,8 +67,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P02",
-        status: "option-parser",
+        phase: "P03",
+        status: "error-model",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: false },
@@ -135,7 +135,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: option parser (P02); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: error model (P03); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -194,8 +194,9 @@ Exit codes:
   0 success, 1 runtime or partial failure, 2 usage/configuration error, 101 internal error
 
 Current limits:
-  Option parsing (P02) is implemented. Download and transcript pipelines are
-  planned phases; see README parity gaps. Invoking them now fails clearly.
+  Option parsing (P02) and the error model (P03) are implemented. Download and
+  transcript pipelines are planned phases; see README parity gaps. Invoking them
+  now fails clearly.
 
 Examples:
   yt-blood https://www.youtube.com/watch?v=example
@@ -260,25 +261,59 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-priv fn usage_error(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("error: $message")
+priv fn args_json_hint(args: Vec<str>) -> bool {
+    let json = false
+    let after_separator = false
+    for arg in args {
+        if after_separator {
+            continue
+        }
+        if arg == "--" {
+            after_separator = true
+        } else if arg == "--json" {
+            json = true
+        } else if arg == "--no-json" {
+            json = false
+        }
+    }
+    json
+}
+
+priv fn emit_error(err: app.errors.AppError, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let code = write_stdout(app.errors.render_json(err))
+        if code != EXIT_SUCCESS {
+            return code
+        }
+        return app.errors.exit_code(err)
+    }
+    std.sys.Stdio.eprintln(app.errors.render_human(err))
+    app.errors.exit_code(err)
+}
+
+priv fn usage_error(message: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    let err = app.errors.usage(message)
+    if json {
+        return emit_error(err, true)
+    }
+    std.sys.Stdio.eprintln(app.errors.render_human(err))
     std.sys.Stdio.eprintln("Usage: yt-blood [OPTIONS] URL...")
     std.sys.Stdio.eprintln("       yt-blood transcript [OPTIONS] URL_OR_ID...")
     std.sys.Stdio.eprintln("       yt-blood capabilities [--json]")
     std.sys.Stdio.eprintln("Run 'yt-blood --help' for the pipeline and options.")
-    EXIT_USAGE
+    app.errors.exit_code(err)
 }
 
-priv fn gap_error(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("error: $message; see README parity gaps")
-    EXIT_RUNTIME
+priv fn gap_error(message: str, category: app.errors.Category, json: bool) -> u8 needs { std.sys.Stdio } {
+    emit_error(app.errors.make(category, "${message}; see README parity gaps"), json)
 }
 
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let json_hint = args_json_hint(args)
     let opts = try {
         app.options.parse(args)?
     } catch {
-        app.options.ParseError { message, .. } => return usage_error(message),
+        app.options.ParseError { message, .. } => return usage_error(message, json_hint),
     }
     if opts.help {
         let text = match opts.command {
@@ -295,7 +330,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     match opts.command {
         .Capabilities => {
             if !opts.targets.is_empty() {
-                return usage_error("unexpected argument for capabilities")
+                return usage_error("unexpected argument for capabilities", opts.json)
             }
             if opts.json {
                 return write_stdout(capabilities_json())
@@ -304,15 +339,15 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         },
         .Transcript => {
             if opts.targets.is_empty() {
-                return usage_error("transcript requires at least one URL or ID")
+                return usage_error("transcript requires at least one URL or ID", opts.json)
             }
-            gap_error("transcript pipeline is not implemented yet (planned P23-P26)")
+            gap_error("transcript pipeline is not implemented yet (planned P23-P26)", .Transcript, opts.json)
         },
         .Download => {
             if opts.targets.is_empty() {
-                return usage_error("no URL provided")
+                return usage_error("no URL provided", opts.json)
             }
-            gap_error("download pipeline is not implemented yet (planned P07-P33)")
+            gap_error("download pipeline is not implemented yet (planned P07-P33)", .Download, opts.json)
         },
     }
 }

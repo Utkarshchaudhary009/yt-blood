@@ -1,0 +1,259 @@
+namespace app.errors
+
+@derive(Copy, Eq, Show)
+pub enum Category {
+    Usage
+    Config
+    Network
+    Extraction
+    Selection
+    Download
+    Transcript
+    Postprocess
+    Internal
+}
+
+@derive(Eq, Show)
+pub struct AppError {
+    pub category: Category
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct JsonError {
+    code: str
+    category: str
+    message: str
+    exit_code: u8
+}
+
+@derive(std.Json)
+priv struct JsonEnvelope {
+    schema_version: u64
+    ok: bool
+    error: JsonError
+}
+
+pub fn code_name(category: Category) -> str {
+    match category {
+        .Usage => "usage_error",
+        .Config => "config_error",
+        .Network => "network_error",
+        .Extraction => "extraction_error",
+        .Selection => "selection_error",
+        .Download => "download_error",
+        .Transcript => "transcript_error",
+        .Postprocess => "postprocess_error",
+        .Internal => "internal_error",
+    }
+}
+
+pub fn category_name(category: Category) -> str {
+    match category {
+        .Usage => "usage",
+        .Config => "config",
+        .Network => "network",
+        .Extraction => "extraction",
+        .Selection => "selection",
+        .Download => "download",
+        .Transcript => "transcript",
+        .Postprocess => "postprocess",
+        .Internal => "internal",
+    }
+}
+
+pub fn exit_code(err: AppError) -> u8 {
+    match err.category {
+        .Usage => 2,
+        .Config => 2,
+        .Internal => 101,
+        .Network => 1,
+        .Extraction => 1,
+        .Selection => 1,
+        .Download => 1,
+        .Transcript => 1,
+        .Postprocess => 1,
+    }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn lower_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(ascii_lower(text.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_sensitive_name(name: str) -> bool {
+    let n = lower_text(name.trim())
+    n.contains("authorization")
+        || n == "cookie"
+        || n == "set-cookie"
+        || n.contains("token")
+        || n.contains("secret")
+        || n.contains("password")
+        || n.contains("passwd")
+        || n.contains("api-key")
+        || n.contains("api_key")
+        || n.contains("apikey")
+        || n.contains("signature")
+        || n == "sig"
+        || n.contains("credential")
+}
+
+priv fn is_key_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.'
+}
+
+priv fn is_value_delimiter(b: u8) -> bool {
+    b == '&' || b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        || b == '"' || b == '\'' || b == ';' || b == ',' || b == ')' || b == '}'
+        || b == ']' || b == '#'
+}
+
+priv fn is_authority_delimiter(b: u8) -> bool {
+    b == '/' || b == '?' || b == '#' || b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        || b == '"' || b == '\'' || b == '<' || b == '>' || b == ')' || b == ']' || b == '}' || b == ','
+}
+
+priv fn redact_userinfo(line: str) -> str {
+    if !line.contains("://") {
+        return line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i + 3 <= line.len() {
+        if line.byte(i) == ':' && line.byte(i + 1) == '/' && line.byte(i + 2) == '/' {
+            let host_start = i + 3
+            let j = host_start
+            while j < line.len() && line.byte(j) != '@' && !is_authority_delimiter(line.byte(j)) {
+                j += 1
+            }
+            if j < line.len() && line.byte(j) == '@' && j > host_start {
+                out.push_bytes(line[seg_start..host_start])
+                out.push_str("[REDACTED]")
+                seg_start = j
+                i = j + 1
+                continue
+            }
+            i = host_start
+            continue
+        }
+        i += 1
+    }
+    if seg_start == 0 {
+        return line.clone()
+    }
+    out.push_bytes(line[seg_start..])
+    out.to_str() ?? line.clone()
+}
+
+priv fn redact_pairs(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == '=' {
+            let ks = i
+            while ks > 0 && is_key_char(line.byte(ks - 1)) {
+                ks -= 1
+            }
+            if ks < i && is_sensitive_name(line[ks..i]) {
+                let value_start = i + 1
+                if value_start + 10 <= line.len() && line[value_start..value_start + 10] == "[REDACTED]" {
+                    i = value_start + 10
+                    continue
+                }
+                out.push_bytes(line[seg_start..value_start])
+                out.push_str("[REDACTED]")
+                let j = value_start
+                while j < line.len() && !is_value_delimiter(line.byte(j)) {
+                    j += 1
+                }
+                i = j
+                seg_start = j
+                continue
+            }
+        }
+        i += 1
+    }
+    if seg_start == 0 {
+        return line.clone()
+    }
+    out.push_bytes(line[seg_start..])
+    out.to_str() ?? line.clone()
+}
+
+priv fn redact_line(line: str) -> str {
+    let c: u64 = 0
+    while c < line.len() {
+        if line.byte(c) == ':' {
+            break
+        }
+        c += 1
+    }
+    if c < line.len() {
+        let name = line[..c]
+        if is_sensitive_name(name) {
+            return "${name}: [REDACTED]"
+        }
+    }
+    let with_userinfo = redact_userinfo(line)
+    redact_pairs(with_userinfo)
+}
+
+pub fn redact(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == '\n' {
+            let line = text[start..i].clone()
+            out.push_str(redact_line(line))
+            if i < text.len() {
+                out.push_byte('\n')
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn make(category: Category, message: str) -> AppError {
+    AppError { category, message: redact(message) }
+}
+
+pub fn usage(message: str) -> AppError {
+    make(.Usage, message)
+}
+
+pub fn render_human(err: AppError) -> str {
+    "error: ${err.message}"
+}
+
+pub fn render_json(err: AppError) -> str {
+    let envelope = JsonEnvelope {
+        schema_version: 1,
+        ok: false,
+        error: JsonError {
+            code: code_name(err.category),
+            category: category_name(err.category),
+            message: err.message.clone(),
+            exit_code: exit_code(err),
+        },
+    }
+    "${std.json.encode(envelope)}\n"
+}

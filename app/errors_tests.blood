@@ -1,0 +1,100 @@
+namespace app.errors_tests
+
+test "categories map to stable codes exits and names" {
+    let cases: [(app.errors.Category, str, str, u8)] = [
+        (.Usage, "usage_error", "usage", 2),
+        (.Config, "config_error", "config", 2),
+        (.Network, "network_error", "network", 1),
+        (.Extraction, "extraction_error", "extraction", 1),
+        (.Selection, "selection_error", "selection", 1),
+        (.Download, "download_error", "download", 1),
+        (.Transcript, "transcript_error", "transcript", 1),
+        (.Postprocess, "postprocess_error", "postprocess", 1),
+        (.Internal, "internal_error", "internal", 101),
+    ]
+    for (cat, code, name, exit) in cases {
+        let err = app.errors.make(cat, "failed")
+        assert app.errors.code_name(cat) == code
+        assert app.errors.category_name(cat) == name
+        assert app.errors.exit_code(err) == exit
+        assert app.errors.render_human(err) == "error: failed"
+        assert app.errors.render_json(err).contains("\"code\":\"${code}\"")
+        assert app.errors.render_json(err).contains("\"exit_code\":${exit}")
+    }
+}
+
+test "make covers each category" {
+    assert app.errors.usage("x").category == .Usage
+    assert app.errors.make(.Config, "x").category == .Config
+    assert app.errors.make(.Network, "x").category == .Network
+    assert app.errors.make(.Extraction, "x").category == .Extraction
+    assert app.errors.make(.Selection, "x").category == .Selection
+    assert app.errors.make(.Download, "x").category == .Download
+    assert app.errors.make(.Transcript, "x").category == .Transcript
+    assert app.errors.make(.Postprocess, "x").category == .Postprocess
+    assert app.errors.make(.Internal, "x").category == .Internal
+}
+
+test "header secrets are redacted" {
+    let text = "Authorization: Bearer SECRET_AUTH\nCookie: session=SECRET_COOKIE; theme=dark\nX-Api-Key: SECRET_KEY\nSet-Cookie: sid=SECRET_SET\nX-Trace: ok"
+    let out = app.errors.redact(text)
+    assert !out.contains("SECRET_AUTH")
+    assert !out.contains("SECRET_COOKIE")
+    assert !out.contains("SECRET_KEY")
+    assert !out.contains("SECRET_SET")
+    assert out.contains("Authorization: [REDACTED]")
+    assert out.contains("Cookie: [REDACTED]")
+    assert out.contains("X-Api-Key: [REDACTED]")
+    assert out.contains("Set-Cookie: [REDACTED]")
+    assert out.contains("X-Trace: ok")
+}
+
+test "query signatures tokens and userinfo are redacted" {
+    let text = "GET https://user:SECRET_USER@example.com/file?token=SECRET_TOKEN&sig=SECRET_SIG&id=VIDEO123&v=dQw4w9WgXcQ failed"
+    let out = app.errors.redact(text)
+    assert !out.contains("SECRET_USER")
+    assert !out.contains("SECRET_TOKEN")
+    assert !out.contains("SECRET_SIG")
+    assert out.contains("https://[REDACTED]@example.com/file")
+    assert out.contains("token=[REDACTED]")
+    assert out.contains("sig=[REDACTED]")
+    assert out.contains("id=VIDEO123")
+    assert out.contains("v=dQw4w9WgXcQ")
+}
+
+test "bare sensitive pairs are redacted" {
+    let out = app.errors.redact("request failed password=SECRET_PW access_token=SECRET_AT keep=yes")
+    assert !out.contains("SECRET_PW")
+    assert !out.contains("SECRET_AT")
+    assert out.contains("password=[REDACTED]")
+    assert out.contains("access_token=[REDACTED]")
+    assert out.contains("keep=yes")
+}
+
+test "constructors redact messages before display and JSON" {
+    let err = app.errors.make(.Network, "Cookie: a=SECRET_ONE\nurl?token=SECRET_TWO&sig=SECRET_THREE")
+    assert !err.message.contains("SECRET_ONE")
+    assert !err.message.contains("SECRET_TWO")
+    assert !err.message.contains("SECRET_THREE")
+    let json = app.errors.render_json(err)
+    assert !json.contains("SECRET_ONE")
+    assert !json.contains("SECRET_TWO")
+    assert !json.contains("SECRET_THREE")
+    assert !app.errors.render_human(err).contains("SECRET_")
+}
+
+test "redaction is idempotent and preserves safe content" {
+    let text = "Authorization: Bearer SECRET\nhttps://example.com/?token=SECRET&id=1\nplain ok"
+    let once = app.errors.redact(text)
+    let twice = app.errors.redact(once)
+    assert once == twice
+    assert once.contains("https://example.com/?token=[REDACTED]&id=1")
+    assert once.contains("plain ok")
+}
+
+test "json envelope shape is deterministic" {
+    let json = app.errors.render_json(app.errors.usage("bad option"))
+    assert json.ends_with("\n")
+    let expected = "{\"schema_version\":1,\"ok\":false,\"error\":{\"code\":\"usage_error\",\"category\":\"usage\",\"message\":\"bad option\",\"exit_code\":2}}\n"
+    assert json == expected
+}

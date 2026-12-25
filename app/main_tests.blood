@@ -131,7 +131,7 @@ test "capabilities --json is deterministic typed JSON" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert out.ends_with("\n")
-        assert out.starts_with("{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P02\",\"status\":\"option-parser\"")
+        assert out.starts_with("{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P03\",\"status\":\"error-model\"")
         let report = std.json.decode<CapabilityReport>(out)?
         assert report.name == "yt-blood"
         assert report.version == version()
@@ -289,5 +289,85 @@ test "typed options flow into mode routing" {
         let code = run(["--no-progress", "--header", "X-Test: 1", "transcript", "dQw4w9WgXcQ"])
         assert code == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript pipeline is not implemented yet")
+    }
+}
+
+test "json usage errors stay structured and redact secret arguments" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--json", "--retries=SECRET123"])
+        assert code == EXIT_USAGE
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        assert out.contains("\"schema_version\":1")
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"code\":\"usage_error\"")
+        assert out.contains("\"category\":\"usage\"")
+        assert out.contains("\"exit_code\":2")
+        assert !out.contains("SECRET123")
+    }
+}
+
+test "json unknown option errors omit the token" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--json", "--token=SECRET456", "https://example.com/v"])
+        assert code == EXIT_USAGE
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        assert out.contains("\"code\":\"usage_error\"")
+        assert !out.contains("SECRET456")
+    }
+}
+
+test "json download gap uses download category and exit 1" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--json", "https://example.com/v?token=SECRET789&sig=SIG123"])
+        assert code == EXIT_RUNTIME
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"code\":\"download_error\"")
+        assert out.contains("\"category\":\"download\"")
+        assert out.contains("\"exit_code\":1")
+        assert out.contains("README parity gaps")
+        assert !out.contains("SECRET789")
+        assert !out.contains("SIG123")
+    }
+}
+
+test "json transcript gap uses transcript category and exit 1" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["transcript", "--json", "https://example.com/watch?v=abc12345678"])
+        assert code == EXIT_RUNTIME
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        assert out.contains("\"code\":\"transcript_error\"")
+        assert out.contains("\"category\":\"transcript\"")
+        assert out.contains("\"exit_code\":1")
+    }
+}
+
+test "json hint turns off on --no-json parse failure" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--json", "--no-json", "--retries=-1"])
+        assert code == EXIT_USAGE
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out == ""
+        assert err.contains("error: invalid value for --retries")
+        assert !err.contains("-1")
     }
 }
