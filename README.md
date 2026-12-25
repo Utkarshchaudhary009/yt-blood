@@ -12,7 +12,8 @@ below and updated in every phase PR.
 P00 (plan and workspace gate), P01 (CLI contract), P02 (typed option parser),
 P03 (error model, exits, redaction), P04 (output contract), P05 (progress and
 cancellation model), P06 (test harness, fixtures, CI), P07 (URL and ID
-normalization), and P08 (config, environment, precedence) are implemented. The binary `yt-blood` provides pipeline-oriented
+normalization), P08 (config, environment, precedence), and P09 (bounded HTTP
+client and retries) are implemented. The binary `yt-blood` provides pipeline-oriented
 help, version output,
 deterministic `capabilities --json`, top-level download/transcript routing, typed
 parsing for long/short flags, `--flag=value`, repeatable headers, negations, and
@@ -22,7 +23,9 @@ the `--` separator, plus stable exit codes and structured JSON errors. Each
 diagnostics stay on stderr. Error text and JSON redact headers, cookies, tokens,
 userinfo, and query signatures. Media download and transcript pipelines are
 still planned; invoking them now fails with a clear gap error after targets are
-normalized and validated.
+normalized and validated. The P09 HTTP engine implements bounded retries,
+redirects, ranges, body caps, timeout mapping, and cancellation over an injected
+transport boundary; no live socket/TLS adapter is wired into the CLI yet.
 
 - Implementation plan: [`TODO/plan.md`](TODO/plan.md)
 - Unplanned ideas: [`TODO/ideas.md`](TODO/ideas.md)
@@ -82,7 +85,8 @@ implemented is a gap.
 | URL and ID normalization | P07 targets | Normalizes YouTube video IDs and watch/youtu.be/shorts/live/embed URLs, playlist URLs and list parameters, and non-YouTube http(s) URLs to deterministic canonical targets while preserving the original input and order. Malformed targets fail as usage errors before the pipeline gap. Host extraction and metadata resolution remain planned. |
 | Progress and cancellation | P05 model; planned wiring in P09-P11 | A determinate/indeterminate progress model with TTY throttling, non-TTY concise transition lines, cancellation states, cleanup reporting, and fake-clock tests exists. It is not wired into the download or transcript pipelines yet because those pipelines are still planned. |
 | Test harness and CI | P06 fixtures, workspaces, boundaries, CI | Fixture discovery, exact golden comparison, temp workspace helpers, and fake clock/filesystem/network/process boundaries have self-tests proving no real home or network dependency. CI runs the global gate and PR diff-range check. Simulators are focused boundaries; later phases extend them for HTTP retries, extraction, and subprocess runs. |
-| Networking, cookies, proxy, TLS | Planned P09-P11, P34 | Config/env precedence exists, but no HTTP, cookie, or auth behavior is implemented. Blood TLS/crypto APIs are pre-alpha and unaudited in the 0.0.22 docs; P09 and P28 must validate them before depending on them. |
+| HTTP client and retries | P09 engine; live transport/TLS gap | Bounded client engine maps options to timeouts/retries/redirects/body caps, adds User-Agent and Range headers, retries retryable statuses and transient failures with capped exponential backoff and Retry-After, resolves relative redirects, stops on redirect loops/limits, and returns typed timeout/network/status/oversize/cancel errors. Tests use a scripted fake transport and fake sleep with no host network. A live socket/TLS transport adapter is not implemented or wired into the CLI yet; P10/P11/P25 extend the boundary. |
+| Networking, cookies, proxy, TLS | Planned P10-P11, P34 | Config/env precedence and the bounded HTTP engine exist, but no live HTTP/TLS adapter, cookie parsing, proxy dialing, or auth behavior is implemented. Blood TLS/crypto APIs are pre-alpha and unaudited in the 0.0.22 docs; a live TLS adapter must validate them before depending on them. |
 | Format selection, filtering, templates | Planned P12-P16 | No selectors, templates, playlist filters, or output naming exist yet. |
 | Extractors | Planned P17-P23, P35-P37 | No extractor is implemented. Only pilot extractor waves are scheduled so far; the long-tail catalog must be added wave by wave with offline fixtures and documented gaps. |
 | JavaScript challenges | Planned P19-P20 | No bounded JS interpreter or signature/n-parameter handling exists yet. |

@@ -1,0 +1,284 @@
+namespace app.http
+
+priv fn resp(status: u16, headers: Vec<(str, str)>, body: str) -> app.http.ExchangeResult {
+    app.http.ExchangeResult.Response { status, headers: headers.clone(), body: body.clone() }
+}
+
+priv fn base_config() -> app.http.ClientConfig {
+    app.http.ClientConfig {
+        timeout_ms: 500,
+        max_redirects: 3,
+        max_retries: 2,
+        max_body_bytes: 100,
+        backoff_base_ms: 250,
+        backoff_cap_ms: 1000,
+        retry_after_cap_ms: 5000,
+    }
+}
+
+priv struct RunResult {
+    response: Option<app.http.Response>
+    error: Option<app.http.HttpError>
+    sent: Vec<app.http.Request>
+    sleeps: Vec<u64>
+}
+
+priv fn run_script(config: app.http.ClientConfig, request: app.http.Request, script: Vec<app.http.ExchangeResult>) -> RunResult {
+    let sent: Vec<app.http.Request> = []
+    let sleeps: Vec<u64> = []
+    let index = 0
+    let response: Option<app.http.Response> = .None
+    let error: Option<app.http.HttpError> = .None
+    try {
+        let ok = fetch(
+            config,
+            request,
+            { req => {
+                sent.push(req.clone())
+                let item = script[index].clone()
+                index += 1
+                item
+            } },
+            { ms => sleeps.push(ms) },
+            { => false },
+        )?
+        response = .Some(ok)
+    } catch {
+        e => error = .Some(e)
+    }
+    RunResult { response, error, sent, sleeps }
+}
+
+priv fn header_contains(headers: Vec<(str, str)>, name: str, value: str) -> bool {
+    for (key, got) in headers {
+        if key == name && got == value {
+            return true
+        }
+    }
+    false
+}
+
+test "retries retryable status with backoff and Retry-After, then succeeds" {
+    let config = base_config()
+    let request = app.http.Request {
+        url: "https://example.com/v",
+        method: "GET",
+        headers: [("X-Test", "1")],
+        range: .Some(app.http.ByteRange { start: 10, end: .Some(19) }),
+        timeout_ms: 1,
+    }
+    let run = run_script(config, request, [
+        resp(503, [], "unavailable"),
+        resp(429, [("Retry-After", "2")], "slow down"),
+        resp(200, [("Content-Length", "2")], "ok"),
+    ])
+    assert run.error.is_none()
+    let response = run.response ?? app.http.Response {
+        url: "",
+        status: 0,
+        headers: [],
+        body: "",
+        redirects: 0,
+    }
+    assert response.status == 200
+    assert response.body == "ok"
+    assert response.url == "https://example.com/v"
+    assert response.redirects == 0
+    assert run.sent.len() == 3
+    assert run.sleeps.len() == 2
+    assert run.sleeps[0] == 250
+    assert run.sleeps[1] == 2000
+    let first = run.sent[0]
+    assert first.timeout_ms == 500
+    assert header_contains(first.headers, "User-Agent", "yt-blood/0.1.0")
+    assert header_contains(first.headers, "X-Test", "1")
+    assert header_contains(first.headers, "Range", "bytes=10-19")
+    assert header_contains(run.sent[2].headers, "Range", "bytes=10-19")
+}
+
+test "non-retryable status fails immediately without retry" {
+    let request = make_request("https://example.com/v", [])
+    let run = run_script(base_config(), request, [resp(404, [], "missing")])
+    assert run.response.is_none()
+    let err = run.error ?? app.http.HttpError { kind: .Network, status: 0, message: "" }
+    assert err.kind == .HttpStatus
+    assert err.status == 404
+    assert err.message.contains("404")
+    assert run.sent.len() == 1
+    assert run.sleeps.is_empty()
+}
+
+test "redirects resolve relative targets and stop at loops or limits" {
+    let request = make_request("https://example.com/start", [])
+    let ok = run_script(base_config(), request, [
+        resp(302, [("Location", "/next")], ""),
+        resp(301, [("Location", "https://other.example/final")], ""),
+        resp(200, [], "done"),
+    ])
+    assert ok.error.is_none()
+    let response = ok.response ?? app.http.Response { url: "", status: 0, headers: [], body: "", redirects: 0 }
+    assert response.status == 200
+    assert response.url == "https://other.example/final"
+    assert response.redirects == 2
+    assert ok.sent.len() == 3
+    assert ok.sent[1].url == "https://example.com/next"
+
+    let looping = run_script(base_config(), request, [
+        resp(302, [("Location", "https://example.com/b")], ""),
+        resp(301, [("Location", "https://example.com/start")], ""),
+    ])
+    let loop_err = looping.error ?? app.http.HttpError { kind: .Network, status: 0, message: "" }
+    assert loop_err.kind == .RedirectLimit
+    assert loop_err.message.contains("loop")
+    assert looping.sent.len() == 2
+
+    let limited = app.http.ClientConfig {
+        timeout_ms: 500,
+        max_redirects: 1,
+        max_retries: 2,
+        max_body_bytes: 100,
+        backoff_base_ms: 250,
+        backoff_cap_ms: 1000,
+        retry_after_cap_ms: 5000,
+    }
+    let chain = run_script(limited, request, [
+        resp(302, [("Location", "/one")], ""),
+        resp(302, [("Location", "/two")], ""),
+        resp(200, [], "unreachable"),
+    ])
+    let chain_err = chain.error ?? app.http.HttpError { kind: .Network, status: 0, message: "" }
+    assert chain_err.kind == .RedirectLimit
+    assert chain_err.message.contains("limit")
+    assert chain.sent.len() == 2
+}
+
+test "timeouts retry with capped backoff and then map to error" {
+    let config = app.http.ClientConfig {
+        timeout_ms: 500,
+        max_redirects: 3,
+        max_retries: 2,
+        max_body_bytes: 100,
+        backoff_base_ms: 100,
+        backoff_cap_ms: 150,
+        retry_after_cap_ms: 5000,
+    }
+    let request = make_request("https://example.com/v", [])
+    let run = run_script(config, request, [
+        app.http.ExchangeResult.Timeout,
+        app.http.ExchangeResult.Timeout,
+        app.http.ExchangeResult.Timeout,
+    ])
+    assert run.response.is_none()
+    let err = run.error ?? app.http.HttpError { kind: .Network, status: 0, message: "" }
+    assert err.kind == .Timeout
+    assert run.sent.len() == 3
+    assert run.sleeps.len() == 2
+    assert run.sleeps[0] == 100
+    assert run.sleeps[1] == 150
+}
+
+test "oversized bodies fail without retry and ranges validate" {
+    let config = app.http.ClientConfig {
+        timeout_ms: 500,
+        max_redirects: 3,
+        max_retries: 2,
+        max_body_bytes: 4,
+        backoff_base_ms: 250,
+        backoff_cap_ms: 1000,
+        retry_after_cap_ms: 5000,
+    }
+    let request = make_request("https://example.com/v", [])
+    let run = run_script(config, request, [resp(200, [], "12345")])
+    let err = run.error ?? app.http.HttpError { kind: .Network, status: 0, message: "" }
+    assert err.kind == .ResponseTooLarge
+    assert run.sent.len() == 1
+    assert run.sleeps.is_empty()
+
+    let invalid_range = with_range(request, app.http.ByteRange { start: 10, end: .Some(5) })
+    let bad = run_script(config, invalid_range, [resp(200, [], "ok")])
+    let bad_err = bad.error ?? app.http.HttpError { kind: .Network, status: 0, message: "" }
+    assert bad_err.kind == .InvalidRequest
+    assert bad.sent.is_empty()
+
+    let open = with_range(request, app.http.ByteRange { start: 10, end: .None })
+    let open_run = run_script(config, open, [resp(206, [], "ab")])
+    assert open_run.error.is_none()
+    assert header_contains(open_run.sent[0].headers, "Range", "bytes=10-")
+}
+
+test "cancellation stops before requests and between retries" {
+    let request = make_request("https://example.com/v", [])
+    let sent: Vec<app.http.Request> = []
+    let sleeps: Vec<u64> = []
+    let immediate: Option<app.http.HttpError> = try {
+        let _ = fetch(
+            base_config(),
+            request.clone(),
+            { req => {
+                sent.push(req.clone())
+                resp(200, [], "should not run")
+            } },
+            { ms => sleeps.push(ms) },
+            { => true },
+        )?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let immediate_err = immediate ?? app.http.HttpError { kind: .Network, status: 0, message: "" }
+    assert immediate_err.kind == .Cancelled
+    assert sent.is_empty()
+    assert sleeps.is_empty()
+
+    let sent2: Vec<app.http.Request> = []
+    let sleeps2: Vec<u64> = []
+    let after_retry: Option<app.http.HttpError> = try {
+        let _ = fetch(
+            base_config(),
+            request,
+            { req => {
+                sent2.push(req.clone())
+                if sent2.len() == 1 {
+                    resp(503, [], "retry later")
+                } else {
+                    app.http.ExchangeResult.Cancelled
+                }
+            } },
+            { ms => sleeps2.push(ms) },
+            { => false },
+        )?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let after_err = after_retry ?? app.http.HttpError { kind: .Network, status: 0, message: "" }
+    assert after_err.kind == .Cancelled
+    assert sent2.len() == 2
+    assert sleeps2.len() == 1
+    assert sleeps2[0] == 250
+}
+
+test "client config maps options and errors map to network category" {
+    let opts = app.options.parse([
+        "--retries=5",
+        "--timeout=12",
+        "--max-redirects=4",
+        "--max-filesize=1048576",
+    ])?
+    let config = config_from_options(opts)
+    assert config.timeout_ms == 12_000
+    assert config.max_retries == 5
+    assert config.max_redirects == 4
+    assert config.max_body_bytes == 1048576
+    let defaults = config_from_options(app.options.parse([])?)
+    assert defaults.timeout_ms == 30_000
+    assert defaults.max_retries == 3
+    assert defaults.max_redirects == 10
+    assert defaults.max_body_bytes == app.http.DEFAULT_MAX_BODY_BYTES
+    let app_error = to_app_error(app.http.HttpError { kind: .Timeout, status: 0, message: "request timed out" })
+    assert app_error.category == .Network
+    assert app.errors.exit_code(app_error) == 1
+    let headers = default_headers()
+    assert headers.len() == 1
+    assert headers[0].0 == "User-Agent"
+}
