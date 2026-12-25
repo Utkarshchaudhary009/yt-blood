@@ -1,0 +1,333 @@
+namespace app.download
+
+@derive(Copy, Eq, Show)
+pub enum DownloadErrorKind {
+    Io
+    InvalidResume
+    Collision
+    Cancelled
+    RateLimit
+    Incomplete
+    TooLarge
+}
+
+@derive(Eq, Show)
+pub struct DownloadError {
+    pub kind: DownloadErrorKind
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResumeDecision {
+    Fresh
+    Resume { offset: u64 }
+    AlreadyComplete
+}
+
+@derive(Eq, Show)
+pub struct DownloadPlan {
+    pub final_path: str
+    pub temp_path: str
+    pub decision: ResumeDecision
+    pub offset: u64
+    pub expected_size: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct RateLimit {
+    pub bytes_per_sec: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DownloadOptions {
+    pub expected_size: Option<u64>
+    pub rate_limit: Option<RateLimit>
+    pub allow_collision_suffix: bool
+    pub max_collision_suffix: u64
+}
+
+@derive(Eq, Show)
+pub struct DownloadResult {
+    pub final_path: str
+    pub bytes_written: u64
+    pub resumed_from: u64
+    pub skipped: bool
+}
+
+pub const DEFAULT_MAX_COLLISION_SUFFIX: u64 = 1000
+
+priv fn download_error(kind: DownloadErrorKind, message: str) -> DownloadError {
+    DownloadError { kind, message: message.clone() }
+}
+
+priv fn temp_path(final_path: str) -> str {
+    "${final_path}.part"
+}
+
+priv fn suffix_path(final_path: str, index: u64) -> str {
+    if index == 0 {
+        final_path.clone()
+    } else {
+        "${final_path}.${index}"
+    }
+}
+
+priv fn default_options(expected_size: Option<u64>) -> DownloadOptions {
+    DownloadOptions {
+        expected_size,
+        rate_limit: .None,
+        allow_collision_suffix: false,
+        max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
+    }
+}
+
+priv fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } fails { DownloadError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail download_error(.Io, "could not inspect download path"),
+    }
+    if !exists {
+        return .None
+    }
+    let stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail download_error(.Io, "could not inspect download path"),
+    }
+    .Some(stat.len)
+}
+
+priv fn plan_resume(
+    final_exists: bool,
+    final_size: u64,
+    partial_exists: bool,
+    partial_size: u64,
+    expected_size: Option<u64>,
+) -> ResumeDecision fails { DownloadError } {
+    if final_exists {
+        if expected_size is .Some(expected) {
+            if final_size == expected {
+                return .AlreadyComplete
+            }
+        }
+        fail download_error(.Collision, "final file already exists with a different size")
+    }
+    if partial_exists {
+        if expected_size is .Some(expected) {
+            if partial_size > expected {
+                fail download_error(.InvalidResume, "partial file is larger than expected size")
+            }
+        }
+        return .Resume { offset: partial_size }
+    }
+    .Fresh
+}
+
+priv fn choose_final_path(base: str, options: DownloadOptions) -> str needs { std.sys.Fs } fails { DownloadError } {
+    let base_size = file_size(base)?
+    if base_size is .None {
+        return base.clone()
+    }
+    let size = base_size ?? 0
+    if options.expected_size is .Some(expected) {
+        if size == expected {
+            return base.clone()
+        }
+    }
+    if !options.allow_collision_suffix {
+        fail download_error(.Collision, "final file already exists with a different size")
+    }
+    let index: u64 = 1
+    while index <= options.max_collision_suffix {
+        let candidate = suffix_path(base, index)
+        if file_size(candidate)? is .None {
+            return candidate
+        }
+        index += 1
+    }
+    fail download_error(.Collision, "could not find a free output path")
+}
+
+priv fn plan_download(final_path: str, options: DownloadOptions) -> DownloadPlan needs { std.sys.Fs } fails { DownloadError } {
+    let chosen = choose_final_path(final_path, options)?
+    let final_size = file_size(chosen)?
+    let partial = temp_path(chosen)
+    let partial_size = file_size(partial)?
+    let final_exists = final_size.is_some()
+    let final_len = final_size ?? 0
+    let partial_exists = partial_size.is_some()
+    let partial_len = partial_size ?? 0
+    let decision = plan_resume(final_exists, final_len, partial_exists, partial_len, options.expected_size)?
+    let offset = match decision {
+        .Resume { offset } => offset,
+        .Fresh => 0,
+        .AlreadyComplete => 0,
+    }
+    DownloadPlan {
+        final_path: chosen,
+        temp_path: partial,
+        decision,
+        offset,
+        expected_size: options.expected_size,
+    }
+}
+
+priv fn validate_resume_range(
+    offset: u64,
+    expected_size: Option<u64>,
+    content_range_start: Option<u64>,
+) -> bool fails { DownloadError } {
+    if expected_size is .Some(expected) {
+        if offset > expected {
+            fail download_error(.InvalidResume, "resume offset is beyond the expected size")
+        }
+    }
+    if offset > 0 && content_range_start is .None {
+        fail download_error(.InvalidResume, "resuming requires a matching server content range")
+    }
+    if content_range_start is .Some(start) {
+        if start != offset {
+            fail download_error(.InvalidResume, "server content range does not match the resume offset")
+        }
+        if expected_size is .Some(expected) {
+            if start > expected {
+                fail download_error(.InvalidResume, "server content range starts beyond the expected size")
+            }
+        }
+    }
+    true
+}
+
+priv fn rate_delay_ms(rate: RateLimit, bytes: u64, elapsed_ms: u64) -> u64 {
+    if rate.bytes_per_sec == 0 || bytes == 0 {
+        return 0
+    }
+    let whole_secs = bytes / rate.bytes_per_sec
+    let remainder = bytes % rate.bytes_per_sec
+    let target_ms = whole_secs * 1000 + (remainder * 1000) / rate.bytes_per_sec
+    if target_ms > elapsed_ms {
+        target_ms - elapsed_ms
+    } else {
+        0
+    }
+}
+
+priv fn cleanup_temp(path: str) -> bool needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !exists {
+        return true
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_download_inner(
+    plan: DownloadPlan,
+    chunks: Vec<str>,
+    rate_limit: Option<RateLimit>,
+    cancelled: () -> bool,
+    sleep_ms: (u64) -> (),
+    now_ms: () -> u64,
+) -> DownloadResult needs { std.sys.Fs } fails { DownloadError } {
+    if cancelled() {
+        fail download_error(.Cancelled, "download cancelled")
+    }
+    let temp = plan.temp_path.clone()
+    let how = match plan.decision {
+        .Resume { .. } => std.sys.OpenHow.Append,
+        .Fresh => std.sys.OpenHow.Truncate,
+        .AlreadyComplete => std.sys.OpenHow.Truncate,
+    }
+    let fd = try {
+        std.sys.Fs.open(temp, how)?
+    } catch {
+        std.sys.IoError { .. } => fail download_error(.Io, "could not open temporary download file"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let start_ms = now_ms()
+    let written: u64 = 0
+    for chunk in chunks {
+        if cancelled() {
+            fail download_error(.Cancelled, "download cancelled")
+        }
+        try {
+            std.sys.Fs.write_all(fd, chunk)?
+        } catch {
+            std.sys.IoError { .. } => fail download_error(.Io, "could not write temporary download file"),
+        }
+        written += chunk.len()
+        if rate_limit is .Some(rate) {
+            let elapsed = now_ms() - start_ms
+            let delay = rate_delay_ms(rate, written, elapsed)
+            if delay > 0 {
+                sleep_ms(delay)
+            }
+        }
+    }
+    let actual_size = file_size(temp)?
+    let actual = actual_size ?? 0
+    if plan.expected_size is .Some(expected) {
+        if actual < expected {
+            fail download_error(.Incomplete, "download ended before the expected size")
+        }
+        if actual > expected {
+            fail download_error(.TooLarge, "download exceeded the expected size")
+        }
+    }
+    if cancelled() {
+        fail download_error(.Cancelled, "download cancelled")
+    }
+    try {
+        std.sys.Fs.rename(temp, plan.final_path)?
+    } catch {
+        std.sys.IoError { .. } => fail download_error(.Io, "could not finalize download file"),
+    }
+    DownloadResult {
+        final_path: plan.final_path.clone(),
+        bytes_written: written,
+        resumed_from: plan.offset,
+        skipped: false,
+    }
+}
+
+priv fn write_download(
+    plan: DownloadPlan,
+    chunks: Vec<str>,
+    content_range_start: Option<u64>,
+    rate_limit: Option<RateLimit>,
+    cancelled: () -> bool,
+    sleep_ms: (u64) -> (),
+    now_ms: () -> u64,
+) -> DownloadResult needs { std.sys.Fs } fails { DownloadError } {
+    if plan.decision == .AlreadyComplete {
+        return DownloadResult {
+            final_path: plan.final_path.clone(),
+            bytes_written: 0,
+            resumed_from: 0,
+            skipped: true,
+        }
+    }
+    let _ = validate_resume_range(plan.offset, plan.expected_size, content_range_start)?
+    let temp = plan.temp_path.clone()
+    try {
+        write_download_inner(plan, chunks, rate_limit, cancelled, sleep_ms, now_ms)?
+    } catch {
+        e => {
+            let cleaned = cleanup_temp(temp)
+            if cleaned {
+                fail e
+            } else {
+                fail download_error(e.kind, "${e.message}; cleanup failed")
+            }
+        },
+    }
+}
