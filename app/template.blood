@@ -489,12 +489,13 @@ priv fn replacement_fits(value_len: u64, replacement: str, count: u64, limit: u6
     value_len * count <= limit - fixed
 }
 
-priv fn resolve_field(
+priv fn resolve_field_value(
     context: TemplateContext,
     choices: Vec<str>,
     replacement: Option<str>,
     default: Option<str>,
-    config: TemplateConfig,
+    missing: MissingFieldPolicy,
+    sanitize: bool,
 ) -> str fails { TemplateError } {
     let selected: Option<str> = .None
     for name in choices {
@@ -508,27 +509,37 @@ priv fn resolve_field(
     }
     if selected is .Some(raw) {
         let bounded = bounded_field_text(raw, MAX_FIELD_VALUE_BYTES)
-        let sanitized = sanitize_text(bounded)
+        let value = if sanitize { sanitize_text(bounded) } else { bounded }
         if replacement is .Some(template_text) {
             let count = count_placeholders(template_text)
             if count > 0
-                && !replacement_fits(sanitized.len(), template_text, count, MAX_FIELD_VALUE_BYTES) {
+                && !replacement_fits(value.len(), template_text, count, MAX_FIELD_VALUE_BYTES) {
                 fail template_error(.TooLong, "template replacement expansion exceeds ${MAX_FIELD_VALUE_BYTES} bytes")
             }
-            let expanded = template_text.replace("{}", sanitized)
-            return sanitize_text(expanded)
+            let expanded = template_text.replace("{}", value)
+            return if sanitize { sanitize_text(expanded) } else { expanded }
         }
-        return sanitized
+        return value
     }
     if default is .Some(text) {
-        return sanitize_text(text)
+        return if sanitize { sanitize_text(text) } else { text.clone() }
     }
     let first_name = choices[0].clone()
-    match config.missing {
+    match missing {
         .Error => fail template_error(.MissingField, "missing template field: ${first_name}"),
         .Empty => "",
         .NA => "NA",
     }
+}
+
+priv fn resolve_field(
+    context: TemplateContext,
+    choices: Vec<str>,
+    replacement: Option<str>,
+    default: Option<str>,
+    config: TemplateConfig,
+) -> str fails { TemplateError } {
+    resolve_field_value(context, choices, replacement, default, config.missing, true)?
 }
 
 priv fn resolve_text_field(
@@ -538,37 +549,7 @@ priv fn resolve_text_field(
     default: Option<str>,
     missing: MissingFieldPolicy,
 ) -> str fails { TemplateError } {
-    let selected: Option<str> = .None
-    for name in choices {
-        let value = field_value(context, name)
-        if value is .Some(raw) {
-            if !raw.is_empty() {
-                selected = .Some(raw)
-                break
-            }
-        }
-    }
-    if selected is .Some(raw) {
-        let bounded = bounded_field_text(raw, MAX_FIELD_VALUE_BYTES)
-        if replacement is .Some(template_text) {
-            let count = count_placeholders(template_text)
-            if count > 0
-                && !replacement_fits(bounded.len(), template_text, count, MAX_FIELD_VALUE_BYTES) {
-                fail template_error(.TooLong, "template replacement expansion exceeds ${MAX_FIELD_VALUE_BYTES} bytes")
-            }
-            return template_text.replace("{}", bounded)
-        }
-        return bounded
-    }
-    if default is .Some(text) {
-        return text.clone()
-    }
-    let first_name = choices[0].clone()
-    match missing {
-        .Error => fail template_error(.MissingField, "missing template field: ${first_name}"),
-        .Empty => "",
-        .NA => "NA",
-    }
+    resolve_field_value(context, choices, replacement, default, missing, false)?
 }
 
 pub fn validate_template(template: str) -> () fails { TemplateError } {

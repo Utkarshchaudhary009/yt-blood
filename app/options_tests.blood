@@ -88,11 +88,15 @@ test "P16 metadata flags parse repeatable prints and negations" {
     assert opts.print_templates[0] == "%(id)s"
     assert opts.print_templates[1] == "after_move:%(filepath)s"
     assert opts.print_templates[2] == "%(title)s"
-    let off = app.options.parse(["--simulate", "--no-simulate", "--download-archive", "a b.txt"])?
+    let off = app.options.parse([
+        "--dump-json", "--no-dump-json", "--simulate", "--no-simulate", "--download-archive", "a b.txt",
+    ])?
     assert !off.simulate && !off.dump_json
     assert (off.download_archive ?? "") == "a b.txt"
-    let later = app.options.parse(["--no-simulate", "--simulate"])?
-    assert later.simulate
+    let later = app.options.parse(["--no-simulate", "--simulate", "--no-dump-json", "--dump-json"])?
+    assert later.simulate && later.dump_json
+    let bad_dump = expect_error(["--no-dump-json=true"])
+    assert bad_dump.kind == .UnexpectedValue
     let bad = expect_error(["--simulate=true"])
     assert bad.kind == .UnexpectedValue
     let missing = expect_error(["--print"])

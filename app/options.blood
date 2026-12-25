@@ -280,6 +280,13 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 dump_json = true
                 continue
             }
+            if name == "--no-dump-json" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-dump-json does not take a value")
+                }
+                dump_json = false
+                continue
+            }
             if name == "--simulate" {
                 if has_value {
                     fail parse_error(.UnexpectedValue, "option --simulate does not take a value")

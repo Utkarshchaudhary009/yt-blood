@@ -67,9 +67,7 @@ priv fn push_bool(mut out: Vec<str>, key: str, value: bool) {
     } else if key == "geo-bypass" {
         out.push(if value { "--geo-bypass" } else { "--no-geo-bypass" })
     } else if key == "dump-json" {
-        if value {
-            out.push("--dump-json")
-        }
+        out.push(if value { "--dump-json" } else { "--no-dump-json" })
     } else if key == "simulate" {
         out.push(if value { "--simulate" } else { "--no-simulate" })
     }

@@ -451,6 +451,7 @@ priv fn parse_archive_text(text: str) -> Archive fails { InfoError } {
         fail info_error(.ArchiveTooLarge, "archive file exceeds ${MAX_ARCHIVE_BYTES} bytes")
     }
     let entries: Vec<str> = []
+    let seen: std.Set<str> = std.Set.new()
     let lines = text.split("\n")
     let line_no: u64 = 0
     for raw in lines {
@@ -460,11 +461,11 @@ priv fn parse_archive_text(text: str) -> Archive fails { InfoError } {
             continue
         }
         let entry = parse_archive_line(line, line_no)?
-        if !contains_entry(entries, entry) {
-            entries.push(entry)
-            if entries.len() > MAX_ARCHIVE_ENTRIES {
+        if seen.insert(entry.clone()) {
+            if entries.len() >= MAX_ARCHIVE_ENTRIES {
                 fail info_error(.ArchiveTooManyEntries, "archive file exceeds ${MAX_ARCHIVE_ENTRIES} entries")
             }
+            entries.push(entry)
         }
     }
     Archive { entries }
@@ -488,28 +489,10 @@ priv fn load_archive(path: str) -> Archive needs { std.sys.Fs } fails { InfoErro
     parse_archive_text(text)?
 }
 
-priv fn cleanup_temp(path: str) -> bool needs { std.sys.Fs } {
-    let exists = try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    if !exists {
-        return true
-    }
-    try {
-        std.sys.Fs.remove(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn archive_temp_path(path: str) -> str {
-    "${path}.tmp"
-}
-
 priv fn write_archive(path: str, archive: Archive) -> () needs { std.sys.Fs } fails { InfoError } {
+    if archive.entries.len() > MAX_ARCHIVE_ENTRIES {
+        fail info_error(.ArchiveTooManyEntries, "archive exceeds ${MAX_ARCHIVE_ENTRIES} entries")
+    }
     let out = std.bytes.Bytes.with_capacity(archive.entries.len() * 32)
     let index: u64 = 0
     while index < archive.entries.len() {
@@ -519,22 +502,14 @@ priv fn write_archive(path: str, archive: Archive) -> () needs { std.sys.Fs } fa
         index += 1
     }
     let text = out.to_str() ?? ""
-    let temp = archive_temp_path(path)
-    try {
-        std.sys.write_text(temp, text)?
-    } catch {
-        std.sys.IoError { .. } => {
-            let _ = cleanup_temp(temp)
-            fail info_error(.ArchiveWrite, "archive file could not be written")
-        },
+    if text.len() > MAX_ARCHIVE_BYTES {
+        fail info_error(.ArchiveTooLarge, "archive file exceeds ${MAX_ARCHIVE_BYTES} bytes")
     }
+    let payload = std.bytes.of_str(text)
     try {
-        std.sys.Fs.rename(temp, path)?
+        std.sys.Fs.write_atomic(path, payload.view_of())?
     } catch {
-        std.sys.IoError { .. } => {
-            let _ = cleanup_temp(temp)
-            fail info_error(.ArchiveWrite, "archive file could not be replaced atomically")
-        },
+        std.sys.IoError { .. } => fail info_error(.ArchiveWrite, "archive file could not be written"),
     }
 }
 
@@ -542,24 +517,47 @@ priv fn archive_contains(archive: Archive, entry: str) -> bool {
     contains_entry(archive.entries, entry)
 }
 
-priv fn record_archive(path: str, info: MediaInfo) -> ArchiveRecord needs { std.sys.Fs } fails { InfoError } {
-    let id = archive_id(info)?
+priv fn record_archive_locked(path: str, id: str) -> ArchiveRecord needs { std.sys.Fs } fails { InfoError } {
     let archive = load_archive(path)?
     if contains_entry(archive.entries, id) {
         return ArchiveRecord {
-            archive_id: id,
+            archive_id: id.clone(),
             path: path.clone(),
             already_present: true,
             written: false,
         }
     }
+    if archive.entries.len() >= MAX_ARCHIVE_ENTRIES {
+        fail info_error(.ArchiveTooManyEntries, "archive exceeds ${MAX_ARCHIVE_ENTRIES} entries")
+    }
     archive.entries.push(id.clone())
     write_archive(path, archive)?
     ArchiveRecord {
-        archive_id: id,
+        archive_id: id.clone(),
         path: path.clone(),
         already_present: false,
         written: true,
+    }
+}
+
+priv fn record_archive(path: str, info: MediaInfo) -> ArchiveRecord needs { std.sys.Fs } fails { InfoError } {
+    let id = archive_id(info)?
+    let lock_path = "${path}.lock"
+    let outcome: std.Result<ArchiveRecord, InfoError> = try {
+        std.sys.Fs.with_lock(lock_path, .Exclusive) {
+            let result: std.Result<ArchiveRecord, InfoError> = try {
+                .Ok { value: record_archive_locked(path, id)? }
+            } catch {
+                e => .Err { error: e },
+            }
+            result
+        }?
+    } catch {
+        std.sys.IoError { .. } => fail info_error(.ArchiveWrite, "archive file could not be locked"),
+    }
+    match outcome {
+        .Ok { value } => value,
+        .Err { error } => fail error,
     }
 }
 

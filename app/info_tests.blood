@@ -314,6 +314,18 @@ test "simulation for an unarchived video reports would download without writes" 
         assert result.prints.is_empty()
         assert !std.sys.Fs.exists("/archive.txt")?
         assert !std.sys.Fs.exists("/archive.txt.tmp")?
+
+        let raw = "youtube dQw4w9WgXcQ\r\n\r\nyoutube dQw4w9WgXcQ\n"
+        std.sys.Fs.write("/raw.txt", std.bytes.of_str(raw))?
+        let skipped = simulate(sample_info(), SimulateOptions {
+            archive_path: .Some("/raw.txt"),
+            dump_json: false,
+            print_templates: Vec.new(),
+        })?
+        assert skipped.archived && !skipped.would_download
+        assert std.sys.Fs.read_text("/raw.txt")? == raw
+        assert !std.sys.Fs.exists("/raw.txt.lock")?
+        assert !std.sys.Fs.exists("/raw.txt.tmp")?
     }
 }
 
@@ -328,4 +340,42 @@ test "archive bounds reject oversized files, lines, and entry counts" {
     }
     let many = out.to_str() ?? ""
     assert archive_error_kind(many) == .Some(.ArchiveTooManyEntries)
+}
+
+test "archive writes reject generated archives beyond byte and entry limits" {
+    provide { std.sys.MemFs } {
+        let entries: Vec<str> = Vec.new()
+        let i: u64 = 0
+        while i < 4200 {
+            entries.push("g ${"a".repeat(250)}${i}")
+            i += 1
+        }
+        let too_big = Archive { entries }
+        let write_kind: Option<InfoErrorKind> = try {
+            write_archive("/oversized.txt", too_big)?
+            .None
+        } catch {
+            e => .Some(e.kind)
+        }
+        assert write_kind == .Some(.ArchiveTooLarge)
+        assert !std.sys.Fs.exists("/oversized.txt")?
+        assert !std.sys.Fs.exists("/oversized.txt.lock")?
+
+        let out = std.bytes.Bytes.with_capacity(MAX_ARCHIVE_ENTRIES * 16)
+        let j: u64 = 0
+        while j < MAX_ARCHIVE_ENTRIES {
+            out.push_str("g id${j}\n")
+            j += 1
+        }
+        let full_text = out.to_str() ?? ""
+        std.sys.Fs.write("/full.txt", std.bytes.of_str(full_text))?
+        let record_kind: Option<InfoErrorKind> = try {
+            let _ = record_archive("/full.txt", sample_info())?
+            .None
+        } catch {
+            e => .Some(e.kind)
+        }
+        assert record_kind == .Some(.ArchiveTooManyEntries)
+        assert std.sys.Fs.read_text("/full.txt")? == full_text
+    }
 }

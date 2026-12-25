@@ -197,6 +197,7 @@ Global options:
   -o, --output TEMPLATE      Output name template (planned P12-P13)
   -f, --format SELECTOR      Format selector (planned P14)
       --dump-json            Emit selected metadata as JSON (requires extractor wiring)
+      --no-dump-json         Disable JSON metadata output (default)
   -O, --print TEMPLATE       Print metadata with a template; repeatable
       --simulate             Simulate without writing files
       --no-simulate          Disable simulation (default)

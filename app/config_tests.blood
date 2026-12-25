@@ -72,6 +72,8 @@ test "P16 config keys map to metadata flags" {
     assert opts.print_templates[0] == "%(id)s"
     assert opts.print_templates[1] == "after_move:%(filepath)s"
     assert (opts.download_archive ?? "") == "archive.txt"
+    let disabled = app.options.parse(app.config.parse_text("dump-json = false\n")?)?
+    assert !disabled.dump_json
     let bad_bool = expect_config_error("simulate = SECRET_BOOL")
     assert bad_bool.message.contains("invalid boolean for 'simulate'")
     assert !bad_bool.message.contains("SECRET_BOOL")
