@@ -10,14 +10,16 @@ below and updated in every phase PR.
 ## Status
 
 P00 (plan and workspace gate), P01 (CLI contract), P02 (typed option parser),
-and P03 (error model, exits, redaction) are implemented. The binary `yt-blood`
-provides pipeline-oriented help, version output, deterministic
-`capabilities --json`, top-level download/transcript routing, typed parsing for
-long/short flags, `--flag=value`, repeatable headers, negations, and the `--`
-separator, plus stable exit codes and structured JSON errors. Error text and
-JSON redact headers, cookies, tokens, userinfo, and query signatures. Media
-download and transcript pipelines are still planned; invoking them now fails
-with a clear gap error.
+P03 (error model, exits, redaction), and P04 (output contract) are implemented.
+The binary `yt-blood` provides pipeline-oriented help, version output,
+deterministic `capabilities --json`, top-level download/transcript routing, typed
+parsing for long/short flags, `--flag=value`, repeatable headers, negations, and
+the `--` separator, plus stable exit codes and structured JSON errors. Each
+`--json` command emits one versioned result envelope (`schema_version`, `ok`,
+`command`, `empty`, `data`) or one error envelope on stdout; progress and
+diagnostics stay on stderr. Error text and JSON redact headers, cookies, tokens,
+userinfo, and query signatures. Media download and transcript pipelines are
+still planned; invoking them now fails with a clear gap error.
 
 - Implementation plan: [`TODO/plan.md`](TODO/plan.md)
 - Unplanned ideas: [`TODO/ideas.md`](TODO/ideas.md)
@@ -54,11 +56,14 @@ yt-blood --version                      # print version
 yt-blood capabilities --json            # machine-readable feature report
 ```
 
-Result data goes to stdout; progress, diagnostics, and errors go to stderr. Stable
-exit codes are `0` success, `1` expected runtime or partial failure, `2` usage or
-configuration error, and `101` internal invariant failure. The P01 CLI shell
-implements these streams, exits, help, version, and capabilities; the download and
-transcript pipelines are planned and currently fail with an explicit gap error.
+Result data goes to stdout; progress, diagnostics, and human-mode errors go to
+stderr. With `--json`, the single result or error envelope goes to stdout so
+automation can parse one deterministic document. Stable exit codes are `0`
+success, `1` expected runtime or partial failure, `2` usage or configuration
+error, and `101` internal invariant failure. The P01 CLI shell and P04 output
+contract implement these streams, exits, help, version, and capabilities; the
+download and transcript pipelines are planned and currently fail with an explicit
+gap error.
 
 ## Parity gaps
 
@@ -67,7 +72,7 @@ implemented is a gap.
 
 | Area | Status | Gaps and risks |
 | --- | --- | --- |
-| Download CLI and options | P01 CLI shell; P02 option parser; P03 error model; planned P04-P16, P33, P38 | Top-level modes, global flags, help, version, capabilities JSON, exit codes, and structured JSON errors exist. Typed option parsing covers long/short flags, `--flag=value`, repeatable headers, boolean negations, conflicts, numeric validation, and `--`. Error categories map to exits 1/2/101 and redact headers, cookies, tokens, userinfo, and query signatures. Config and the download pipeline are not implemented; invoking a download target fails with a clear gap error. |
+| Download CLI and options | P01 CLI shell; P02 option parser; P03 error model; P04 output contract; planned P05-P16, P33, P38 | Top-level modes, global flags, help, version, capabilities JSON, exit codes, structured JSON errors, and a versioned single-document result/empty/error envelope exist. Typed option parsing covers long/short flags, `--flag=value`, repeatable headers, boolean negations, conflicts, numeric validation, and `--`. Error categories map to exits 1/2/101 and redact headers, cookies, tokens, userinfo, and query signatures. Progress and diagnostics stay on stderr. Config and the download pipeline are not implemented; invoking a download target fails with a clear gap error. |
 | Networking, cookies, proxy, TLS | Planned P07-P11, P34 | No HTTP, config, cookie, or auth behavior is implemented. Blood TLS/crypto APIs are pre-alpha and unaudited in the 0.0.22 docs; P09 and P28 must validate them before depending on them. |
 | Format selection, filtering, templates | Planned P12-P16 | No selectors, templates, playlist filters, or output naming exist yet. |
 | Extractors | Planned P17-P23, P35-P37 | No extractor is implemented. Only pilot extractor waves are scheduled so far; the long-tail catalog must be added wave by wave with offline fixtures and documented gaps. |

@@ -1,0 +1,116 @@
+namespace app.output
+
+pub const SCHEMA_VERSION: u64 = 1
+
+@derive(std.Json)
+pub struct ResultEnvelope<T> {
+    pub schema_version: u64
+    pub ok: bool
+    pub command: str
+    pub empty: bool
+    pub data: T
+}
+
+@derive(std.Json)
+pub struct EmptyData {
+    pub message: str
+}
+
+priv fn with_newline(text: str) -> str {
+    if text.ends_with("\n") {
+        text.clone()
+    } else {
+        "${text}\n"
+    }
+}
+
+pub fn result_document<T: std.Json>(command: str, move data: T) -> str {
+    let envelope = ResultEnvelope {
+        schema_version: SCHEMA_VERSION,
+        ok: true,
+        command: command.clone(),
+        empty: false,
+        data,
+    }
+    "${std.json.encode(envelope)}\n"
+}
+
+priv fn empty_document(command: str, message: str) -> str {
+    let envelope = ResultEnvelope {
+        schema_version: SCHEMA_VERSION,
+        ok: true,
+        command: command.clone(),
+        empty: true,
+        data: EmptyData { message: message.clone() },
+    }
+    "${std.json.encode(envelope)}\n"
+}
+
+pub fn error_document(err: app.errors.AppError) -> str {
+    app.errors.render_json(err)
+}
+
+pub fn emit_result(document: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(with_newline(document))?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+priv fn emit_progress(line: str, enabled: bool) needs { std.sys.Stdio } {
+    if enabled && line.len() > 0 {
+        std.sys.Stdio.eprintln("progress: $line")
+    }
+}
+
+priv fn emit_diagnostic(line: str) needs { std.sys.Stdio } {
+    if line.len() > 0 {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+@derive(std.Json)
+priv struct Sample {
+    name: str
+    count: u64
+}
+
+test "success envelope has stable field order and schema version" {
+    let doc = app.output.result_document("sample", Sample { name: "a", count: 2 })
+    let expected = "{\"schema_version\":1,\"ok\":true,\"command\":\"sample\",\"empty\":false,\"data\":{\"name\":\"a\",\"count\":2}}\n"
+    assert doc == expected
+    assert app.output.result_document("sample", Sample { name: "a", count: 2 }) == expected
+    assert doc.ends_with("\n")
+}
+
+test "empty envelope is a deterministic success document" {
+    let doc = app.output.empty_document("transcript", "no captions")
+    let expected = "{\"schema_version\":1,\"ok\":true,\"command\":\"transcript\",\"empty\":true,\"data\":{\"message\":\"no captions\"}}\n"
+    assert doc == expected
+    assert doc.ends_with("\n")
+}
+
+test "error envelope keeps the versioned error shape and newline" {
+    let doc = app.output.error_document(app.errors.make(.Network, "boom"))
+    let expected = "{\"schema_version\":1,\"ok\":false,\"error\":{\"code\":\"network_error\",\"category\":\"network\",\"message\":\"boom\",\"exit_code\":1}}\n"
+    assert doc == expected
+}
+
+test "result stream is single document and progress stays on stderr" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let doc = app.output.result_document("sample", Sample { name: "a", count: 1 })
+        assert app.output.emit_result(doc) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == doc
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        app.output.emit_progress("50%", true)
+        app.output.emit_progress("hidden", false)
+        app.output.emit_diagnostic("note")
+        assert std.sys.Stdio.Capture.stdout_text()? == doc
+        assert std.sys.Stdio.Capture.stderr_text()? == "progress: 50%\nnote\n"
+    }
+}
