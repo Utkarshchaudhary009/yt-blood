@@ -1,0 +1,448 @@
+namespace app.http
+
+@derive(Copy, Eq, Show)
+pub enum HttpErrorKind {
+    InvalidRequest
+    Timeout
+    Network
+    Cancelled
+    RedirectLimit
+    ResponseTooLarge
+    HttpStatus
+}
+
+@derive(Eq, Show)
+pub struct HttpError {
+    pub kind: HttpErrorKind
+    pub status: u16
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct Request {
+    pub url: str
+    pub method: str
+    pub headers: Vec<(str, str)>
+    pub range: Option<ByteRange>
+    pub timeout_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct Response {
+    pub url: str
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: str
+    pub redirects: u64
+}
+
+@derive(Eq, Show)
+pub enum ExchangeResult {
+    Response { status: u16, headers: Vec<(str, str)>, body: str }
+    Timeout
+    Network { message: str }
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClientConfig {
+    pub timeout_ms: u64
+    pub max_redirects: u64
+    pub max_retries: u64
+    pub max_body_bytes: u64
+    pub backoff_base_ms: u64
+    pub backoff_cap_ms: u64
+    pub retry_after_cap_ms: u64
+}
+
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 64 * 1024 * 1024
+pub const DEFAULT_BACKOFF_BASE_MS: u64 = 250
+pub const DEFAULT_BACKOFF_CAP_MS: u64 = 30_000
+pub const DEFAULT_RETRY_AFTER_CAP_MS: u64 = 60_000
+
+priv fn default_config() -> ClientConfig {
+    ClientConfig {
+        timeout_ms: 30_000,
+        max_redirects: 10,
+        max_retries: 3,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        backoff_base_ms: DEFAULT_BACKOFF_BASE_MS,
+        backoff_cap_ms: DEFAULT_BACKOFF_CAP_MS,
+        retry_after_cap_ms: DEFAULT_RETRY_AFTER_CAP_MS,
+    }
+}
+
+priv fn config_from_options(opts: app.options.Options) -> ClientConfig {
+    let cap = match opts.max_filesize {
+        .Some(bytes) => bytes,
+        .None => DEFAULT_MAX_BODY_BYTES,
+    }
+    ClientConfig {
+        timeout_ms: opts.timeout_secs * 1000,
+        max_redirects: opts.max_redirects,
+        max_retries: opts.retries,
+        max_body_bytes: cap,
+        backoff_base_ms: DEFAULT_BACKOFF_BASE_MS,
+        backoff_cap_ms: DEFAULT_BACKOFF_CAP_MS,
+        retry_after_cap_ms: DEFAULT_RETRY_AFTER_CAP_MS,
+    }
+}
+
+priv fn http_error(kind: HttpErrorKind, status: u16, message: str) -> HttpError {
+    HttpError { kind, status, message: message.clone() }
+}
+
+priv fn to_app_error(err: HttpError) -> app.errors.AppError {
+    app.errors.make(.Network, err.message)
+}
+
+priv fn make_request(url: str, headers: Vec<(str, str)>) -> Request {
+    Request {
+        url: url.clone(),
+        method: "GET",
+        headers: headers.clone(),
+        range: .None,
+        timeout_ms: 30_000,
+    }
+}
+
+priv fn with_range(request: Request, range: ByteRange) -> Request {
+    Request {
+        url: request.url.clone(),
+        method: request.method.clone(),
+        headers: request.headers.clone(),
+        range: .Some(range),
+        timeout_ms: request.timeout_ms,
+    }
+}
+
+priv const USER_AGENT: str = "yt-blood/0.1.0"
+
+priv fn default_headers() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push(("User-Agent", USER_AGENT))
+    out
+}
+
+priv fn ascii_lower_bytes(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn header_value(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    let wanted = ascii_lower_bytes(name)
+    for (key, value) in headers {
+        if ascii_lower_bytes(key) == wanted {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_header(headers: Vec<(str, str)>, name: str) -> bool {
+    header_value(headers, name).is_some()
+}
+
+priv fn range_header(range: ByteRange) -> str {
+    match range.end {
+        .Some(end) => "bytes=${range.start}-${end}",
+        .None => "bytes=${range.start}-",
+    }
+}
+
+priv fn validate_request(request: Request) -> bool fails { HttpError } {
+    if request.url.is_empty() {
+        fail http_error(.InvalidRequest, 0, "request URL is empty")
+    }
+    if !request.url.starts_with("http://") && !request.url.starts_with("https://") {
+        fail http_error(.InvalidRequest, 0, "request URL must use http or https")
+    }
+    if let_Some_range_is_invalid(request.range) {
+        fail http_error(.InvalidRequest, 0, "byte range end must not be smaller than start")
+    }
+    true
+}
+
+priv fn let_Some_range_is_invalid(range: Option<ByteRange>) -> bool {
+    match range {
+        .Some(value) => match value.end {
+            .Some(end) => end < value.start,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn prepared_request(request: Request, config: ClientConfig) -> Request {
+    let headers: Vec<(str, str)> = []
+    for header in request.headers {
+        headers.push((header.0.clone(), header.1.clone()))
+    }
+    if !has_header(headers, "user-agent") {
+        headers.push(("User-Agent", USER_AGENT))
+    }
+    if request.range is .Some(range) {
+        if !has_header(headers, "range") {
+            headers.push(("Range", range_header(range)))
+        }
+    }
+    Request {
+        url: request.url.clone(),
+        method: request.method.clone(),
+        headers,
+        range: request.range,
+        timeout_ms: config.timeout_ms,
+    }
+}
+
+priv fn is_redirect(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+priv fn is_retryable(status: u16) -> bool {
+    status == 408 || status == 425 || status == 429
+        || (status >= 500 && status <= 599)
+}
+
+priv fn origin_of(url: str) -> str {
+    let i: u64 = 0
+    if url.starts_with("https://") {
+        i = 8
+    } else if url.starts_with("http://") {
+        i = 7
+    } else {
+        return ""
+    }
+    let end = i
+    while end < url.len() {
+        let b = url.byte(end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        end += 1
+    }
+    url[..end].clone()
+}
+
+priv fn directory_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            return path[..i + 1].clone()
+        }
+    }
+    ""
+}
+
+priv fn resolve_redirect(base_url: str, location: str) -> str {
+    let loc = location.trim().clone()
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return loc
+    }
+    let origin = origin_of(base_url)
+    if origin.is_empty() {
+        return loc
+    }
+    if loc.starts_with("//") {
+        if origin.starts_with("https://") {
+            return "https:${loc}"
+        }
+        return "http:${loc}"
+    }
+    let origin_end = {
+        let i = 0
+        while i < origin.len() && origin.byte(i) != '?' && origin.byte(i) != '#' {
+            i += 1
+        }
+        i
+    }
+    let base_no_fragment = if origin.len() > origin_end { origin[..origin_end].clone() } else { origin.clone() }
+    if loc.starts_with("/") {
+        return "${base_no_fragment}${loc}"
+    }
+    let without_fragment = {
+        let i = 0
+        while i < base_url.len() && base_url.byte(i) != '?' && base_url.byte(i) != '#' {
+            i += 1
+        }
+        base_url[..i].clone()
+    }
+    let dir = directory_of(without_fragment)
+    if dir.is_empty() {
+        return "${base_no_fragment}/${loc}"
+    }
+    "${dir}${loc}"
+}
+
+priv fn parse_retry_after(headers: Vec<(str, str)>, cap_ms: u64) -> Option<u64> {
+    let raw = header_value(headers, "retry-after")
+    if raw is .None {
+        return .None
+    }
+    let value = (raw ?? "").trim().clone()
+    if value.is_empty() {
+        return .None
+    }
+    let seconds = try {
+        std.num.parse_u64(value)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let sec_ms = if seconds > cap_ms / 1000 + 1 {
+        cap_ms
+    } else {
+        seconds * 1000
+    }
+    .Some(if sec_ms > cap_ms { cap_ms } else { sec_ms })
+}
+
+priv fn backoff_delay(config: ClientConfig, retry_index: u64) -> u64 {
+    if config.backoff_base_ms == 0 || config.backoff_cap_ms == 0 {
+        return 0
+    }
+    let shift = if retry_index > 62 { 62 } else { retry_index }
+    let factor = 1u64 << shift
+    if config.backoff_base_ms > config.backoff_cap_ms / factor {
+        return config.backoff_cap_ms
+    }
+    let delay = config.backoff_base_ms * factor
+    if delay > config.backoff_cap_ms {
+        config.backoff_cap_ms
+    } else {
+        delay
+    }
+}
+
+priv fn fetch(
+    config: ClientConfig,
+    request: Request,
+    send: Request -> ExchangeResult,
+    sleep_ms: (u64) -> (),
+    cancelled: () -> bool,
+) -> Response fails { HttpError } {
+    let _ = validate_request(request)?
+    let initial = prepared_request(request, config)
+    let current_url = initial.url.clone()
+    let request_headers = initial.headers.clone()
+    let request_method = initial.method.clone()
+    let request_range = initial.range
+    let visited: Vec<str> = []
+    visited.push(current_url.clone())
+    let redirects: u64 = 0
+    let retry_index: u64 = 0
+
+    while true {
+        if cancelled() {
+            fail http_error(.Cancelled, 0, "request cancelled")
+        }
+        let url = current_url.clone()
+        let attempt = prepared_request(Request {
+            url: url.clone(),
+            method: request_method.clone(),
+            headers: request_headers.clone(),
+            range: request_range,
+            timeout_ms: config.timeout_ms,
+        }, config)
+        let outcome = send(attempt)
+        match outcome {
+            .Cancelled => fail http_error(.Cancelled, 0, "request cancelled"),
+            .Timeout => {
+                if retry_index < config.max_retries {
+                    let delay = backoff_delay(config, retry_index)
+                    if cancelled() {
+                        fail http_error(.Cancelled, 0, "request cancelled")
+                    }
+                    sleep_ms(delay)
+                    retry_index += 1
+                    continue
+                }
+                fail http_error(.Timeout, 0, "request timed out")
+            },
+            .Network { message } => {
+                if retry_index < config.max_retries {
+                    let delay = backoff_delay(config, retry_index)
+                    if cancelled() {
+                        fail http_error(.Cancelled, 0, "request cancelled")
+                    }
+                    sleep_ms(delay)
+                    retry_index += 1
+                    continue
+                }
+                fail http_error(.Network, 0, app.errors.redact(message))
+            },
+            .Response { status, headers, body } => {
+                if is_redirect(status) {
+                    let location = header_value(headers.clone(), "location")
+                    if location is .None {
+                        fail http_error(.HttpStatus, status, "redirect response is missing Location")
+                    }
+                    if redirects >= config.max_redirects {
+                        fail http_error(.RedirectLimit, status, "redirect limit exceeded")
+                    }
+                    let next_url = resolve_redirect(url, location ?? "")
+                    if next_url.is_empty() {
+                        fail http_error(.RedirectLimit, status, "redirect target is invalid")
+                    }
+                    for seen in visited {
+                        if seen == next_url {
+                            fail http_error(.RedirectLimit, status, "redirect loop detected")
+                        }
+                    }
+                    visited.push(next_url.clone())
+                    current_url = next_url
+                    redirects += 1
+                    retry_index = 0
+                    continue
+                }
+                if is_retryable(status) {
+                    if retry_index < config.max_retries {
+                        let retry_after = parse_retry_after(headers, config.retry_after_cap_ms)
+                        let delay = match retry_after {
+                            .Some(ms) => ms,
+                            .None => backoff_delay(config, retry_index),
+                        }
+                        if cancelled() {
+                            fail http_error(.Cancelled, 0, "request cancelled")
+                        }
+                        sleep_ms(delay)
+                        retry_index += 1
+                        continue
+                    }
+                    fail http_error(.HttpStatus, status, "HTTP status ${status} after ${retry_index + 1} attempt(s)")
+                }
+                if status < 200 || status >= 300 {
+                    fail http_error(.HttpStatus, status, "HTTP status ${status}")
+                }
+                if body.len() > config.max_body_bytes {
+                    fail http_error(.ResponseTooLarge, status, "response body exceeds configured limit")
+                }
+                return Response {
+                    url,
+                    status,
+                    headers,
+                    body,
+                    redirects,
+                }
+            },
+        }
+    }
+    fail http_error(.Network, 0, "request failed")
+}

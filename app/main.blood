@@ -67,8 +67,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P08",
-        status: "config-precedence",
+        phase: "P09",
+        status: "http-client",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: false },
@@ -135,7 +135,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: config and environment precedence (P08); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: bounded HTTP client (P09); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -194,10 +194,10 @@ Exit codes:
   0 success, 1 runtime or partial failure, 2 usage/configuration error, 101 internal error
 
 Current limits:
-  Config loading and precedence (P08), target normalization (P07), option
-  parsing (P02), the error model (P03), and the output contract (P04) are
-  implemented. Download and transcript pipelines are planned phases; see
-  README parity gaps. Invoking them now fails clearly.
+  The bounded HTTP client (P09), config loading and precedence (P08), target
+  normalization (P07), option parsing (P02), the error model (P03), and the
+  output contract (P04) are implemented. Download and transcript pipelines are
+  planned phases; see README parity gaps. Invoking them now fails clearly.
 
 Configuration:
   File: --config-location FILE, else $YT_BLOOD_CONFIG_LOCATION, else
