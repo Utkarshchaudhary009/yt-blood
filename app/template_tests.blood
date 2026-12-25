@@ -476,3 +476,165 @@ test "collision suffix fails safely when the extension leaves no room" {
         assert rejected
     }
 }
+
+priv fn context_advanced() -> TemplateContext {
+    TemplateContext {
+        id: .Some("abc123"),
+        title: .Some("My Video"),
+        ext: .Some("mp4"),
+        uploader: .Some("Channel"),
+        upload_date: .Some("20261225"),
+        duration: .None,
+        playlist: .Some("Playlist"),
+        playlist_index: .Some("2"),
+        playlist_count: .Some("10"),
+        playlist_id: .Some("PL1"),
+        playlist_title: .Some("Playlist Title"),
+        collection: .Some("Collection"),
+        collection_index: .Some("3"),
+        collection_count: .Some("4"),
+    }
+}
+
+priv fn error_kind_name(kind: TemplateErrorKind) -> str {
+    match kind {
+        .UnclosedField => "UnclosedField",
+        .EmptyField => "EmptyField",
+        .InvalidFieldName => "InvalidFieldName",
+        .UnsupportedSyntax => "UnsupportedSyntax",
+        .UnsupportedSpec => "UnsupportedSpec",
+        .UnknownField => "UnknownField",
+        .MissingField => "MissingField",
+        .EmptyAlternative => "EmptyAlternative",
+        .TooComplex => "TooComplex",
+        .UnsafePath => "UnsafePath",
+        .EmptyFilename => "EmptyFilename",
+        .TooLong => "TooLong",
+        .Collision => "Collision",
+    }
+}
+
+priv fn config_for_case(mode: str, missing: str) -> TemplateConfig {
+    let filename_mode: FilenameMode = if mode == "restricted" { .Restricted } else { .Unicode }
+    let missing_policy: MissingFieldPolicy = if missing == "empty" {
+        .Empty
+    } else if missing == "error" {
+        .Error
+    } else {
+        .NA
+    }
+    TemplateConfig {
+        output_root: "/out",
+        max_filename_bytes: DEFAULT_MAX_FILENAME_BYTES,
+        max_path_bytes: DEFAULT_MAX_PATH_BYTES,
+        missing: missing_policy,
+        allow_collision_suffix: false,
+        max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
+        filename_mode,
+    }
+}
+
+test "advanced template fixture table matches expected paths and failures" {
+    provide { std.sys.Host } {
+        let table = std.sys.Fs.read_text("tests/fixtures/templates/advanced_cases.tsv")?
+        let context = context_advanced()
+        let lines = table.split("\n")
+        let checked: u64 = 0
+        for line in lines {
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            let columns = line.split("\t")
+            assert columns.len() == 4
+            let template = columns[0]
+            let config = config_for_case(columns[1], columns[2])
+            let expected = columns[3]
+            if expected.starts_with("error:") {
+                let expected_kind = expected["error:".len()..].clone()
+                let actual_kind = try {
+                    let _ = render_path(template, context, config)?
+                    "none"
+                } catch {
+                    e => error_kind_name(e.kind)
+                }
+                assert actual_kind == expected_kind
+            } else {
+                let result = render_path(template, context, config)?
+                assert result.relative == expected
+            }
+            checked += 1
+        }
+        assert checked == 24
+    }
+}
+
+test "restricted filenames replace unicode and spaces while unicode mode preserves them" {
+    let context = TemplateContext {
+        id: .None,
+        title: .Some("My File: café & more"),
+        ext: .Some("mp4"),
+        uploader: .None,
+        upload_date: .None,
+        duration: .None,
+    }
+    let restricted = render_path_fs("%(title)s.%(ext)s", context, TemplateConfig {
+        output_root: "/out",
+        max_filename_bytes: DEFAULT_MAX_FILENAME_BYTES,
+        max_path_bytes: DEFAULT_MAX_PATH_BYTES,
+        missing: .NA,
+        allow_collision_suffix: false,
+        max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
+        filename_mode: .Restricted,
+    })?
+    assert restricted.relative == "My_File__caf____more.mp4"
+    let unicode = render_path_fs("%(title)s.%(ext)s", context, default_config("/out"))?
+    assert unicode.relative == "My File_ café & more.mp4"
+}
+
+test "advanced template bounds reject oversized templates and field counts" {
+    let config = default_config("/out")
+    let context = context_advanced()
+    let too_many_alternatives = try {
+        let _ = render_path_fs("%(title,id,ext,uploader,upload_date,duration,playlist,playlist_index,playlist_count|X)s", context, config)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert too_many_alternatives
+    let too_long_replacement = try {
+        let replacement = "x".repeat(MAX_REPLACEMENT_BYTES + 1)
+        let template = "%(title&${replacement})s"
+        let _ = render_path_fs(template, context, config)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert too_long_replacement
+    let many_fields = std.bytes.Bytes.with_capacity(MAX_TEMPLATE_FIELDS * 8 + 8)
+    let i: u64 = 0
+    while i <= MAX_TEMPLATE_FIELDS {
+        many_fields.push_str("%(id)s")
+        i += 1
+    }
+    let template = many_fields.to_str() ?? ""
+    let too_many_fields = try {
+        let _ = render_path_fs(template, context, config)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert too_many_fields
+    let big = std.bytes.Bytes.with_capacity(MAX_TEMPLATE_BYTES + 1)
+    let j: u64 = 0
+    while j <= MAX_TEMPLATE_BYTES {
+        big.push_byte('a')
+        j += 1
+    }
+    let too_long_template = try {
+        let _ = render_path_fs(big.to_str() ?? "", context, config)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert too_long_template
+}
