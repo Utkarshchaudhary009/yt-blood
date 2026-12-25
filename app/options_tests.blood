@@ -29,7 +29,6 @@ test "long and short value options accept space and equals forms" {
     let opts = app.options.parse([
         "--output=out/%(id)s.%(ext)s",
         "-f", "best[height<=720]",
-        "--format=worst",
         "--retries=5",
         "--timeout", "12",
         "--max-redirects=4",
@@ -39,7 +38,7 @@ test "long and short value options accept space and equals forms" {
         "--config-location=cfg",
     ])?
     assert (opts.output ?? "") == "out/%(id)s.%(ext)s"
-    assert (opts.format ?? "") == "worst"
+    assert (opts.format ?? "") == "best[height<=720]"
     assert opts.retries == 5
     assert opts.timeout_secs == 12
     assert opts.max_redirects == 4
@@ -47,6 +46,20 @@ test "long and short value options accept space and equals forms" {
     assert (opts.proxy ?? "") == "http://127.0.0.1:8080"
     assert (opts.cookies ?? "") == "cookies.txt"
     assert (opts.config_location ?? "") == "cfg"
+    let equals = app.options.parse(["--format=worst", "--cookie=jar.txt", "--add-header=X-A: 1"])?
+    assert (equals.format ?? "") == "worst"
+    assert (equals.cookies ?? "") == "jar.txt"
+    assert equals.headers[0] == "X-A: 1"
+}
+
+test "lone dash is accepted as a value and negative numbers are invalid values" {
+    let opts = app.options.parse(["-o", "-", "-H", "X-A: 1"])?
+    assert (opts.output ?? "") == "-"
+    let missing = expect_error(["--output", "--json"])
+    assert missing.kind == .MissingValue
+    let negative = expect_error(["--retries", "-1"])
+    assert negative.kind == .InvalidValue
+    assert negative.message.contains("--retries")
 }
 
 test "short output equals form works" {

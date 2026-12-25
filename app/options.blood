@@ -218,7 +218,14 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 }
                 raw_value
             } else {
-                if i >= args.len() || args[i].starts_with("-") {
+                if i >= args.len() {
+                    fail parse_error(.MissingValue, "option ${name} requires a value")
+                }
+                let candidate = args[i]
+                let is_negative_number = candidate.starts_with("-") && candidate.len() > 1
+                    && candidate.byte(1) >= '0' && candidate.byte(1) <= '9'
+                let looks_like_flag = candidate.starts_with("-") && candidate != "-" && !is_negative_number
+                if looks_like_flag {
                     fail parse_error(.MissingValue, "option ${name} requires a value")
                 }
                 let next = args[i].clone()

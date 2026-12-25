@@ -96,7 +96,9 @@ priv fn capabilities_report() -> CapabilityReport {
             "--format",
             "-H",
             "--header",
+            "--add-header",
             "--cookies",
+            "--cookie",
             "--proxy",
             "--retries",
             "--timeout",
@@ -175,7 +177,9 @@ Global options:
   -o, --output TEMPLATE      Output name template (planned P12-P13)
   -f, --format SELECTOR      Format selector (planned P14)
   -H, --header LINE          Add request header; repeatable
+      --add-header LINE      Alias for --header
       --cookies FILE         Netscape cookie file
+      --cookie FILE          Alias for --cookies
       --proxy URL            HTTP/SOCKS proxy URL
       --retries N            Retry attempts for transient failures (default 3)
       --timeout SECONDS      Connect/read timeout in seconds (default 30)
