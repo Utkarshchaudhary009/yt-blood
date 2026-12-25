@@ -23,3 +23,5 @@
 %title	unicode	na	error:UnsupportedSyntax
 %(bad-name)s	unicode	na	error:InvalidFieldName
 %()s	unicode	na	error:EmptyField
+%(duration|a/b)s	unicode	na	a_b
+%(duration|..)s	unicode	na	error:UnsafePath

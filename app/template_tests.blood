@@ -564,7 +564,7 @@ test "advanced template fixture table matches expected paths and failures" {
             }
             checked += 1
         }
-        assert checked == 24
+        assert checked == 26
     }
 }
 

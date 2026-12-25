@@ -471,7 +471,7 @@ priv fn resolve_field(
         }
     }
     if default is .Some(text) {
-        return text.clone()
+        return sanitize_text(text)
     }
     let first_name = choices[0].name.clone()
     match config.missing {
