@@ -157,3 +157,23 @@ test "config discovery precedence and missing defaults" {
     assert app.config.has_explicit_location(.None, explicit_env)
     assert !app.config.has_explicit_location(.None, home_only)
 }
+
+test "geo ip tls request boundaries map through file and environment" {
+    let file_text = "geo-bypass = true\ngeo-bypass-country = gb\ngeo-bypass-ip-block = 203.0.113.0/24\nforce-ip = ipv6\n"
+    let map = env([("YT_BLOOD_FORCE_IP", "ipv4")])
+    let args = app.config.merged_argv(.Some(file_text), map, [], .Default)?
+    let opts = app.options.parse(args)?
+    assert opts.geo_bypass
+    assert (opts.geo_bypass_country ?? "") == "gb"
+    assert (opts.geo_bypass_ip_block ?? "") == "203.0.113.0/24"
+    assert opts.force_ip == .V4
+    let invalid = env([("YT_BLOOD_FORCE_IP", "SECRET_IP")])
+    let err = try {
+        let _ = app.config.env_args(invalid)?
+        app.config.ConfigError { message: "expected failure" }
+    } catch {
+        e => e
+    }
+    assert err.message.contains("YT_BLOOD_FORCE_IP")
+    assert !err.message.contains("SECRET_IP")
+}

@@ -1,0 +1,789 @@
+namespace app.request
+
+@derive(Copy, Eq, Show)
+pub enum RequestErrorKind {
+    InvalidHeader
+    InvalidCookie
+    InvalidNetrc
+    InvalidProxy
+    InvalidGeo
+    InvalidIp
+    UnsupportedTls
+}
+
+@derive(Eq, Show)
+pub struct RequestError {
+    pub kind: RequestErrorKind
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum TlsMode {
+    Verify
+    Insecure
+}
+
+@derive(Copy, Eq, Show)
+pub struct TlsOptions {
+    pub mode: TlsMode
+}
+
+@derive(Eq, Show)
+pub struct Cookie {
+    pub domain: str
+    pub include_subdomains: bool
+    pub path: str
+    pub secure: bool
+    pub expires: u64
+    pub name: str
+    pub value: str
+    pub http_only: bool
+}
+
+@derive(Eq, Show)
+pub struct CookieJar {
+    pub cookies: Vec<Cookie>
+}
+
+@derive(Eq, Show)
+pub struct NetrcEntry {
+    pub machine: Option<str>
+    pub login: str
+    pub password: str
+}
+
+@derive(Eq, Show)
+pub struct Netrc {
+    pub entries: Vec<NetrcEntry>
+}
+
+@derive(Eq, Show)
+pub struct RequestOptions {
+    pub headers: Vec<(str, str)>
+    pub cookies: CookieJar
+    pub netrc: Netrc
+    pub proxy: Option<str>
+    pub geo_bypass: bool
+    pub geo_country: Option<str>
+    pub geo_ip_block: Option<str>
+    pub force_ip: app.options.ForceIp
+    pub tls: TlsOptions
+}
+
+priv fn request_error(kind: RequestErrorKind, message: str) -> RequestError {
+    RequestError { kind, message: message.clone() }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_space(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
+        || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_'
+        || b == '`' || b == '|' || b == '~'
+}
+
+priv fn valid_header_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        if !is_token_char(name.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_header(line: str) -> (str, str) fails { RequestError } {
+    if has_control(line) {
+        fail request_error(.InvalidHeader, "request header contains a forbidden control character")
+    }
+    let colon = try {
+        line.find(":")?
+    } catch {
+        _ => fail request_error(.InvalidHeader, "request header must use the form 'Name: Value'"),
+    }
+    let name = line[..colon].trim().clone()
+    let value = line[colon + 1..].trim().clone()
+    if !valid_header_name(name) {
+        fail request_error(.InvalidHeader, "request header name is invalid")
+    }
+    (name, value)
+}
+
+priv fn parse_headers(lines: Vec<str>) -> Vec<(str, str)> fails { RequestError } {
+    let out: Vec<(str, str)> = []
+    for line in lines {
+        let header = parse_header(line)?
+        out.push(header)
+    }
+    out
+}
+
+priv fn find_header(headers: Vec<(str, str)>, name: str) -> Option<u64> {
+    let wanted = ascii_lower(name)
+    let i: u64 = 0
+    while i < headers.len() {
+        if ascii_lower(headers[i].0) == wanted {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn merge_headers(base: Vec<(str, str)>, overrides: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for header in base {
+        out.push((header.0.clone(), header.1.clone()))
+    }
+    for header in overrides {
+        match find_header(out, header.0) {
+            .Some(index) => {
+                out[index] = (header.0.clone(), header.1.clone())
+            },
+            .None => out.push((header.0.clone(), header.1.clone())),
+        }
+    }
+    out
+}
+
+priv fn default_headers() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push(("User-Agent", "yt-blood/0.1.0"))
+    out
+}
+
+priv fn split_tabs(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= line.len() {
+        if i == line.len() || line.byte(i) == '\t' {
+            out.push(line[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+        line[..line.len() - 1].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn parse_bool_field(text: str) -> Option<bool> {
+    let lower = ascii_lower(text.trim())
+    if lower == "true" {
+        .Some(true)
+    } else if lower == "false" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_cookies(text: str) -> CookieJar fails { RequestError } {
+    let cookies: Vec<Cookie> = []
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let line = strip_cr(raw)
+        if line.trim().is_empty() {
+            continue
+        }
+        let http_only = false
+        let content = if line.starts_with("#HttpOnly_") {
+            http_only = true
+            line[10..].clone()
+        } else if line.starts_with("#") {
+            continue
+        } else {
+            line.clone()
+        }
+        let fields = split_tabs(content)
+        if fields.len() != 7 {
+            fail request_error(.InvalidCookie, "cookie line ${line_no}: expected 7 tab-separated fields")
+        }
+        let domain = fields[0].trim().clone()
+        if domain.starts_with(".") {
+            domain = domain[1..].clone()
+        }
+        if domain.is_empty() || has_space(domain) || has_control(domain) {
+            fail request_error(.InvalidCookie, "cookie line ${line_no}: invalid domain")
+        }
+        let flag = match parse_bool_field(fields[1]) {
+            .Some(value) => value,
+            .None => fail request_error(.InvalidCookie, "cookie line ${line_no}: invalid subdomain flag"),
+        }
+        let path = if fields[2].is_empty() { "/" } else { fields[2].clone() }
+        if has_control(path) || has_space(path) {
+            fail request_error(.InvalidCookie, "cookie line ${line_no}: invalid path")
+        }
+        let secure = match parse_bool_field(fields[3]) {
+            .Some(value) => value,
+            .None => fail request_error(.InvalidCookie, "cookie line ${line_no}: invalid secure flag"),
+        }
+        let expires = try {
+            std.num.parse_u64(fields[4].trim())?
+        } catch {
+            std.Malformed { .. } => fail request_error(.InvalidCookie, "cookie line ${line_no}: invalid expiry"),
+            std.Overflow { .. } => fail request_error(.InvalidCookie, "cookie line ${line_no}: invalid expiry"),
+        }
+        let name = fields[5].clone()
+        let value = fields[6].clone()
+        if name.is_empty() || has_control(name) || has_space(name) || name.contains(";") {
+            fail request_error(.InvalidCookie, "cookie line ${line_no}: invalid cookie name")
+        }
+        if has_control(value) || has_space(value) || value.contains(";") {
+            fail request_error(.InvalidCookie, "cookie line ${line_no}: invalid cookie value")
+        }
+        cookies.push(Cookie {
+            domain: ascii_lower(domain),
+            include_subdomains: flag || fields[0].trim().starts_with("."),
+            path,
+            secure,
+            expires,
+            name,
+            value,
+            http_only,
+        })
+    }
+    CookieJar { cookies }
+}
+
+@derive(Eq, Show)
+priv struct ParsedUrl {
+    https: bool
+    host: str
+    path: str
+}
+
+priv fn parse_url(url: str) -> Option<ParsedUrl> {
+    let start: u64 = 0
+    let https = false
+    if url.starts_with("https://") {
+        start = 8
+        https = true
+    } else if url.starts_with("http://") {
+        start = 7
+    } else {
+        return .None
+    }
+    let authority_end = {
+        let i = start
+        while i < url.len() {
+            let b = url.byte(i)
+            if b == '/' || b == '?' || b == '#' {
+                break
+            }
+            i += 1
+        }
+        i
+    }
+    let host = url[start..authority_end].clone()
+    let at = host.rfind("@") ?? 0
+    if host.contains("@") {
+        host = host[at + 1..].clone()
+    }
+    if host.starts_with("[") {
+        let close = host.find("]") ?? 0
+        if close == 0 {
+            return .None
+        }
+        host = host[1..close].clone()
+    } else if host.contains(":") {
+        let colon = host.find(":") ?? host.len()
+        host = host[..colon].clone()
+    }
+    if host.is_empty() {
+        return .None
+    }
+    let path = if authority_end >= url.len() || url.byte(authority_end) == '#' {
+        "/"
+    } else if url.byte(authority_end) == '?' {
+        "/"
+    } else {
+        let end = {
+            let i = authority_end
+            while i < url.len() && url.byte(i) != '?' && url.byte(i) != '#' {
+                i += 1
+            }
+            i
+        }
+        url[authority_end..end].clone()
+    }
+    .Some(ParsedUrl { https, host: ascii_lower(host), path })
+}
+
+priv fn cookie_header(jar: CookieJar, url: str, now_secs: u64) -> Option<str> {
+    let parsed = match parse_url(url) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let out: Vec<str> = []
+    for cookie in jar.cookies {
+        let domain = cookie.domain
+        let host_ok = parsed.host == domain
+            || (cookie.include_subdomains && parsed.host.ends_with(".${domain}"))
+        let path_ok = parsed.path.starts_with(cookie.path)
+        let secure_ok = !cookie.secure || parsed.https
+        let expiry_ok = cookie.expires == 0 || cookie.expires > now_secs
+        if host_ok && path_ok && secure_ok && expiry_ok {
+            out.push("${cookie.name}=${cookie.value}")
+        }
+    }
+    if out.is_empty() {
+        return .None
+    }
+    let joined = ""
+    let i: u64 = 0
+    while i < out.len() {
+        if i > 0 {
+            joined = "${joined}; "
+        }
+        joined = "${joined}${out[i]}"
+        i += 1
+    }
+    .Some(joined)
+}
+
+@derive(Eq, Show)
+priv enum NetrcScope {
+    None
+    Default
+    Machine { host: str }
+}
+
+priv fn netrc_tokens(line: str, line_no: u64) -> Vec<str> fails { RequestError } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '#' {
+            break
+        }
+        if b == '"' {
+            i += 1
+            let token = ""
+            let closed = false
+            while i < line.len() {
+                let c = line.byte(i)
+                if c == '\\' && i + 1 < line.len() {
+                    token = "${token}${line[i + 1..i + 2]}"
+                    i += 2
+                    continue
+                }
+                if c == '"' {
+                    closed = true
+                    i += 1
+                    break
+                }
+                token = "${token}${line[i..i + 1]}"
+                i += 1
+            }
+            if !closed {
+                fail request_error(.InvalidNetrc, "netrc line ${line_no}: unterminated quoted token")
+            }
+            out.push(token)
+            continue
+        }
+        let start = i
+        while i < line.len() {
+            let c = line.byte(i)
+            if c == ' ' || c == '\t' || c == '\r' || c == '#' {
+                break
+            }
+            i += 1
+        }
+        out.push(line[start..i].clone())
+    }
+    out
+}
+
+priv fn commit_netrc_entry(
+    active: bool,
+    scope: NetrcScope,
+    login: Option<str>,
+    password: Option<str>,
+    line_no: u64,
+    mut entries: Vec<NetrcEntry>,
+) fails { RequestError } {
+    if !active {
+        return
+    }
+    if login is .None || password is .None {
+        fail request_error(.InvalidNetrc, "netrc line ${line_no}: machine entry requires login and password")
+    }
+    let machine: Option<str> = match scope {
+        .Default => .None,
+        .Machine { host } => .Some(host.clone()),
+        .None => .None,
+    }
+    let login_value = match login {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    let password_value = match password {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    entries.push(NetrcEntry {
+        machine,
+        login: login_value,
+        password: password_value,
+    })
+}
+
+priv fn parse_netrc(text: str) -> Netrc fails { RequestError } {
+    let entries: Vec<NetrcEntry> = []
+    let line_no: u64 = 0
+    let active = false
+    let scope: NetrcScope = .None
+    let login: Option<str> = .None
+    let password: Option<str> = .None
+    for raw in text.lines() {
+        line_no += 1
+        let tokens = netrc_tokens(raw, line_no)?
+        let i: u64 = 0
+        while i < tokens.len() {
+            let keyword = ascii_lower(tokens[i])
+            i += 1
+            if keyword == "machine" || keyword == "default" {
+                commit_netrc_entry(active, scope, login, password, line_no, mut entries)?
+                login = .None
+                password = .None
+                active = true
+                if keyword == "default" {
+                    scope = .Default
+                } else {
+                    if i >= tokens.len() {
+                        fail request_error(.InvalidNetrc, "netrc line ${line_no}: machine requires a host")
+                    }
+                    scope = .Machine { host: ascii_lower(tokens[i].clone()) }
+                    i += 1
+                }
+                continue
+            }
+            if keyword == "login" || keyword == "password" || keyword == "account" {
+                if !active {
+                    fail request_error(.InvalidNetrc, "netrc line ${line_no}: credential appears before machine")
+                }
+                if i >= tokens.len() {
+                    fail request_error(.InvalidNetrc, "netrc line ${line_no}: ${keyword} requires a value")
+                }
+                let value = tokens[i].clone()
+                i += 1
+                if keyword == "login" {
+                    if login.is_some() {
+                        fail request_error(.InvalidNetrc, "netrc line ${line_no}: duplicate login")
+                    }
+                    login = .Some(value)
+                } else if keyword == "password" {
+                    if password.is_some() {
+                        fail request_error(.InvalidNetrc, "netrc line ${line_no}: duplicate password")
+                    }
+                    password = .Some(value)
+                }
+                continue
+            }
+            if keyword == "macdef" || keyword == "logout" {
+                fail request_error(.InvalidNetrc, "netrc line ${line_no}: unsupported netrc keyword")
+            }
+            fail request_error(.InvalidNetrc, "netrc line ${line_no}: unknown netrc keyword")
+        }
+    }
+    commit_netrc_entry(active, scope, login, password, line_no, mut entries)?
+    Netrc { entries }
+}
+
+priv fn netrc_authorization(netrc: Netrc, url: str) -> Option<str> {
+    let parsed = match parse_url(url) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let matching: Option<NetrcEntry> = .None
+    let fallback: Option<NetrcEntry> = .None
+    for entry in netrc.entries {
+        match entry.machine {
+            .Some(host) => {
+                if ascii_lower(host) == parsed.host {
+                    matching = .Some(entry.clone())
+                }
+            },
+            .None => fallback = .Some(entry.clone()),
+        }
+    }
+    let chosen = match matching {
+        .Some(entry) => entry,
+        .None => match fallback {
+            .Some(entry) => entry,
+            .None => return .None,
+        },
+    }
+    let raw = "${chosen.login}:${chosen.password}"
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let encoded = std.enc.base64_str(bytes.to_str() ?? "", .Standard)
+    .Some("Basic ${encoded}")
+}
+
+priv fn validate_proxy(raw: str) -> str fails { RequestError } {
+    let value = raw.trim().clone()
+    if value.is_empty() {
+        fail request_error(.InvalidProxy, "proxy URL is empty")
+    }
+    if has_control(value) || has_space(value) {
+        fail request_error(.InvalidProxy, "proxy URL contains whitespace or control characters")
+    }
+    let scheme_end = try {
+        value.find("://")?
+    } catch {
+        _ => fail request_error(.InvalidProxy, "proxy URL must include a scheme"),
+    }
+    let scheme = ascii_lower(value[..scheme_end])
+    if scheme != "http" && scheme != "https" && scheme != "socks4" && scheme != "socks5" && scheme != "socks5h" {
+        fail request_error(.InvalidProxy, "proxy URL uses an unsupported scheme")
+    }
+    let rest = value[scheme_end + 3..].clone()
+    if rest.is_empty() {
+        fail request_error(.InvalidProxy, "proxy URL is missing a host")
+    }
+    if rest.contains("@") {
+        fail request_error(.InvalidProxy, "proxy URL credentials are unsupported")
+    }
+    if rest.contains("/") || rest.contains("?") || rest.contains("#") {
+        fail request_error(.InvalidProxy, "proxy URL must not include a path, query, or fragment")
+    }
+    let host = ""
+    let port_text = ""
+    if rest.starts_with("[") {
+        let close = try {
+            rest.find("]")?
+        } catch {
+            _ => fail request_error(.InvalidProxy, "proxy URL has an invalid IPv6 host"),
+        }
+        if close <= 1 {
+            fail request_error(.InvalidProxy, "proxy URL is missing a host")
+        }
+        host = rest[1..close].clone()
+        if close + 1 < rest.len() {
+            if rest.byte(close + 1) != ':' {
+                fail request_error(.InvalidProxy, "proxy URL has an invalid port separator")
+            }
+            port_text = rest[close + 2..].clone()
+        }
+    } else if rest.contains(":") {
+        let colon = rest.find(":") ?? rest.len()
+        if colon + 1 >= rest.len() {
+            fail request_error(.InvalidProxy, "proxy URL has an invalid port")
+        }
+        host = rest[..colon].clone()
+        port_text = rest[colon + 1..].clone()
+    } else {
+        host = rest.clone()
+    }
+    if host.is_empty() || has_space(host) || has_control(host) {
+        fail request_error(.InvalidProxy, "proxy URL is missing a valid host")
+    }
+    if !port_text.is_empty() {
+        let port = try {
+            std.num.parse_u64(port_text)?
+        } catch {
+            std.Malformed { .. } => fail request_error(.InvalidProxy, "proxy URL has an invalid port"),
+            std.Overflow { .. } => fail request_error(.InvalidProxy, "proxy URL has an invalid port"),
+        }
+        if port == 0 || port > 65535 {
+            fail request_error(.InvalidProxy, "proxy URL port must be between 1 and 65535")
+        }
+    }
+    value
+}
+
+priv fn validate_tls(check_certificates: bool) -> TlsOptions fails { RequestError } {
+    if !check_certificates {
+        fail request_error(.UnsupportedTls, "TLS certificate verification cannot be disabled; unsupported without a verified TLS backend")
+    }
+    TlsOptions { mode: .Verify }
+}
+
+priv fn validate_geo_country(raw: str) -> str fails { RequestError } {
+    let value = raw.trim().clone()
+    if value.len() != 2 {
+        fail request_error(.InvalidGeo, "geo-bypass country must be a 2-letter code")
+    }
+    let a = value.byte(0)
+    let b = value.byte(1)
+    let a_ok = (a >= 'a' && a <= 'z') || (a >= 'A' && a <= 'Z')
+    let b_ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    if !a_ok || !b_ok {
+        fail request_error(.InvalidGeo, "geo-bypass country must be a 2-letter code")
+    }
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_byte(if a >= 'a' { a - 32 } else { a })
+    out.push_byte(if b >= 'a' { b - 32 } else { b })
+    out.to_str() ?? ""
+}
+
+priv fn validate_ip_block(raw: str) -> str fails { RequestError } {
+    let value = raw.trim().clone()
+    if value.is_empty() || has_space(value) || has_control(value) {
+        fail request_error(.InvalidIp, "geo-bypass IP block is empty or invalid")
+    }
+    let slash_position = value.find("/") ?? value.len()
+    let has_slash = slash_position < value.len()
+    let address = if has_slash { value[..slash_position].clone() } else { value.clone() }
+    let is_v6 = address.contains(":")
+    if is_v6 {
+        try {
+            let _ = std.sys.Ipv6Addr.parse(address)?
+        } catch {
+            std.Malformed { .. } => fail request_error(.InvalidIp, "geo-bypass IP block has an invalid IPv6 address"),
+        }
+    } else {
+        try {
+            let _ = std.sys.Ipv4Addr.parse(address)?
+        } catch {
+            std.Malformed { .. } => fail request_error(.InvalidIp, "geo-bypass IP block has an invalid IPv4 address"),
+        }
+    }
+    if has_slash {
+        let prefix_text = value[slash_position + 1..].clone()
+        if prefix_text.is_empty() {
+            fail request_error(.InvalidIp, "geo-bypass IP block is missing a prefix length")
+        }
+        let prefix = try {
+            std.num.parse_u64(prefix_text)?
+        } catch {
+            std.Malformed { .. } => fail request_error(.InvalidIp, "geo-bypass IP block has an invalid prefix length"),
+            std.Overflow { .. } => fail request_error(.InvalidIp, "geo-bypass IP block has an invalid prefix length"),
+        }
+        let max_prefix = if is_v6 { 128 } else { 32 }
+        if prefix > max_prefix {
+            fail request_error(.InvalidIp, "geo-bypass IP block prefix length is out of range")
+        }
+    }
+    value
+}
+
+priv fn resolve_options(
+    options: app.options.Options,
+    cookie_text: Option<str>,
+    netrc_text: Option<str>,
+) -> RequestOptions fails { RequestError } {
+    let headers = parse_headers(options.headers)?
+    let cookies = match cookie_text {
+        .Some(text) => parse_cookies(text)?,
+        .None => CookieJar { cookies: [] },
+    }
+    let netrc = match netrc_text {
+        .Some(text) => parse_netrc(text)?,
+        .None => Netrc { entries: [] },
+    }
+    let proxy: Option<str> = match options.proxy {
+        .Some(raw) => .Some(validate_proxy(raw)?),
+        .None => .None,
+    }
+    let geo_country: Option<str> = match options.geo_bypass_country {
+        .Some(raw) => .Some(validate_geo_country(raw)?),
+        .None => .None,
+    }
+    let geo_ip_block: Option<str> = match options.geo_bypass_ip_block {
+        .Some(raw) => .Some(validate_ip_block(raw)?),
+        .None => .None,
+    }
+    let tls = validate_tls(options.check_certificates)?
+    RequestOptions {
+        headers,
+        cookies,
+        netrc,
+        proxy,
+        geo_bypass: options.geo_bypass,
+        geo_country,
+        geo_ip_block,
+        force_ip: options.force_ip,
+        tls,
+    }
+}
+
+priv fn request_headers(
+    options: RequestOptions,
+    url: str,
+    per_request: Vec<(str, str)>,
+    now_secs: u64,
+) -> Vec<(str, str)> {
+    let merged = merge_headers(default_headers(), options.headers)
+    let merged = merge_headers(merged, per_request)
+    let merged = if find_header(merged, "cookie").is_none() {
+        match cookie_header(options.cookies, url, now_secs) {
+            .Some(value) => {
+                let extra: Vec<(str, str)> = []
+                extra.push(("Cookie", value))
+                merge_headers(merged, extra)
+            },
+            .None => merged,
+        }
+    } else {
+        merged
+    }
+    if find_header(merged, "authorization").is_none() {
+        match netrc_authorization(options.netrc, url) {
+            .Some(value) => {
+                let extra: Vec<(str, str)> = []
+                extra.push(("Authorization", value))
+                merge_headers(merged, extra)
+            },
+            .None => merged,
+        }
+    } else {
+        merged
+    }
+}
