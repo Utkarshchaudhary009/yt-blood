@@ -25,3 +25,8 @@
 %()s	unicode	na	error:EmptyField
 %(duration|a/b)s	unicode	na	a_b
 %(duration|..)s	unicode	na	error:UnsafePath
+%(title,uploader&has {})s	unicode	na	has My Video
+%(duration,uploader&has {})s	unicode	na	has Channel
+%(title&x/{}y)s	unicode	na	x_My Videoy
+%(duration|a\|b)s	unicode	na	error:UnsupportedSyntax
+%(duration&a\&b)s	unicode	na	error:UnsupportedSyntax

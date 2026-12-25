@@ -80,14 +80,9 @@ pub const MAX_FIELD_ALTERNATIVES: u64 = 8
 pub const MAX_REPLACEMENT_BYTES: u64 = 256
 pub const MAX_FIELD_NAME_BYTES: u64 = 64
 
-priv struct FieldChoice {
-    name: str
-    replacement: Option<str>
-}
-
 priv enum Part {
     Literal { text: str }
-    Field { choices: Vec<FieldChoice>, default: Option<str> }
+    Field { choices: Vec<str>, replacement: Option<str>, default: Option<str> }
 }
 
 priv fn template_error(kind: TemplateErrorKind, message: str) -> TemplateError {
@@ -127,39 +122,43 @@ priv fn valid_field_name(name: str) -> bool {
     true
 }
 
-priv fn parse_choice(raw: str) -> FieldChoice fails { TemplateError } {
-    let amp = raw.find("&") ?? raw.len()
-    let has_amp = amp < raw.len()
-    let name = if has_amp { raw[..amp].clone() } else { raw.clone() }
-    let replacement: Option<str> = if has_amp {
-        let value = raw[amp + 1 ..].clone()
+priv fn parse_choice_name(raw: str) -> str fails { TemplateError } {
+    if raw.is_empty() {
+        fail template_error(.EmptyAlternative, "template field alternative is empty")
+    }
+    if !valid_field_name(raw) {
+        fail template_error(.InvalidFieldName, "invalid template field name: ${raw}")
+    }
+    if !known_field(raw) {
+        fail template_error(.UnknownField, "unsupported template field: ${raw}")
+    }
+    raw.clone()
+}
+
+priv fn parse_field_expression(content: str) -> (Vec<str>, Option<str>, Option<str>) fails { TemplateError } {
+    let backslash = content.find("\\") ?? content.len()
+    if backslash < content.len() {
+        fail template_error(.UnsupportedSyntax, "escaped template delimiters are not supported")
+    }
+    let pipe = content.find("|") ?? content.len()
+    let has_pipe = pipe < content.len()
+    let before_default = if has_pipe { content[..pipe].clone() } else { content.clone() }
+    let default: Option<str> = if has_pipe {
+        let value = content[pipe + 1 ..].clone()
         if value.len() > MAX_REPLACEMENT_BYTES {
-            fail template_error(.TooComplex, "template replacement exceeds ${MAX_REPLACEMENT_BYTES} bytes")
+            fail template_error(.TooComplex, "template default exceeds ${MAX_REPLACEMENT_BYTES} bytes")
         }
         .Some(value)
     } else {
         .None
     }
-    if name.is_empty() {
-        fail template_error(.EmptyAlternative, "template field alternative is empty")
-    }
-    if !valid_field_name(name) {
-        fail template_error(.InvalidFieldName, "invalid template field name: ${name}")
-    }
-    if !known_field(name) {
-        fail template_error(.UnknownField, "unsupported template field: ${name}")
-    }
-    FieldChoice { name: name.clone(), replacement }
-}
-
-priv fn parse_field_expression(content: str) -> (Vec<FieldChoice>, Option<str>) fails { TemplateError } {
-    let pipe = content.find("|") ?? content.len()
-    let has_pipe = pipe < content.len()
-    let expression = if has_pipe { content[..pipe].clone() } else { content.clone() }
-    let default: Option<str> = if has_pipe {
-        let value = content[pipe + 1 ..].clone()
+    let amp = before_default.find("&") ?? before_default.len()
+    let has_amp = amp < before_default.len()
+    let expression = if has_amp { before_default[..amp].clone() } else { before_default.clone() }
+    let replacement: Option<str> = if has_amp {
+        let value = before_default[amp + 1 ..].clone()
         if value.len() > MAX_REPLACEMENT_BYTES {
-            fail template_error(.TooComplex, "template default exceeds ${MAX_REPLACEMENT_BYTES} bytes")
+            fail template_error(.TooComplex, "template replacement exceeds ${MAX_REPLACEMENT_BYTES} bytes")
         }
         .Some(value)
     } else {
@@ -172,14 +171,11 @@ priv fn parse_field_expression(content: str) -> (Vec<FieldChoice>, Option<str>) 
     if raw_choices.len() > MAX_FIELD_ALTERNATIVES {
         fail template_error(.TooComplex, "template field has more than ${MAX_FIELD_ALTERNATIVES} alternatives")
     }
-    let choices: Vec<FieldChoice> = []
+    let choices: Vec<str> = []
     for raw_choice in raw_choices {
-        if raw_choice.is_empty() {
-            fail template_error(.EmptyAlternative, "template field alternative is empty")
-        }
-        choices.push(parse_choice(raw_choice)?)
+        choices.push(parse_choice_name(raw_choice)?)
     }
-    (choices, default)
+    (choices, replacement, default)
 }
 
 priv fn parse_template(template: str) -> Vec<Part> fails { TemplateError } {
@@ -223,8 +219,8 @@ priv fn parse_template(template: str) -> Vec<Part> fails { TemplateError } {
         if content.is_empty() {
             fail template_error(.EmptyField, "template field name is empty")
         }
-        let (choices, default) = parse_field_expression(content)?
-        let first_name = choices[0].name.clone()
+        let (choices, replacement, default) = parse_field_expression(content)?
+        let first_name = choices[0].clone()
         let spec_index = close + 1
         if spec_index >= template.len() {
             fail template_error(.UnclosedField, "template field ${first_name} is missing a format specifier")
@@ -233,7 +229,7 @@ priv fn parse_template(template: str) -> Vec<Part> fails { TemplateError } {
         if spec != 's' {
             fail template_error(.UnsupportedSpec, "unsupported format specifier for field ${first_name}; only s is supported")
         }
-        parts.push(.Field { choices, default })
+        parts.push(.Field { choices, replacement, default })
         i = spec_index + 1
         lit_start = i
     }
@@ -443,37 +439,74 @@ priv fn known_field(name: str) -> bool {
         || name == "collection_count"
 }
 
-priv fn resolve_choice(context: TemplateContext, choice: FieldChoice) -> Option<str> {
-    let value = field_value(context, choice.name)
-    if value is .Some(raw) {
-        if raw.is_empty() {
-            return .None
+priv fn count_placeholders(replacement: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + 1 < replacement.len() {
+        if replacement.byte(i) == '{' && replacement.byte(i + 1) == '}' {
+            count += 1
+            i += 2
+        } else {
+            i += 1
         }
-        let sanitized = sanitize_text(raw)
-        if choice.replacement is .Some(replacement) {
-            return .Some(replacement.replace("{}", sanitized))
-        }
-        return .Some(sanitized)
     }
-    .None
+    count
+}
+
+priv fn replacement_fits(value_len: u64, replacement: str, count: u64, limit: u64) -> bool {
+    if count == 0 {
+        return replacement.len() <= limit
+    }
+    if value_len > limit / count {
+        return false
+    }
+    let fixed = replacement.len() - count * 2
+    if fixed > limit {
+        return false
+    }
+    value_len * count <= limit - fixed
 }
 
 priv fn resolve_field(
     context: TemplateContext,
-    choices: Vec<FieldChoice>,
+    choices: Vec<str>,
+    replacement: Option<str>,
     default: Option<str>,
     config: TemplateConfig,
 ) -> str fails { TemplateError } {
-    for choice in choices {
-        let value = resolve_choice(context, choice)
-        if value is .Some(text) {
-            return text
+    let selected: Option<str> = .None
+    for name in choices {
+        let value = field_value(context, name)
+        if value is .Some(raw) {
+            if !raw.is_empty() {
+                selected = .Some(raw)
+                break
+            }
         }
     }
-    if default is .Some(text) {
-        return sanitize_text(text)
+    if selected is .Some(raw) {
+        let sanitized = sanitize_text(raw)
+        if replacement is .Some(template_text) {
+            let count = count_placeholders(template_text)
+            if !replacement_fits(sanitized.len(), template_text, count, config.max_path_bytes) {
+                fail template_error(.TooLong, "template replacement exceeds ${config.max_path_bytes} bytes")
+            }
+            let expanded = template_text.replace("{}", sanitized)
+            return sanitize_text(expanded)
+        }
+        if sanitized.len() > config.max_path_bytes {
+            fail template_error(.TooLong, "template field exceeds ${config.max_path_bytes} bytes")
+        }
+        return sanitized
     }
-    let first_name = choices[0].name.clone()
+    if default is .Some(text) {
+        let sanitized_default = sanitize_text(text)
+        if sanitized_default.len() > config.max_path_bytes {
+            fail template_error(.TooLong, "template default exceeds ${config.max_path_bytes} bytes")
+        }
+        return sanitized_default
+    }
+    let first_name = choices[0].clone()
     match config.missing {
         .Error => fail template_error(.MissingField, "missing template field: ${first_name}"),
         .Empty => "",
@@ -526,8 +559,8 @@ priv fn render_path(template: str, context: TemplateContext, config: TemplateCon
             .Literal { text } => {
                 rendered.push_str(text)
             },
-            .Field { choices, default } => {
-                let value = resolve_field(context, choices, default, config)?
+            .Field { choices, replacement, default } => {
+                let value = resolve_field(context, choices, replacement, default, config)?
                 rendered.push_str(value)
             },
         }
