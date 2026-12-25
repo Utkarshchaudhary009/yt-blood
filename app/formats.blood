@@ -9,10 +9,10 @@ pub struct Format {
     pub acodec: str
     pub width: Option<u64> = .None
     pub height: Option<u64> = .None
-    pub fps: Option<u64> = .None
-    pub tbr: Option<u64> = .None
-    pub abr: Option<u64> = .None
-    pub vbr: Option<u64> = .None
+    pub fps: Option<f64> = .None
+    pub tbr: Option<f64> = .None
+    pub abr: Option<f64> = .None
+    pub vbr: Option<f64> = .None
     pub filesize: Option<u64> = .None
     pub filesize_approx: Option<u64> = .None
     pub asr: Option<u64> = .None
@@ -755,10 +755,10 @@ priv fn numeric_field(format: Format, field: str) -> Option<f64> {
     match field {
         "width" => opt_u64_f64(format.width),
         "height" => opt_u64_f64(format.height),
-        "fps" => opt_u64_f64(format.fps),
-        "tbr" => opt_u64_f64(format.tbr),
-        "abr" => opt_u64_f64(format.abr),
-        "vbr" => opt_u64_f64(format.vbr),
+        "fps" => format.fps,
+        "tbr" => format.tbr,
+        "abr" => format.abr,
+        "vbr" => format.vbr,
         "filesize" => opt_u64_f64(format.filesize),
         "filesize_approx" => opt_u64_f64(format.filesize_approx),
         "asr" => opt_u64_f64(format.asr),
