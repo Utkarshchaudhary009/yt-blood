@@ -20,6 +20,8 @@ test "defaults are typed and complete" {
     assert opts.output.is_none() && opts.format.is_none()
     assert opts.headers.is_empty()
     assert opts.cookies.is_none() && opts.proxy.is_none()
+    assert !opts.geo_bypass && opts.geo_bypass_country.is_none() && opts.geo_bypass_ip_block.is_none()
+    assert opts.force_ip == .Any
     assert opts.retries == 3 && opts.timeout_secs == 30 && opts.max_redirects == 10
     assert opts.max_filesize.is_none()
     assert opts.targets.is_empty()
@@ -192,6 +194,24 @@ test "conflicting options report a usage error without values" {
     assert cfg.kind == .Conflict
     assert cfg.message.contains("--config-location")
     assert !cfg.message.contains("secret.cfg")
+}
+
+test "geo and ip boundaries parse explicitly and ipv4 ipv6 conflict" {
+    let opts = app.options.parse([
+        "--geo-bypass",
+        "--geo-bypass-country=us",
+        "--geo-bypass-ip-block", "198.51.100.0/24",
+        "-4",
+    ])?
+    assert opts.geo_bypass
+    assert (opts.geo_bypass_country ?? "") == "us"
+    assert (opts.geo_bypass_ip_block ?? "") == "198.51.100.0/24"
+    assert opts.force_ip == .V4
+    let off = app.options.parse(["--geo-bypass", "--no-geo-bypass", "--force-ipv6"])?
+    assert !off.geo_bypass && off.force_ip == .V6
+    let conflict = expect_error(["--force-ipv4", "--force-ipv6"])
+    assert conflict.kind == .Conflict
+    assert conflict.message.contains("--force-ipv4") && conflict.message.contains("--force-ipv6")
 }
 
 test "parse never touches host services" {

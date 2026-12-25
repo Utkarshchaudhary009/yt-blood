@@ -8,6 +8,13 @@ pub enum Command {
 }
 
 @derive(Copy, Eq, Show)
+pub enum ForceIp {
+    Any
+    V4
+    V6
+}
+
+@derive(Copy, Eq, Show)
 pub enum ParseErrorKind {
     UnknownOption
     UnknownCommand
@@ -32,6 +39,10 @@ pub struct Options {
     pub verbose: bool
     pub progress: bool
     pub check_certificates: bool
+    pub geo_bypass: bool
+    pub geo_bypass_country: Option<str>
+    pub geo_bypass_ip_block: Option<str>
+    pub force_ip: ForceIp
     pub ignore_config: bool
     pub config_location: Option<str>
     pub output: Option<str>
@@ -93,6 +104,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let verbose = false
     let progress = true
     let check_certificates = true
+    let geo_bypass = false
+    let geo_bypass_country: Option<str> = .None
+    let geo_bypass_ip_block: Option<str> = .None
+    let force_ip: ForceIp = .Any
     let ignore_config = false
     let config_location: Option<str> = .None
     let output: Option<str> = .None
@@ -209,6 +224,40 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 check_certificates = false
                 continue
             }
+            if name == "--geo-bypass" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --geo-bypass does not take a value")
+                }
+                geo_bypass = true
+                continue
+            }
+            if name == "--no-geo-bypass" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-geo-bypass does not take a value")
+                }
+                geo_bypass = false
+                continue
+            }
+            if name == "--force-ipv4" || name == "-4" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
+                }
+                if force_ip == .V6 {
+                    fail parse_error(.Conflict, "options --force-ipv4 and --force-ipv6 cannot be combined")
+                }
+                force_ip = .V4
+                continue
+            }
+            if name == "--force-ipv6" || name == "-6" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
+                }
+                if force_ip == .V4 {
+                    fail parse_error(.Conflict, "options --force-ipv4 and --force-ipv6 cannot be combined")
+                }
+                force_ip = .V6
+                continue
+            }
             if name == "--ignore-config" {
                 if has_value {
                     fail parse_error(.UnexpectedValue, "option --ignore-config does not take a value")
@@ -222,6 +271,7 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 || name == "--cookies" || name == "--cookie"
                 || name == "--proxy" || name == "--retries" || name == "--timeout"
                 || name == "--max-redirects" || name == "--max-filesize" || name == "--config-location"
+                || name == "--geo-bypass-country" || name == "--geo-bypass-ip-block"
             if !is_value_option {
                 fail parse_error(.UnknownOption, "unknown option")
             }
@@ -272,6 +322,14 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
             }
             if name == "--config-location" {
                 config_location = .Some(value)
+                continue
+            }
+            if name == "--geo-bypass-country" {
+                geo_bypass_country = .Some(value)
+                continue
+            }
+            if name == "--geo-bypass-ip-block" {
+                geo_bypass_ip_block = .Some(value)
                 continue
             }
             if name == "--retries" {
@@ -327,6 +385,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         verbose,
         progress,
         check_certificates,
+        geo_bypass,
+        geo_bypass_country,
+        geo_bypass_ip_block,
+        force_ip,
         ignore_config,
         config_location,
         output,

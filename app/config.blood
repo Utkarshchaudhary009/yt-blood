@@ -18,6 +18,21 @@ priv fn config_error(message: str) -> ConfigError {
     ConfigError { message: message.clone() }
 }
 
+priv fn lower_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
 priv fn parse_bool(value: str) -> Option<bool> {
     if value == "true" || value == "1" {
         .Some(true)
@@ -49,6 +64,8 @@ priv fn push_bool(mut out: Vec<str>, key: str, value: bool) {
         out.push(if value { "--quiet" } else { "--no-quiet" })
     } else if key == "verbose" {
         out.push(if value { "--verbose" } else { "--no-verbose" })
+    } else if key == "geo-bypass" {
+        out.push(if value { "--geo-bypass" } else { "--no-geo-bypass" })
     }
 }
 
@@ -79,6 +96,29 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("--proxy=${value}")
         return
     }
+    if key == "geo-bypass-country" {
+        out.push("--geo-bypass-country=${value}")
+        return
+    }
+    if key == "geo-bypass-ip-block" {
+        out.push("--geo-bypass-ip-block=${value}")
+        return
+    }
+    if key == "force-ip" {
+        let family = lower_text(value)
+        if family == "any" {
+            return
+        }
+        if family == "4" || family == "v4" || family == "ipv4" {
+            out.push("--force-ipv4")
+            return
+        }
+        if family == "6" || family == "v6" || family == "ipv6" {
+            out.push("--force-ipv6")
+            return
+        }
+        fail config_error("config line ${line_no}: invalid value for 'force-ip'; expected any, ipv4, or ipv6")
+    }
     if key == "retries" || key == "timeout" || key == "max-redirects" || key == "max-filesize" {
         if !parse_number(value) {
             fail config_error("config line ${line_no}: invalid value for '${key}'; expected a non-negative integer")
@@ -95,7 +135,7 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("${flag}=${value}")
         return
     }
-    if key == "progress" || key == "check-certificates" || key == "json" || key == "quiet" || key == "verbose" {
+    if key == "progress" || key == "check-certificates" || key == "json" || key == "quiet" || key == "verbose" || key == "geo-bypass" {
         if parse_bool(value) is .Some(flag_value) {
             push_bool(mut out, key, flag_value)
             return
@@ -153,6 +193,8 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     push_env_string(env, "YT_BLOOD_HEADER", "--header", mut out)?
     push_env_string(env, "YT_BLOOD_COOKIES", "--cookies", mut out)?
     push_env_string(env, "YT_BLOOD_PROXY", "--proxy", mut out)?
+    push_env_string(env, "YT_BLOOD_GEO_BYPASS_COUNTRY", "--geo-bypass-country", mut out)?
+    push_env_string(env, "YT_BLOOD_GEO_BYPASS_IP_BLOCK", "--geo-bypass-ip-block", mut out)?
     let ints = [
         ("YT_BLOOD_RETRIES", "--retries"),
         ("YT_BLOOD_TIMEOUT", "--timeout"),
@@ -173,6 +215,19 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     env_bool(env, "YT_BLOOD_JSON", "json", mut out)?
     env_bool(env, "YT_BLOOD_QUIET", "quiet", mut out)?
     env_bool(env, "YT_BLOOD_VERBOSE", "verbose", mut out)?
+    env_bool(env, "YT_BLOOD_GEO_BYPASS", "geo-bypass", mut out)?
+    if env.get("YT_BLOOD_FORCE_IP") is .Some(raw) {
+        let value = lower_text(raw.trim())
+        if value == "any" {
+            // no flag
+        } else if value == "4" || value == "v4" || value == "ipv4" {
+            out.push("--force-ipv4")
+        } else if value == "6" || value == "v6" || value == "ipv6" {
+            out.push("--force-ipv6")
+        } else {
+            fail config_error("invalid value for YT_BLOOD_FORCE_IP; expected any, ipv4, or ipv6")
+        }
+    }
     if env.get(CONFIG_LOCATION_ENV) is .Some(value) {
         if value.trim().is_empty() {
             fail config_error("invalid value for ${CONFIG_LOCATION_ENV}; expected a non-empty path")
@@ -220,6 +275,26 @@ pub fn has_explicit_location(cli_location: Option<str>, env: std.sys.EnvMap) -> 
     false
 }
 
+priv fn has_force_ip(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--force-ipv4" || arg == "-4" || arg == "--force-ipv6" || arg == "-6" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn without_force_ip(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        if arg == "--force-ipv4" || arg == "-4" || arg == "--force-ipv6" || arg == "-6" {
+            continue
+        }
+        out.push(arg.clone())
+    }
+    out
+}
+
 priv fn without_quiet_verbose(args: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for arg in args {
@@ -239,8 +314,12 @@ pub fn merged_argv(file_text: Option<str>, env: std.sys.EnvMap, cli_args: [str],
     }
     let from_env = env_args(env)?
     let override_quiet = quiet_mode != .Default
-    let stripped_file = if override_quiet { without_quiet_verbose(file_args) } else { file_args }
-    let stripped_env = if override_quiet { without_quiet_verbose(from_env) } else { from_env }
+    let stripped_file_quiet = if override_quiet { without_quiet_verbose(file_args) } else { file_args }
+    let stripped_env_quiet = if override_quiet { without_quiet_verbose(from_env) } else { from_env }
+    let cli_force = has_force_ip(cli_args)
+    let env_force = has_force_ip(stripped_env_quiet)
+    let stripped_file = if cli_force || env_force { without_force_ip(stripped_file_quiet) } else { stripped_file_quiet }
+    let stripped_env = if cli_force { without_force_ip(stripped_env_quiet) } else { stripped_env_quiet }
     let out: Vec<str> = []
     for arg in stripped_file {
         out.push(arg.clone())

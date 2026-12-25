@@ -67,8 +67,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P09",
-        status: "http-client",
+        phase: "P10",
+        status: "request-options",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: false },
@@ -108,6 +108,14 @@ priv fn capabilities_report() -> CapabilityReport {
             "--ignore-config",
             "--check-certificates",
             "--no-check-certificates",
+            "--geo-bypass",
+            "--no-geo-bypass",
+            "--geo-bypass-country",
+            "--geo-bypass-ip-block",
+            "-4",
+            "--force-ipv4",
+            "-6",
+            "--force-ipv6",
         ],
         exit_codes: [
             ExitCodeInfo { code: 0, meaning: "success" },
@@ -135,7 +143,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: bounded HTTP client (P09); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: HTTP request options (P10); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -171,7 +179,13 @@ Global options:
       --progress             Show progress on stderr (default)
       --no-progress          Disable progress output
       --check-certificates   Verify TLS certificates (default)
-      --no-check-certificates  Do not verify TLS certificates
+      --no-check-certificates  Unsupported: TLS verification cannot be disabled
+      --geo-bypass           Attempt geo-restriction bypass (planned)
+      --no-geo-bypass        Disable geo-bypass (default)
+      --geo-bypass-country CODE  Two-letter geo-bypass country code
+      --geo-bypass-ip-block CIDR Geo-bypass IPv4/IPv6 block
+  -4, --force-ipv4           Resolve and connect using IPv4 only
+  -6, --force-ipv6           Resolve and connect using IPv6 only
       --config-location FILE Read options from FILE
       --ignore-config        Ignore default config files
   -o, --output TEMPLATE      Output name template (planned P12-P13)
@@ -194,7 +208,7 @@ Exit codes:
   0 success, 1 runtime or partial failure, 2 usage/configuration error, 101 internal error
 
 Current limits:
-  The bounded HTTP client (P09), config loading and precedence (P08), target
+  HTTP request options (P10), the bounded HTTP client (P09), config loading and precedence (P08), target
   normalization (P07), option parsing (P02), the error model (P03), and the
   output contract (P04) are implemented. Download and transcript pipelines are
   planned phases; see README parity gaps. Invoking them now fails clearly.
@@ -206,6 +220,7 @@ Configuration:
   Format: one key = value per line; blank lines and # comments are ignored.
         Keys: output, format, header (repeatable), cookies, proxy, retries,
         timeout, max-redirects, max-filesize, progress, check-certificates,
+        geo-bypass, geo-bypass-country, geo-bypass-ip-block, force-ip,
         json, quiet, verbose. Booleans accept true/false.
   Env:   YT_BLOOD_<KEY> (for example YT_BLOOD_RETRIES or YT_BLOOD_HEADER)
         overrides the file; CLI flags override both. Secrets are redacted.

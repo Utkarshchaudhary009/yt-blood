@@ -1,0 +1,340 @@
+namespace app.request
+
+test "netscape cookies parse comments HttpOnly and flags" {
+    let jar = parse_cookies("# comment\n.example.com\tTRUE\t/\tTRUE\t0\tsid\tabc\n#HttpOnly_ads.example.com\tFALSE\t/ad\tFALSE\t2000000000\tid\t42\n")?
+    assert jar.cookies.len() == 2
+    let first = jar.cookies[0].clone()
+    assert first.domain == "example.com"
+    assert first.include_subdomains
+    assert first.secure
+    assert first.path == "/"
+    assert first.name == "sid" && first.value == "abc"
+    let second = jar.cookies[1].clone()
+    assert second.http_only
+    assert second.secure == false
+    assert second.expires == 2000000000
+    assert second.path == "/ad"
+}
+
+test "malformed cookie lines fail without echoing values" {
+    let err: RequestError = try {
+
+        let _ = parse_cookies("example.com\tTRUE\t/\tFALSE\t0\tname\n")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert err.kind == .InvalidCookie
+    assert err.message.contains("line 1")
+    let bad: RequestError = try {
+
+        let _ = parse_cookies("example.com\tTRUE\t/\tFALSE\t0\tsid\tSECRETVALUE\tEXTRA\n")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert bad.kind == .InvalidCookie
+    assert !bad.message.contains("SECRETVALUE")
+    let expiry: RequestError = try {
+
+        let _ = parse_cookies("example.com\tTRUE\t/\tFALSE\tsoon\tsid\tvalue\n")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert expiry.kind == .InvalidCookie
+    assert !expiry.message.contains("soon")
+}
+
+test "cookie header matches domain path secure and expiry" {
+    let jar = parse_cookies("example.com\tTRUE\t/\tFALSE\t0\tsid\tabc\n.example.com\tTRUE\t/private\tTRUE\t0\ttok\tsecret\n.example.com\tTRUE\t/\tFALSE\t10\told\texpired\nother.com\tTRUE\t/\tFALSE\t0\tother\tno\n")?
+    let header = cookie_header(jar, "http://sub.example.com/private/page", 50)
+    assert (header ?? "") == "sid=abc"
+    let secure = cookie_header(jar, "https://api.example.com/private/x", 50)
+    assert (secure ?? "") == "sid=abc; tok=secret"
+    let expired = cookie_header(jar, "https://example.com/private/x", 150)
+    assert (expired ?? "") == "sid=abc; tok=secret"
+    let none = cookie_header(jar, "https://example.org/", 50)
+    assert none.is_none()
+}
+
+test "netrc parses entries quotes and builds basic authorization" {
+    let netrc = parse_netrc("machine api.example.com login alice password s3cret\nmachine spaced.example.com login bob password \"two words\"\ndefault login anon password guest\n")?
+    assert netrc.entries.len() == 3
+    let auth = netrc_authorization(netrc, "https://api.example.com/v1")
+    assert (auth ?? "") == "Basic YWxpY2U6czNjcmV0"
+    let spaced = netrc_authorization(netrc, "https://spaced.example.com/")
+    assert (spaced ?? "").starts_with("Basic ")
+    let fallback = netrc_authorization(netrc, "https://unknown.example.org/")
+    assert (fallback ?? "") == "Basic YW5vbjpndWVzdA=="
+}
+
+test "malformed netrc fails without exposing credentials" {
+    let missing: RequestError = try {
+
+        let _ = parse_netrc("machine api.example.com login alice\n")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert missing.kind == .InvalidNetrc
+    assert missing.message.contains("login and password")
+    assert !missing.message.contains("alice")
+    let unknown: RequestError = try {
+
+        let _ = parse_netrc("machine api.example.com login alice password SECRETPW bogus token\n")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert unknown.kind == .InvalidNetrc
+    assert !unknown.message.contains("SECRETPW")
+    let quote: RequestError = try {
+
+        let _ = parse_netrc("machine api.example.com login \"alice password secret\n")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert quote.kind == .InvalidNetrc
+    assert !quote.message.contains("secret")
+}
+
+test "headers merge with later per-request values winning case-insensitively" {
+    let defaults = default_headers()
+    let parsed = parse_headers(["X-Trace: one", "Authorization: Bearer SECRET"])?
+    let option_headers = merge_headers(defaults, parsed)
+    let per_request: Vec<(str, str)> = []
+    per_request.push(("x-trace", "two"))
+    per_request.push(("User-Agent", "custom/1"))
+    let merged = merge_headers(option_headers, per_request)
+    let user_agent = ""
+    let trace = ""
+    let auth = ""
+    for (name, value) in merged {
+        if name == "User-Agent" {
+            user_agent = value.clone()
+        } else if ascii_lower(name) == "x-trace" {
+            trace = value.clone()
+        } else if name == "Authorization" {
+            auth = value.clone()
+        }
+    }
+    assert user_agent == "custom/1"
+    assert trace == "two"
+    assert auth == "Bearer SECRET"
+}
+
+test "invalid headers redact secret material" {
+    let control: RequestError = try {
+
+        let _ = parse_header("X-Test: SECRETVALUE\n")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert control.kind == .InvalidHeader
+    assert !control.message.contains("SECRETVALUE")
+    let missing: RequestError = try {
+
+        let _ = parse_header("Authorization Bearer SECRETVALUE")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert missing.kind == .InvalidHeader
+    assert !missing.message.contains("SECRETVALUE")
+    let bad_name: RequestError = try {
+
+        let _ = parse_header("Bad Name: SECRETVALUE")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert bad_name.kind == .InvalidHeader
+    assert !bad_name.message.contains("SECRETVALUE")
+}
+
+test "proxy geo ip and tls boundaries validate without leaking secrets" {
+    assert validate_proxy("http://127.0.0.1:8080")? == "http://127.0.0.1:8080"
+    assert validate_proxy("socks5h://[::1]:1080")? == "socks5h://[::1]:1080"
+    let scheme: RequestError = try {
+
+        let _ = validate_proxy("ftp://127.0.0.1:21")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert scheme.kind == .InvalidProxy
+    let creds: RequestError = try {
+
+        let _ = validate_proxy("http://user:SECRETPW@proxy.example:8080")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert creds.kind == .InvalidProxy
+    assert !creds.message.contains("SECRETPW")
+    let port: RequestError = try {
+
+        let _ = validate_proxy("http://proxy.example:99999")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert port.kind == .InvalidProxy
+    assert !port.message.contains("99999")
+    let tls: RequestError = try {
+
+        let _ = validate_tls(false)?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert tls.kind == .UnsupportedTls
+    assert tls.message.contains("certificate verification")
+    let verified = validate_tls(true)?
+    assert verified.mode == .Verify
+    assert validate_geo_country("us")? == "US"
+    let country: RequestError = try {
+
+        let _ = validate_geo_country("USA")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert country.kind == .InvalidGeo
+    assert validate_ip_block("203.0.113.0/24")? == "203.0.113.0/24"
+    assert validate_ip_block("2001:db8::/32")? == "2001:db8::/32"
+    let ip: RequestError = try {
+
+        let _ = validate_ip_block("999.0.0.1/24")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert ip.kind == .InvalidIp
+    let prefix: RequestError = try {
+
+        let _ = validate_ip_block("10.0.0.0/33")?
+
+        RequestError { kind: .InvalidHeader, message: "expected failure" }
+
+    } catch {
+
+        e => e
+
+    }
+    assert prefix.kind == .InvalidIp
+}
+
+test "resolve options builds explicit request settings and request headers" {
+    let opts = app.options.parse([
+        "--header", "X-Option: yes",
+        "--proxy", "http://proxy.example:8080",
+        "--geo-bypass-country", "gb",
+        "--geo-bypass-ip-block", "198.51.100.0/24",
+        "--force-ipv4",
+    ])?
+    let cookies = "example.com\tFALSE\t/\tFALSE\t0\tc\tjarval\n"
+    let netrc = "machine example.com login user password pass\n"
+    let resolved = resolve_options(opts, .Some(cookies), .Some(netrc))?
+    assert resolved.proxy is .Some
+    assert (resolved.proxy ?? "") == "http://proxy.example:8080"
+    assert resolved.geo_country is .Some
+    assert (resolved.geo_country ?? "") == "GB"
+    assert (resolved.geo_ip_block ?? "") == "198.51.100.0/24"
+    assert resolved.force_ip == .V4
+    assert resolved.tls.mode == .Verify
+    let per_request: Vec<(str, str)> = []
+    per_request.push(("X-Request", "1"))
+    let headers = request_headers(resolved, "https://example.com/path", per_request, 10)
+    let seen_option = false
+    let seen_cookie = false
+    let seen_auth = false
+    for (name, value) in headers {
+        if name == "X-Option" && value == "yes" {
+            seen_option = true
+        } else if name == "Cookie" && value == "c=jarval" {
+            seen_cookie = true
+        } else if name == "Authorization" && value.starts_with("Basic ") {
+            seen_auth = true
+        }
+    }
+    assert seen_option && seen_cookie && seen_auth
+    let overrides: Vec<(str, str)> = []
+    overrides.push(("Cookie", "manual=1"))
+    overrides.push(("Authorization", "Bearer explicit"))
+    let explicit = request_headers(resolved, "https://example.com/path", overrides, 10)
+    let explicit_cookie = ""
+    let explicit_auth = ""
+    for (name, value) in explicit {
+        if name == "Cookie" {
+            explicit_cookie = value.clone()
+        } else if name == "Authorization" {
+            explicit_auth = value.clone()
+        }
+    }
+    assert explicit_cookie == "manual=1"
+    assert explicit_auth == "Bearer explicit"
+}
