@@ -1,0 +1,83 @@
+namespace app.harness
+
+test "fixtures are discovered in sorted order and read from the repo" {
+    provide { std.sys.Host } {
+        let names = fixture_names("discovery")?
+        assert names.len() == 2
+        assert names[0] == "alpha.txt"
+        assert names[1] == "beta.txt"
+        assert fixture_path("discovery/alpha.txt") == "tests/fixtures/discovery/alpha.txt"
+        assert read_fixture("discovery/alpha.txt")? == "alpha\n"
+        assert read_fixture("discovery/beta.txt")? == "beta\n"
+    }
+}
+
+test "golden helper compares exact text and fails closed on missing goldens" {
+    provide { std.sys.Host } {
+        let expected = "{\"schema_version\":1,\"ok\":false,\"error\":{\"code\":\"usage_error\",\"category\":\"usage\",\"message\":\"bad option\",\"exit_code\":2}}\n"
+        assert read_golden("usage_error.json")? == expected
+        assert matches_golden("usage_error.json", expected)
+        assert !matches_golden("usage_error.json", "wrong\n")
+        assert !matches_golden("missing-golden.txt", expected)
+    }
+}
+
+priv fn workspace_probe(sentinel: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let ws = temp_workspace("yt-blood-harness")?
+    defer workspace_close(move ws)
+    let root = ws.path().clone()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let home_file = std.path.join(home, sentinel)
+    let ws_file = workspace_join(root, sentinel)
+    workspace_write(root, sentinel, "workspace-only")?
+    assert workspace_exists(root, sentinel)?
+    assert workspace_read(root, sentinel)? == "workspace-only"
+    assert root != home
+    assert !std.sys.Fs.exists(home_file)?
+    assert std.sys.Fs.exists(ws_file)?
+    ws_file
+}
+
+test "temp workspace stays out of the real home and is removed on close" {
+    provide { std.sys.Host } {
+        let sentinel = "yt_blood_harness_isolation_sentinel_7f3a"
+        let ws_file = workspace_probe(sentinel)?
+        assert !std.sys.Fs.exists(ws_file)?
+    }
+}
+
+test "fake fs clock net and process stay in memory with no host services" {
+    let fs = new_fake_fs()
+    fake_fs_write(mut fs, "/tmp/a.txt", "one")
+    fake_fs_write(mut fs, "/tmp/a.txt", "two")
+    assert fake_fs_exists(fs, "/tmp/a.txt")
+    assert (fake_fs_read(fs, "/tmp/a.txt") ?? "") == "two"
+    assert !fake_fs_exists(fs, "/tmp/missing.txt")
+    assert fake_fs_read(fs, "/tmp/missing.txt") == .None
+
+    let clock = new_clock(1000)
+    assert clock_advance(mut clock, 250) == 1250
+    assert clock.now_ms == 1250
+
+    let net = new_fake_net()
+    fake_net_queue(mut net, 200, "ok")
+    let response = fake_net_get(mut net, "https://example.com/v")
+    assert response.status == 200
+    assert response.body == "ok"
+    assert fake_net_request_count(net) == 1
+    assert net.requests[0].url == "https://example.com/v"
+    let empty = fake_net_get(mut net, "https://example.com/empty")
+    assert empty.status == 0
+    assert empty.body == ""
+
+    let process = new_fake_process()
+    fake_process_queue(mut process, 0, "stdout", "")
+    let result = fake_process_run(mut process, ["ffmpeg", "-version"])
+    assert result.status == 0
+    assert result.stdout == "stdout"
+    assert fake_process_call_count(process) == 1
+    assert process.invocations[0].len() == 2
+    let missing = fake_process_run(mut process, ["ffmpeg"])
+    assert missing.status == 127
+    assert missing.stderr == "missing tool"
+}

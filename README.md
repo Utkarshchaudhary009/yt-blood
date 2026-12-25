@@ -10,9 +10,9 @@ below and updated in every phase PR.
 ## Status
 
 P00 (plan and workspace gate), P01 (CLI contract), P02 (typed option parser),
-P03 (error model, exits, redaction), P04 (output contract), and P05 (progress
-and cancellation model) are implemented. The binary `yt-blood` provides
-pipeline-oriented help, version output,
+P03 (error model, exits, redaction), P04 (output contract), P05 (progress and
+cancellation model), and P06 (test harness, fixtures, CI) are implemented. The
+binary `yt-blood` provides pipeline-oriented help, version output,
 deterministic `capabilities --json`, top-level download/transcript routing, typed
 parsing for long/short flags, `--flag=value`, repeatable headers, negations, and
 the `--` separator, plus stable exit codes and structured JSON errors. Each
@@ -44,7 +44,9 @@ git diff --check
 ```
 
 The built binary and the local `.blood` store are ignored. `package.lock` is kept
-when dependencies are added.
+when dependencies are added. CI installs pinned Blood 0.0.22 and runs the same
+check, lint, test, and build gate plus `git diff --check "$BASE...$HEAD"` for the
+PR range.
 
 ## Target usage
 
@@ -73,8 +75,9 @@ implemented is a gap.
 
 | Area | Status | Gaps and risks |
 | --- | --- | --- |
-| Download CLI and options | P01 CLI shell; P02 option parser; P03 error model; P04 output contract; planned P05-P16, P33, P38 | Top-level modes, global flags, help, version, capabilities JSON, exit codes, structured JSON errors, and a versioned single-document result/empty/error envelope exist. Typed option parsing covers long/short flags, `--flag=value`, repeatable headers, boolean negations, conflicts, numeric validation, and `--`. Error categories map to exits 1/2/101 and redact headers, cookies, tokens, userinfo, and query signatures. Progress and diagnostics stay on stderr. Config and the download pipeline are not implemented; invoking a download target fails with a clear gap error. |
+| Download CLI and options | P01 CLI shell; P02 option parser; P03 error model; P04 output contract; planned P07-P16, P33, P38 | Top-level modes, global flags, help, version, capabilities JSON, exit codes, structured JSON errors, and a versioned single-document result/empty/error envelope exist. Typed option parsing covers long/short flags, `--flag=value`, repeatable headers, boolean negations, conflicts, numeric validation, and `--`. Error categories map to exits 1/2/101 and redact headers, cookies, tokens, userinfo, and query signatures. Progress and diagnostics stay on stderr. Config and the download pipeline are not implemented; invoking a download target fails with a clear gap error. |
 | Progress and cancellation | P05 model; planned wiring in P09-P11 | A determinate/indeterminate progress model with TTY throttling, non-TTY concise transition lines, cancellation states, cleanup reporting, and fake-clock tests exists. It is not wired into the download or transcript pipelines yet because those pipelines are still planned. |
+| Test harness and CI | P06 fixtures, workspaces, boundaries, CI | Fixture discovery, exact golden comparison, temp workspace helpers, and fake clock/filesystem/network/process boundaries have self-tests proving no real home or network dependency. CI runs the global gate and PR diff-range check. Simulators are focused boundaries; later phases extend them for HTTP retries, extraction, and subprocess runs. |
 | Networking, cookies, proxy, TLS | Planned P07-P11, P34 | No HTTP, config, cookie, or auth behavior is implemented. Blood TLS/crypto APIs are pre-alpha and unaudited in the 0.0.22 docs; P09 and P28 must validate them before depending on them. |
 | Format selection, filtering, templates | Planned P12-P16 | No selectors, templates, playlist filters, or output naming exist yet. |
 | Extractors | Planned P17-P23, P35-P37 | No extractor is implemented. Only pilot extractor waves are scheduled so far; the long-tail catalog must be added wave by wave with offline fixtures and documented gaps. |

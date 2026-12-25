@@ -1,0 +1,206 @@
+namespace app.harness
+
+priv const FIXTURE_ROOT: str = "tests/fixtures"
+priv const GOLDEN_DIR: str = "golden"
+
+priv fn fixture_path(relative: str) -> str {
+    std.path.join(FIXTURE_ROOT, relative)
+}
+
+priv fn fixture_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(fixture_path(dir))?
+    let names: Vec<str> = []
+    for entry in entries {
+        if !entry.hidden {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn read_fixture(relative: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    std.sys.Fs.read_text(fixture_path(relative))?
+}
+
+priv fn golden_path(name: str) -> str {
+    std.path.join(fixture_path(GOLDEN_DIR), name)
+}
+
+priv fn read_golden(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    std.sys.Fs.read_text(golden_path(name))?
+}
+
+priv fn matches_golden(name: str, actual: str) -> bool needs { std.sys.Fs } {
+    try {
+        let expected = std.sys.Fs.read_text(golden_path(name))?
+        expected == actual
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn temp_workspace(prefix: str) -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix(prefix)?
+}
+
+priv fn workspace_join(root: str, relative: str) -> str {
+    std.path.join(root, relative)
+}
+
+priv fn workspace_write(root: str, relative: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = workspace_join(root, relative)
+    std.sys.write_text(path, text)?
+}
+
+priv fn workspace_read(root: str, relative: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let path = workspace_join(root, relative)
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn workspace_exists(root: str, relative: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = workspace_join(root, relative)
+    std.sys.Fs.exists(path)?
+}
+
+priv fn workspace_close(move ws: std.test.TempDir) needs { std.sys.Fs } {
+    std.test.TempDir.close_quiet(move ws)
+}
+
+@derive(Copy)
+priv struct FakeClock {
+    now_ms: u64
+}
+
+priv fn new_clock(start_ms: u64) -> FakeClock {
+    FakeClock { now_ms: start_ms }
+}
+
+priv fn clock_advance(mut clock: FakeClock, delta_ms: u64) -> u64 {
+    clock.now_ms += delta_ms
+    clock.now_ms
+}
+
+priv struct FakeFile {
+    path: str
+    text: str
+}
+
+priv struct FakeFs {
+    files: Vec<FakeFile>
+}
+
+priv fn new_fake_fs() -> FakeFs {
+    FakeFs { files: [] }
+}
+
+priv fn fake_fs_write(mut fs: FakeFs, path: str, text: str) {
+    let i: u64 = 0
+    while i < fs.files.len() {
+        if fs.files[i].path == path {
+            fs.files[i].text = text.clone()
+            return
+        }
+        i += 1
+    }
+    fs.files.push(FakeFile { path: path.clone(), text: text.clone() })
+}
+
+priv fn fake_fs_read(fs: FakeFs, path: str) -> Option<str> {
+    for file in fs.files {
+        if file.path == path {
+            return .Some(file.text.clone())
+        }
+    }
+    .None
+}
+
+priv fn fake_fs_exists(fs: FakeFs, path: str) -> bool {
+    for file in fs.files {
+        if file.path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv struct FakeRequest {
+    url: str
+}
+
+priv struct FakeResponse {
+    status: u64
+    body: str
+}
+
+priv struct FakeNet {
+    requests: Vec<FakeRequest>
+    responses: Vec<FakeResponse>
+    next: u64
+}
+
+priv fn new_fake_net() -> FakeNet {
+    FakeNet { requests: [], responses: [], next: 0 }
+}
+
+priv fn fake_net_queue(mut net: FakeNet, status: u64, body: str) {
+    net.responses.push(FakeResponse { status, body: body.clone() })
+}
+
+priv fn fake_net_get(mut net: FakeNet, url: str) -> FakeResponse {
+    net.requests.push(FakeRequest { url: url.clone() })
+    if net.next < net.responses.len() {
+        let response = FakeResponse {
+            status: net.responses[net.next].status,
+            body: net.responses[net.next].body.clone(),
+        }
+        net.next += 1
+        response
+    } else {
+        FakeResponse { status: 0, body: "" }
+    }
+}
+
+priv fn fake_net_request_count(net: FakeNet) -> u64 {
+    net.requests.len()
+}
+
+priv struct FakeProcessResult {
+    status: u64
+    stdout: str
+    stderr: str
+}
+
+priv struct FakeProcess {
+    invocations: Vec<Vec<str>>
+    results: Vec<FakeProcessResult>
+    next: u64
+}
+
+priv fn new_fake_process() -> FakeProcess {
+    FakeProcess { invocations: [], results: [], next: 0 }
+}
+
+priv fn fake_process_queue(mut process: FakeProcess, status: u64, stdout: str, stderr: str) {
+    process.results.push(FakeProcessResult { status, stdout: stdout.clone(), stderr: stderr.clone() })
+}
+
+priv fn fake_process_run(mut process: FakeProcess, argv: Vec<str>) -> FakeProcessResult {
+    process.invocations.push(argv.clone())
+    if process.next < process.results.len() {
+        let result = FakeProcessResult {
+            status: process.results[process.next].status,
+            stdout: process.results[process.next].stdout.clone(),
+            stderr: process.results[process.next].stderr.clone(),
+        }
+        process.next += 1
+        result
+    } else {
+        FakeProcessResult { status: 127, stdout: "", stderr: "missing tool" }
+    }
+}
+
+priv fn fake_process_call_count(process: FakeProcess) -> u64 {
+    process.invocations.len()
+}
