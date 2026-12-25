@@ -1,0 +1,1011 @@
+namespace app.playlist
+
+@derive(Eq, Show)
+pub struct PlaylistEntry {
+    pub id: str
+    pub title: str
+    pub upload_date: Option<u64> = .None
+    pub duration: Option<u64> = .None
+    pub filesize: Option<u64> = .None
+    pub view_count: Option<u64> = .None
+    pub age_limit: Option<u64> = .None
+    pub uploader: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct SelectedEntry {
+    pub index: u64
+    pub selection_position: u64
+    pub entry: PlaylistEntry
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlaylistSort {
+    Original
+    Title
+    UploadDate
+    Duration
+    Filesize
+    ViewCount
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlaylistErrorKind {
+    EmptyPlaylist
+    EmptySelection
+    NoMatches
+    EmptyLimit
+    InvalidItemSpec
+    ZeroStep
+    InvalidDate
+    InvalidEntryDate
+    InvalidDateRange
+    MissingReferenceDate
+    InvalidRange
+    InvalidSort
+    TooComplex
+}
+
+@derive(Eq, Show)
+pub struct PlaylistError {
+    pub kind: PlaylistErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct PlaylistOptions {
+    pub items: Option<str> = .None
+    pub title_contains: Option<str> = .None
+    pub title_excludes: Option<str> = .None
+    pub date_after: Option<str> = .None
+    pub date_before: Option<str> = .None
+    pub min_views: Option<u64> = .None
+    pub max_views: Option<u64> = .None
+    pub viewer_age_limit: Option<u64> = .None
+    pub min_filesize: Option<u64> = .None
+    pub max_filesize: Option<u64> = .None
+    pub min_duration: Option<u64> = .None
+    pub max_duration: Option<u64> = .None
+    pub sort_by: PlaylistSort = .Original
+    pub descending: bool = false
+    pub reverse: bool = false
+    pub limit: Option<u64> = .None
+    pub today: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SkipReason {
+    TitleMismatch
+    TitleRejected
+    BeforeDate
+    AfterDate
+    AgeRestricted
+    BelowMinFilesize
+    AboveMaxFilesize
+    BelowMinDuration
+    AboveMaxDuration
+    BelowMinViews
+    AboveMaxViews
+    LimitExceeded
+}
+
+@derive(Eq, Show)
+pub struct SkippedEntry {
+    pub index: u64
+    pub id: str
+    pub reason: SkipReason
+}
+
+@derive(Eq, Show)
+pub struct PlaylistSelection {
+    pub entries: Vec<SelectedEntry>
+    pub skipped: Vec<SkippedEntry>
+}
+
+pub const MAX_PLAYLIST_ENTRIES: u64 = 5000
+pub const MAX_SELECTED_OCCURRENCES: u64 = 50000
+pub const MAX_ITEM_SPEC_BYTES: u64 = 512
+pub const MAX_ITEM_SEGMENTS: u64 = 64
+pub const MAX_ITEM_INDEX_MAGNITUDE: u64 = 1000000000
+pub const MAX_FILTER_BYTES: u64 = 256
+pub const MAX_TITLE_BYTES: u64 = 4096
+pub const MAX_ID_BYTES: u64 = 256
+pub const MAX_UPLOADER_BYTES: u64 = 4096
+pub const MAX_DATE_OFFSET: u64 = 1000000
+pub const MIN_SUPPORTED_YEAR: u64 = 1000
+
+@derive(Copy)
+priv struct ItemSlice {
+    start: Option<i64>
+    end: Option<i64>
+    step: i64
+}
+
+priv struct FoldedPattern {
+    text: str
+    prefix: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct DateParts {
+    year: u64
+    month: u64
+    day: u64
+}
+
+priv struct ResolvedOptions {
+    items: Option<Vec<ItemSlice>>
+    title_contains: Option<FoldedPattern>
+    title_excludes: Option<FoldedPattern>
+    date_after: Option<i64>
+    date_before: Option<i64>
+    min_views: Option<u64>
+    max_views: Option<u64>
+    viewer_age_limit: Option<u64>
+    min_filesize: Option<u64>
+    max_filesize: Option<u64>
+    min_duration: Option<u64>
+    max_duration: Option<u64>
+}
+
+priv fn playlist_error(kind: PlaylistErrorKind, message: str) -> PlaylistError {
+    PlaylistError { kind, message: message.clone() }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn build_match_prefix(needle: str) -> Vec<u64> {
+    let prefix: Vec<u64> = Vec.with_capacity(needle.len())
+    if needle.is_empty() {
+        return prefix
+    }
+    prefix.push(0)
+    let i: u64 = 1
+    let j: u64 = 0
+    while i < needle.len() {
+        let c = ascii_lower_byte(needle.byte(i))
+        while j > 0 && c != ascii_lower_byte(needle.byte(j)) {
+            j = prefix[j - 1]
+        }
+        if c == ascii_lower_byte(needle.byte(j)) {
+            j += 1
+        }
+        prefix.push(j)
+        i += 1
+    }
+    prefix
+}
+
+priv fn folded_contains(haystack: str, pattern: FoldedPattern) -> bool {
+    if pattern.text.is_empty() {
+        return true
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    let m = pattern.text.len()
+    while i < haystack.len() {
+        let c = ascii_lower_byte(haystack.byte(i))
+        while j > 0 && c != ascii_lower_byte(pattern.text.byte(j)) {
+            j = pattern.prefix[j - 1]
+        }
+        if c == ascii_lower_byte(pattern.text.byte(j)) {
+            j += 1
+            if j == m {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_leap_year(year: u64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        1 => 31,
+        2 => if is_leap_year(year) { 29 } else { 28 },
+        3 => 31,
+        4 => 30,
+        5 => 31,
+        6 => 30,
+        7 => 31,
+        8 => 31,
+        9 => 30,
+        10 => 31,
+        11 => 30,
+        12 => 31,
+        _ => 0,
+    }
+}
+
+priv fn parse_date_parts(value: u64) -> Option<DateParts> {
+    let year = value / 10000
+    let month = (value / 100) % 100
+    let day = value % 100
+    if year < MIN_SUPPORTED_YEAR || year > 9999 || month < 1 || month > 12 {
+        return .None
+    }
+    if day < 1 || day > days_in_month(year, month) {
+        return .None
+    }
+    .Some(DateParts { year, month, day })
+}
+
+priv fn days_before_month(year: u64, month: u64) -> u64 {
+    let total: u64 = 0
+    let m: u64 = 1
+    while m < month {
+        total += days_in_month(year, m)
+        m += 1
+    }
+    total
+}
+
+priv fn date_to_days(date: DateParts) -> i64 {
+    let years = date.year.to_i64() - 1
+    let leap_days = years / 4 - years / 100 + years / 400
+    years * 365 + leap_days + days_before_month(date.year, date.month).to_i64() + date.day.to_i64() - 1
+}
+
+priv fn previous_day(date: DateParts) -> Option<DateParts> {
+    if date.day > 1 {
+        return .Some(DateParts { year: date.year, month: date.month, day: date.day - 1 })
+    }
+    if date.month > 1 {
+        let month = date.month - 1
+        return .Some(DateParts { year: date.year, month, day: days_in_month(date.year, month) })
+    }
+    if date.year <= MIN_SUPPORTED_YEAR {
+        return .None
+    }
+    let year = date.year - 1
+    .Some(DateParts { year, month: 12, day: 31 })
+}
+
+priv fn shift_months(date: DateParts, delta: i64) -> Option<DateParts> {
+    let total = date.year.to_i64() * 12 + (date.month.to_i64() - 1) + delta
+    let min_total = MIN_SUPPORTED_YEAR.to_i64() * 12
+    if total < min_total {
+        return .None
+    }
+    let year_i = total / 12
+    if year_i < MIN_SUPPORTED_YEAR.to_i64() || year_i > 9999 {
+        return .None
+    }
+    let month_i = total % 12 + 1
+    let year = year_i.to_u64()
+    let month = month_i.to_u64()
+    let day = if date.day < days_in_month(year, month) { date.day } else { days_in_month(year, month) }
+    .Some(DateParts { year, month, day })
+}
+
+priv fn invalid_date(message: str) -> PlaylistError {
+    playlist_error(.InvalidDate, message)
+}
+
+priv fn date_with_offset(base: DateParts, total: u64, unit: str, raw: str) -> i64 fails { PlaylistError } {
+    if total > MAX_DATE_OFFSET {
+        fail invalid_date("date offset in '${raw}' exceeds ${MAX_DATE_OFFSET}")
+    }
+    if unit == "day" || unit == "days" {
+        let base_days = date_to_days(base)
+        let min_days = date_to_days(DateParts { year: MIN_SUPPORTED_YEAR, month: 1, day: 1 })
+        let offset = total.to_i64()
+        if offset > base_days - min_days {
+            fail invalid_date("date offset in '${raw}' moves outside the supported calendar")
+        }
+        return base_days - offset
+    }
+    if unit == "week" || unit == "weeks" {
+        let base_days = date_to_days(base)
+        let min_days = date_to_days(DateParts { year: MIN_SUPPORTED_YEAR, month: 1, day: 1 })
+        let offset = total.to_i64() * 7
+        if offset > base_days - min_days {
+            fail invalid_date("date offset in '${raw}' moves outside the supported calendar")
+        }
+        return base_days - offset
+    }
+    if unit == "month" || unit == "months" {
+        match shift_months(base, -(total.to_i64())) {
+            .Some(shifted) => return date_to_days(shifted),
+            .None => fail invalid_date("date offset in '${raw}' moves outside the supported calendar"),
+        }
+    }
+    if unit == "year" || unit == "years" {
+        match shift_months(base, -(total.to_i64() * 12)) {
+            .Some(shifted) => return date_to_days(shifted),
+            .None => fail invalid_date("date offset in '${raw}' moves outside the supported calendar"),
+        }
+    }
+    fail invalid_date("unsupported date unit '${unit}' in '${raw}'")
+}
+
+priv fn parse_date_spec(text: str, today: Option<DateParts>) -> i64 fails { PlaylistError } {
+    if text.is_empty() {
+        fail invalid_date("date filter is empty")
+    }
+    if text.len() == 8 && text.byte(0) >= '0' && text.byte(0) <= '9' {
+        let i: u64 = 0
+        let mut_digits = true
+        while i < text.len() {
+            let b = text.byte(i)
+            if b < '0' || b > '9' {
+                mut_digits = false
+                break
+            }
+            i += 1
+        }
+        if mut_digits {
+            let value = try {
+                std.num.parse_u64(text)?
+            } catch {
+                std.Malformed { .. } => fail invalid_date("invalid date '${text}'; expected YYYYMMDD"),
+                std.Overflow { .. } => fail invalid_date("invalid date '${text}'; expected YYYYMMDD"),
+            }
+            match parse_date_parts(value) {
+                .Some(parts) => return date_to_days(parts),
+                .None => fail invalid_date("invalid calendar date '${text}'; expected YYYYMMDD"),
+            }
+        }
+    }
+    let base_kind: u64 = 0
+    let base_len: u64 = if text == "now" {
+        base_kind = 1
+        3
+    } else if text == "today" {
+        base_kind = 2
+        5
+    } else if text == "yesterday" {
+        base_kind = 3
+        9
+    } else if text.starts_with("now-") {
+        base_kind = 1
+        3
+    } else if text.starts_with("today-") {
+        base_kind = 2
+        5
+    } else if text.starts_with("yesterday-") {
+        base_kind = 3
+        9
+    } else {
+        fail invalid_date("invalid date '${text}'; expected YYYYMMDD or now/today/yesterday with an optional -N unit suffix")
+    }
+    let today_parts = match today {
+        .Some(parts) => parts,
+        .None => fail playlist_error(.MissingReferenceDate, "relative date '${text}' requires today's date"),
+    }
+    let base = if base_kind == 1 || base_kind == 2 {
+        today_parts
+    } else {
+        match previous_day(today_parts) {
+            .Some(parts) => parts,
+            .None => fail invalid_date("yesterday is outside the supported calendar"),
+        }
+    }
+    if text.len() == base_len {
+        return date_to_days(base)
+    }
+    let i: u64 = base_len
+    if text.byte(i) != '-' {
+        fail invalid_date("relative date '${text}' must use -N(days|weeks|months|years)")
+    }
+    let number_start = i + 1
+    let j: u64 = number_start
+    while j < text.len() && text.byte(j) >= '0' && text.byte(j) <= '9' {
+        j += 1
+    }
+    if j == number_start {
+        fail invalid_date("relative date '${text}' is missing an offset number")
+    }
+    let number_text = text[number_start..j]
+    let total = try {
+        std.num.parse_u64(number_text)?
+    } catch {
+        std.Malformed { .. } => fail invalid_date("invalid date offset in '${text}'"),
+        std.Overflow { .. } => fail invalid_date("invalid date offset in '${text}'"),
+    }
+    let unit = text[j..text.len()]
+    date_with_offset(base, total, unit, text)?
+}
+
+priv fn parse_signed_at(text: str, start: u64) -> (Option<i64>, u64) fails { PlaylistError } {
+    if start >= text.len() {
+        return (.None, start)
+    }
+    let first = text.byte(start)
+    let negative = first == '-'
+    let positive = first == '+'
+    let digit_start = if negative || positive { start + 1 } else { start }
+    if digit_start >= text.len() || text.byte(digit_start) < '0' || text.byte(digit_start) > '9' {
+        if negative || positive {
+            if negative && (start + 1 >= text.len() || text.byte(start + 1) == ':' || text.byte(start + 1) == '-') {
+                return (.None, start)
+            }
+        }
+        return (.None, start)
+    }
+    let i: u64 = digit_start
+    let value: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            break
+        }
+        let digit = (b - '0').to_u64()
+        if value > (MAX_ITEM_INDEX_MAGNITUDE - digit) / 10 {
+            fail playlist_error(.InvalidItemSpec, "playlist item index is too large near '${text}'")
+        }
+        value = value * 10 + digit
+        i += 1
+    }
+    if negative {
+        return (.Some(-(value.to_i64())), i)
+    }
+    (.Some(value.to_i64()), i)
+}
+
+priv fn parse_range_end(text: str, start: u64) -> (Option<i64>, u64) fails { PlaylistError } {
+    if start >= text.len() {
+        return (.None, start)
+    }
+    let rest = text[start..text.len()]
+    if rest.starts_with("infinite") {
+        let next = start + 8
+        if next == text.len() || text.byte(next) == ':' {
+            return (.None, next)
+        }
+    }
+    if rest.starts_with("inf") {
+        let next = start + 3
+        if next == text.len() || text.byte(next) == ':' {
+            return (.None, next)
+        }
+    }
+    parse_signed_at(text, start)?
+}
+
+priv fn parse_item_slice(segment: str, spec: str) -> ItemSlice fails { PlaylistError } {
+    let len = segment.len()
+    let (start_opt, after_start) = parse_signed_at(segment, 0)?
+    if after_start == len {
+        match start_opt {
+            .Some(value) => return ItemSlice { start: .Some(value), end: .Some(value), step: 1 },
+            .None => fail playlist_error(.InvalidItemSpec, "invalid playlist item specification '${segment}' in '${spec}'"),
+        }
+    }
+    let sep = segment.byte(after_start)
+    if sep != ':' && sep != '-' {
+        fail playlist_error(.InvalidItemSpec, "invalid playlist item specification '${segment}' in '${spec}'")
+    }
+    let (end_opt, after_end) = parse_range_end(segment, after_start + 1)?
+    let i: u64 = after_end
+    let step: i64 = if i == len {
+        1
+    } else {
+        if segment.byte(i) != ':' {
+            fail playlist_error(.InvalidItemSpec, "unexpected '${segment[i..len]}' in playlist item specification '${segment}'")
+        }
+        let (step_opt, after_step) = parse_signed_at(segment, i + 1)?
+        let parsed_step = match step_opt {
+            .Some(value) => value,
+            .None => fail playlist_error(.InvalidItemSpec, "missing step after ':' in playlist item specification '${segment}'"),
+        }
+        if after_step != len {
+            fail playlist_error(.InvalidItemSpec, "unexpected '${segment[after_step..len]}' in playlist item specification '${segment}'")
+        }
+        if parsed_step == 0 {
+            fail playlist_error(.ZeroStep, "step in playlist item specification '${segment}' cannot be zero")
+        }
+        parsed_step
+    }
+    ItemSlice { start: start_opt, end: end_opt, step }
+}
+
+priv fn parse_item_spec(spec: str) -> Vec<ItemSlice> fails { PlaylistError } {
+    if spec.is_empty() {
+        fail playlist_error(.InvalidItemSpec, "playlist item specification is empty")
+    }
+    if spec.len() > MAX_ITEM_SPEC_BYTES {
+        fail playlist_error(.TooComplex, "playlist item specification exceeds ${MAX_ITEM_SPEC_BYTES} bytes")
+    }
+    let slices: Vec<ItemSlice> = Vec.new()
+    let segment_start: u64 = 0
+    let i: u64 = 0
+    while i <= spec.len() {
+        if i == spec.len() || spec.byte(i) == ',' {
+            let segment = spec[segment_start..i]
+            if segment.is_empty() {
+                fail playlist_error(.InvalidItemSpec, "playlist item specification '${spec}' contains an empty segment")
+            }
+            if slices.len() >= MAX_ITEM_SEGMENTS {
+                fail playlist_error(.TooComplex, "playlist item specification exceeds ${MAX_ITEM_SEGMENTS} segments")
+            }
+            slices.push(parse_item_slice(segment, spec)?)
+            if i == spec.len() {
+                break
+            }
+            segment_start = i + 1
+        }
+        i += 1
+    }
+    slices
+}
+
+priv fn parse_sort_field(text: str) -> PlaylistSort fails { PlaylistError } {
+    let name = text.trim()
+    if name == "original" || name == "index" {
+        return .Original
+    }
+    if name == "title" {
+        return .Title
+    }
+    if name == "upload_date" || name == "date" {
+        return .UploadDate
+    }
+    if name == "duration" {
+        return .Duration
+    }
+    if name == "filesize" || name == "size" {
+        return .Filesize
+    }
+    if name == "view_count" || name == "views" {
+        return .ViewCount
+    }
+    fail playlist_error(.InvalidSort, "invalid playlist sort field '${text}'; expected original, title, upload_date, duration, filesize, or view_count")
+}
+
+priv fn validate_minmax(minimum: Option<u64>, maximum: Option<u64>, name: str) fails { PlaylistError } {
+    match minimum {
+        .Some(low) => match maximum {
+            .Some(high) => {
+                if low > high {
+                    fail playlist_error(.InvalidRange, "${name} minimum ${low} exceeds maximum ${high}")
+                }
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+}
+
+priv fn build_pattern(value: Option<str>, name: str) -> Option<FoldedPattern> fails { PlaylistError } {
+    match value {
+        .Some(text) => {
+            if text.len() > MAX_FILTER_BYTES {
+                fail playlist_error(.TooComplex, "${name} filter exceeds ${MAX_FILTER_BYTES} bytes")
+            }
+            if text.is_empty() {
+                return .None
+            }
+            .Some(FoldedPattern { text: text.clone(), prefix: build_match_prefix(text) })
+        },
+        .None => .None,
+    }
+}
+
+priv fn resolve_options(options: PlaylistOptions) -> ResolvedOptions fails { PlaylistError } {
+    let items: Option<Vec<ItemSlice>> = match options.items {
+        .Some(spec) => .Some(parse_item_spec(spec)?),
+        .None => .None,
+    }
+    let title_contains = build_pattern(options.title_contains, "title contains")?
+    let title_excludes = build_pattern(options.title_excludes, "title excludes")?
+    validate_minmax(options.min_views, options.max_views, "view count")?
+    validate_minmax(options.min_filesize, options.max_filesize, "filesize")?
+    validate_minmax(options.min_duration, options.max_duration, "duration")?
+    let today_parts: Option<DateParts> = match options.today {
+        .Some(value) => match parse_date_parts(value) {
+            .Some(parts) => .Some(parts),
+            .None => fail invalid_date("invalid reference date '${value}'; expected YYYYMMDD"),
+        },
+        .None => .None,
+    }
+    let date_after: Option<i64> = match options.date_after {
+        .Some(text) => .Some(parse_date_spec(text, today_parts)?),
+        .None => .None,
+    }
+    let date_before: Option<i64> = match options.date_before {
+        .Some(text) => .Some(parse_date_spec(text, today_parts)?),
+        .None => .None,
+    }
+    match date_after {
+        .Some(after) => match date_before {
+            .Some(before) => {
+                if after > before {
+                    fail playlist_error(.InvalidDateRange, "date after boundary is later than date before boundary")
+                }
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    ResolvedOptions {
+        items,
+        title_contains,
+        title_excludes,
+        date_after,
+        date_before,
+        min_views: options.min_views,
+        max_views: options.max_views,
+        viewer_age_limit: options.viewer_age_limit,
+        min_filesize: options.min_filesize,
+        max_filesize: options.max_filesize,
+        min_duration: options.min_duration,
+        max_duration: options.max_duration,
+    }
+}
+
+priv fn validate_entries(entries: Vec<PlaylistEntry>) fails { PlaylistError } {
+    if entries.len() > MAX_PLAYLIST_ENTRIES {
+        fail playlist_error(.TooComplex, "playlist has ${entries.len()} entries, exceeding ${MAX_PLAYLIST_ENTRIES}")
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i].clone()
+        if entry.title.len() > MAX_TITLE_BYTES {
+            fail playlist_error(.TooComplex, "playlist entry ${i + 1} title exceeds ${MAX_TITLE_BYTES} bytes")
+        }
+        if entry.id.len() > MAX_ID_BYTES {
+            fail playlist_error(.TooComplex, "playlist entry ${i + 1} id exceeds ${MAX_ID_BYTES} bytes")
+        }
+        match entry.uploader {
+            .Some(name) => {
+                if name.len() > MAX_UPLOADER_BYTES {
+                    fail playlist_error(.TooComplex, "playlist entry ${i + 1} uploader exceeds ${MAX_UPLOADER_BYTES} bytes")
+                }
+            },
+            .None => {}
+        }
+        match entry.upload_date {
+            .Some(value) => {
+                if parse_date_parts(value) is .None {
+                    fail playlist_error(.InvalidEntryDate, "playlist entry ${i + 1} has invalid upload date '${value}'")
+                }
+            },
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+priv fn push_index(mut out: Vec<u64>, index: u64) fails { PlaylistError } {
+    if out.len() >= MAX_SELECTED_OCCURRENCES {
+        fail playlist_error(.TooComplex, "playlist item selection exceeds ${MAX_SELECTED_OCCURRENCES} occurrences")
+    }
+    out.push(index)
+}
+
+priv fn expand_item_slice(slice: ItemSlice, count: u64, mut out: Vec<u64>) fails { PlaylistError } {
+    let step = slice.step
+    let n = count.to_i64()
+    let start_i: i64 = match slice.start {
+        .Some(value) => if value >= 0 { value - 1 } else { n + value },
+        .None => if step > 0 { 0 } else { n - 1 },
+    }
+    let stop_i: i64 = match slice.end {
+        .Some(value) => {
+            let base = if value >= 0 { value - 1 } else { n + value }
+            if step > 0 { base + 1 } else { base - 1 }
+        },
+        .None => if step > 0 { n } else { -1 },
+    }
+    if step > 0 {
+        let i = start_i
+        while i < stop_i {
+            if i >= n {
+                break
+            }
+            if i < 0 {
+                let needed = -i
+                let jumps = (needed + step - 1) / step
+                i += jumps * step
+                continue
+            }
+            push_index(mut out, (i + 1).to_u64())?
+            i += step
+        }
+    } else {
+        let i = start_i
+        let magnitude = -step
+        while i > stop_i {
+            if i < 0 {
+                break
+            }
+            if i >= n {
+                let over = i - (n - 1)
+                let jumps = (over + magnitude - 1) / magnitude
+                i -= jumps * magnitude
+                continue
+            }
+            push_index(mut out, (i + 1).to_u64())?
+            i += step
+        }
+    }
+}
+
+priv fn expand_items(slices: Vec<ItemSlice>, count: u64) -> Vec<u64> fails { PlaylistError } {
+    let indices: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < slices.len() {
+        expand_item_slice(slices[i], count, mut indices)?
+        i += 1
+    }
+    indices
+}
+
+priv fn entry_upload_days(value: u64, index: u64) -> i64 fails { PlaylistError } {
+    match parse_date_parts(value) {
+        .Some(parts) => date_to_days(parts),
+        .None => fail playlist_error(.InvalidEntryDate, "playlist entry ${index} has invalid upload date '${value}'"),
+    }
+}
+
+priv fn filter_reason(entry: PlaylistEntry, index: u64, resolved: ResolvedOptions) -> Option<SkipReason> fails { PlaylistError } {
+    match resolved.title_contains {
+        .Some(pattern) => {
+            if !folded_contains(entry.title, pattern) {
+                return .Some(.TitleMismatch)
+            }
+        },
+        .None => {}
+    }
+    match resolved.title_excludes {
+        .Some(pattern) => {
+            if folded_contains(entry.title, pattern) {
+                return .Some(.TitleRejected)
+            }
+        },
+        .None => {}
+    }
+    match entry.upload_date {
+        .Some(value) => {
+            let days = entry_upload_days(value, index)?
+            match resolved.date_after {
+                .Some(after) => if days < after { return .Some(.BeforeDate) },
+                .None => {}
+            }
+            match resolved.date_before {
+                .Some(before) => if days > before { return .Some(.AfterDate) },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    match entry.view_count {
+        .Some(views) => {
+            match resolved.min_views {
+                .Some(minimum) => if views < minimum { return .Some(.BelowMinViews) },
+                .None => {}
+            }
+            match resolved.max_views {
+                .Some(maximum) => if views > maximum { return .Some(.AboveMaxViews) },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    match resolved.viewer_age_limit {
+        .Some(limit) => match entry.age_limit {
+            .Some(content_limit) => {
+                if limit < content_limit {
+                    return .Some(.AgeRestricted)
+                }
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    match entry.filesize {
+        .Some(size) => {
+            match resolved.min_filesize {
+                .Some(minimum) => if size < minimum { return .Some(.BelowMinFilesize) },
+                .None => {}
+            }
+            match resolved.max_filesize {
+                .Some(maximum) => if size > maximum { return .Some(.AboveMaxFilesize) },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    match entry.duration {
+        .Some(duration) => {
+            match resolved.min_duration {
+                .Some(minimum) => if duration < minimum { return .Some(.BelowMinDuration) },
+                .None => {}
+            }
+            match resolved.max_duration {
+                .Some(maximum) => if duration > maximum { return .Some(.AboveMaxDuration) },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    .None
+}
+
+priv fn compare_optional_u64(a: Option<u64>, b: Option<u64>, descending: bool) -> std.Ordering {
+    match a {
+        .Some(left) => match b {
+            .Some(right) => {
+                if left == right {
+                    return .Equal
+                }
+                let less = left < right
+                if descending {
+                    if less { .Greater } else { .Less }
+                } else {
+                    if less { .Less } else { .Greater }
+                }
+            },
+            .None => .Less,
+        },
+        .None => match b {
+            .Some(_) => .Greater,
+            .None => .Equal,
+        },
+    }
+}
+
+priv fn compare_title(left: str, right: str) -> std.Ordering {
+    let limit = if left.len() < right.len() { left.len() } else { right.len() }
+    let i: u64 = 0
+    while i < limit {
+        let l = ascii_lower_byte(left.byte(i))
+        let r = ascii_lower_byte(right.byte(i))
+        if l < r {
+            return .Less
+        }
+        if l > r {
+            return .Greater
+        }
+        i += 1
+    }
+    if left.len() == right.len() {
+        .Equal
+    } else if left.len() < right.len() {
+        .Less
+    } else {
+        .Greater
+    }
+}
+
+priv fn invert_ordering(order: std.Ordering, descending: bool) -> std.Ordering {
+    if !descending {
+        return order
+    }
+    match order {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn compare_u64(left: u64, right: u64, descending: bool) -> std.Ordering {
+    if left == right {
+        return .Equal
+    }
+    let less = left < right
+    if descending {
+        if less { .Greater } else { .Less }
+    } else {
+        if less { .Less } else { .Greater }
+    }
+}
+
+priv fn compare_entries(left: SelectedEntry, right: SelectedEntry, sort_by: PlaylistSort, descending: bool) -> std.Ordering {
+    let primary = match sort_by {
+        .Original => compare_u64(left.selection_position, right.selection_position, descending),
+        .Title => invert_ordering(compare_title(left.entry.title, right.entry.title), descending),
+        .UploadDate => compare_optional_u64(left.entry.upload_date, right.entry.upload_date, descending),
+        .Duration => compare_optional_u64(left.entry.duration, right.entry.duration, descending),
+        .Filesize => compare_optional_u64(left.entry.filesize, right.entry.filesize, descending),
+        .ViewCount => compare_optional_u64(left.entry.view_count, right.entry.view_count, descending),
+    }
+    match primary {
+        .Equal => compare_u64(left.selection_position, right.selection_position, false),
+        _ => primary,
+    }
+}
+
+priv fn reverse_entries(entries: Vec<SelectedEntry>) -> Vec<SelectedEntry> {
+    let out: Vec<SelectedEntry> = Vec.with_capacity(entries.len())
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        out.push(entries[i].clone())
+    }
+    out
+}
+
+priv fn select_playlist(entries: Vec<PlaylistEntry>, options: PlaylistOptions) -> PlaylistSelection fails { PlaylistError } {
+    let resolved = resolve_options(options)?
+    validate_entries(entries)?
+    let count = entries.len()
+    if count == 0 {
+        fail playlist_error(.EmptyPlaylist, "playlist has no entries to select")
+    }
+    let indices: Vec<u64> = match resolved.items {
+        .Some(slices) => expand_items(slices, count)?,
+        .None => {
+            let all: Vec<u64> = Vec.with_capacity(count)
+            let j: u64 = 1
+            while j <= count {
+                all.push(j)
+                j += 1
+            }
+            all
+        },
+    }
+    if indices.is_empty() {
+        fail playlist_error(.EmptySelection, "playlist item specification matched no entries in a playlist of ${count} entries")
+    }
+    let selected: Vec<SelectedEntry> = Vec.with_capacity(indices.len())
+    let skipped: Vec<SkippedEntry> = Vec.new()
+    let i: u64 = 0
+    while i < indices.len() {
+        let index = indices[i]
+        let entry = entries[index - 1].clone()
+        match filter_reason(entry, index, resolved)? {
+            .Some(reason) => skipped.push(SkippedEntry { index, id: entry.id.clone(), reason }),
+            .None => {
+                selected.push(SelectedEntry {
+                    index,
+                    selection_position: i,
+                    entry,
+                })
+            },
+        }
+        i += 1
+    }
+    if selected.is_empty() {
+        fail playlist_error(.NoMatches, "playlist filters removed all ${indices.len()} selected entries")
+    }
+    let sort_by = options.sort_by
+    let descending = options.descending
+    if sort_by != .Original || descending {
+        selected.sort_by(|a: SelectedEntry, b: SelectedEntry| -> std.Ordering {
+            compare_entries(a, b, sort_by, descending)
+        })
+    }
+    let ordered = if options.reverse { reverse_entries(selected) } else { selected }
+    let final_entries: Vec<SelectedEntry> = match options.limit {
+        .Some(limit) => {
+            if limit == 0 {
+                fail playlist_error(.EmptyLimit, "playlist limit 0 selects no entries")
+            }
+            if ordered.len() <= limit {
+                ordered
+            } else {
+                let kept: Vec<SelectedEntry> = Vec.with_capacity(limit)
+                let k: u64 = 0
+                while k < limit {
+                    kept.push(ordered[k].clone())
+                    k += 1
+                }
+                let d: u64 = limit
+                while d < ordered.len() {
+                    let dropped = ordered[d].clone()
+                    skipped.push(SkippedEntry {
+                        index: dropped.index,
+                        id: dropped.entry.id.clone(),
+                        reason: .LimitExceeded,
+                    })
+                    d += 1
+                }
+                kept
+            }
+        },
+        .None => ordered,
+    }
+    PlaylistSelection { entries: final_entries, skipped }
+}

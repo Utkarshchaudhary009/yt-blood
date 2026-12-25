@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: P00-P14 are complete; P15-P39 are pending.
+Status: P00-P15 are complete; P16-P39 are pending.
 
 Every phase is one PR off up-to-date `main`, budgeted at 1 hour or less, and ticks its
 checkbox in the same PR. If a phase exceeds that budget, split it and update this file
@@ -96,7 +96,7 @@ Add packages only when a phase needs them; do not create empty stubs.
 | [x] P12 Output template core and path safety | 1h | P04 | Implement core template fields, sanitization, missing-field policy, path traversal prevention, collision handling, and filename length limits. | Tests cover normal names, separators, `..`, reserved names, long names, empty fields, and collisions. Done when rendered paths stay inside the output root and are deterministic. |
 | [x] P13 Advanced templates and naming | 1h | P12 | Add playlist/collection fields, conditionals/alternatives, unicode and restricted-filename modes, and template error reporting. | Fixture table tests compare expected paths and failures. Done when advanced templates are bounded and every unsupported token reports a clear error and README gap if relevant. |
 | [x] P14 Format selector parser and selection | 1h | P04 P06 | Define a typed format fixture model; parse selectors such as `best`, combinations, media filters, ext/protocol/id filters, and merge preference; select deterministically or explain no match. | Table tests cover selector grammar, precedence, no-match, and malformed selectors using fixture formats. Done when selection output is deterministic and errors are actionable. |
-| [ ] P15 Playlist filters, sorting, selection | 1h | P14 | Implement playlist item ranges, match filters, date/age/size filters, sorting, reverse, limits, and empty-result states. | Fixture tests cover each filter, combined filters, invalid values, and empty playlists. Done when selected entries and diagnostics are deterministic. |
+| [x] P15 Playlist filters, sorting, selection | 1h | P14 | Implement playlist item ranges, match filters, date/age/size filters, sorting, reverse, limits, and empty-result states. | Fixture tests cover each filter, combined filters, invalid values, and empty playlists. Done when selected entries and diagnostics are deterministic. |
 | [ ] P16 Info, print, simulate, archive | 1h | P12 P14 | Add typed metadata projection, `--dump-json`, `--print`, `--simulate`, and `--download-archive` with read/write error handling. | Golden tests cover metadata JSON, print templates, simulate with zero file writes, archive skip/write, and malformed archive lines. Done when outputs are stable and archive updates are atomic. |
 | [ ] P17 Extractor registry and generic extractor | 1h | P09 | Define extractor interface, URL routing, typed result/error contract, duplicate detection, and a fixture-backed generic HTML extractor. | Tests cover route selection, unknown URL, extraction failure, and generic page fixtures. Done when new extractors plug in without touching the CLI and errors are actionable. |
 | [ ] P18 YouTube metadata, formats, playlists | 1h | P17 | Parse player responses, videos, formats, playlists, availability/age/region errors, and map upstream fields into typed models. | Captured fixture tests cover video, playlist, unavailable video, malformed player payload, and format mapping. Done when fixtures pass and parity gaps are recorded. |
