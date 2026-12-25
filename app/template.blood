@@ -1,0 +1,501 @@
+namespace app.template
+
+@derive(Copy, Eq, Show)
+pub enum MissingFieldPolicy {
+    Error
+    Empty
+    NA
+}
+
+@derive(Copy, Eq, Show)
+pub enum TemplateErrorKind {
+    UnclosedField
+    EmptyField
+    InvalidFieldName
+    UnsupportedSyntax
+    UnsupportedSpec
+    UnknownField
+    MissingField
+    UnsafePath
+    EmptyFilename
+    TooLong
+    Collision
+}
+
+@derive(Eq, Show)
+pub struct TemplateError {
+    pub kind: TemplateErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct TemplateContext {
+    pub id: Option<str>
+    pub title: Option<str>
+    pub ext: Option<str>
+    pub uploader: Option<str>
+    pub upload_date: Option<str>
+    pub duration: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct TemplateConfig {
+    pub output_root: str
+    pub max_filename_bytes: u64
+    pub max_path_bytes: u64
+    pub missing: MissingFieldPolicy
+    pub allow_collision_suffix: bool
+    pub max_collision_suffix: u64
+}
+
+@derive(Eq, Show)
+pub struct RenderedPath {
+    pub relative: str
+    pub absolute: str
+}
+
+pub const DEFAULT_MAX_FILENAME_BYTES: u64 = 255
+pub const DEFAULT_MAX_PATH_BYTES: u64 = 1024
+pub const DEFAULT_MAX_COLLISION_SUFFIX: u64 = 1000
+
+priv enum Part {
+    Literal { text: str }
+    Field { name: str }
+}
+
+priv fn template_error(kind: TemplateErrorKind, message: str) -> TemplateError {
+    TemplateError { kind, message: message.clone() }
+}
+
+priv fn default_config(output_root: str) -> TemplateConfig {
+    TemplateConfig {
+        output_root: output_root.clone(),
+        max_filename_bytes: DEFAULT_MAX_FILENAME_BYTES,
+        max_path_bytes: DEFAULT_MAX_PATH_BYTES,
+        missing: .NA,
+        allow_collision_suffix: false,
+        max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
+    }
+}
+
+priv fn is_field_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+}
+
+priv fn valid_field_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        if !is_field_byte(name.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_template(template: str) -> Vec<Part> fails { TemplateError } {
+    let parts: Vec<Part> = []
+    let lit_start: u64 = 0
+    let i: u64 = 0
+    while i < template.len() {
+        if template.byte(i) != '%' {
+            i += 1
+            continue
+        }
+        if i > lit_start {
+            parts.push(.Literal { text: template[lit_start..i].clone() })
+        }
+        if i + 1 < template.len() && template.byte(i + 1) == '%' {
+            parts.push(.Literal { text: "%" })
+            i += 2
+            lit_start = i
+            continue
+        }
+        if i + 1 >= template.len() || template.byte(i + 1) != '(' {
+            fail template_error(.UnsupportedSyntax, "unsupported template syntax; use %(name)s or %%")
+        }
+        let name_start = i + 2
+        let close: u64 = name_start
+        while close < template.len() && template.byte(close) != ')' {
+            close += 1
+        }
+        if close >= template.len() {
+            fail template_error(.UnclosedField, "unclosed template field starting at byte ${i}")
+        }
+        let name = template[name_start..close].clone()
+        if name.is_empty() {
+            fail template_error(.EmptyField, "template field name is empty")
+        }
+        if !valid_field_name(name) {
+            fail template_error(.InvalidFieldName, "invalid template field name: ${name}")
+        }
+        let spec_index = close + 1
+        if spec_index >= template.len() {
+            fail template_error(.UnclosedField, "template field ${name} is missing a format specifier")
+        }
+        let spec = template.byte(spec_index)
+        if spec != 's' {
+            fail template_error(.UnsupportedSpec, "unsupported format specifier for field ${name}; only s is supported")
+        }
+        parts.push(.Field { name: name.clone() })
+        i = spec_index + 1
+        lit_start = i
+    }
+    if lit_start < template.len() {
+        parts.push(.Literal { text: template[lit_start..template.len()].clone() })
+    }
+    parts
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_forbidden_byte(b: u8) -> bool {
+    b <= 31
+        || b == 127
+        || b == '/'
+        || b == '\\'
+        || b == ':'
+        || b == '*'
+        || b == '?'
+        || b == '"'
+        || b == '<'
+        || b == '>'
+        || b == '|'
+}
+
+priv fn sanitize_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if is_forbidden_byte(b) {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_reserved_name(name: str) -> bool {
+    let lower = ascii_lower(name)
+    let dot = lower.find(".") ?? lower.len()
+    let stem = lower[..dot]
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" {
+        return true
+    }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        let digit = stem.byte(3)
+        if digit >= '1' && digit <= '9' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_trailing_dots_and_spaces(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let b = text.byte(end - 1)
+        if b == '.' || b == ' ' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    text[..end].clone()
+}
+
+priv fn last_dot(text: str) -> Option<u64> {
+    let i: u64 = 0
+    let found: Option<u64> = .None
+    while i < text.len() {
+        if text.byte(i) == '.' {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn truncate_filename(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    if max_bytes == 0 {
+        return ""
+    }
+    if last_dot(text) is .Some(dot) {
+        if dot > 0 && dot + 1 < text.len() {
+            let ext = text[dot..].clone()
+            if ext.len() < max_bytes {
+                let budget = max_bytes - ext.len()
+                let cut = text[..dot].floor_char_boundary(budget)
+                let base = trim_trailing_dots_and_spaces(text[..cut].clone())
+                if !base.is_empty() {
+                    return "${base}${ext}"
+                }
+            }
+        }
+    }
+    let cut = text.floor_char_boundary(max_bytes)
+    trim_trailing_dots_and_spaces(text[..cut].clone())
+}
+
+priv fn sanitize_segment(raw: str, max_bytes: u64) -> str fails { TemplateError } {
+    let clean = trim_trailing_dots_and_spaces(sanitize_text(raw))
+    if clean.is_empty() {
+        fail template_error(.EmptyFilename, "output template produced an empty file name segment")
+    }
+    let limited = truncate_filename(clean, max_bytes)
+    let trimmed = trim_trailing_dots_and_spaces(limited)
+    if trimmed.is_empty() {
+        fail template_error(.EmptyFilename, "output template produced an empty file name segment")
+    }
+    if is_reserved_name(trimmed) {
+        let prefixed = "_${trimmed}"
+        let limited_prefixed = truncate_filename(prefixed, max_bytes)
+        let safe = trim_trailing_dots_and_spaces(limited_prefixed)
+        if safe.is_empty() {
+            fail template_error(.EmptyFilename, "output template produced an empty file name segment")
+        }
+        return safe
+    }
+    trimmed
+}
+
+priv fn field_value(context: TemplateContext, name: str) -> Option<str> {
+    match name {
+        "id" => context.id.clone(),
+        "title" => context.title.clone(),
+        "ext" => context.ext.clone(),
+        "uploader" => context.uploader.clone(),
+        "upload_date" => context.upload_date.clone(),
+        "duration" => context.duration.clone(),
+        _ => .None,
+    }
+}
+
+priv fn known_field(name: str) -> bool {
+    name == "id"
+        || name == "title"
+        || name == "ext"
+        || name == "uploader"
+        || name == "upload_date"
+        || name == "duration"
+}
+
+priv fn resolve_field(context: TemplateContext, name: str, config: TemplateConfig) -> str fails { TemplateError } {
+    if !known_field(name) {
+        fail template_error(.UnknownField, "unsupported template field: ${name}")
+    }
+    let value = field_value(context, name)
+    if value is .Some(text) {
+        return sanitize_text(text)
+    }
+    match config.missing {
+        .Error => fail template_error(.MissingField, "missing template field: ${name}"),
+        .Empty => "",
+        .NA => "NA",
+    }
+}
+
+priv fn is_inside_root(root: str, path: str) -> bool {
+    if root == "" || root == "." {
+        return !path.starts_with("/") && path != ".." && !path.starts_with("../")
+    }
+    let flavor = std.path.host_flavor()
+    let root_path = std.path.OsPath.from_str(root).normalize_in(flavor)
+    let path_path = std.path.OsPath.from_str(path).normalize_in(flavor)
+    let root_bytes = root_path.view_of()
+    if path_path.view_of() == root_bytes {
+        return true
+    }
+    let current = path_path
+    while true {
+        let parent = current.parent_in(flavor)
+        if parent is .Some(bytes) {
+            if bytes == root_bytes {
+                return true
+            }
+            if bytes == current.view_of() {
+                return false
+            }
+            current = std.path.OsPath.from_bytes(bytes)
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+priv fn resolved_path(path: str) -> str needs { std.sys.Fs } fails { TemplateError } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => fail template_error(.UnsafePath, "cannot resolve output path safely"),
+    }
+}
+
+priv fn render_path(template: str, context: TemplateContext, config: TemplateConfig) -> RenderedPath needs { std.sys.Fs } fails { TemplateError } {
+    let parts = parse_template(template)?
+    let rendered = std.bytes.Bytes.with_capacity(template.len())
+    for part in parts {
+        match part {
+            .Literal { text } => {
+                rendered.push_str(text)
+            },
+            .Field { name } => {
+                let value = resolve_field(context, name, config)?
+                rendered.push_str(value)
+            },
+        }
+    }
+    let raw = rendered.to_str() ?? ""
+    if raw.is_empty() {
+        fail template_error(.EmptyFilename, "output template produced an empty path")
+    }
+    let normalized_separators = raw.replace("\\", "/")
+    if normalized_separators.starts_with("/") {
+        fail template_error(.UnsafePath, "output template must be a relative path")
+    }
+    let raw_segments = normalized_separators.split("/")
+    let segments: Vec<str> = []
+    for raw_segment in raw_segments {
+        if raw_segment == "." || raw_segment == ".." {
+            fail template_error(.UnsafePath, "output template contains a traversal segment")
+        }
+        let segment = sanitize_segment(raw_segment, config.max_filename_bytes)?
+        segments.push(segment)
+    }
+    if segments.is_empty() {
+        fail template_error(.EmptyFilename, "output template produced an empty path")
+    }
+    let relative = std.text.join(segments, "/")
+    if relative.len() > config.max_path_bytes {
+        fail template_error(.TooLong, "output path exceeds ${config.max_path_bytes} bytes")
+    }
+    let normalized_root = std.path.normalize(config.output_root)
+    let absolute = std.path.normalize(std.path.join(normalized_root, relative))
+    if !is_inside_root(normalized_root, absolute) {
+        fail template_error(.UnsafePath, "output path escapes the output root")
+    }
+    let root_exists = try {
+        std.sys.Fs.exists(normalized_root)?
+    } catch {
+        std.sys.IoError { .. } => fail template_error(.UnsafePath, "cannot inspect the output root safely"),
+    }
+    if root_exists {
+        let resolved_root = resolved_path(normalized_root)?
+        let resolved_absolute = resolved_path(absolute)?
+        if !is_inside_root(resolved_root, resolved_absolute) {
+            fail template_error(.UnsafePath, "output path escapes the output root after resolving symlinks")
+        }
+    }
+    RenderedPath { relative, absolute }
+}
+
+priv fn collision_path(path: str, index: u64, max_filename_bytes: u64) -> str fails { TemplateError } {
+    let slash: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            slash = i + 1
+        }
+        i += 1
+    }
+    let directory = path[..slash].clone()
+    let basename = path[slash..].clone()
+    let suffix = ".${index}"
+    let dot = last_dot(basename)
+    let base_name = if dot is .Some(at) {
+        if at > 0 && at + 1 < basename.len() {
+            basename[..at].clone()
+        } else {
+            basename.clone()
+        }
+    } else {
+        basename.clone()
+    }
+    let ext = if dot is .Some(at) {
+        if at > 0 && at + 1 < basename.len() {
+            basename[at..].clone()
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    let suffix_ext = suffix.len() + ext.len()
+    let base_name = if base_name.len() + suffix_ext > max_filename_bytes {
+        if suffix_ext >= max_filename_bytes {
+            fail template_error(.TooLong, "collision suffix cannot fit within the filename limit")
+        }
+        let room = max_filename_bytes - suffix_ext
+        let cut = base_name.floor_char_boundary(room)
+        let trimmed = trim_trailing_dots_and_spaces(base_name[..cut].clone())
+        if trimmed.is_empty() {
+            fail template_error(.TooLong, "collision suffix cannot fit within the filename limit")
+        }
+        trimmed
+    } else {
+        base_name
+    }
+    "${directory}${base_name}${suffix}${ext}"
+}
+
+priv fn render_unique(template: str, context: TemplateContext, config: TemplateConfig) -> RenderedPath needs { std.sys.Fs } fails { TemplateError } {
+    let rendered = render_path(template, context, config)?
+    let exists = try {
+        std.sys.Fs.exists(rendered.absolute)?
+    } catch {
+        std.sys.IoError { .. } => fail template_error(.UnsafePath, "could not inspect output path"),
+    }
+    if !exists {
+        return rendered
+    }
+    if !config.allow_collision_suffix {
+        fail template_error(.Collision, "output file already exists: ${rendered.absolute}")
+    }
+    let index: u64 = 1
+    while index <= config.max_collision_suffix {
+        let candidate_relative = collision_path(rendered.relative, index, config.max_filename_bytes)?
+        if candidate_relative.len() > config.max_path_bytes {
+            fail template_error(.TooLong, "output path exceeds ${config.max_path_bytes} bytes")
+        }
+        let candidate_absolute = std.path.normalize(std.path.join(config.output_root, candidate_relative))
+        let candidate_exists = try {
+            std.sys.Fs.exists(candidate_absolute)?
+        } catch {
+            std.sys.IoError { .. } => fail template_error(.UnsafePath, "could not inspect output path"),
+        }
+        if !candidate_exists {
+            return RenderedPath {
+                relative: candidate_relative,
+                absolute: candidate_absolute,
+            }
+        }
+        index += 1
+    }
+    fail template_error(.Collision, "could not find a free output path for ${rendered.absolute}")
+}
