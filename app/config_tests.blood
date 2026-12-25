@@ -1,0 +1,159 @@
+namespace app.config_tests
+
+priv fn expect_config_error(text: str) -> app.config.ConfigError {
+    try {
+        let _ = app.config.parse_text(text)?
+        app.config.ConfigError { message: "expected failure" }
+    } catch {
+        e => e
+    }
+}
+
+priv fn env(pairs: [(str, str)]) -> std.sys.EnvMap {
+    std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty()
+}
+
+test "config text parses keys comments and repeated headers" {
+    let text = r#"
+# yt-blood config
+output = out/%(id)s.%(ext)s
+format=best
+header = X-One: 1
+header = X-Two: 2
+cookies = cookies.txt
+proxy = http://127.0.0.1:8080
+retries = 5
+timeout = 12
+max-redirects = 4
+max-filesize = 1024
+progress = false
+check-certificates = false
+json = true
+quiet = false
+verbose = true
+"#
+    let args = app.config.parse_text(text)?
+    assert args.len() == 15
+    assert args[0] == "--output=out/%(id)s.%(ext)s"
+    assert args[1] == "--format=best"
+    assert args[2] == "--header=X-One: 1"
+    assert args[3] == "--header=X-Two: 2"
+    assert args[4] == "--cookies=cookies.txt"
+    assert args[5] == "--proxy=http://127.0.0.1:8080"
+    assert args[6] == "--retries=5"
+    assert args[7] == "--timeout=12"
+    assert args[8] == "--max-redirects=4"
+    assert args[9] == "--max-filesize=1024"
+    assert args[10] == "--no-progress"
+    assert args[11] == "--no-check-certificates"
+    assert args[12] == "--json"
+    assert args[13] == "--no-quiet"
+    assert args[14] == "--verbose"
+    let opts = app.options.parse(args)?
+    assert (opts.output ?? "") == "out/%(id)s.%(ext)s"
+    assert opts.headers.len() == 2
+    assert opts.retries == 5
+    assert !opts.progress && !opts.check_certificates
+    assert opts.json && !opts.quiet && opts.verbose
+}
+
+test "invalid config lines fail without echoing values" {
+    let malformed = expect_config_error("retries")
+    assert malformed.message.contains("line 1")
+    assert malformed.message.contains("expected key = value")
+
+    let unknown = expect_config_error("token = SECRET_CONFIG")
+    assert unknown.message.contains("unknown config key")
+    assert !unknown.message.contains("SECRET_CONFIG")
+    assert !unknown.message.contains("token")
+
+    let empty = expect_config_error("output =")
+    assert empty.message.contains("requires a value")
+
+    let bad_bool = expect_config_error("progress = SECRET_BOOL")
+    assert bad_bool.message.contains("invalid boolean for 'progress'")
+    assert !bad_bool.message.contains("SECRET_BOOL")
+
+    let bad_num = expect_config_error("retries = SECRET_NUM")
+    assert bad_num.message.contains("invalid value for 'retries'")
+    assert !bad_num.message.contains("SECRET_NUM")
+
+    let overflow = expect_config_error("timeout = 999999999999999999999999")
+    assert overflow.message.contains("invalid value for 'timeout'")
+    assert !overflow.message.contains("999999999999999999999999")
+}
+
+test "environment overrides map to argv and reject invalid values safely" {
+    let map = env([
+        ("YT_BLOOD_OUTPUT", "env-out"),
+        ("YT_BLOOD_FORMAT", "worst"),
+        ("YT_BLOOD_HEADER", "X-Env: 1"),
+        ("YT_BLOOD_COOKIES", "jar.txt"),
+        ("YT_BLOOD_PROXY", "http://proxy:8080"),
+        ("YT_BLOOD_RETRIES", "8"),
+        ("YT_BLOOD_TIMEOUT", "9"),
+        ("YT_BLOOD_MAX_REDIRECTS", "6"),
+        ("YT_BLOOD_MAX_FILESIZE", "2048"),
+        ("YT_BLOOD_PROGRESS", "false"),
+        ("YT_BLOOD_CHECK_CERTIFICATES", "false"),
+        ("YT_BLOOD_JSON", "true"),
+        ("YT_BLOOD_QUIET", "true"),
+        ("YT_BLOOD_VERBOSE", "false"),
+    ])
+    let args = app.config.env_args(map)?
+    let opts = app.options.parse(args)?
+    assert (opts.output ?? "") == "env-out"
+    assert (opts.format ?? "") == "worst"
+    assert opts.headers.len() == 1 && opts.headers[0] == "X-Env: 1"
+    assert (opts.cookies ?? "") == "jar.txt"
+    assert (opts.proxy ?? "") == "http://proxy:8080"
+    assert opts.retries == 8 && opts.timeout_secs == 9 && opts.max_redirects == 6
+    assert (opts.max_filesize ?? 0) == 2048
+    assert !opts.progress && !opts.check_certificates && opts.json
+    assert opts.quiet && !opts.verbose
+
+    let hidden = env([("YT_BLOOD_RETRIES", "SECRET_ENV")])
+    let err = try {
+        let _ = app.config.env_args(hidden)?
+        app.config.ConfigError { message: "expected failure" }
+    } catch {
+        e => e
+    }
+    assert err.message.contains("YT_BLOOD_RETRIES")
+    assert !err.message.contains("SECRET_ENV")
+}
+
+test "file below env below CLI precedence is deterministic" {
+    let file_text = "output = file-out\nformat = file-format\nretries = 7\nheader = X-File: 1\nquiet = true\n"
+    let map = env([
+        ("YT_BLOOD_OUTPUT", "env-out"),
+        ("YT_BLOOD_RETRIES", "8"),
+        ("YT_BLOOD_HEADER", "X-Env: 2"),
+    ])
+    let argv = app.config.merged_argv(.Some(file_text), map, ["--retries", "9", "-o", "cli-out", "--verbose"], .Verbose)?
+    let opts = app.options.parse(argv)?
+    assert (opts.output ?? "") == "cli-out"
+    assert (opts.format ?? "") == "file-format"
+    assert opts.retries == 9
+    assert opts.headers.len() == 2
+    assert opts.headers[0] == "X-File: 1"
+    assert opts.headers[1] == "X-Env: 2"
+    assert !opts.quiet && opts.verbose
+}
+
+test "config discovery precedence and missing defaults" {
+    let map = env([("HOME", "/home/demo"), ("XDG_CONFIG_HOME", "/xdg")])
+    assert (app.config.default_path(map) ?? "") == "/xdg/yt-blood/config"
+    let home_only = env([("HOME", "/home/demo")])
+    assert (app.config.default_path(home_only) ?? "") == "/home/demo/.config/yt-blood/config"
+    let none = env([])
+    assert app.config.default_path(none) == .None
+
+    let explicit_env = env([("XDG_CONFIG_HOME", "/xdg"), ("YT_BLOOD_CONFIG_LOCATION", "/cfg/env.conf")])
+    assert (app.config.select_path(.None, explicit_env) ?? "") == "/cfg/env.conf"
+    let cli_wins = env([("YT_BLOOD_CONFIG_LOCATION", "/cfg/env.conf")])
+    assert (app.config.select_path(.Some("/cfg/cli.conf"), cli_wins) ?? "") == "/cfg/cli.conf"
+    assert app.config.has_explicit_location(.Some("/cfg/cli.conf"), none)
+    assert app.config.has_explicit_location(.None, explicit_env)
+    assert !app.config.has_explicit_location(.None, home_only)
+}

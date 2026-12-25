@@ -1,7 +1,7 @@
 namespace app
 
 test "help prints self-explanatory pipeline to stdout" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--help"])
@@ -23,12 +23,15 @@ test "help prints self-explanatory pipeline to stdout" {
         assert out.contains("stderr")
         assert out.contains("Exit codes:")
         assert out.contains("2 usage/configuration error")
+        assert out.contains("Configuration:")
+        assert out.contains("YT_BLOOD_<KEY>")
+        assert out.contains("--ignore-config skips file loading")
         assert out.contains("README parity gaps")
     }
 }
 
 test "short help matches long help" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         assert run(["--help"]) == EXIT_SUCCESS
@@ -43,7 +46,7 @@ test "short help matches long help" {
 }
 
 test "version prints cleanly to stdout" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--version"])
@@ -54,7 +57,7 @@ test "version prints cleanly to stdout" {
 }
 
 test "no arguments is a usage error on stderr" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(Vec.new())
@@ -68,7 +71,7 @@ test "no arguments is a usage error on stderr" {
 }
 
 test "unknown command is a usage error without echoing argv" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["frobnicate"])
@@ -82,7 +85,7 @@ test "unknown command is a usage error without echoing argv" {
 }
 
 test "unknown option is a usage error without echoing argv" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--nope"])
@@ -96,7 +99,7 @@ test "unknown option is a usage error without echoing argv" {
 }
 
 test "usage errors never leak argv values or control lines" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--token=SECRET123"])
@@ -123,7 +126,7 @@ test "usage errors never leak argv values or control lines" {
 }
 
 test "capabilities --json is deterministic typed JSON" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["capabilities", "--json"])
@@ -131,7 +134,7 @@ test "capabilities --json is deterministic typed JSON" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert out.ends_with("\n")
-        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P07\",\"status\":\"target-normalization\"")
+        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P08\",\"status\":\"config-precedence\"")
         let envelope = std.json.decode<app.output.ResultEnvelope<CapabilityReport>>(out)?
         assert envelope.schema_version == 1
         assert envelope.ok
@@ -166,7 +169,7 @@ test "capabilities --json is deterministic typed JSON" {
 }
 
 test "capabilities human output is concise and honest" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["capabilities"])
@@ -181,7 +184,7 @@ test "capabilities human output is concise and honest" {
 }
 
 test "capabilities rejects extra arguments" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["capabilities", "extra"])
@@ -194,7 +197,7 @@ test "capabilities rejects extra arguments" {
 }
 
 test "transcript help is specific to the transcript mode" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["transcript", "--help"])
@@ -205,12 +208,13 @@ test "transcript help is specific to the transcript mode" {
         assert out.contains("Usage:")
         assert out.contains("yt-blood transcript [OPTIONS] URL_OR_ID...")
         assert out.contains("--json, --no-json      Emit deterministic JSON on stdout (not available until the transcript pipeline is implemented)")
+        assert out.contains("YT_BLOOD_* environment overrides")
         assert out.contains("P23-P26")
     }
 }
 
 test "transcript without targets is a usage error" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["transcript"])
@@ -222,7 +226,7 @@ test "transcript without targets is a usage error" {
 }
 
 test "unimplemented pipelines fail clearly with runtime exit" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
@@ -239,7 +243,7 @@ test "unimplemented pipelines fail clearly with runtime exit" {
 }
 
 test "double dash treats following tokens as targets" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--", "dQw4w9WgXcQ"])
@@ -255,7 +259,7 @@ test "double dash treats following tokens as targets" {
 }
 
 test "malformed targets fail as usage errors before pipeline gaps" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["https://www.youtube.com/watch?v=short"])
@@ -271,7 +275,7 @@ test "malformed targets fail as usage errors before pipeline gaps" {
 }
 
 test "malformed target JSON usage errors are structured" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--json", "https://www.youtube.com/playlist?list=bad"])
@@ -285,7 +289,7 @@ test "malformed target JSON usage errors are structured" {
 }
 
 test "main reads arguments from env without a program name" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Env.Test.clear_args()
         std.sys.Env.Test.push_arg("--version")
         std.sys.Stdio.Capture.clear_stdout()
@@ -298,7 +302,7 @@ test "main reads arguments from env without a program name" {
 }
 
 test "option parser failures exit 2 on stderr without leaking values" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let missing = run(["--output"])
@@ -323,7 +327,7 @@ test "option parser failures exit 2 on stderr without leaking values" {
 }
 
 test "typed options flow into mode routing" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--no-progress", "--header", "X-Test: 1", "transcript", "dQw4w9WgXcQ"])
@@ -333,7 +337,7 @@ test "typed options flow into mode routing" {
 }
 
 test "json usage errors stay structured and redact secret arguments" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--json", "--retries=SECRET123"])
@@ -351,7 +355,7 @@ test "json usage errors stay structured and redact secret arguments" {
 }
 
 test "json unknown option errors omit the token" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--json", "--token=SECRET456", "https://example.com/v"])
@@ -365,7 +369,7 @@ test "json unknown option errors omit the token" {
 }
 
 test "json download gap uses download category and exit 1" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--json", "https://example.com/v?token=SECRET789&sig=SIG123"])
@@ -384,7 +388,7 @@ test "json download gap uses download category and exit 1" {
 }
 
 test "json transcript gap uses transcript category and exit 1" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["transcript", "--json", "https://example.com/watch?v=abc12345678"])
@@ -399,7 +403,7 @@ test "json transcript gap uses transcript category and exit 1" {
 }
 
 test "json hint turns off on --no-json parse failure" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--json", "--no-json", "--retries=-1"])
@@ -409,5 +413,135 @@ test "json hint turns off on --no-json parse failure" {
         assert out == ""
         assert err.contains("error: invalid value for --retries")
         assert !err.contains("-1")
+    }
+}
+
+priv fn config_workspace(prefix: str) -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix(prefix)?
+}
+
+priv fn write_config(root: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, name)
+    std.sys.write_text(path, text)?
+}
+
+test "config file, env, and CLI precedence reach CLI behavior" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = config_workspace("yt-blood-config-precedence")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = ws.path().clone()
+        std.sys.Env.Test.set("HOME", root)
+        let cfg = std.path.join(root, "yt.conf")
+        write_config(root, "yt.conf", "json = true\nretries = 7\n")?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let from_file = run(["--config-location", cfg.clone(), "capabilities"])
+        assert from_file == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"schema_version\":1,\"ok\":true")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.set("YT_BLOOD_JSON", "false")
+        let from_env = run(["--config-location", cfg.clone(), "capabilities"])
+        assert from_env == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("yt-blood 0.1.0 capabilities")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let from_cli = run(["--config-location", cfg.clone(), "--json", "capabilities"])
+        assert from_cli == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"schema_version\":1,\"ok\":true")
+    }
+}
+
+test "default config discovery uses HOME and missing defaults are ignored" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = config_workspace("yt-blood-config-home")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = ws.path().clone()
+        std.sys.Env.Test.set("HOME", root)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let missing = run(["capabilities"])
+        assert missing == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("yt-blood 0.1.0 capabilities")
+
+        let dir = std.path.join(root, ".config/yt-blood")
+        std.sys.Fs.make_dir_all(dir)?
+        write_config(dir, "config", "json = true\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let found = run(["capabilities"])
+        assert found == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"schema_version\":1,\"ok\":true")
+    }
+}
+
+test "config env location selects the file and ignore-config skips it" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = config_workspace("yt-blood-config-env")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = ws.path().clone()
+        std.sys.Env.Test.set("HOME", root)
+        let cfg = std.path.join(root, "env.conf")
+        write_config(root, "env.conf", "json = true\n")?
+        std.sys.Env.Test.set("YT_BLOOD_CONFIG_LOCATION", cfg)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let selected = run(["capabilities"])
+        assert selected == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"schema_version\":1,\"ok\":true")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let ignored = run(["--ignore-config", "capabilities"])
+        assert ignored == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("yt-blood 0.1.0 capabilities")
+    }
+}
+
+test "missing explicit config and invalid config fail as redacted config errors" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = config_workspace("yt-blood-config-errors")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = ws.path().clone()
+        std.sys.Env.Test.set("HOME", root)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let missing = run(["--config-location", std.path.join(root, "missing.conf"), "capabilities"])
+        assert missing == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let missing_err = std.sys.Stdio.Capture.stderr_text()?
+        assert missing_err.contains("error: config file could not be read")
+        assert !missing_err.contains("missing.conf")
+
+        write_config(root, "bad.conf", "retries = SECRET_CFG\nheader = X: Authorization\n")?
+        let bad = std.path.join(root, "bad.conf")
+        std.sys.Stdio.Capture.clear_stderr()
+        let invalid = run(["--config-location", bad.clone(), "capabilities"])
+        assert invalid == EXIT_USAGE
+        let invalid_err = std.sys.Stdio.Capture.stderr_text()?
+        assert invalid_err.contains("error: config line 1: invalid value for 'retries'")
+        assert !invalid_err.contains("SECRET_CFG")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let structured = run(["--json", "--config-location", bad.clone(), "capabilities"])
+        assert structured == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"config_error\"")
+        assert out.contains("\"category\":\"config\"")
+        assert out.contains("\"exit_code\":2")
+        assert !out.contains("SECRET_CFG")
+
+        std.sys.Env.Test.set("YT_BLOOD_RETRIES", "SECRET_ENV")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let env_bad = run(["--json", "capabilities"])
+        assert env_bad == EXIT_USAGE
+        let env_out = std.sys.Stdio.Capture.stdout_text()?
+        assert env_out.contains("\"code\":\"config_error\"")
+        assert env_out.contains("YT_BLOOD_RETRIES")
+        assert !env_out.contains("SECRET_ENV")
     }
 }

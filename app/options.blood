@@ -167,6 +167,20 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 verbose = true
                 continue
             }
+            if name == "--no-quiet" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-quiet does not take a value")
+                }
+                quiet = false
+                continue
+            }
+            if name == "--no-verbose" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-verbose does not take a value")
+                }
+                verbose = false
+                continue
+            }
             if name == "--progress" {
                 if has_value {
                     fail parse_error(.UnexpectedValue, "option --progress does not take a value")

@@ -79,6 +79,13 @@ test "repeatable headers accumulate in order" {
     assert opts.headers[2] == "X-One: 3"
 }
 
+test "quiet and verbose negations clear each other" {
+    let opts = app.options.parse(["--quiet", "--no-quiet", "--verbose", "--no-verbose"])?
+    assert !opts.quiet && !opts.verbose
+    let verbose = app.options.parse(["--no-quiet", "--verbose"])?
+    assert !verbose.quiet && verbose.verbose
+}
+
 test "negations toggle boolean flags" {
     let opts = app.options.parse([
         "--json", "--no-json",

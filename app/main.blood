@@ -67,8 +67,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P07",
-        status: "target-normalization",
+        phase: "P08",
+        status: "config-precedence",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: false },
@@ -135,7 +135,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: target normalization (P07); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: config and environment precedence (P08); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -194,9 +194,21 @@ Exit codes:
   0 success, 1 runtime or partial failure, 2 usage/configuration error, 101 internal error
 
 Current limits:
-  Target normalization (P07), option parsing (P02), the error model (P03), and
-  the output contract (P04) are implemented. Download and transcript pipelines
-  are planned phases; see README parity gaps. Invoking them now fails clearly.
+  Config loading and precedence (P08), target normalization (P07), option
+  parsing (P02), the error model (P03), and the output contract (P04) are
+  implemented. Download and transcript pipelines are planned phases; see
+  README parity gaps. Invoking them now fails clearly.
+
+Configuration:
+  File: --config-location FILE, else $YT_BLOOD_CONFIG_LOCATION, else
+        $XDG_CONFIG_HOME/yt-blood/config or $HOME/.config/yt-blood/config.
+        --ignore-config skips file loading. A missing default file is ignored.
+  Format: one key = value per line; blank lines and # comments are ignored.
+        Keys: output, format, header (repeatable), cookies, proxy, retries,
+        timeout, max-redirects, max-filesize, progress, check-certificates,
+        json, quiet, verbose. Booleans accept true/false.
+  Env:   YT_BLOOD_<KEY> (for example YT_BLOOD_RETRIES or YT_BLOOD_HEADER)
+        overrides the file; CLI flags override both. Secrets are redacted.
 
 Examples:
   yt-blood https://www.youtube.com/watch?v=example
@@ -229,6 +241,10 @@ Options:
       --no-progress          Disable progress output
       --config-location FILE Read options from FILE
       --ignore-config        Ignore default config files
+
+Configuration:
+  Config files use key = value lines and YT_BLOOD_* environment overrides;
+  CLI flags override both. See 'yt-blood --help' for keys and discovery.
 
 Current limits:
   Transcript selection, fetching, and formatting are planned P23-P26 and are
@@ -308,23 +324,75 @@ priv fn gap_error(message: str, category: app.errors.Category, json: bool) -> u8
     emit_error(app.errors.make(category, "${message}; see README parity gaps"), json)
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+priv fn config_error(message: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    emit_error(app.errors.make(.Config, app.errors.redact(message)), json)
+}
+
+priv fn load_config_text(cli: app.options.Options, env: std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } fails { app.config.ConfigError } {
+    if cli.ignore_config {
+        return .None
+    }
+    let selected = app.config.select_path(cli.config_location, env)
+    if selected is .Some(path) {
+        let explicit = app.config.has_explicit_location(cli.config_location, env)
+        let text = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                if explicit {
+                    fail app.config.ConfigError { message: "config file could not be read" }
+                }
+                return .None
+            },
+            std.Malformed { .. } => {
+                fail app.config.ConfigError { message: "config file is not valid UTF-8" }
+            },
+        }
+        return .Some(text)
+    }
+    .None
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let json_hint = args_json_hint(args)
-    let opts = try {
+    let cli = try {
         app.options.parse(args)?
     } catch {
         app.options.ParseError { message, .. } => return usage_error(message, json_hint),
     }
-    if opts.help {
-        let text = match opts.command {
+    if cli.help {
+        let text = match cli.command {
             .Transcript => transcript_help_text(),
             .Capabilities => capabilities_help_text(),
             .Download => help_text(),
         }
         return write_stdout(text)
     }
-    if opts.version {
+    if cli.version {
         return write_stdout(version_line())
+    }
+    let env = std.sys.Env.snapshot()
+    let file_text = try {
+        load_config_text(cli, env)?
+    } catch {
+        e => return config_error(e.message, cli.json),
+    }
+    let quiet_mode = if cli.quiet {
+        app.config.QuietMode.Quiet
+    } else if cli.verbose {
+        app.config.QuietMode.Verbose
+    } else {
+        app.config.QuietMode.Default
+    }
+    let merged = try {
+        app.config.merged_argv(file_text, env, args, quiet_mode)?
+    } catch {
+        e => return config_error(e.message, cli.json),
+    }
+    let opts = try {
+        app.options.parse(merged)?
+    } catch {
+        app.options.ParseError { message, .. } => return config_error(message, cli.json),
     }
 
     match opts.command {
@@ -362,7 +430,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     run(std.os.args())
 }
 
