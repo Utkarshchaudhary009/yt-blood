@@ -1,0 +1,324 @@
+namespace app.progress
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Determinate
+    Indeterminate
+}
+
+@derive(Copy, Eq, Show)
+priv enum State {
+    Idle
+    Running
+    Cleaning
+    Done
+    Cancelled
+    Failed
+}
+
+priv struct Task {
+    kind: Kind
+    label: str
+    total: Option<u64>
+    completed: u64
+    state: State
+    cleanup: Option<str>
+}
+
+priv struct CancelToken {
+    requested: bool
+    reason: Option<str>
+}
+
+@derive(Copy)
+priv struct Reporter {
+    tty: bool
+    enabled: bool
+    last_emit_ms: u64
+    last_state: State
+}
+
+priv const THROTTLE_MS: u64 = 100
+
+priv fn new_determinate(label: str, total: u64) -> Task {
+    Task {
+        kind: .Determinate,
+        label: label.clone(),
+        total: .Some(total),
+        completed: 0,
+        state: .Idle,
+        cleanup: .None,
+    }
+}
+
+priv fn new_indeterminate(label: str) -> Task {
+    Task {
+        kind: .Indeterminate,
+        label: label.clone(),
+        total: .None,
+        completed: 0,
+        state: .Idle,
+        cleanup: .None,
+    }
+}
+
+priv fn start(mut task: Task) {
+    if task.state == .Idle {
+        task.state = .Running
+    }
+}
+
+priv fn advance(mut task: Task, amount: u64) {
+    if task.state != .Running {
+        return
+    }
+    let next = task.completed + amount
+    match task.total {
+        .Some(total) => {
+            if next > total {
+                task.completed = total
+            } else {
+                task.completed = next
+            }
+        },
+        .None => task.completed = next,
+    }
+}
+
+priv fn complete(mut task: Task) {
+    if task.state == .Running {
+        task.state = .Done
+    }
+}
+
+priv fn fail_task(mut task: Task, cleanup: str) {
+    if task.state == .Idle || task.state == .Running {
+        task.state = .Failed
+        task.cleanup = .Some(cleanup.clone())
+    }
+}
+
+priv fn new_token() -> CancelToken {
+    CancelToken { requested: false, reason: .None }
+}
+
+priv fn request_cancel(mut token: CancelToken, reason: str) {
+    if !token.requested {
+        token.requested = true
+        token.reason = .Some(reason.clone())
+    }
+}
+
+priv fn is_cancelled(token: CancelToken) -> bool {
+    token.requested
+}
+
+priv fn begin_cancel(mut task: Task, token: CancelToken) -> bool {
+    if !token.requested {
+        return false
+    }
+    match task.state {
+        .Idle => {
+            task.state = .Cancelled
+            task.cleanup = .Some("nothing to clean")
+            true
+        },
+        .Running => {
+            task.state = .Cleaning
+            true
+        },
+        .Cleaning => true,
+        .Done => false,
+        .Cancelled => false,
+        .Failed => false,
+    }
+}
+
+priv fn finish_cleanup(mut task: Task, detail: str) {
+    if task.state == .Cleaning {
+        task.state = .Cancelled
+        task.cleanup = .Some(detail.clone())
+    } else if task.state == .Cancelled || task.state == .Failed {
+        task.cleanup = .Some(detail.clone())
+    }
+}
+
+priv fn percent(task: Task) -> u64 {
+    match task.total {
+        .Some(total) => {
+            if total == 0 {
+                100
+            } else {
+                let p = task.completed * 100 / total
+                if p > 100 { 100 } else { p }
+            }
+        },
+        .None => 0,
+    }
+}
+
+priv fn base_line(task: Task) -> str {
+    match task.state {
+        .Idle => "${task.label}: pending",
+        .Running => match task.kind {
+            .Determinate => {
+                let total = task.total ?? 0
+                "${task.label}: ${percent(task)}% (${task.completed}/${total})"
+            },
+            .Indeterminate => "${task.label}: working",
+        },
+        .Cleaning => "${task.label}: cleaning",
+        .Done => "${task.label}: done",
+        .Cancelled => match task.cleanup {
+            .Some(detail) => "${task.label}: cancelled (${detail})",
+            .None => "${task.label}: cancelled",
+        },
+        .Failed => match task.cleanup {
+            .Some(detail) => "${task.label}: failed (${detail})",
+            .None => "${task.label}: failed",
+        },
+    }
+}
+
+priv fn is_terminal(state: State) -> bool {
+    state == .Done || state == .Cancelled || state == .Failed
+}
+
+priv fn format_frame(task: Task, tty: bool) -> str {
+    let line = base_line(task)
+    if tty {
+        if is_terminal(task.state) {
+            "\r${line}\n"
+        } else {
+            "\r${line}"
+        }
+    } else {
+        "${line}\n"
+    }
+}
+
+priv fn new_reporter(tty: bool, enabled: bool) -> Reporter {
+    Reporter { tty, enabled, last_emit_ms: 0, last_state: .Idle }
+}
+
+priv fn maybe_frame(mut reporter: Reporter, task: Task, now_ms: u64) -> Option<str> {
+    if !reporter.enabled {
+        return .None
+    }
+    let transition = task.state != reporter.last_state
+    let should_emit = if transition {
+        true
+    } else if task.state == .Running && reporter.tty {
+        now_ms >= reporter.last_emit_ms + THROTTLE_MS
+    } else {
+        false
+    }
+    if !should_emit {
+        return .None
+    }
+    reporter.last_state = task.state
+    reporter.last_emit_ms = now_ms
+    .Some(format_frame(task, reporter.tty))
+}
+
+test "determinate and indeterminate frames render stable progress" {
+    let task = new_determinate("download", 100)
+    assert base_line(task) == "download: pending"
+    start(mut task)
+    assert base_line(task) == "download: 0% (0/100)"
+    advance(mut task, 25)
+    assert base_line(task) == "download: 25% (25/100)"
+    advance(mut task, 1000)
+    assert base_line(task) == "download: 100% (100/100)"
+    complete(mut task)
+    assert base_line(task) == "download: done"
+
+    let resolve = new_indeterminate("resolve")
+    start(mut resolve)
+    assert base_line(resolve) == "resolve: working"
+}
+
+test "non-tty concise mode emits transitions only and never carriage returns" {
+    let task = new_determinate("download", 100)
+    let reporter = new_reporter(false, true)
+    let frames: Vec<str> = []
+    start(mut task)
+    let frame = maybe_frame(mut reporter, task, 0)
+    if frame is .Some(line) { frames.push(line) }
+    advance(mut task, 50)
+    assert maybe_frame(mut reporter, task, 50).is_none()
+    advance(mut task, 50)
+    assert maybe_frame(mut reporter, task, 100).is_none()
+    complete(mut task)
+    if maybe_frame(mut reporter, task, 150) is .Some(line) { frames.push(line) }
+    assert frames.len() == 2
+    assert frames[0] == "download: 0% (0/100)\n"
+    assert frames[1] == "download: done\n"
+    for line in frames {
+        assert line.ends_with("\n")
+        assert !line.contains("\r")
+    }
+}
+
+test "tty mode throttles with the fake clock and ends terminal frames with newline" {
+    let task = new_indeterminate("resolve")
+    let reporter = new_reporter(true, true)
+    let frames: Vec<str> = []
+    start(mut task)
+    if maybe_frame(mut reporter, task, 0) is .Some(line) { frames.push(line) }
+    assert maybe_frame(mut reporter, task, 50).is_none()
+    if maybe_frame(mut reporter, task, 100) is .Some(line) { frames.push(line) }
+    complete(mut task)
+    if maybe_frame(mut reporter, task, 120) is .Some(line) { frames.push(line) }
+    assert frames.len() == 3
+    assert frames[0] == "\rresolve: working"
+    assert frames[1] == "\rresolve: working"
+    assert frames[2] == "\rresolve: done\n"
+    assert maybe_frame(mut reporter, task, 500).is_none()
+}
+
+test "disabled reporter emits nothing" {
+    let task = new_determinate("download", 10)
+    let reporter = new_reporter(false, false)
+    start(mut task)
+    assert maybe_frame(mut reporter, task, 0).is_none()
+    complete(mut task)
+    assert maybe_frame(mut reporter, task, 100).is_none()
+}
+
+test "cancellation is checked at each state and cleanup is reported" {
+    let token = new_token()
+    assert !is_cancelled(token)
+
+    let idle = new_determinate("download", 100)
+    assert !begin_cancel(mut idle, token)
+    request_cancel(mut token, "signal")
+    assert is_cancelled(token)
+    assert begin_cancel(mut idle, token)
+    assert idle.state == .Cancelled
+    assert (idle.cleanup ?? "") == "nothing to clean"
+    assert base_line(idle) == "download: cancelled (nothing to clean)"
+
+    let running = new_determinate("download", 100)
+    start(mut running)
+    advance(mut running, 40)
+    assert begin_cancel(mut running, token)
+    assert running.state == .Cleaning
+    assert base_line(running) == "download: cleaning"
+    finish_cleanup(mut running, "removed partial file")
+    assert running.state == .Cancelled
+    assert base_line(running) == "download: cancelled (removed partial file)"
+    assert !begin_cancel(mut running, token)
+
+    let done = new_determinate("download", 100)
+    start(mut done)
+    complete(mut done)
+    assert !begin_cancel(mut done, token)
+    assert done.state == .Done
+
+    let failed = new_determinate("download", 100)
+    start(mut failed)
+    fail_task(mut failed, "resumable at 10 bytes")
+    assert !begin_cancel(mut failed, token)
+    assert base_line(failed) == "download: failed (resumable at 10 bytes)"
+}
