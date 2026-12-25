@@ -1,0 +1,100 @@
+namespace app.targets_tests
+
+priv fn error_for(raw: str) -> Option<app.targets.TargetError> {
+    try {
+        let _ = app.targets.normalize(raw)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "canonicalizes YouTube video and playlist targets" {
+    let cases: [(str, str, app.targets.TargetKind, str)] = [
+        ("dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", .Video, "dQw4w9WgXcQ"),
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", .Video, "dQw4w9WgXcQ"),
+        ("http://m.youtube.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", .Video, "dQw4w9WgXcQ"),
+        ("https://music.youtube.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", .Video, "dQw4w9WgXcQ"),
+        ("https://youtu.be/dQw4w9WgXcQ?si=abc", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", .Video, "dQw4w9WgXcQ"),
+        ("https://www.youtube.com/shorts/dQw4w9WgXcQ/", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", .Video, "dQw4w9WgXcQ"),
+        ("https://www.youtube.com/live/dQw4w9WgXcQ?feature=share", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", .Video, "dQw4w9WgXcQ"),
+        ("https://www.youtube.com/embed/dQw4w9WgXcQ?start=5", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", .Video, "dQw4w9WgXcQ"),
+        ("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", .Video, "dQw4w9WgXcQ"),
+        ("//youtu.be/dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", .Video, "dQw4w9WgXcQ"),
+        ("PLBB231211A4F62143", "https://www.youtube.com/playlist?list=PLBB231211A4F62143", .Playlist, "PLBB231211A4F62143"),
+        ("https://www.youtube.com/playlist?list=PLBB231211A4F62143&si=x", "https://www.youtube.com/playlist?list=PLBB231211A4F62143", .Playlist, "PLBB231211A4F62143"),
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLBB231211A4F62143", "https://www.youtube.com/playlist?list=PLBB231211A4F62143", .Playlist, "PLBB231211A4F62143"),
+        ("https://www.youtube.com/watch?list=WL", "https://www.youtube.com/playlist?list=WL", .Playlist, "WL"),
+        ("https://youtu.be/dQw4w9WgXcQ?list=WL", "https://www.youtube.com/playlist?list=WL", .Playlist, "WL"),
+    ]
+    for (raw, canonical, kind, id) in cases {
+        let target = app.targets.normalize(raw)?
+        assert target.original == raw
+        assert target.canonical == canonical
+        assert target.kind == kind
+        assert target.id == id
+    }
+}
+
+test "preserves non-YouTube URLs and input ordering" {
+    let targets = app.targets.normalize_all([
+        "https://youtu.be/bbbbbbbbbbb",
+        "https://example.com/a/b?c=1#frag",
+        "aaaaaaaaaaa",
+        "http://example.org/x",
+        "https://www.youtube.com/playlist?list=PLBB231211A4F62143",
+    ])?
+    assert targets.len() == 5
+    assert targets[0].canonical == "https://www.youtube.com/watch?v=bbbbbbbbbbb"
+    assert targets[0].kind == .Video
+    assert targets[1].canonical == "https://example.com/a/b?c=1#frag"
+    assert targets[1].original == "https://example.com/a/b?c=1#frag"
+    assert targets[1].kind == .Url
+    assert targets[1].id == ""
+    assert targets[2].canonical == "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+    assert targets[2].kind == .Video
+    assert targets[3].canonical == "http://example.org/x"
+    assert targets[3].kind == .Url
+    assert targets[4].kind == .Playlist
+    assert targets[4].id == "PLBB231211A4F62143"
+}
+
+test "trims surrounding whitespace while preserving the original target" {
+    let raw = "  \thttps://youtu.be/dQw4w9WgXcQ  \n"
+    let target = app.targets.normalize(raw)?
+    assert target.original == raw
+    assert target.canonical == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    let playlist = app.targets.normalize("  WL  ")?
+    assert playlist.original == "  WL  "
+    assert playlist.canonical == "https://www.youtube.com/playlist?list=WL"
+}
+
+test "rejects malformed targets with specific errors" {
+    let cases: [(str, app.targets.TargetError)] = [
+        ("", .Empty),
+        ("   ", .Empty),
+        ("not-a-url", .MalformedUrl),
+        ("ftp://example.com/x", .MalformedUrl),
+        ("//example.com/x", .MalformedUrl),
+        ("https://example.com/a b", .MalformedUrl),
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQ extra", .MalformedUrl),
+        ("https://www.youtube.com/watch", .InvalidVideoId),
+        ("https://www.youtube.com/watch?v=short", .InvalidVideoId),
+        ("https://youtu.be/dQw4w9WgXc!", .InvalidVideoId),
+        ("https://www.youtube.com/shorts/too-short", .InvalidVideoId),
+        ("https://www.youtube.com/playlist", .InvalidPlaylistId),
+        ("https://www.youtube.com/playlist?list=PLshort", .InvalidPlaylistId),
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=bad", .InvalidPlaylistId),
+        ("https://www.youtube.com/channel/UC1234567890123456789012", .UnsupportedYoutubeUrl),
+        ("https://www.youtube.com/", .UnsupportedYoutubeUrl),
+        ("https://youtu.be/", .UnsupportedYoutubeUrl),
+    ]
+    for (raw, expected) in cases {
+        assert error_for(raw) == .Some(expected)
+    }
+    assert app.targets.error_message(.Empty) == "target is empty"
+    assert app.targets.error_message(.MalformedUrl) == "target must be an http(s) URL or YouTube ID"
+    assert app.targets.error_message(.InvalidVideoId) == "invalid YouTube video ID"
+    assert app.targets.error_message(.InvalidPlaylistId) == "invalid YouTube playlist ID"
+    assert app.targets.error_message(.UnsupportedYoutubeUrl) == "unsupported YouTube URL"
+}

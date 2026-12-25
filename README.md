@@ -11,8 +11,9 @@ below and updated in every phase PR.
 
 P00 (plan and workspace gate), P01 (CLI contract), P02 (typed option parser),
 P03 (error model, exits, redaction), P04 (output contract), P05 (progress and
-cancellation model), and P06 (test harness, fixtures, CI) are implemented. The
-binary `yt-blood` provides pipeline-oriented help, version output,
+cancellation model), P06 (test harness, fixtures, CI), and P07 (URL and ID
+normalization) are implemented. The binary `yt-blood` provides pipeline-oriented
+help, version output,
 deterministic `capabilities --json`, top-level download/transcript routing, typed
 parsing for long/short flags, `--flag=value`, repeatable headers, negations, and
 the `--` separator, plus stable exit codes and structured JSON errors. Each
@@ -20,7 +21,8 @@ the `--` separator, plus stable exit codes and structured JSON errors. Each
 `command`, `empty`, `data`) or one error envelope on stdout; progress and
 diagnostics stay on stderr. Error text and JSON redact headers, cookies, tokens,
 userinfo, and query signatures. Media download and transcript pipelines are
-still planned; invoking them now fails with a clear gap error.
+still planned; invoking them now fails with a clear gap error after targets are
+normalized and validated.
 
 - Implementation plan: [`TODO/plan.md`](TODO/plan.md)
 - Unplanned ideas: [`TODO/ideas.md`](TODO/ideas.md)
@@ -75,10 +77,11 @@ implemented is a gap.
 
 | Area | Status | Gaps and risks |
 | --- | --- | --- |
-| Download CLI and options | P01 CLI shell; P02 option parser; P03 error model; P04 output contract; planned P07-P16, P33, P38 | Top-level modes, global flags, help, version, capabilities JSON, exit codes, structured JSON errors, and a versioned single-document result/empty/error envelope exist. Typed option parsing covers long/short flags, `--flag=value`, repeatable headers, boolean negations, conflicts, numeric validation, and `--`. Error categories map to exits 1/2/101 and redact headers, cookies, tokens, userinfo, and query signatures. Progress and diagnostics stay on stderr. Config and the download pipeline are not implemented; invoking a download target fails with a clear gap error. |
+| Download CLI and options | P01 CLI shell; P02 option parser; P03 error model; P04 output contract; P07 target normalization; planned P08-P16, P33, P38 | Top-level modes, global flags, help, version, capabilities JSON, exit codes, structured JSON errors, and a versioned single-document result/empty/error envelope exist. Typed option parsing covers long/short flags, `--flag=value`, repeatable headers, boolean negations, conflicts, numeric validation, and `--`. Error categories map to exits 1/2/101 and redact headers, cookies, tokens, userinfo, and query signatures. Progress and diagnostics stay on stderr. Config and the download pipeline are not implemented; invoking a download target fails with a clear gap error. |
+| URL and ID normalization | P07 targets | Normalizes YouTube video IDs and watch/youtu.be/shorts/live/embed URLs, playlist URLs and list parameters, and non-YouTube http(s) URLs to deterministic canonical targets while preserving the original input and order. Malformed targets fail as usage errors before the pipeline gap. Host extraction and metadata resolution remain planned. |
 | Progress and cancellation | P05 model; planned wiring in P09-P11 | A determinate/indeterminate progress model with TTY throttling, non-TTY concise transition lines, cancellation states, cleanup reporting, and fake-clock tests exists. It is not wired into the download or transcript pipelines yet because those pipelines are still planned. |
 | Test harness and CI | P06 fixtures, workspaces, boundaries, CI | Fixture discovery, exact golden comparison, temp workspace helpers, and fake clock/filesystem/network/process boundaries have self-tests proving no real home or network dependency. CI runs the global gate and PR diff-range check. Simulators are focused boundaries; later phases extend them for HTTP retries, extraction, and subprocess runs. |
-| Networking, cookies, proxy, TLS | Planned P07-P11, P34 | No HTTP, config, cookie, or auth behavior is implemented. Blood TLS/crypto APIs are pre-alpha and unaudited in the 0.0.22 docs; P09 and P28 must validate them before depending on them. |
+| Networking, cookies, proxy, TLS | Planned P08-P11, P34 | No HTTP, config, cookie, or auth behavior is implemented. Blood TLS/crypto APIs are pre-alpha and unaudited in the 0.0.22 docs; P09 and P28 must validate them before depending on them. |
 | Format selection, filtering, templates | Planned P12-P16 | No selectors, templates, playlist filters, or output naming exist yet. |
 | Extractors | Planned P17-P23, P35-P37 | No extractor is implemented. Only pilot extractor waves are scheduled so far; the long-tail catalog must be added wave by wave with offline fixtures and documented gaps. |
 | JavaScript challenges | Planned P19-P20 | No bounded JS interpreter or signature/n-parameter handling exists yet. |

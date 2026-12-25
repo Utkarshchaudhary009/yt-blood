@@ -131,7 +131,7 @@ test "capabilities --json is deterministic typed JSON" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert out.ends_with("\n")
-        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P04\",\"status\":\"output-contract\"")
+        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P07\",\"status\":\"target-normalization\"")
         let envelope = std.json.decode<app.output.ResultEnvelope<CapabilityReport>>(out)?
         assert envelope.schema_version == 1
         assert envelope.ok
@@ -225,10 +225,10 @@ test "unimplemented pipelines fail clearly with runtime exit" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        let code = run(["https://www.youtube.com/watch?v=example"])
+        let code = run(["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
         assert code == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet (planned P07-P33); see README parity gaps")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet (planned P08-P33); see README parity gaps")
 
         std.sys.Stdio.Capture.clear_stderr()
         let tcode = run(["transcript", "dQw4w9WgXcQ"])
@@ -242,10 +242,45 @@ test "double dash treats following tokens as targets" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        let code = run(["--", "not-a-url"])
+        let code = run(["--", "dQw4w9WgXcQ"])
         assert code == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let malformed = run(["--", "not-a-url"])
+        assert malformed == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("target must be an http(s) URL or YouTube ID")
+    }
+}
+
+test "malformed targets fail as usage errors before pipeline gaps" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["https://www.youtube.com/watch?v=short"])
+        assert code == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("error: invalid YouTube video ID")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let transcript = run(["transcript", "https://youtu.be/too-short"])
+        assert transcript == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("error: invalid YouTube video ID")
+    }
+}
+
+test "malformed target JSON usage errors are structured" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--json", "https://www.youtube.com/playlist?list=bad"])
+        assert code == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"usage_error\"")
+        assert out.contains("invalid YouTube playlist ID")
+        assert out.contains("\"exit_code\":2")
     }
 }
 
