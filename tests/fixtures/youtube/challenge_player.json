@@ -1,0 +1,38 @@
+{
+  "playabilityStatus": {
+    "status": "OK"
+  },
+  "videoDetails": {
+    "videoId": "challenge01",
+    "title": "Challenge fixture",
+    "lengthSeconds": "12",
+    "author": "Fixture Author",
+    "channelId": "UCfixture",
+    "isLiveContent": false
+  },
+  "streamingData": {
+    "formats": [
+      {
+        "itag": 18,
+        "url": "https://media.example.test/videoplayback?itag=18",
+        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+        "width": 640,
+        "height": 360
+      },
+      {
+        "itag": 22,
+        "signatureCipher": "s=abcdef&sp=sig&url=https%3A%2F%2Fmedia.example.test%2Fvideoplayback%3Fitag%3D22%26n%3Da%252Db-c",
+        "mimeType": "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"",
+        "width": 1280,
+        "height": 720
+      },
+      {
+        "itag": 251,
+        "url": "https://media.example.test/videoplayback?itag=251&n=a%2Db-c",
+        "mimeType": "audio/webm; codecs=\"opus\"",
+        "audioSampleRate": "48000",
+        "audioChannels": 2
+      }
+    ]
+  }
+}
