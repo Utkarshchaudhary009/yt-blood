@@ -31,6 +31,7 @@ test "help prints self-explanatory pipeline to stdout" {
         assert out.contains("--simulate")
         assert out.contains("--no-simulate")
         assert out.contains("--download-archive FILE")
+        assert out.contains("--extractor-args SPEC")
         assert out.contains("README parity gaps")
     }
 }
@@ -165,6 +166,7 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.exit_codes[3].code == 101
         assert report.global_flags.contains("--dump-json")
         assert report.global_flags.contains("--no-dump-json")
+        assert report.global_flags.contains("--extractor-args")
         assert !report.features.download
         assert !report.features.transcript
 
@@ -362,6 +364,26 @@ test "option parser failures exit 2 on stderr without leaking values" {
         let conflict = run(["--quiet", "--verbose", "https://example.com/v"])
         assert conflict == EXIT_USAGE
         assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be combined")
+    }
+}
+
+test "invalid extractor args fail before pipeline with redacted values" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--extractor-args", "authfixture:consent=SECRET_CHOICE", "https://example.com/v"])
+        assert code == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("invalid extractor arg 'consent'")
+        assert !err.contains("SECRET_CHOICE")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let malformed = run(["--json", "--extractor-args", "authfixture:token SECRET_TOKEN", "https://example.com/v"])
+        assert malformed == EXIT_USAGE
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("invalid extractor args")
+        assert !out.contains("SECRET_TOKEN")
     }
 }
 

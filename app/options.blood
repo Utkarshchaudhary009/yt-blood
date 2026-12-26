@@ -58,6 +58,7 @@ pub struct Options {
     pub simulate: bool
     pub download_archive: Option<str>
     pub print_templates: Vec<str>
+    pub extractor_args: Vec<str>
     pub targets: Vec<str>
 }
 
@@ -127,6 +128,7 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let simulate = false
     let download_archive: Option<str> = .None
     let print_templates: Vec<str> = []
+    let extractor_args: Vec<str> = []
     let targets: Vec<str> = []
     let saw_command = false
     let after_separator = false
@@ -309,6 +311,7 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 || name == "--max-redirects" || name == "--max-filesize" || name == "--config-location"
                 || name == "--geo-bypass-country" || name == "--geo-bypass-ip-block"
                 || name == "-O" || name == "--print" || name == "--download-archive"
+                || name == "--extractor-args"
             if !is_value_option {
                 fail parse_error(.UnknownOption, "unknown option")
             }
@@ -351,6 +354,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
             }
             if name == "--cookies" || name == "--cookie" {
                 cookies = .Some(value)
+                continue
+            }
+            if name == "--extractor-args" {
+                extractor_args.push(value)
                 continue
             }
             if name == "--proxy" {
@@ -449,6 +456,7 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         simulate,
         download_archive,
         print_templates,
+        extractor_args,
         targets,
     }
 }

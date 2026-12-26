@@ -133,6 +133,127 @@ priv fn extract_with_error(
     require_error(captured)
 }
 
+priv fn auth_fixture_matches(target: app.targets.Target) -> bool {
+    target.canonical.starts_with("https://fixture.example/")
+}
+
+priv fn extract_auth_fixture(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    let result: std.Result<ExtractedMedia, ExtractError> = try {
+        let options = match input.options.clone() {
+            .Some(value) => value,
+            .None => default_extraction_options(),
+        }
+        require_auth(extraction_authenticated(options, input.url, 10), "Auth Fixture")?
+        if options.consent != .Accept {
+            fail extract_error(.InvalidRequest, "consent was not threaded to extractor")
+        }
+        if !options.age_confirmed {
+            fail extract_error(.InvalidRequest, "age confirmation was not threaded to extractor")
+        }
+        if options.region_code != .Some("US") {
+            fail extract_error(.InvalidRequest, "region was not threaded to extractor")
+        }
+        if extractor_arg(options.args, "authfixture", "quality") != .Some("high") {
+            fail extract_error(.InvalidRequest, "extractor args were not threaded to extractor")
+        }
+        let parsed = parse_generic(input)?
+        .Ok { value: ExtractedMedia {
+            extractor_key: "authfixture",
+            extractor: "Auth Fixture",
+            id: parsed.id.clone(),
+            title: parsed.title.clone(),
+            uploader: parsed.uploader.clone(),
+            duration: parsed.duration,
+            description: parsed.description.clone(),
+            thumbnail_url: parsed.thumbnail_url.clone(),
+            webpage_url: parsed.webpage_url.clone(),
+            formats: parsed.formats.clone(),
+        } }
+    } catch {
+        e => .Err { error: e },
+    }
+    result
+}
+
+priv fn auth_fixture_extractor() -> Extractor {
+    Extractor {
+        key: "authfixture",
+        name: "Auth Fixture",
+        priority: 10,
+        matches: auth_fixture_matches,
+        extract: extract_auth_fixture,
+    }
+}
+
+priv fn auth_fixture_registry() -> ExtractorRegistry fails { ExtractError } {
+    let registry = builtin_registry()
+    register(mut registry, auth_fixture_extractor())?
+    registry
+}
+
+priv fn parse_args_error(lines: Vec<str>) -> ExtractError {
+    try {
+        let _ = parse_extractor_args(lines)?
+        extract_error(.InvalidRequest, "expected failure")
+    } catch {
+        e => e
+    }
+}
+
+priv fn controls_error(extractor_key: str, options: ExtractionOptions) -> ExtractError {
+    try {
+        let _ = resolve_extractor_controls(extractor_key, options)?
+        extract_error(.InvalidRequest, "expected failure")
+    } catch {
+        e => e
+    }
+}
+
+priv fn extraction_options_error(
+    options: app.options.Options,
+    cookie_text: Option<str>,
+    netrc_text: Option<str>,
+) -> ExtractError {
+    try {
+        let _ = extraction_options(options, cookie_text, netrc_text)?
+        extract_error(.InvalidRequest, "expected failure")
+    } catch {
+        e => e
+    }
+}
+
+priv fn extract_options_error(
+    registry: ExtractorRegistry,
+    target: app.targets.Target,
+    options: ExtractionOptions,
+    fetch: app.http.Request -> std.Result<app.http.Response, app.http.HttpError>,
+) -> ExtractError {
+    try {
+        let _ = extract_with_options(registry, target, options, 10, fetch)?
+        extract_error(.InvalidRequest, "expected failure")
+    } catch {
+        e => e
+    }
+}
+
+priv fn secret_failure_extract(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    let _ = input
+    .Err { error: ExtractError {
+        kind: .NoMedia,
+        message: "request failed token=SECRET_TOKEN cookie=session=SECRET_COOKIE",
+    } }
+}
+
+priv fn secret_failure_extractor() -> Extractor {
+    Extractor {
+        key: "secretfailure",
+        name: "Secret Failure",
+        priority: 20,
+        matches: always_match,
+        extract: secret_failure_extract,
+    }
+}
+
 priv fn base_media() -> ExtractedMedia {
     ExtractedMedia {
         extractor_key: "generic",
@@ -914,4 +1035,236 @@ test "HTTP errors map to typed extraction errors without losing messages" {
         assert mapped.kind == expected
         assert mapped.message == "upstream detail"
     }
+}
+
+test "authenticated extraction fixture threads cookies netrc args consent age and region" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractors/full_video.html")?
+        let cli = app.options.parse([
+            "--extractor-args", "AuthFixture:Consent=accept;Age_Confirmed=1;Region=us;Quality=high",
+            "--extractor-args", "youtube:player_client=web",
+        ])?
+        let cookies = "fixture.example\tFALSE\t/\tTRUE\t0\tsid\tcookie-secret\n"
+        let netrc = "machine fixture.example login fixtureuser password fixturepass\n"
+        let options = extraction_options(cli, .Some(cookies), .Some(netrc))?
+        let registry = auth_fixture_registry()?
+        let sent: Vec<app.http.Request> = []
+        let media = extract_with_options(
+            registry,
+            make_url_target("https://fixture.example/watch/auth"),
+            options,
+            10,
+            { req => {
+                sent.push(req.clone())
+                .Ok { value: app.http.Response {
+                    url: "https://fixture.example/watch/auth",
+                    status: 200,
+                    headers: [("content-type", "text/html; charset=UTF-8")],
+                    body: body.clone(),
+                    redirects: 0,
+                } }
+            } },
+        )?
+        assert media.extractor_key == "authfixture"
+        assert media.extractor == "Auth Fixture"
+        assert media.title == .Some("Demo & Title 🎬")
+        assert sent.len() == 1
+        let saw_cookie = false
+        let saw_consent = false
+        let saw_auth = false
+        for (name, value) in sent[0].headers {
+            if name == "Cookie" {
+                if value.contains("sid=cookie-secret") {
+                    saw_cookie = true
+                }
+                if value.contains("CONSENT=YES+cb") && value.contains("SOCS=CAI") {
+                    saw_consent = true
+                }
+            } else if name == "Authorization" && value.starts_with("Basic ") {
+                saw_auth = true
+            }
+        }
+        assert saw_cookie && saw_consent && saw_auth
+    }
+}
+
+test "missing extractor auth returns actionable login required error" {
+    let cli = app.options.parse([
+        "--extractor-args", "authfixture:consent=accept;age_confirmed=true;region=us;quality=high",
+    ])?
+    let options = extraction_options(cli, .None, .None)?
+    let registry = auth_fixture_registry()?
+    let err = extract_options_error(
+        registry,
+        make_url_target("https://fixture.example/watch/auth"),
+        options,
+        { req => {
+            let _ = req
+            .Ok { value: app.http.Response {
+                url: "https://fixture.example/watch/auth",
+                status: 200,
+                headers: [("content-type", "text/html")],
+                body: "<html><body><video src='auth.mp4'></video></body></html>",
+                redirects: 0,
+            } }
+        } },
+    )
+    assert err.kind == .LoginRequired
+    assert err.message.contains("requires authentication")
+    assert err.message.contains("cookies")
+    assert err.message.contains("netrc")
+
+    let consent_only = extraction_options(
+        app.options.parse(["--extractor-args", "authfixture:consent=accept;age_confirmed=true;region=us;quality=high"])?,
+        .Some("fixture.example\tFALSE\t/\tTRUE\t0\tCONSENT\tYES+cb\n"),
+        .None,
+    )?
+    let consent_err = extract_options_error(
+        auth_fixture_registry()?,
+        make_url_target("https://fixture.example/watch/auth"),
+        consent_only,
+        { req => {
+            let _ = req
+            .Ok { value: app.http.Response {
+                url: "https://fixture.example/watch/auth",
+                status: 200,
+                headers: [("content-type", "text/html")],
+                body: "<html><body><video src='auth.mp4'></video></body></html>",
+                redirects: 0,
+            } }
+        } },
+    )
+    assert consent_err.kind == .LoginRequired
+}
+
+test "extractor args validate syntax controls and bounds without leaking values" {
+    let parsed = parse_extractor_args([
+        "AuthFixture:Consent=accept;Age_Confirmed=1;Region=us;Quality=high",
+        "youtube:player_client=web",
+    ])?
+    assert parsed.entries.len() == 5
+    assert parsed.entries[0].extractor == "authfixture"
+    assert parsed.entries[0].key == "consent"
+    assert extractor_arg(parsed, "AUTHFIXTURE", "QUALITY") == .Some("high")
+    assert extractor_arg(parsed, "youtube", "player_client") == .Some("web")
+    assert extractor_arg(parsed, "missing", "quality") == .None
+
+    let invalid = [
+        "",
+        "missing_colon",
+        "authfixture:",
+        "authfixture:key",
+        "authfixture:=value",
+        "authfixture:key=value;;other=two",
+        "Bad Name:key=value",
+        "authfixture:bad key=value",
+        "authfixture:key=SECRET_VALUE	",
+        "authfixture:${"k".repeat(MAX_KEY_BYTES + 1)}=value",
+        "authfixture:key=${"v".repeat(MAX_EXTRACTOR_ARG_VALUE_BYTES + 1)}",
+    ]
+    for raw in invalid {
+        let err = parse_args_error([raw.clone()])
+        assert err.kind == .InvalidExtractorArgs
+        assert !err.message.contains("SECRET_VALUE")
+    }
+    let too_many: Vec<str> = []
+    let i: u64 = 0
+    while i < MAX_EXTRACTOR_ARGS + 1 {
+        too_many.push("authfixture:key=${i}")
+        i += 1
+    }
+    let overflow = parse_args_error(too_many)
+    assert overflow.kind == .InvalidExtractorArgs
+    assert overflow.message.contains("${MAX_EXTRACTOR_ARGS}")
+
+    let invalid_controls = [
+        ("authfixture:consent=SECRET_CONSENT", "consent", "SECRET_CONSENT"),
+        ("authfixture:age_confirmed=SECRET_AGE", "age_confirmed", "SECRET_AGE"),
+        ("authfixture:region=SECRET_REGION", "region", "SECRET_REGION"),
+        ("authfixture:region=USA", "region", "USA"),
+    ]
+    for (raw, key, secret) in invalid_controls {
+        let parse_err = parse_args_error([raw.clone()])
+        assert parse_err.kind == .InvalidExtractorArgs
+        assert parse_err.message.contains("'${key}'")
+        assert !parse_err.message.contains(secret)
+        let entries: Vec<ExtractorArg> = []
+        entries.push(ExtractorArg {
+            extractor: "authfixture",
+            key: key.clone(),
+            value: secret.clone(),
+        })
+        let options = ExtractionOptions {
+            request: default_request_options(),
+            args: ExtractorArgs { entries },
+        }
+        let err = controls_error("authfixture", options)
+        assert err.kind == .InvalidExtractorArgs
+        assert err.message.contains("'${key}'")
+        assert !err.message.contains(secret)
+    }
+
+    let bad_cli = app.options.parse(["--extractor-args", "authfixture:consent=SECRET_CONSENT"])?
+    let err = extraction_options_error(bad_cli, .None, .None)
+    assert err.kind == .InvalidExtractorArgs
+    assert err.message.contains("'consent'")
+    assert !err.message.contains("SECRET_CONSENT")
+}
+
+test "extractor diagnostics and malformed auth inputs redact secrets" {
+    let registry = builtin_registry()
+    register(mut registry, secret_failure_extractor())?
+    let err = extract_options_error(
+        registry,
+        make_url_target("https://fixture.example/secret"),
+        default_extraction_options(),
+        { req => {
+            let _ = req
+            .Ok { value: app.http.Response {
+                url: "https://fixture.example/secret",
+                status: 200,
+                headers: [("content-type", "text/html")],
+                body: "<html><body><video src='v.mp4'></video></body></html>",
+                redirects: 0,
+            } }
+        } },
+    )
+    assert err.kind == .NoMedia
+    assert err.message.contains("token=[REDACTED]")
+    assert err.message.contains("cookie=[REDACTED]")
+    assert !err.message.contains("SECRET_TOKEN")
+    assert !err.message.contains("SECRET_COOKIE")
+
+    let cli = app.options.parse([])?
+    let bad_cookie = extraction_options_error(cli, .Some("example.com\tTRUE\t/\tFALSE\t0\tsid\tSECRET_VALUE\textra\n"), .None)
+    assert bad_cookie.kind == .InvalidAuth
+    assert !bad_cookie.message.contains("SECRET_VALUE")
+    let bad_netrc = extraction_options_error(app.options.parse([])?, .None, .Some("machine example.com login alice password SECRET_PW bogus token\n"))
+    assert bad_netrc.kind == .InvalidAuth
+    assert !bad_netrc.message.contains("SECRET_PW")
+
+    let youtube_login = from_youtube_error(app.youtube.YoutubeError {
+        kind: .LoginRequired,
+        message: "video requires sign-in token=SECRET_YOUTUBE",
+        status: .Some("LOGIN_REQUIRED"),
+        reason: .Some("Sign in"),
+    })
+    assert youtube_login.kind == .LoginRequired
+    assert youtube_login.message.contains("cookies")
+    assert youtube_login.message.contains("token=[REDACTED]")
+    assert !youtube_login.message.contains("SECRET_YOUTUBE")
+    let youtube_age = from_youtube_error(app.youtube.YoutubeError {
+        kind: .AgeRestricted,
+        message: "video is age restricted",
+        status: .None,
+        reason: .None,
+    })
+    assert youtube_age.kind == .AgeRestricted
+    let youtube_region = from_youtube_error(app.youtube.YoutubeError {
+        kind: .RegionBlocked,
+        message: "video is not available in this region",
+        status: .None,
+        reason: .None,
+    })
+    assert youtube_region.kind == .RegionBlocked
 }

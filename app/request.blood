@@ -714,7 +714,7 @@ priv fn validate_ip_block(raw: str) -> str fails { RequestError } {
     value
 }
 
-priv fn resolve_options(
+pub fn resolve_options(
     options: app.options.Options,
     cookie_text: Option<str>,
     netrc_text: Option<str>,
@@ -754,7 +754,7 @@ priv fn resolve_options(
     }
 }
 
-priv fn request_headers(
+pub fn request_headers(
     options: RequestOptions,
     url: str,
     per_request: Vec<(str, str)>,
