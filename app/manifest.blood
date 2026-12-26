@@ -1,0 +1,1864 @@
+namespace app.manifest
+
+@derive(Copy, Eq, Show)
+pub enum ManifestKind {
+    HlsMaster
+    HlsMedia
+    DashMpd
+}
+
+@derive(Copy, Eq, Show)
+pub enum ManifestErrorKind {
+    EmptyManifest
+    ManifestTooLarge
+    InvalidFormat
+    MalformedManifest
+    InvalidUrl
+    InvalidByteRange
+    UnsupportedEncryption
+    UnsupportedFeature
+    DrmProtected
+    TooManyVariants
+    TooManySegments
+}
+
+@derive(Eq, Show)
+pub struct ManifestError {
+    pub kind: ManifestErrorKind
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum EncryptionMethod {
+    None
+    Aes128
+}
+
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct SegmentKey {
+    pub method: EncryptionMethod
+    pub uri: Option<str> = .None
+    pub iv: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ManifestSegment {
+    pub sequence: u64
+    pub url: str
+    pub duration_ms: Option<u64> = .None
+    pub byte_range: Option<ByteRange> = .None
+    pub key: Option<SegmentKey> = .None
+    pub is_init: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ManifestVariant {
+    pub id: str
+    pub url: str
+    pub bandwidth: Option<u64> = .None
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub codecs: Option<str> = .None
+    pub frame_rate: Option<str> = .None
+    pub mime_type: Option<str> = .None
+    pub is_audio_only: bool = false
+    pub index_range: Option<ByteRange> = .None
+    pub segments: Vec<ManifestSegment> = []
+}
+
+@derive(Eq, Show)
+pub struct ManifestPlan {
+    pub kind: ManifestKind
+    pub base_url: str
+    pub target_duration_ms: Option<u64> = .None
+    pub is_live: bool = false
+    pub variants: Vec<ManifestVariant> = []
+    pub segments: Vec<ManifestSegment> = []
+}
+
+pub const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024
+pub const MAX_MANIFEST_URL_BYTES: u64 = 4096
+pub const MAX_MANIFEST_VARIANTS: u64 = 256
+pub const MAX_MANIFEST_SEGMENTS: u64 = 100000
+priv const MAX_XML_ATTR_BYTES: u64 = 4096
+priv const MAX_ENTITY_BYTES: u64 = 16
+priv const MAX_REPEAT_COUNT: u64 = 100000
+
+priv fn manifest_error(kind: ManifestErrorKind, message: str) -> ManifestError {
+    ManifestError { kind: kind, message: message.clone() }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_lower(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        out.push_byte(ascii_lower_byte(raw.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == '-' || b == '.' || b == '_' || b == '~' || b == '%'
+}
+
+priv fn starts_with_ci(text: str, lower_prefix: str) -> bool {
+    if text.len() < lower_prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lower_prefix.len() {
+        if ascii_lower_byte(text.byte(i)) != lower_prefix.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn strip_bom(raw: str) -> str {
+    if raw.len() >= 3 && raw.byte(0) == 0xEF && raw.byte(1) == 0xBB && raw.byte(2) == 0xBF {
+        raw[3..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn parse_u64_strict(raw: str, label: str, kind: ManifestErrorKind) -> u64 fails { ManifestError } {
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        fail manifest_error(kind, "${label} is empty")
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_digit(text.byte(i)) {
+            fail manifest_error(kind, "${label} must be a non-negative integer")
+        }
+        i += 1
+    }
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        _ => fail manifest_error(kind, "${label} is out of range"),
+    }
+}
+
+priv fn parse_seconds_to_ms(raw: str, label: str) -> u64 fails { ManifestError } {
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        fail manifest_error(.MalformedManifest, "${label} is empty")
+    }
+    let dot = text.find(".") ?? text.len()
+    let whole_str = text[..dot].clone()
+    if whole_str.is_empty() {
+        fail manifest_error(.MalformedManifest, "${label} is invalid")
+    }
+    let whole = parse_u64_strict(whole_str, label, .MalformedManifest)?
+    if whole > u64.MAX / 1000 {
+        fail manifest_error(.MalformedManifest, "${label} overflows")
+    }
+    let ms = whole * 1000
+    if dot < text.len() {
+        let frac = text[dot + 1..text.len()].clone()
+        if frac.is_empty() {
+            fail manifest_error(.MalformedManifest, "${label} has empty fraction")
+        }
+        let d0: u64 = 0
+        let d1: u64 = 0
+        let d2: u64 = 0
+        let round_up = false
+        let i: u64 = 0
+        while i < frac.len() {
+            let b = frac.byte(i)
+            if !is_digit(b) {
+                fail manifest_error(.MalformedManifest, "${label} must be a non-negative decimal")
+            }
+            let digit = (b - '0').to_u64()
+            if i == 0 {
+                d0 = digit
+            } else if i == 1 {
+                d1 = digit
+            } else if i == 2 {
+                d2 = digit
+            } else if i == 3 && digit >= 5 {
+                round_up = true
+            }
+            i += 1
+        }
+        let frac_ms = d0 * 100 + d1 * 10 + d2 + (if round_up { 1 } else { 0 })
+        if frac_ms > u64.MAX - ms {
+            fail manifest_error(.MalformedManifest, "${label} overflows")
+        }
+        ms += frac_ms
+    }
+    ms
+}
+
+priv fn validate_url_bytes(url: str) -> () fails { ManifestError } {
+    if url.is_empty() {
+        fail manifest_error(.InvalidUrl, "manifest URL is empty")
+    }
+    if url.len() > MAX_MANIFEST_URL_BYTES {
+        fail manifest_error(.InvalidUrl, "manifest URL exceeds ${MAX_MANIFEST_URL_BYTES} bytes")
+    }
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 {
+            fail manifest_error(.InvalidUrl, "manifest URL contains whitespace or control bytes")
+        }
+        i += 1
+    }
+}
+
+priv fn validate_authority(url: str, scheme_len: u64) -> u64 fails { ManifestError } {
+    let authority_end = url.len()
+    let j = scheme_len
+    while j < url.len() {
+        let b = url.byte(j)
+        if b == '/' || b == '?' || b == '#' {
+            authority_end = j
+            break
+        }
+        j += 1
+    }
+    if authority_end <= scheme_len {
+        fail manifest_error(.InvalidUrl, "manifest URL must include a host")
+    }
+    let host_start = scheme_len
+    let k = scheme_len
+    while k < authority_end {
+        if url.byte(k) == '@' {
+            host_start = k + 1
+        }
+        k += 1
+    }
+    if host_start >= authority_end {
+        fail manifest_error(.InvalidUrl, "manifest URL must include a host")
+    }
+    if url.byte(host_start) == '[' {
+        let close = authority_end
+        let m = host_start + 1
+        while m < authority_end {
+            if url.byte(m) == ']' {
+                close = m
+                break
+            }
+            m += 1
+        }
+        if close == authority_end || close <= host_start + 1 {
+            fail manifest_error(.InvalidUrl, "manifest URL host is malformed")
+        }
+        let n = host_start + 1
+        let has_alnum = false
+        while n < close {
+            let b = url.byte(n)
+            if is_alpha(b) || is_digit(b) {
+                has_alnum = true
+            } else if b != ':' && b != '.' && b != '%' && b != '-' && b != '_' {
+                fail manifest_error(.InvalidUrl, "manifest URL host is malformed")
+            }
+            n += 1
+        }
+        if !has_alnum {
+            fail manifest_error(.InvalidUrl, "manifest URL host is malformed")
+        }
+        if close + 1 < authority_end {
+            if url.byte(close + 1) != ':' || close + 2 >= authority_end {
+                fail manifest_error(.InvalidUrl, "manifest URL port is malformed")
+            }
+            let p = close + 2
+            while p < authority_end {
+                if !is_digit(url.byte(p)) {
+                    fail manifest_error(.InvalidUrl, "manifest URL port is malformed")
+                }
+                p += 1
+            }
+        }
+        return authority_end
+    }
+    let host_end = authority_end
+    let has_port = false
+    let p = host_start
+    while p < authority_end {
+        if url.byte(p) == ':' {
+            if has_port {
+                fail manifest_error(.InvalidUrl, "manifest URL host is malformed")
+            }
+            host_end = p
+            has_port = true
+        }
+        p += 1
+    }
+    if host_end <= host_start {
+        fail manifest_error(.InvalidUrl, "manifest URL must include a host")
+    }
+    let h = host_start
+    let has_alnum = false
+    while h < host_end {
+        let b = url.byte(h)
+        if !is_host_char(b) {
+            fail manifest_error(.InvalidUrl, "manifest URL host is malformed")
+        }
+        if is_alpha(b) || is_digit(b) {
+            has_alnum = true
+        }
+        h += 1
+    }
+    if !has_alnum {
+        fail manifest_error(.InvalidUrl, "manifest URL host is malformed")
+    }
+    if has_port {
+        if host_end + 1 >= authority_end {
+            fail manifest_error(.InvalidUrl, "manifest URL port is malformed")
+        }
+        let q = host_end + 1
+        while q < authority_end {
+            if !is_digit(url.byte(q)) {
+                fail manifest_error(.InvalidUrl, "manifest URL port is malformed")
+            }
+            q += 1
+        }
+    }
+    authority_end
+}
+
+priv fn normalize_absolute_url(raw: str) -> str fails { ManifestError } {
+    let text = raw.trim().clone()
+    validate_url_bytes(text)?
+    if starts_with_ci(text, "https://") {
+        let _ = validate_authority(text, 8)?
+        return "https://${text[8..text.len()]}"
+    }
+    if starts_with_ci(text, "http://") {
+        let _ = validate_authority(text, 7)?
+        return "http://${text[7..text.len()]}"
+    }
+    fail manifest_error(.InvalidUrl, "manifest URL must use http or https")
+}
+
+priv fn has_scheme(text: str) -> bool {
+    if text.is_empty() || !is_alpha(text.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ':' {
+            return true
+        }
+        if b == '/' || b == '?' || b == '#' {
+            return false
+        }
+        if !(is_alpha(b) || is_digit(b) || b == '+' || b == '-' || b == '.') {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn normalize_path_segments(raw_path: str) -> str {
+    let trailing_slash = raw_path.ends_with("/") || raw_path.ends_with("/.") || raw_path.ends_with("/..") || raw_path == "." || raw_path == ".."
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw_path.len() {
+        if i == raw_path.len() || raw_path.byte(i) == '/' {
+            let seg = raw_path[start..i].clone()
+            if seg.is_empty() || seg == "." {
+                // skip
+            } else if seg == ".." {
+                if !parts.is_empty() {
+                    parts = parts.slice(0, parts.len() - 1)
+                }
+            } else {
+                parts.push(seg)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(raw_path.len() + 1)
+    out.push_byte('/')
+    let j: u64 = 0
+    while j < parts.len() {
+        if j > 0 {
+            out.push_byte('/')
+        }
+        out.push_str(parts[j])
+        j += 1
+    }
+    if trailing_slash && !parts.is_empty() {
+        out.push_byte('/')
+    }
+    out.to_str() ?? "/"
+}
+
+pub fn resolve_url(base_url: str, raw_ref: str) -> str fails { ManifestError } {
+    let base = normalize_absolute_url(base_url)?
+    let ref_text = raw_ref.trim().clone()
+    validate_url_bytes(ref_text)?
+    if starts_with_ci(ref_text, "https://") || starts_with_ci(ref_text, "http://") {
+        return normalize_absolute_url(ref_text)?
+    }
+    if ref_text.starts_with("//") {
+        let scheme = if base.starts_with("https://") { "https:" } else { "http:" }
+        return normalize_absolute_url("${scheme}${ref_text}")?
+    }
+    if has_scheme(ref_text) {
+        fail manifest_error(.InvalidUrl, "unsupported URL scheme in manifest")
+    }
+    let scheme_len: u64 = if base.starts_with("https://") { 8 } else { 7 }
+    let authority_end = validate_authority(base, scheme_len)?
+    let origin = base[..authority_end].clone()
+    let base_rest = base[authority_end..base.len()].clone()
+    let base_hash = base_rest.find("#") ?? base_rest.len()
+    let base_no_hash = base_rest[..base_hash].clone()
+    let base_q = base_no_hash.find("?") ?? base_no_hash.len()
+    let base_path = if base_q > 0 { base_no_hash[..base_q].clone() } else { "/" }
+
+    let ref_hash = ref_text.find("#") ?? ref_text.len()
+    let ref_no_hash = ref_text[..ref_hash].clone()
+    let ref_q = ref_no_hash.find("?") ?? ref_no_hash.len()
+    let ref_path = ref_no_hash[..ref_q].clone()
+    let ref_query = if ref_q < ref_no_hash.len() { ref_no_hash[ref_q..ref_no_hash.len()].clone() } else { "" }
+
+    let resolved_path = if ref_text.starts_with("?") {
+        normalize_path_segments(base_path)
+    } else if ref_path.starts_with("/") {
+        normalize_path_segments(ref_path)
+    } else if ref_path.is_empty() {
+        normalize_path_segments(base_path)
+    } else {
+        let dir_end = base_path.len()
+        while dir_end > 0 {
+            dir_end -= 1
+            if base_path.byte(dir_end) == '/' {
+                dir_end += 1
+                break
+            }
+        }
+        let dir = if dir_end > 0 { base_path[..dir_end].clone() } else { "/" }
+        normalize_path_segments("${dir}${ref_path}")
+    }
+    let base_query = if ref_query.is_empty() && ref_path.is_empty() {
+        base_no_hash[base_q..base_no_hash.len()].clone()
+    } else {
+        ref_query
+    }
+    let combined = "${origin}${resolved_path}${base_query}"
+    if combined.len() > MAX_MANIFEST_URL_BYTES {
+        fail manifest_error(.InvalidUrl, "resolved manifest URL exceeds ${MAX_MANIFEST_URL_BYTES} bytes")
+    }
+    combined
+}
+
+priv fn parse_hls_attrs(raw: str) -> Vec<(str, str)> fails { ManifestError } {
+    let attrs: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        while i < raw.len() && (raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == ',') {
+            i += 1
+        }
+        if i >= raw.len() {
+            break
+        }
+        let key_start = i
+        while i < raw.len() && raw.byte(i) != '=' && raw.byte(i) != ',' {
+            i += 1
+        }
+        if i >= raw.len() || raw.byte(i) != '=' {
+            fail manifest_error(.MalformedManifest, "malformed HLS attribute list")
+        }
+        let key = raw[key_start..i].trim().clone()
+        if key.is_empty() {
+            fail manifest_error(.MalformedManifest, "empty HLS attribute name")
+        }
+        i += 1
+        let val = ""
+        if i < raw.len() && raw.byte(i) == '"' {
+            i += 1
+            let val_start = i
+            while i < raw.len() && raw.byte(i) != '"' {
+                i += 1
+            }
+            if i >= raw.len() {
+                fail manifest_error(.MalformedManifest, "unterminated quoted HLS attribute")
+            }
+            val = raw[val_start..i].clone()
+            i += 1
+            if i < raw.len() && raw.byte(i) != ',' {
+                while i < raw.len() && (raw.byte(i) == ' ' || raw.byte(i) == '\t') {
+                    i += 1
+                }
+                if i < raw.len() && raw.byte(i) != ',' {
+                    fail manifest_error(.MalformedManifest, "unexpected trailing data in HLS attribute")
+                }
+            }
+        } else {
+            let val_start = i
+            while i < raw.len() && raw.byte(i) != ',' {
+                i += 1
+            }
+            val = raw[val_start..i].trim().clone()
+        }
+        attrs.push((key, val))
+        if i < raw.len() && raw.byte(i) == ',' {
+            i += 1
+        }
+    }
+    attrs
+}
+
+priv fn attr_lookup(attrs: Vec<(str, str)>, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < attrs.len() {
+        let (k, v) = attrs[i].clone()
+        if k == key {
+            return .Some(v)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_audio_codec_token(token: str) -> bool {
+    let c = ascii_lower(token.trim())
+    c.starts_with("mp4a") || c.starts_with("ac-3") || c.starts_with("ec-3")
+        || c.starts_with("opus") || c.starts_with("vorbis") || c.starts_with("flac")
+        || c.starts_with("mp3") || c.starts_with("alac") || c.starts_with("dtsc")
+}
+
+priv fn is_video_codec_token(token: str) -> bool {
+    let c = ascii_lower(token.trim())
+    c.starts_with("avc") || c.starts_with("av01") || c.starts_with("hev1")
+        || c.starts_with("hvc1") || c.starts_with("vp8") || c.starts_with("vp9")
+        || c.starts_with("vp09") || c.starts_with("dvh1") || c.starts_with("dvhe")
+        || c.starts_with("mp4v") || c.starts_with("theora")
+}
+
+priv fn is_audio_only_variant(
+    has_resolution: bool,
+    has_video_group: bool,
+    codecs: Option<str>,
+) -> bool {
+    if has_resolution || has_video_group {
+        return false
+    }
+    let raw = match codecs {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let saw_audio = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == ',' {
+            let part = raw[start..i].clone()
+            if is_video_codec_token(part) {
+                return false
+            }
+            if is_audio_codec_token(part) {
+                saw_audio = true
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    saw_audio
+}
+
+priv fn parse_resolution(raw: str) -> (u64, u64) fails { ManifestError } {
+    let text = ascii_lower(raw.trim())
+    let sep = text.find("x") ?? text.len()
+    if sep == 0 || sep + 1 >= text.len() {
+        fail manifest_error(.MalformedManifest, "invalid HLS RESOLUTION")
+    }
+    let w = parse_u64_strict(text[..sep], "HLS resolution width", .MalformedManifest)?
+    let h = parse_u64_strict(text[sep + 1..text.len()], "HLS resolution height", .MalformedManifest)?
+    if w == 0 || h == 0 {
+        fail manifest_error(.MalformedManifest, "HLS resolution must be positive")
+    }
+    (w, h)
+}
+
+priv fn parse_hls_byterange(raw: str, prev_end: Option<u64>) -> ByteRange fails { ManifestError } {
+    let text = raw.trim().clone()
+    let at = text.find("@") ?? text.len()
+    let len_str = text[..at].clone()
+    let length = parse_u64_strict(len_str, "HLS byte range length", .InvalidByteRange)?
+    if length == 0 {
+        fail manifest_error(.InvalidByteRange, "HLS byte range length must be positive")
+    }
+    let start: u64 = if at < text.len() {
+        parse_u64_strict(text[at + 1..text.len()], "HLS byte range offset", .InvalidByteRange)?
+    } else {
+        match prev_end {
+            .Some(prev) => {
+                if prev == u64.MAX {
+                    fail manifest_error(.InvalidByteRange, "HLS byte range offset overflows")
+                }
+                prev + 1
+            },
+            .None => fail manifest_error(.InvalidByteRange, "HLS byte range omits offset without a prior range"),
+        }
+    }
+    let span = length - 1
+    if span > u64.MAX - start {
+        fail manifest_error(.InvalidByteRange, "HLS byte range end overflows")
+    }
+    ByteRange { start: start, end: start + span }
+}
+
+priv fn validate_hls_iv(raw: str) -> str fails { ManifestError } {
+    let text = raw.trim().clone()
+    if text.len() != 34 || !starts_with_ci(text, "0x") {
+        fail manifest_error(.UnsupportedEncryption, "HLS AES-128 IV must be 0x followed by 32 hex digits")
+    }
+    let i: u64 = 2
+    while i < text.len() {
+        if !is_hex(text.byte(i)) {
+            fail manifest_error(.UnsupportedEncryption, "HLS AES-128 IV contains invalid hex")
+        }
+        i += 1
+    }
+    ascii_lower(text)
+}
+
+priv fn parse_hls_key(raw: str, base_url: str) -> Option<SegmentKey> fails { ManifestError } {
+    let attrs = parse_hls_attrs(raw)?
+    let method_raw = match attr_lookup(attrs, "METHOD") {
+        .Some(v) => ascii_lower(v.trim()),
+        .None => fail manifest_error(.MalformedManifest, "EXT-X-KEY is missing METHOD"),
+    }
+    if method_raw == "none" {
+        return .None
+    }
+    if attr_lookup(attrs, "KEYFORMAT") is .Some(kf) {
+        let folded = ascii_lower(kf.trim())
+        if !folded.is_empty() && folded != "identity" {
+            fail manifest_error(.DrmProtected, "unsupported DRM KEYFORMAT in HLS manifest")
+        }
+    }
+    if method_raw != "aes-128" {
+        fail manifest_error(.UnsupportedEncryption, "unsupported HLS encryption method")
+    }
+    let uri_raw = match attr_lookup(attrs, "URI") {
+        .Some(v) => v,
+        .None => fail manifest_error(.UnsupportedEncryption, "HLS AES-128 key is missing URI"),
+    }
+    let resolved_uri = resolve_url(base_url, uri_raw)?
+    let iv: Option<str> = match attr_lookup(attrs, "IV") {
+        .Some(v) => .Some(validate_hls_iv(v)?),
+        .None => .None,
+    }
+    .Some(SegmentKey {
+        method: .Aes128,
+        uri: .Some(resolved_uri),
+        iv: iv,
+    })
+}
+
+pub fn parse_hls(body: str, base_url: str) -> ManifestPlan fails { ManifestError } {
+    if body.len() > MAX_MANIFEST_BYTES {
+        fail manifest_error(.ManifestTooLarge, "manifest exceeds ${MAX_MANIFEST_BYTES} bytes")
+    }
+    let base = normalize_absolute_url(base_url)?
+    let content = strip_bom(body)
+    let lines: Vec<str> = []
+    for raw in content.lines() {
+        let trimmed = raw.trim().clone()
+        if !trimmed.is_empty() {
+            lines.push(trimmed)
+        }
+    }
+    if lines.is_empty() {
+        fail manifest_error(.EmptyManifest, "manifest is empty")
+    }
+    if lines[0] != "#EXTM3U" {
+        fail manifest_error(.InvalidFormat, "HLS manifest must start with #EXTM3U")
+    }
+    let is_master = false
+    let is_media = false
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with("#EXT-X-STREAM-INF:") || line.starts_with("#EXT-X-MEDIA:") {
+            is_master = true
+        } else if line.starts_with("#EXTINF:") || line.starts_with("#EXT-X-TARGETDURATION:") || line.starts_with("#EXT-X-MAP:") {
+            is_media = true
+        }
+        i += 1
+    }
+    if is_master && is_media {
+        fail manifest_error(.MalformedManifest, "HLS manifest mixes master and media playlist tags")
+    }
+    if is_master {
+        let variants: Vec<ManifestVariant> = []
+        let pending_attrs: Option<Vec<(str, str)>> = .None
+        let j: u64 = 1
+        while j < lines.len() {
+            let line = lines[j].clone()
+            if line.starts_with("#EXT-X-SESSION-KEY:") {
+                let _ = parse_hls_key(line[19..line.len()].clone(), base)?
+                j += 1
+                continue
+            }
+            if line.starts_with("#EXT-X-STREAM-INF:") {
+                if pending_attrs is .Some(_) {
+                    fail manifest_error(.MalformedManifest, "EXT-X-STREAM-INF is missing its variant URI")
+                }
+                pending_attrs = .Some(parse_hls_attrs(line[18..line.len()].clone())?)
+                j += 1
+                continue
+            }
+            if line.starts_with("#EXT-X-MEDIA:") {
+                let attrs = parse_hls_attrs(line[13..line.len()].clone())?
+                let media_type = ascii_lower(attr_lookup(attrs, "TYPE") ?? "")
+                if attr_lookup(attrs, "URI") is .Some(uri_raw) {
+                    if variants.len() >= MAX_MANIFEST_VARIANTS {
+                        fail manifest_error(.TooManyVariants, "manifest exceeds ${MAX_MANIFEST_VARIANTS} variants")
+                    }
+                    let url = resolve_url(base, uri_raw)?
+                    let group = attr_lookup(attrs, "GROUP-ID") ?? "media"
+                    let name = attr_lookup(attrs, "NAME") ?? "${variants.len()}"
+                    variants.push(ManifestVariant {
+                        id: "${group}-${name}",
+                        url: url,
+                        bandwidth: .None,
+                        width: .None,
+                        height: .None,
+                        codecs: attr_lookup(attrs, "CODECS"),
+                        frame_rate: .None,
+                        mime_type: .None,
+                        is_audio_only: media_type == "audio",
+                        segments: [],
+                    })
+                }
+                j += 1
+                continue
+            }
+            if line.starts_with("#") {
+                j += 1
+                continue
+            }
+            match pending_attrs {
+                .Some(attrs) => {
+                    if variants.len() >= MAX_MANIFEST_VARIANTS {
+                        fail manifest_error(.TooManyVariants, "manifest exceeds ${MAX_MANIFEST_VARIANTS} variants")
+                    }
+                    let url = resolve_url(base, line)?
+                    let bw: Option<u64> = match attr_lookup(attrs, "BANDWIDTH") {
+                        .Some(v) => .Some(parse_u64_strict(v, "HLS BANDWIDTH", .MalformedManifest)?),
+                        .None => .None,
+                    }
+                    let (w, h): (Option<u64>, Option<u64>) = match attr_lookup(attrs, "RESOLUTION") {
+                        .Some(v) => {
+                            let (pw, ph) = parse_resolution(v)?
+                            (.Some(pw), .Some(ph))
+                        },
+                        .None => (.None, .None),
+                    }
+                    let codecs = attr_lookup(attrs, "CODECS")
+                    let frame_rate = attr_lookup(attrs, "FRAME-RATE")
+                    let has_video_group = attr_lookup(attrs, "VIDEO") is .Some(_)
+                    let is_audio_only = is_audio_only_variant(w is .Some(_) || h is .Some(_), has_video_group, codecs)
+                    variants.push(ManifestVariant {
+                        id: "variant-${variants.len()}",
+                        url: url,
+                        bandwidth: bw,
+                        width: w,
+                        height: h,
+                        codecs: codecs,
+                        frame_rate: frame_rate,
+                        mime_type: .None,
+                        is_audio_only: is_audio_only,
+                        segments: [],
+                    })
+                    pending_attrs = .None
+                },
+                .None => fail manifest_error(.MalformedManifest, "unexpected URI line in HLS master playlist"),
+            }
+            j += 1
+        }
+        if pending_attrs is .Some(_) {
+            fail manifest_error(.MalformedManifest, "EXT-X-STREAM-INF is missing its variant URI")
+        }
+        if variants.is_empty() {
+            fail manifest_error(.MalformedManifest, "HLS master playlist has no variants")
+        }
+        return ManifestPlan {
+            kind: .HlsMaster,
+            base_url: base,
+            target_duration_ms: .None,
+            is_live: false,
+            variants: variants,
+            segments: [],
+        }
+    }
+
+    // Media playlist
+    let target_duration_ms: Option<u64> = .None
+    let media_sequence: u64 = 0
+    let is_live = true
+    let current_key: Option<SegmentKey> = .None
+    let pending_duration_ms: Option<u64> = .None
+    let pending_range_raw: Option<str> = .None
+    let last_range_uri: Option<str> = .None
+    let last_range_end: Option<u64> = .None
+    let last_init_uri: Option<str> = .None
+    let last_init_end: Option<u64> = .None
+    let segments: Vec<ManifestSegment> = []
+    let seg_counter: u64 = 0
+
+    let k: u64 = 1
+    while k < lines.len() {
+        let line = lines[k].clone()
+        if line == "#EXT-X-ENDLIST" {
+            is_live = false
+            k += 1
+            continue
+        }
+        if line.starts_with("#EXT-X-TARGETDURATION:") {
+            let secs = parse_seconds_to_ms(line[22..line.len()].clone(), "HLS TARGETDURATION")?
+            target_duration_ms = .Some(secs)
+            k += 1
+            continue
+        }
+        if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+            media_sequence = parse_u64_strict(line[22..line.len()].clone(), "HLS MEDIA-SEQUENCE", .MalformedManifest)?
+            k += 1
+            continue
+        }
+        if line.starts_with("#EXT-X-KEY:") {
+            current_key = parse_hls_key(line[11..line.len()].clone(), base)?
+            k += 1
+            continue
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            let attrs = parse_hls_attrs(line[11..line.len()].clone())?
+            let uri_raw = match attr_lookup(attrs, "URI") {
+                .Some(v) => v,
+                .None => fail manifest_error(.MalformedManifest, "EXT-X-MAP is missing URI"),
+            }
+            let init_url = resolve_url(base, uri_raw)?
+            let init_range: Option<ByteRange> = match attr_lookup(attrs, "BYTERANGE") {
+                .Some(v) => {
+                    let prev_end: Option<u64> = match last_init_uri {
+                        .Some(prev_uri) => if prev_uri == init_url { last_init_end } else { .None },
+                        .None => .None,
+                    }
+                    let br = parse_hls_byterange(v, prev_end)?
+                    last_init_uri = .Some(init_url.clone())
+                    last_init_end = .Some(br.end)
+                    .Some(br)
+                },
+                .None => {
+                    last_init_uri = .None
+                    last_init_end = .None
+                    .None
+                },
+            }
+            if segments.len() >= MAX_MANIFEST_SEGMENTS {
+                fail manifest_error(.TooManySegments, "manifest exceeds ${MAX_MANIFEST_SEGMENTS} segments")
+            }
+            segments.push(ManifestSegment {
+                sequence: media_sequence,
+                url: init_url,
+                duration_ms: .None,
+                byte_range: init_range,
+                key: current_key.clone(),
+                is_init: true,
+            })
+            k += 1
+            continue
+        }
+        if line.starts_with("#EXTINF:") {
+            let rest = line[8..line.len()].clone()
+            let comma = try {
+                rest.find(",")?
+            } catch {
+                std.NotFound { .. } => fail manifest_error(.MalformedManifest, "HLS EXTINF is missing comma"),
+            }
+            let dur_ms = parse_seconds_to_ms(rest[..comma], "HLS EXTINF duration")?
+            pending_duration_ms = .Some(dur_ms)
+            k += 1
+            continue
+        }
+        if line.starts_with("#EXT-X-BYTERANGE:") {
+            pending_range_raw = .Some(line[17..line.len()].clone())
+            k += 1
+            continue
+        }
+        if line.starts_with("#") {
+            k += 1
+            continue
+        }
+        if pending_duration_ms is .None {
+            fail manifest_error(.MalformedManifest, "HLS segment URI is missing EXTINF")
+        }
+        if segments.len() >= MAX_MANIFEST_SEGMENTS {
+            fail manifest_error(.TooManySegments, "manifest exceeds ${MAX_MANIFEST_SEGMENTS} segments")
+        }
+        let seg_url = resolve_url(base, line)?
+        let resolved_range: Option<ByteRange> = match pending_range_raw {
+            .Some(raw_br) => {
+                let prev_end: Option<u64> = match last_range_uri {
+                    .Some(prev_uri) => if prev_uri == seg_url { last_range_end } else { .None },
+                    .None => .None,
+                }
+                let br = parse_hls_byterange(raw_br, prev_end)?
+                last_range_uri = .Some(seg_url.clone())
+                last_range_end = .Some(br.end)
+                .Some(br)
+            },
+            .None => {
+                last_range_uri = .None
+                last_range_end = .None
+                .None
+            },
+        }
+        let seq = if seg_counter > u64.MAX - media_sequence {
+            fail manifest_error(.MalformedManifest, "HLS media sequence overflows")
+        } else {
+            media_sequence + seg_counter
+        }
+        segments.push(ManifestSegment {
+            sequence: seq,
+            url: seg_url,
+            duration_ms: pending_duration_ms,
+            byte_range: resolved_range,
+            key: current_key.clone(),
+            is_init: false,
+        })
+        seg_counter += 1
+        pending_duration_ms = .None
+        pending_range_raw = .None
+        k += 1
+    }
+    if pending_duration_ms is .Some(_) || pending_range_raw is .Some(_) {
+        fail manifest_error(.MalformedManifest, "trailing HLS segment tag without URI")
+    }
+    if seg_counter == 0 {
+        fail manifest_error(.MalformedManifest, "HLS media playlist has no segments")
+    }
+    ManifestPlan {
+        kind: .HlsMedia,
+        base_url: base,
+        target_duration_ms: target_duration_ms,
+        is_live: is_live,
+        variants: [],
+        segments: segments,
+    }
+}
+
+// =========================================================================
+// DASH MPD XML parsing
+// =========================================================================
+
+priv struct XmlTag {
+    name: str
+    attrs: Vec<(str, str)>
+    self_closing: bool
+    next: u64
+}
+
+priv fn find_sub(text: str, needle: str, from: u64) -> Option<u64> {
+    if from >= text.len() || needle.is_empty() || needle.len() > text.len() - from {
+        return .None
+    }
+    let last = text.len() - needle.len()
+    let i = from
+    while i <= last {
+        if text[i..i + needle.len()] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn decode_xml_entities(raw: str) -> str fails { ManifestError } {
+    if !raw.contains("&") {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b != '&' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let limit = if i + MAX_ENTITY_BYTES < raw.len() { i + MAX_ENTITY_BYTES } else { raw.len() }
+        let semi = raw.len()
+        let j = i + 1
+        while j < limit {
+            if raw.byte(j) == ';' {
+                semi = j
+                break
+            }
+            j += 1
+        }
+        if semi == raw.len() || semi <= i + 1 {
+            fail manifest_error(.MalformedManifest, "malformed XML entity in MPD manifest")
+        }
+        let entity = raw[i + 1..semi].clone()
+        if entity == "amp" {
+            out.push_byte('&')
+        } else if entity == "lt" {
+            out.push_byte('<')
+        } else if entity == "gt" {
+            out.push_byte('>')
+        } else if entity == "quot" {
+            out.push_byte('"')
+        } else if entity == "apos" {
+            out.push_byte('\'')
+        } else {
+            fail manifest_error(.MalformedManifest, "unsupported XML entity in MPD manifest")
+        }
+        i = semi + 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_xml_name_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == '_' || b == '-' || b == ':' || b == '.'
+}
+
+priv fn parse_xml_open(body: str, start: u64) -> XmlTag fails { ManifestError } {
+    let i = start
+    while i < body.len() && is_xml_name_char(body.byte(i)) {
+        i += 1
+    }
+    if i == start {
+        fail manifest_error(.MalformedManifest, "empty XML tag name in MPD manifest")
+    }
+    let name = body[start..i].clone()
+    let attrs: Vec<(str, str)> = []
+    let self_closing = false
+    while i < body.len() {
+        while i < body.len() && is_space(body.byte(i)) {
+            i += 1
+        }
+        if i >= body.len() {
+            fail manifest_error(.MalformedManifest, "unterminated XML tag in MPD manifest")
+        }
+        if body.byte(i) == '>' {
+            i += 1
+            break
+        }
+        if body.byte(i) == '/' {
+            if i + 1 >= body.len() || body.byte(i + 1) != '>' {
+                fail manifest_error(.MalformedManifest, "malformed self-closing XML tag in MPD manifest")
+            }
+            self_closing = true
+            i += 2
+            break
+        }
+        let kstart = i
+        while i < body.len() && is_xml_name_char(body.byte(i)) {
+            i += 1
+        }
+        if i == kstart {
+            fail manifest_error(.MalformedManifest, "malformed XML attribute name in MPD manifest")
+        }
+        let key = body[kstart..i].clone()
+        while i < body.len() && is_space(body.byte(i)) {
+            i += 1
+        }
+        if i >= body.len() || body.byte(i) != '=' {
+            fail manifest_error(.MalformedManifest, "XML attribute missing '=' in MPD manifest")
+        }
+        i += 1
+        while i < body.len() && is_space(body.byte(i)) {
+            i += 1
+        }
+        if i >= body.len() || (body.byte(i) != '"' && body.byte(i) != '\'') {
+            fail manifest_error(.MalformedManifest, "XML attribute missing quote in MPD manifest")
+        }
+        let quote = body.byte(i)
+        i += 1
+        let vstart = i
+        while i < body.len() && body.byte(i) != quote {
+            i += 1
+            if i - vstart > MAX_XML_ATTR_BYTES {
+                fail manifest_error(.MalformedManifest, "XML attribute value too long in MPD manifest")
+            }
+        }
+        if i >= body.len() {
+            fail manifest_error(.MalformedManifest, "unterminated XML attribute in MPD manifest")
+        }
+        let value = decode_xml_entities(body[vstart..i].clone())?
+        attrs.push((key, value))
+        i += 1
+    }
+    XmlTag { name, attrs, self_closing, next: i }
+}
+
+priv fn parse_xml_close(body: str, start: u64) -> (str, u64) fails { ManifestError } {
+    let i = start
+    while i < body.len() && is_xml_name_char(body.byte(i)) {
+        i += 1
+    }
+    if i == start {
+        fail manifest_error(.MalformedManifest, "empty XML closing tag name in MPD manifest")
+    }
+    let name = body[start..i].clone()
+    while i < body.len() && is_space(body.byte(i)) {
+        i += 1
+    }
+    if i >= body.len() || body.byte(i) != '>' {
+        fail manifest_error(.MalformedManifest, "unterminated XML closing tag in MPD manifest")
+    }
+    (name, i + 1)
+}
+
+priv fn parse_dash_range(raw: str) -> ByteRange fails { ManifestError } {
+    let text = raw.trim().clone()
+    let dash = text.find("-") ?? text.len()
+    if dash == 0 || dash + 1 >= text.len() {
+        fail manifest_error(.InvalidByteRange, "invalid DASH byte range")
+    }
+    let start = parse_u64_strict(text[..dash], "DASH byte range start", .InvalidByteRange)?
+    let end = parse_u64_strict(text[dash + 1..text.len()], "DASH byte range end", .InvalidByteRange)?
+    if end < start {
+        fail manifest_error(.InvalidByteRange, "DASH byte range end precedes start")
+    }
+    ByteRange { start, end }
+}
+
+priv fn format_zero_padded(value: u64, width: u64) -> str {
+    let text = "${value}"
+    if text.len() >= width {
+        return text
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    let rem = width - text.len()
+    let i: u64 = 0
+    while i < rem {
+        out.push_byte('0')
+        i += 1
+    }
+    out.push_str(text)
+    out.to_str() ?? text
+}
+
+priv fn expand_dash_template(
+    tmpl: str,
+    rep_id: str,
+    bandwidth: Option<u64>,
+    number: u64,
+    time: u64,
+) -> str fails { ManifestError } {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len() + 32)
+    let i: u64 = 0
+    while i < tmpl.len() {
+        if tmpl.byte(i) != '$' {
+            out.push_byte(tmpl.byte(i))
+            i += 1
+            continue
+        }
+        if i + 1 >= tmpl.len() {
+            fail manifest_error(.MalformedManifest, "unterminated '$' placeholder in DASH template")
+        }
+        if tmpl.byte(i + 1) == '$' {
+            out.push_byte('$')
+            i += 2
+            continue
+        }
+        let close = find_sub(tmpl, "$", i + 1) ?? tmpl.len()
+        if close >= tmpl.len() {
+            fail manifest_error(.MalformedManifest, "unterminated '$' placeholder in DASH template")
+        }
+        let token = tmpl[i + 1..close].clone()
+        if token == "RepresentationID" {
+            out.push_str(rep_id)
+        } else if token == "Bandwidth" {
+            out.push_str("${bandwidth ?? 0}")
+        } else if token == "Number" {
+            out.push_str("${number}")
+        } else if token.starts_with("Number%0") && token.ends_with("d") {
+            let width_str = token[8..token.len() - 1].clone()
+            let width = parse_u64_strict(width_str, "DASH template width", .MalformedManifest)?
+            if width > 32 {
+                fail manifest_error(.MalformedManifest, "DASH template width exceeds limit")
+            }
+            out.push_str(format_zero_padded(number, width))
+        } else if token == "Time" {
+            out.push_str("${time}")
+        } else {
+            fail manifest_error(.MalformedManifest, "unsupported placeholder in DASH template")
+        }
+        i = close + 1
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Copy)
+priv struct TimelineEntry {
+    t: Option<u64>
+    d: u64
+    r: u64
+}
+
+priv struct DashTemplate {
+    init_tmpl: Option<str>
+    media_tmpl: Option<str>
+    timescale: u64
+    duration: Option<u64>
+    start_number: u64
+    timeline: Vec<TimelineEntry>
+}
+
+priv fn empty_template() -> DashTemplate {
+    DashTemplate {
+        init_tmpl: .None,
+        media_tmpl: .None,
+        timescale: 1,
+        duration: .None,
+        start_number: 1,
+        timeline: [],
+    }
+}
+
+priv fn ticks_to_ms(ticks: u64, timescale: u64) -> u64 fails { ManifestError } {
+    if timescale == 0 {
+        fail manifest_error(.MalformedManifest, "DASH timescale must be positive")
+    }
+    let whole = ticks / timescale
+    if whole > u64.MAX / 1000 {
+        fail manifest_error(.MalformedManifest, "DASH segment duration overflows")
+    }
+    let rem = ticks % timescale
+    let frac_ms = if rem <= u64.MAX / 1000 {
+        (rem * 1000) / timescale
+    } else {
+        // Divide numerator and denominator proportionally to avoid overflow on huge timescales.
+        let step = timescale / 1000
+        if step == 0 {
+            fail manifest_error(.MalformedManifest, "DASH segment duration overflows")
+        }
+        rem / step
+    }
+    let base_ms = whole * 1000
+    if frac_ms > u64.MAX - base_ms {
+        fail manifest_error(.MalformedManifest, "DASH segment duration overflows")
+    }
+    base_ms + frac_ms
+}
+
+priv fn build_template_segments(
+    tmpl: DashTemplate,
+    rep_base: str,
+    rep_id: str,
+    bandwidth: Option<u64>,
+) -> Vec<ManifestSegment> fails { ManifestError } {
+    let segs: Vec<ManifestSegment> = []
+    if tmpl.init_tmpl is .Some(init_raw) {
+        let expanded = expand_dash_template(init_raw, rep_id, bandwidth, tmpl.start_number, 0)?
+        segs.push(ManifestSegment {
+            sequence: tmpl.start_number,
+            url: resolve_url(rep_base, expanded)?,
+            duration_ms: .None,
+            byte_range: .None,
+            key: .None,
+            is_init: true,
+        })
+    }
+    if tmpl.media_tmpl is .Some(media_raw) {
+        if tmpl.timeline.is_empty() {
+            fail manifest_error(.UnsupportedFeature, "DASH SegmentTemplate without SegmentTimeline is not supported yet")
+        }
+        let seq = tmpl.start_number
+        let cur_time: u64 = 0
+        let i: u64 = 0
+        while i < tmpl.timeline.len() {
+            let entry = tmpl.timeline[i]
+            if entry.t is .Some(explicit_t) {
+                cur_time = explicit_t
+            }
+            if entry.r == u64.MAX {
+                fail manifest_error(.TooManySegments, "DASH repeat count overflows")
+            }
+            let count = entry.r + 1
+            let dur_ms = ticks_to_ms(entry.d, tmpl.timescale)?
+            let j: u64 = 0
+            while j < count {
+                if segs.len() >= MAX_MANIFEST_SEGMENTS {
+                    fail manifest_error(.TooManySegments, "manifest exceeds ${MAX_MANIFEST_SEGMENTS} segments")
+                }
+                let expanded = expand_dash_template(media_raw, rep_id, bandwidth, seq, cur_time)?
+                segs.push(ManifestSegment {
+                    sequence: seq,
+                    url: resolve_url(rep_base, expanded)?,
+                    duration_ms: .Some(dur_ms),
+                    byte_range: .None,
+                    key: .None,
+                    is_init: false,
+                })
+                if j + 1 < count || i + 1 < tmpl.timeline.len() {
+                    if seq == u64.MAX {
+                        fail manifest_error(.MalformedManifest, "DASH segment sequence overflows")
+                    }
+                    seq += 1
+                    if entry.d > u64.MAX - cur_time {
+                        fail manifest_error(.MalformedManifest, "DASH timeline timestamp overflows")
+                    }
+                    cur_time += entry.d
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    segs
+}
+
+priv fn apply_template_attrs(mut tmpl: DashTemplate, attrs: Vec<(str, str)>) fails { ManifestError } {
+    if attr_lookup(attrs, "initialization") is .Some(v) {
+        tmpl.init_tmpl = .Some(v)
+    }
+    if attr_lookup(attrs, "media") is .Some(v) {
+        tmpl.media_tmpl = .Some(v)
+    }
+    if attr_lookup(attrs, "timescale") is .Some(v) {
+        let ts = parse_u64_strict(v, "DASH timescale", .MalformedManifest)?
+        if ts == 0 {
+            fail manifest_error(.MalformedManifest, "DASH timescale must be positive")
+        }
+        tmpl.timescale = ts
+    }
+    if attr_lookup(attrs, "duration") is .Some(v) {
+        tmpl.duration = .Some(parse_u64_strict(v, "DASH duration", .MalformedManifest)?)
+    }
+    if attr_lookup(attrs, "startNumber") is .Some(v) {
+        tmpl.start_number = parse_u64_strict(v, "DASH startNumber", .MalformedManifest)?
+    }
+}
+
+priv fn push_timeline_s(mut tmpl: DashTemplate, attrs: Vec<(str, str)>) fails { ManifestError } {
+    let d_raw = match attr_lookup(attrs, "d") {
+        .Some(v) => v,
+        .None => fail manifest_error(.MalformedManifest, "DASH SegmentTimeline S element missing d"),
+    }
+    let d = parse_u64_strict(d_raw, "DASH S@d", .MalformedManifest)?
+    let t: Option<u64> = match attr_lookup(attrs, "t") {
+        .Some(v) => .Some(parse_u64_strict(v, "DASH S@t", .MalformedManifest)?),
+        .None => .None,
+    }
+    let r: u64 = match attr_lookup(attrs, "r") {
+        .Some(v) => {
+            let rt = v.trim()
+            if rt == "-1" {
+                fail manifest_error(.UnsupportedFeature, "unbounded DASH repeat count (r=-1) is not supported yet")
+            }
+            if rt.starts_with("-") {
+                fail manifest_error(.MalformedManifest, "negative DASH repeat count is invalid")
+            }
+            let parsed = parse_u64_strict(v, "DASH S@r", .MalformedManifest)?
+            if parsed > MAX_REPEAT_COUNT {
+                fail manifest_error(.TooManySegments, "DASH repeat count exceeds ${MAX_REPEAT_COUNT}")
+            }
+            parsed
+        },
+        .None => 0,
+    }
+    tmpl.timeline.push(TimelineEntry { t, d, r })
+}
+
+priv fn local_xml_name(name: str) -> str {
+    let colon = name.find(":") ?? name.len()
+    if colon < name.len() {
+        name[colon + 1..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn finalize_dash_representation(
+    rep_id: str,
+    rep_base: str,
+    rep_bw: Option<u64>,
+    rep_w: Option<u64>,
+    rep_h: Option<u64>,
+    rep_codecs: Option<str>,
+    rep_fps: Option<str>,
+    rep_mime: Option<str>,
+    rep_index_range: Option<ByteRange>,
+    aset_content_type: Option<str>,
+    rep_has_template: bool,
+    rep_template: DashTemplate,
+    rep_segments: Vec<ManifestSegment>,
+    mut total_segments: u64,
+    mut variants: Vec<ManifestVariant>,
+) fails { ManifestError } {
+    let final_segs = if rep_has_template {
+        build_template_segments(rep_template, rep_base, rep_id, rep_bw)?
+    } else if !rep_segments.is_empty() {
+        let segs = rep_segments.clone()
+        let has_media = false
+        let si: u64 = 0
+        while si < segs.len() {
+            if !segs[si].is_init {
+                has_media = true
+                break
+            }
+            si += 1
+        }
+        if !has_media {
+            segs.push(ManifestSegment {
+                sequence: 1,
+                url: rep_base.clone(),
+                duration_ms: .None,
+                byte_range: .None,
+                key: .None,
+                is_init: false,
+            })
+        }
+        segs
+    } else {
+        let single: Vec<ManifestSegment> = []
+        single.push(ManifestSegment {
+            sequence: 1,
+            url: rep_base.clone(),
+            duration_ms: .None,
+            byte_range: .None,
+            key: .None,
+            is_init: false,
+        })
+        single
+    }
+    if total_segments + final_segs.len() > MAX_MANIFEST_SEGMENTS {
+        fail manifest_error(.TooManySegments, "manifest exceeds ${MAX_MANIFEST_SEGMENTS} segments")
+    }
+    total_segments += final_segs.len()
+    let variant_url = if !final_segs.is_empty() { final_segs[0].url.clone() } else { rep_base.clone() }
+    let mime = rep_mime.clone()
+    let is_audio_only = match mime {
+        .Some(m) => ascii_lower(m).starts_with("audio/"),
+        .None => match aset_content_type {
+            .Some(ct) => ascii_lower(ct) == "audio",
+            .None => false,
+        },
+    }
+    if variants.len() >= MAX_MANIFEST_VARIANTS {
+        fail manifest_error(.TooManyVariants, "manifest exceeds ${MAX_MANIFEST_VARIANTS} variants")
+    }
+    variants.push(ManifestVariant {
+        id: rep_id.clone(),
+        url: variant_url,
+        bandwidth: rep_bw,
+        width: rep_w,
+        height: rep_h,
+        codecs: rep_codecs.clone(),
+        frame_rate: rep_fps.clone(),
+        mime_type: mime,
+        is_audio_only: is_audio_only,
+        index_range: rep_index_range,
+        segments: final_segs,
+    })
+}
+
+pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestError } {
+    if body.len() > MAX_MANIFEST_BYTES {
+        fail manifest_error(.ManifestTooLarge, "manifest exceeds ${MAX_MANIFEST_BYTES} bytes")
+    }
+    let root_base = normalize_absolute_url(base_url)?
+    let content = strip_bom(body)
+    if content.trim().is_empty() {
+        fail manifest_error(.EmptyManifest, "manifest is empty")
+    }
+
+    let stack: Vec<str> = []
+    let seen_root = false
+    let root_closed = false
+    let is_live = false
+
+    let mpd_base = root_base.clone()
+    let period_base = root_base.clone()
+    let aset_base = root_base.clone()
+    let rep_base = root_base.clone()
+
+    let aset_mime: Option<str> = .None
+    let aset_codecs: Option<str> = .None
+    let aset_content_type: Option<str> = .None
+    let aset_template = empty_template()
+    let aset_segments: Vec<ManifestSegment> = []
+    let aset_seq: u64 = 1
+
+    let in_base_url = false
+    let base_url_buf = ""
+
+    let in_rep = false
+    let rep_id = ""
+    let rep_bw: Option<u64> = .None
+    let rep_w: Option<u64> = .None
+    let rep_h: Option<u64> = .None
+    let rep_codecs: Option<str> = .None
+    let rep_fps: Option<str> = .None
+    let rep_mime: Option<str> = .None
+    let rep_index_range: Option<ByteRange> = .None
+    let rep_has_template = false
+    let rep_template = empty_template()
+    let rep_segments: Vec<ManifestSegment> = []
+    let rep_seq: u64 = 1
+
+    let variants: Vec<ManifestVariant> = []
+    let total_segments: u64 = 0
+
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) != '<' {
+            let next_lt = find_sub(content, "<", i) ?? content.len()
+            let chunk = content[i..next_lt].clone()
+            if in_base_url {
+                base_url_buf = "${base_url_buf}${decode_xml_entities(chunk)?}"
+            } else if !chunk.trim().is_empty() {
+                fail manifest_error(.MalformedManifest, "unexpected text outside MPD BaseURL")
+            }
+            i = next_lt
+            continue
+        }
+        if i + 1 >= content.len() {
+            fail manifest_error(.MalformedManifest, "truncated XML in MPD manifest")
+        }
+        let next = content.byte(i + 1)
+        if next == '?' {
+            let close = find_sub(content, "?>", i + 2) ?? content.len()
+            if close + 1 >= content.len() {
+                fail manifest_error(.MalformedManifest, "unterminated XML processing instruction")
+            }
+            i = close + 2
+            continue
+        }
+        if next == '!' {
+            if i + 3 < content.len() && content.byte(i + 2) == '-' && content.byte(i + 3) == '-' {
+                let close = find_sub(content, "-->", i + 4) ?? content.len()
+                if close + 2 >= content.len() {
+                    fail manifest_error(.MalformedManifest, "unterminated XML comment")
+                }
+                i = close + 3
+                continue
+            }
+            fail manifest_error(.MalformedManifest, "unsupported XML declaration in MPD manifest")
+        }
+        if next == '/' {
+            if stack.is_empty() {
+                fail manifest_error(.MalformedManifest, "unexpected XML closing tag in MPD manifest")
+            }
+            let (close_name, after) = parse_xml_close(content, i + 2)?
+            let open_name = stack[stack.len() - 1].clone()
+            if open_name != close_name {
+                fail manifest_error(.MalformedManifest, "mismatched XML closing tag in MPD manifest")
+            }
+            let lname = local_xml_name(close_name)
+            if in_base_url && lname == "BaseURL" {
+                let resolved = resolve_url(
+                    if stack.len() == 2 {
+                        mpd_base.clone()
+                    } else if stack.len() == 3 {
+                        period_base.clone()
+                    } else if stack.len() == 4 {
+                        aset_base.clone()
+                    } else {
+                        rep_base.clone()
+                    },
+                    base_url_buf.trim().clone(),
+                )?
+                let parent = if stack.len() >= 2 { local_xml_name(stack[stack.len() - 2]) } else { "" }
+                if parent == "MPD" {
+                    mpd_base = resolved.clone()
+                    period_base = resolved.clone()
+                    aset_base = resolved.clone()
+                    rep_base = resolved
+                } else if parent == "Period" {
+                    period_base = resolved.clone()
+                    aset_base = resolved.clone()
+                    rep_base = resolved
+                } else if parent == "AdaptationSet" {
+                    aset_base = resolved.clone()
+                    rep_base = resolved
+                } else if parent == "Representation" {
+                    rep_base = resolved
+                }
+                in_base_url = false
+                base_url_buf = ""
+            } else if lname == "Representation" && in_rep {
+                finalize_dash_representation(
+                    rep_id,
+                    rep_base,
+                    rep_bw,
+                    rep_w,
+                    rep_h,
+                    rep_codecs,
+                    rep_fps,
+                    rep_mime,
+                    rep_index_range,
+                    aset_content_type,
+                    rep_has_template,
+                    rep_template,
+                    rep_segments,
+                    mut total_segments,
+                    mut variants,
+                )?
+                in_rep = false
+                rep_index_range = .None
+                rep_segments = []
+                rep_has_template = false
+                rep_template = empty_template()
+            } else if lname == "AdaptationSet" {
+                aset_mime = .None
+                aset_codecs = .None
+                aset_content_type = .None
+                aset_template = empty_template()
+                aset_segments = []
+                aset_seq = 1
+                aset_base = period_base.clone()
+            } else if lname == "Period" {
+                period_base = mpd_base.clone()
+            }
+            stack = stack.slice(0, stack.len() - 1)
+            if stack.is_empty() {
+                root_closed = true
+            }
+            i = after
+            continue
+        }
+        if stack.is_empty() && root_closed {
+            fail manifest_error(.MalformedManifest, "unexpected content after MPD root element")
+        }
+        let tag = parse_xml_open(content, i + 1)?
+        let lname = local_xml_name(tag.name)
+        if stack.is_empty() {
+            if seen_root || lname != "MPD" {
+                fail manifest_error(.InvalidFormat, "DASH manifest root element must be MPD")
+            }
+            seen_root = true
+            if attr_lookup(tag.attrs, "type") is .Some(t) {
+                is_live = ascii_lower(t.trim()) == "dynamic"
+            }
+            if tag.self_closing {
+                root_closed = true
+            } else {
+                stack.push(tag.name)
+            }
+            i = tag.next
+            continue
+        }
+        if lname == "ContentProtection" {
+            fail manifest_error(.DrmProtected, "DASH manifest contains DRM ContentProtection")
+        }
+        if lname == "BaseURL" {
+            if !tag.self_closing {
+                in_base_url = true
+                base_url_buf = ""
+            }
+        } else if lname == "Period" {
+            period_base = mpd_base.clone()
+            aset_base = mpd_base.clone()
+            rep_base = mpd_base.clone()
+        } else if lname == "AdaptationSet" {
+            aset_base = period_base.clone()
+            rep_base = period_base.clone()
+            aset_mime = attr_lookup(tag.attrs, "mimeType")
+            aset_codecs = attr_lookup(tag.attrs, "codecs")
+            aset_content_type = attr_lookup(tag.attrs, "contentType")
+            aset_template = empty_template()
+            aset_segments = []
+            aset_seq = 1
+        } else if lname == "Representation" {
+            let inherited_template = aset_template.media_tmpl is .Some(_) || aset_template.init_tmpl is .Some(_)
+            if tag.self_closing && !inherited_template && aset_segments.is_empty() {
+                fail manifest_error(.MalformedManifest, "empty DASH Representation")
+            }
+            rep_base = aset_base.clone()
+            rep_id = attr_lookup(tag.attrs, "id") ?? "rep-${variants.len()}"
+            rep_bw = match attr_lookup(tag.attrs, "bandwidth") {
+                .Some(v) => .Some(parse_u64_strict(v, "DASH bandwidth", .MalformedManifest)?),
+                .None => .None,
+            }
+            rep_w = match attr_lookup(tag.attrs, "width") {
+                .Some(v) => .Some(parse_u64_strict(v, "DASH width", .MalformedManifest)?),
+                .None => .None,
+            }
+            rep_h = match attr_lookup(tag.attrs, "height") {
+                .Some(v) => .Some(parse_u64_strict(v, "DASH height", .MalformedManifest)?),
+                .None => .None,
+            }
+            rep_codecs = match attr_lookup(tag.attrs, "codecs") {
+                .Some(v) => .Some(v),
+                .None => aset_codecs.clone(),
+            }
+            rep_fps = attr_lookup(tag.attrs, "frameRate")
+            rep_mime = match attr_lookup(tag.attrs, "mimeType") {
+                .Some(v) => .Some(v),
+                .None => aset_mime.clone(),
+            }
+            rep_index_range = .None
+            rep_segments = aset_segments.clone()
+            rep_seq = aset_seq
+            rep_has_template = inherited_template
+            rep_template = aset_template.clone()
+            if tag.self_closing {
+                finalize_dash_representation(
+                    rep_id,
+                    rep_base,
+                    rep_bw,
+                    rep_w,
+                    rep_h,
+                    rep_codecs,
+                    rep_fps,
+                    rep_mime,
+                    rep_index_range,
+                    aset_content_type,
+                    rep_has_template,
+                    rep_template,
+                    rep_segments,
+                    mut total_segments,
+                    mut variants,
+                )?
+                rep_segments = []
+                rep_has_template = false
+                rep_template = empty_template()
+            } else {
+                in_rep = true
+            }
+        } else if lname == "SegmentTemplate" {
+            if in_rep {
+                apply_template_attrs(mut rep_template, tag.attrs)?
+                rep_has_template = true
+            } else {
+                apply_template_attrs(mut aset_template, tag.attrs)?
+            }
+        } else if lname == "S" {
+            if in_rep {
+                push_timeline_s(mut rep_template, tag.attrs)?
+            } else {
+                push_timeline_s(mut aset_template, tag.attrs)?
+            }
+        } else if lname == "SegmentBase" && in_rep {
+            if attr_lookup(tag.attrs, "indexRange") is .Some(raw_range) {
+                rep_index_range = .Some(parse_dash_range(raw_range)?)
+            }
+        } else if lname == "Initialization" {
+            let ctx_base = if in_rep { rep_base } else { aset_base }
+            let init_url = match attr_lookup(tag.attrs, "sourceURL") {
+                .Some(v) => resolve_url(ctx_base, v)?,
+                .None => ctx_base.clone(),
+            }
+            let init_range: Option<ByteRange> = match attr_lookup(tag.attrs, "range") {
+                .Some(v) => .Some(parse_dash_range(v)?),
+                .None => .None,
+            }
+            let init_seg = ManifestSegment {
+                sequence: 0,
+                url: init_url,
+                duration_ms: .None,
+                byte_range: init_range,
+                key: .None,
+                is_init: true,
+            }
+            if in_rep {
+                rep_segments.push(init_seg)
+            } else {
+                aset_segments.push(init_seg)
+            }
+        } else if lname == "SegmentURL" {
+            let ctx_base = if in_rep { rep_base } else { aset_base }
+            let seg_url = match attr_lookup(tag.attrs, "media") {
+                .Some(v) => resolve_url(ctx_base, v)?,
+                .None => ctx_base.clone(),
+            }
+            let seg_range: Option<ByteRange> = match attr_lookup(tag.attrs, "mediaRange") {
+                .Some(v) => .Some(parse_dash_range(v)?),
+                .None => .None,
+            }
+            if in_rep {
+                rep_segments.push(ManifestSegment {
+                    sequence: rep_seq,
+                    url: seg_url,
+                    duration_ms: .None,
+                    byte_range: seg_range,
+                    key: .None,
+                    is_init: false,
+                })
+                rep_seq += 1
+            } else {
+                aset_segments.push(ManifestSegment {
+                    sequence: aset_seq,
+                    url: seg_url,
+                    duration_ms: .None,
+                    byte_range: seg_range,
+                    key: .None,
+                    is_init: false,
+                })
+                aset_seq += 1
+            }
+        }
+        if !tag.self_closing {
+            stack.push(tag.name)
+        }
+        i = tag.next
+    }
+    if !seen_root || !stack.is_empty() || !root_closed {
+        fail manifest_error(.MalformedManifest, "unterminated MPD manifest")
+    }
+    if variants.is_empty() {
+        fail manifest_error(.MalformedManifest, "DASH MPD manifest has no representations")
+    }
+    ManifestPlan {
+        kind: .DashMpd,
+        base_url: mpd_base,
+        target_duration_ms: .None,
+        is_live: is_live,
+        variants: variants,
+        segments: [],
+    }
+}
+
+pub fn parse_manifest(body: str, base_url: str) -> ManifestPlan fails { ManifestError } {
+    if body.len() > MAX_MANIFEST_BYTES {
+        fail manifest_error(.ManifestTooLarge, "manifest exceeds ${MAX_MANIFEST_BYTES} bytes")
+    }
+    let content = strip_bom(body)
+    let trimmed = content.trim().clone()
+    if trimmed.is_empty() {
+        fail manifest_error(.EmptyManifest, "manifest is empty")
+    }
+    if trimmed.starts_with("#EXTM3U") {
+        return parse_hls(content, base_url)?
+    }
+    if trimmed.starts_with("<") {
+        return parse_dash(content, base_url)?
+    }
+    fail manifest_error(.InvalidFormat, "unrecognized manifest format; expected HLS M3U8 or DASH MPD")
+}
