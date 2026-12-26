@@ -1,0 +1,32 @@
+{
+  "playabilityStatus": {
+    "status": "OK"
+  },
+  "videoDetails": {
+    "videoId": "dQw4w9WgXcQ",
+    "title": "Malformed Caption Fixture Video",
+    "lengthSeconds": "60",
+    "author": "Fixture Author"
+  },
+  "streamingData": {
+    "formats": [
+      {
+        "itag": 18,
+        "url": "https://media.example.test/videoplayback?itag=18",
+        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\""
+      }
+    ]
+  },
+  "captions": {
+    "playerCaptionsTracklistRenderer": {
+      "captionTracks": [
+        {
+          "baseUrl": "https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&fmt=srv3",
+          "name": {
+            "simpleText": "Missing language code"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,243 @@
+namespace app.youtube
+
+pub fn parse_transcript_source(root: std.json.Value) -> app.transcript.TranscriptSource fails { YoutubeError } {
+    let captions = match field(root, "captions") {
+        .Some(value) => {
+            if !value.is_object() {
+                fail youtube_error(.InvalidPayload, "caption metadata must be an object")
+            }
+            value
+        },
+        .None => return app.transcript.empty_transcript_source(),
+    }
+    let renderer = match field(captions, "playerCaptionsTracklistRenderer") {
+        .Some(value) => {
+            if !value.is_object() {
+                fail youtube_error(.InvalidPayload, "caption track list renderer must be an object")
+            }
+            value
+        },
+        .None => return app.transcript.empty_transcript_source(),
+    }
+    let languages = parse_translation_languages(renderer)?
+    let tracks: Vec<app.transcript.TranscriptTrack> = []
+    let any_available = false
+    match field(renderer, "captionTracks") {
+        .Some(value) => match value {
+            .List { items } => {
+                if items.len() > app.transcript.MAX_TRANSCRIPT_TRACKS {
+                    fail youtube_error(.TooManyEntries, "caption track count exceeds ${app.transcript.MAX_TRANSCRIPT_TRACKS}")
+                }
+                let i: u64 = 0
+                while i < items.len() {
+                    let item = items[i].clone()
+                    if !item.is_object() {
+                        fail youtube_error(.InvalidPayload, "caption track must be an object")
+                    }
+                    let track = parse_caption_track(item)?
+                    if track.available {
+                        any_available = true
+                    }
+                    tracks.push(track)
+                    i += 1
+                }
+            },
+            _ => fail youtube_error(.InvalidPayload, "captionTracks must be a list"),
+        },
+        .None => {},
+    }
+    app.transcript.TranscriptSource {
+        availability: if any_available {
+            app.transcript.TranscriptAvailability.Available
+        } else {
+            app.transcript.TranscriptAvailability.Missing
+        },
+        tracks,
+        translation_languages: languages,
+    }
+}
+
+priv fn parse_translation_languages(
+    renderer: std.json.Value,
+) -> Vec<app.transcript.TranscriptLanguage> fails { YoutubeError } {
+    let languages: Vec<app.transcript.TranscriptLanguage> = []
+    match field(renderer, "translationLanguages") {
+        .Some(value) => match value {
+            .List { items } => {
+                if items.len() > app.transcript.MAX_TRANSCRIPT_LANGUAGES {
+                    fail youtube_error(.TooManyEntries, "caption translation language count exceeds ${app.transcript.MAX_TRANSCRIPT_LANGUAGES}")
+                }
+                let i: u64 = 0
+                while i < items.len() {
+                    let item = items[i].clone()
+                    if !item.is_object() {
+                        fail youtube_error(.InvalidPayload, "caption translation language must be an object")
+                    }
+                    let code = required_language_code(field(item, "languageCode"), "caption translation language code")?
+                    let name = text_content(field(item, "languageName"))
+                    check_optional_len(
+                        name,
+                        app.transcript.MAX_TRANSCRIPT_LANGUAGE_NAME_BYTES,
+                        "caption translation language name",
+                    )?
+                    languages.push(app.transcript.TranscriptLanguage {
+                        code,
+                        name,
+                    })
+                    i += 1
+                }
+            },
+            _ => fail youtube_error(.InvalidPayload, "caption translationLanguages must be a list"),
+        },
+        .None => {},
+    }
+    languages
+}
+
+priv fn parse_caption_track(
+    track: std.json.Value,
+) -> app.transcript.TranscriptTrack fails { YoutubeError } {
+    let language_code = required_language_code(field(track, "languageCode"), "caption track language code")?
+    let language_name = text_content(field(track, "name"))
+    check_optional_len(
+        language_name,
+        app.transcript.MAX_TRANSCRIPT_LANGUAGE_NAME_BYTES,
+        "caption track language name",
+    )?
+    let track_id: Option<str> = match field(track, "vssId") {
+        .Some(.Str { value }) => non_empty(value),
+        .Some(_) => fail youtube_error(.InvalidPayload, "caption track vssId must be a string"),
+        .None => Option<str>.None,
+    }
+    check_optional_len(track_id, MAX_ID_BYTES, "caption track id")?
+    let base_url: Option<str> = match field(track, "baseUrl") {
+        .Some(.Str { value }) => {
+            if value.is_empty() {
+                Option<str>.None
+            } else {
+                validate_caption_url(value)?
+                Option<str>.Some(value.clone())
+            }
+        },
+        .Some(_) => fail youtube_error(.InvalidPayload, "caption track baseUrl must be a string"),
+        .None => Option<str>.None,
+    }
+    let kind = parse_caption_kind(field(track, "kind"), base_url)?
+    let format = caption_format(base_url)
+    let is_translatable = match field(track, "isTranslatable") {
+        .Some(.Bool { value }) => value,
+        .Some(_) => fail youtube_error(.InvalidPayload, "caption track isTranslatable must be a boolean"),
+        .None => false,
+    }
+    let available = base_url is .Some(_)
+    app.transcript.TranscriptTrack {
+        id: track_id,
+        url: base_url,
+        language_code,
+        language_name,
+        kind,
+        format,
+        available,
+        is_translatable,
+    }
+}
+
+priv fn required_language_code(
+    field_value: Option<std.json.Value>,
+    label: str,
+) -> str fails { YoutubeError } {
+    let code = match field_value {
+        .Some(.Str { value }) => value.clone(),
+        .Some(_) => fail youtube_error(.InvalidPayload, "${label} must be a string"),
+        .None => fail youtube_error(.InvalidPayload, "${label} is missing"),
+    }
+    if code.is_empty() {
+        fail youtube_error(.InvalidPayload, "${label} is missing")
+    }
+    check_len(code, app.transcript.MAX_TRANSCRIPT_LANGUAGE_BYTES, label)?
+    let i: u64 = 0
+    while i < code.len() {
+        let b = code.byte(i)
+        let valid = is_alpha_byte(b) || is_digit_byte(b) || b == '-' || b == '_'
+        if !valid {
+            fail youtube_error(.InvalidPayload, "${label} contains invalid characters")
+        }
+        i += 1
+    }
+    code
+}
+
+priv fn validate_caption_url(url: str) -> () fails { YoutubeError } {
+    check_len(url, MAX_URL_BYTES, "caption track URL")?
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        fail youtube_error(.InvalidPayload, "caption track URL must be an absolute HTTP(S) URL")
+    }
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 {
+            fail youtube_error(.InvalidPayload, "caption track URL contains invalid characters")
+        }
+        i += 1
+    }
+}
+
+priv fn parse_caption_kind(
+    field_value: Option<std.json.Value>,
+    base_url: Option<str>,
+) -> app.transcript.TranscriptKind fails { YoutubeError } {
+    let kind_value: Option<str> = match field_value {
+        .Some(.Str { value }) => match non_empty(value) {
+            .Some(found) => Option<str>.Some(found),
+            .None => match base_url {
+                .Some(url) => query_param(url, "kind"),
+                .None => Option<str>.None,
+            },
+        },
+        .Some(_) => fail youtube_error(.InvalidPayload, "caption track kind must be a string"),
+        .None => match base_url {
+            .Some(url) => query_param(url, "kind"),
+            .None => Option<str>.None,
+        },
+    }
+    match kind_value {
+        .Some(value) => {
+            if ascii_lower(trim_owned(value)) == "asr" {
+                app.transcript.TranscriptKind.Auto
+            } else {
+                app.transcript.TranscriptKind.Manual
+            }
+        },
+        .None => app.transcript.TranscriptKind.Manual,
+    }
+}
+
+priv fn caption_format(base_url: Option<str>) -> app.transcript.TranscriptFormat {
+    let raw = match base_url {
+        .Some(url) => query_param(url, "fmt"),
+        .None => Option<str>.None,
+    }
+    match raw {
+        .Some(value) => {
+            let fmt = ascii_lower(trim_owned(value))
+            if fmt == "json3" {
+                app.transcript.TranscriptFormat.Json3
+            } else if fmt == "srv1" {
+                app.transcript.TranscriptFormat.Srv1
+            } else if fmt == "srv2" {
+                app.transcript.TranscriptFormat.Srv2
+            } else if fmt == "srv3" {
+                app.transcript.TranscriptFormat.Srv3
+            } else if fmt == "ttml" {
+                app.transcript.TranscriptFormat.Ttml
+            } else if fmt == "vtt" {
+                app.transcript.TranscriptFormat.Vtt
+            } else if fmt == "xml" {
+                app.transcript.TranscriptFormat.Xml
+            } else {
+                app.transcript.TranscriptFormat.Unknown
+            }
+        },
+        .None => app.transcript.TranscriptFormat.Xml,
+    }
+}

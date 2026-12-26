@@ -60,6 +60,7 @@ pub struct YoutubeVideo {
     pub hls_manifest_url: Option<str> = .None
     pub dash_manifest_url: Option<str> = .None
     pub is_live: bool = false
+    pub transcript: app.transcript.TranscriptSource = app.transcript.empty_transcript_source()
 }
 
 @derive(Eq, Show)
@@ -1556,6 +1557,7 @@ pub fn parse_player_response(text: str) -> YoutubeVideo fails { YoutubeError } {
         .Some(value) => value,
         .None => false,
     }
+    let transcript = parse_transcript_source(root)?
     YoutubeVideo {
         id,
         title,
@@ -1574,6 +1576,7 @@ pub fn parse_player_response(text: str) -> YoutubeVideo fails { YoutubeError } {
         hls_manifest_url,
         dash_manifest_url,
         is_live,
+        transcript,
     }
 }
 

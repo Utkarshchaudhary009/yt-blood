@@ -1,0 +1,63 @@
+namespace app.transcript
+
+@derive(Copy, Eq, Show)
+pub enum TranscriptKind {
+    Manual
+    Auto
+}
+
+@derive(Copy, Eq, Show)
+pub enum TranscriptFormat {
+    Xml
+    Json3
+    Srv1
+    Srv2
+    Srv3
+    Ttml
+    Vtt
+    Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub enum TranscriptAvailability {
+    Available
+    Missing
+}
+
+@derive(Eq, Show)
+pub struct TranscriptLanguage {
+    pub code: str
+    pub name: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct TranscriptTrack {
+    pub id: Option<str> = .None
+    pub url: Option<str> = .None
+    pub language_code: str
+    pub language_name: Option<str> = .None
+    pub kind: TranscriptKind = .Manual
+    pub format: TranscriptFormat = .Xml
+    pub available: bool = false
+    pub is_translatable: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TranscriptSource {
+    pub availability: TranscriptAvailability = .Missing
+    pub tracks: Vec<TranscriptTrack> = []
+    pub translation_languages: Vec<TranscriptLanguage> = []
+}
+
+pub const MAX_TRANSCRIPT_TRACKS: u64 = 256
+pub const MAX_TRANSCRIPT_LANGUAGE_BYTES: u64 = 64
+pub const MAX_TRANSCRIPT_LANGUAGE_NAME_BYTES: u64 = 256
+pub const MAX_TRANSCRIPT_LANGUAGES: u64 = 256
+
+pub fn empty_transcript_source() -> TranscriptSource {
+    TranscriptSource {
+        availability: .Missing,
+        tracks: [],
+        translation_languages: [],
+    }
+}
