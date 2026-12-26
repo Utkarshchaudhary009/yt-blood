@@ -112,8 +112,7 @@ priv fn scripted_fetch(
             config,
             request,
             { attempt => {
-                let _ = attempt
-                sent.push(request.clone())
+                sent.push(attempt.clone())
                 let item = script[index].clone()
                 index += 1
                 item
@@ -142,6 +141,16 @@ test "fixture XML and JSON3 payloads parse, order, decode, and deduplicate overl
         assert xml[2].start_ms == 7000
         assert xml[2].duration_ms == 250
         assert xml[2].text == "Line two <tag> \"ok\" 😀"
+
+        let xml_alias = app.transcript.parse_transcript_payload(xml_body, .Xml)?
+        assert xml_alias == xml
+
+        let srv2_body = "<timedtext format=\"2\"><body><p t=\"100\" d=\"900\">Srv2 line</p></body></timedtext>"
+        let srv2 = app.transcript.parse_transcript_payload(srv2_body, .Srv2)?
+        assert srv2.len() == 1
+        assert srv2[0].start_ms == 100
+        assert srv2[0].duration_ms == 900
+        assert srv2[0].text == "Srv2 line"
 
         let srv3_body = read_fixture("tests/fixtures/transcripts/srv3_overlap.xml")?
         let srv3 = app.transcript.parse_transcript_payload(srv3_body, .Srv3)?
@@ -194,6 +203,8 @@ test "malformed XML, JSON, schema, and unsupported formats fail at the boundary"
     }
     assert parse_error_kind("<transcript><text start=\"0\" dur=\"1\">oops", .Srv1) == .Some(.InvalidPayload)
     assert parse_error_kind("<timedtext><body><p t=\"0\">x</p></body></timedtext>", .Srv1) == .Some(.InvalidPayload)
+    assert parse_error_kind("<timedtext><body><p t=\"0\">x</p></body></timedtext>", .Xml) == .Some(.InvalidPayload)
+    assert parse_error_kind("<transcript><text start=\"0\" dur=\"1\">x</text></transcript>", .Srv2) == .Some(.InvalidPayload)
     assert parse_error_kind("<transcript><text start=\"0\" dur=\"1\">x</text></transcript>", .Srv3) == .Some(.InvalidPayload)
     assert parse_error_kind("<transcript><text start=\"0\" dur=\"1\">a &bogus; b</text></transcript>", .Srv1) == .Some(.InvalidPayload)
     assert parse_error_kind("<transcript><text start=\"bad\" dur=\"1\">x</text></transcript>", .Srv1) == .Some(.InvalidTiming)
@@ -205,6 +216,10 @@ test "malformed XML, JSON, schema, and unsupported formats fail at the boundary"
     assert parse_error_kind("{\"events\":[{\"tStartMs\":1.5,\"dDurationMs\":1,\"segs\":[{\"utf8\":\"x\"}]}]}", .Json3) == .Some(.InvalidTiming)
     assert parse_error_kind("{\"events\":[{\"tStartMs\":0,\"segs\":[{\"utf8\":5}]}]}", .Json3) == .Some(.InvalidPayload)
     assert parse_error_kind("{\"events\":[{\"tStartMs\":0,\"dDurationMs\":1,\"segs\":[{\"text\":\"x\"}]}]}", .Json3) == .Some(.InvalidPayload)
+    assert parse_error_kind("{\"events\":[{\"segs\":[{\"utf8\":\"   \"}]}]}", .Json3) == .Some(.InvalidPayload)
+    assert parse_error_kind("{\"events\":[{\"tStartMs\":-1,\"segs\":[{\"utf8\":\"   \"}]}]}", .Json3) == .Some(.InvalidTiming)
+    assert parse_error_kind("{\"events\":[{\"tStartMs\":0,\"dDurationMs\":\"bad\",\"segs\":[{\"utf8\":\"   \"}]}]}", .Json3) == .Some(.InvalidPayload)
+    assert parse_error_kind("{\"events\":[{\"tStartMs\":0,\"dDurMs\":1.5,\"segs\":[{\"utf8\":\"   \"}]}]}", .Json3) == .Some(.InvalidTiming)
     assert parse_error_kind("<transcript></transcript>", .Ttml) == .Some(.UnsupportedFormat)
     assert parse_error_kind("<transcript></transcript>", .Vtt) == .Some(.UnsupportedFormat)
     assert parse_error_kind("<transcript></transcript>", .Unknown) == .Some(.UnsupportedFormat)
@@ -241,6 +256,22 @@ test "transcript requests set format and translation while preserving signed que
     )?
     assert replaced.url == "https://captions.example.test/api/timedtext?lang=en&tlang=fr&fmt=srv1"
     assert !replaced.url.contains("tlang=es")
+
+    let xml_req = app.transcript.transcript_request(
+        source,
+        fetch_track("HTTPS://captions.example.test/api/timedtext?lang=en", .Xml, true),
+        app.transcript.TranscriptFetchOptions {},
+    )?
+    assert xml_req.url == "https://captions.example.test/api/timedtext?lang=en&fmt=xml"
+    assert xml_req.format == .Xml
+
+    let srv2_req = app.transcript.transcript_request(
+        source,
+        fetch_track("http://[2001:db8::1]:8080/api/timedtext?lang=en", .Srv2, true),
+        app.transcript.TranscriptFetchOptions {},
+    )?
+    assert srv2_req.url == "http://[2001:db8::1]:8080/api/timedtext?lang=en&fmt=srv2"
+    assert srv2_req.format == .Srv2
 }
 
 test "transcript request validation rejects bad tracks, formats, and translations" {
@@ -261,6 +292,41 @@ test "transcript request validation rejects bad tracks, formats, and translation
     }
     assert bad_request.kind == .InvalidUrl
     assert !bad_request.message.contains("SECRET")
+    assert request_error_kind(
+        source,
+        fetch_track("https:///api/timedtext?lang=en", .Srv1, true),
+        app.transcript.TranscriptFetchOptions {},
+    ) == .Some(.InvalidUrl)
+    assert request_error_kind(
+        source,
+        fetch_track("https://user@/api/timedtext?lang=en", .Srv1, true),
+        app.transcript.TranscriptFetchOptions {},
+    ) == .Some(.InvalidUrl)
+    assert request_error_kind(
+        source,
+        fetch_track("https://captions.example.test:/api/timedtext?lang=en", .Srv1, true),
+        app.transcript.TranscriptFetchOptions {},
+    ) == .Some(.InvalidUrl)
+    assert request_error_kind(
+        source,
+        fetch_track("https://captions.example.test:abc/api/timedtext?lang=en", .Srv1, true),
+        app.transcript.TranscriptFetchOptions {},
+    ) == .Some(.InvalidUrl)
+    assert request_error_kind(
+        source,
+        fetch_track("https://[bad/api/timedtext?lang=en", .Srv1, true),
+        app.transcript.TranscriptFetchOptions {},
+    ) == .Some(.InvalidUrl)
+    assert request_error_kind(
+        source,
+        fetch_track("https://a:b:c/api/timedtext?lang=en", .Srv1, true),
+        app.transcript.TranscriptFetchOptions {},
+    ) == .Some(.InvalidUrl)
+    assert request_error_kind(
+        source,
+        fetch_track("https://.../api/timedtext?lang=en", .Srv1, true),
+        app.transcript.TranscriptFetchOptions {},
+    ) == .Some(.InvalidUrl)
     let ttml = fetch_track("https://captions.example.test/api/timedtext?lang=en", .Ttml, true)
     assert request_error_kind(source, ttml, app.transcript.TranscriptFetchOptions {}) == .Some(.UnsupportedFormat)
     let untranslatable = fetch_track("https://captions.example.test/api/timedtext?lang=en", .Srv1, false)
@@ -311,7 +377,7 @@ test "fetch_transcript retries through bounded HTTP, maps errors, and supports t
         assert sent[0].url == "https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=json3&signature=fixture"
         assert sent[0].method == "GET"
         assert sent[0].range.is_none()
-        assert sent[0].timeout_ms == 30000
+        assert sent[0].timeout_ms == 1000
         assert document.language_code == "en"
         assert document.translation_language.is_none()
         assert document.segments.len() == 3
@@ -380,4 +446,3 @@ test "fetch_transcript retries through bounded HTTP, maps errors, and supports t
         assert cancelled == .Some(.Cancelled)
     }
 }
-

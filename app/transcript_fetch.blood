@@ -374,6 +374,121 @@ priv fn set_query_param(url: str, key: str, value: str) -> str fails { Transcrip
     rebuilt
 }
 
+priv fn is_host_char(b: u8) -> bool {
+    is_alpha_byte(b) || is_digit_byte(b) || b == '-' || b == '.' || b == '_' || b == '~' || b == '%'
+}
+
+priv fn validate_http_authority(url: str, scheme_len: u64) -> () fails { TranscriptFetchError } {
+    let authority_end = url.len()
+    let j = scheme_len
+    while j < url.len() {
+        let b = url.byte(j)
+        if b == '/' || b == '?' || b == '#' {
+            authority_end = j
+            break
+        }
+        j += 1
+    }
+    if authority_end <= scheme_len {
+        fail fetch_error(.InvalidUrl, "transcript track URL must include a host")
+    }
+    let host_start = scheme_len
+    let k = scheme_len
+    while k < authority_end {
+        if url.byte(k) == '@' {
+            host_start = k + 1
+        }
+        k += 1
+    }
+    if host_start >= authority_end {
+        fail fetch_error(.InvalidUrl, "transcript track URL must include a host")
+    }
+    if url.byte(host_start) == '[' {
+        let close = authority_end
+        let m = host_start + 1
+        while m < authority_end {
+            if url.byte(m) == ']' {
+                close = m
+                break
+            }
+            m += 1
+        }
+        if close == authority_end || close <= host_start + 1 {
+            fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+        }
+        let n = host_start + 1
+        let has_alnum = false
+        while n < close {
+            let b = url.byte(n)
+            if is_alpha_byte(b) || is_digit_byte(b) {
+                has_alnum = true
+            } else if b != ':' && b != '.' && b != '%' && b != '-' && b != '_' {
+                fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+            }
+            n += 1
+        }
+        if !has_alnum {
+            fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+        }
+        if close + 1 < authority_end {
+            if url.byte(close + 1) != ':' || close + 2 >= authority_end {
+                fail fetch_error(.InvalidUrl, "transcript track URL port is malformed")
+            }
+            let p = close + 2
+            while p < authority_end {
+                if !is_digit_byte(url.byte(p)) {
+                    fail fetch_error(.InvalidUrl, "transcript track URL port is malformed")
+                }
+                p += 1
+            }
+        }
+        return
+    }
+    let host_end = authority_end
+    let has_port = false
+    let p = host_start
+    while p < authority_end {
+        if url.byte(p) == ':' {
+            if has_port {
+                fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+            }
+            host_end = p
+            has_port = true
+        }
+        p += 1
+    }
+    if host_end <= host_start {
+        fail fetch_error(.InvalidUrl, "transcript track URL must include a host")
+    }
+    let h = host_start
+    let has_alnum = false
+    while h < host_end {
+        let b = url.byte(h)
+        if !is_host_char(b) {
+            fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+        }
+        if is_alpha_byte(b) || is_digit_byte(b) {
+            has_alnum = true
+        }
+        h += 1
+    }
+    if !has_alnum {
+        fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+    }
+    if has_port {
+        if host_end + 1 >= authority_end {
+            fail fetch_error(.InvalidUrl, "transcript track URL port is malformed")
+        }
+        let q = host_end + 1
+        while q < authority_end {
+            if !is_digit_byte(url.byte(q)) {
+                fail fetch_error(.InvalidUrl, "transcript track URL port is malformed")
+            }
+            q += 1
+        }
+    }
+}
+
 priv fn normalize_http_url(raw: str) -> str fails { TranscriptFetchError } {
     let text = raw.trim().clone()
     if text.is_empty() {
@@ -391,9 +506,11 @@ priv fn normalize_http_url(raw: str) -> str fails { TranscriptFetchError } {
         i += 1
     }
     if starts_with_ci(text, "https://") {
+        validate_http_authority(text, 8)?
         return "https://${text[8..text.len()]}"
     }
     if starts_with_ci(text, "http://") {
+        validate_http_authority(text, 7)?
         return "http://${text[7..text.len()]}"
     }
     fail fetch_error(.InvalidUrl, "transcript track URL must use http or https")
@@ -1027,10 +1144,6 @@ priv fn parse_json3(body: str) -> Vec<TranscriptSegment> fails { TranscriptFetch
         }
         let raw_text = out.to_str() ?? ""
         let normalized = normalize_text(raw_text, MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES, "transcript segment text")?
-        if normalized.is_empty() {
-            event_index += 1
-            continue
-        }
         let start = json_integer(event, "tStartMs", "JSON3 event tStartMs")?
         let duration = match json_field(event, "dDurationMs") {
             .Some(value) => match value {
@@ -1042,6 +1155,10 @@ priv fn parse_json3(body: str) -> Vec<TranscriptSegment> fails { TranscriptFetch
                 .Some(_) => fail fetch_error(.InvalidPayload, "JSON3 event dDurMs must be an integer"),
                 .None => 0,
             },
+        }
+        if normalized.is_empty() {
+            event_index += 1
+            continue
         }
         push_segment(mut segments, start, duration, normalized)?
         event_index += 1
