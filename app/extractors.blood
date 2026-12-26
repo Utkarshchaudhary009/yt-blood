@@ -1,0 +1,1805 @@
+namespace app.extractors
+
+@derive(Eq, Show)
+pub struct ExtractedFormat {
+    pub format_id: str
+    pub url: str
+    pub ext: Option<str> = .None
+    pub protocol: str
+    pub mime_type: Option<str> = .None
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ExtractedMedia {
+    pub extractor_key: str
+    pub extractor: str
+    pub id: str
+    pub title: Option<str> = .None
+    pub uploader: Option<str> = .None
+    pub duration: Option<u64> = .None
+    pub description: Option<str> = .None
+    pub thumbnail_url: Option<str> = .None
+    pub webpage_url: str
+    pub formats: Vec<ExtractedFormat>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExtractErrorKind {
+    UnsupportedUrl
+    DuplicateExtractor
+    InvalidExtractor
+    InvalidRequest
+    InvalidContentType
+    InvalidHtml
+    ContentTooLarge
+    NoMedia
+    InvalidMetadata
+    Timeout
+    Network
+    Cancelled
+    RedirectLimit
+    HttpStatus
+}
+
+@derive(Eq, Show)
+pub struct ExtractError {
+    pub kind: ExtractErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct ExtractionInput {
+    pub url: str
+    pub content_type: Option<str> = .None
+    pub body: str
+}
+
+pub struct Extractor {
+    pub key: str
+    pub name: str
+    pub priority: i64
+    pub matches: fn(app.targets.Target) -> bool
+    pub extract: fn(ExtractionInput) -> std.Result<ExtractedMedia, ExtractError>
+}
+
+pub struct ExtractorRegistry {
+    pub extractors: Vec<Extractor>
+}
+
+pub const MAX_EXTRACTORS: u64 = 64
+pub const MAX_KEY_BYTES: u64 = 64
+pub const MAX_NAME_BYTES: u64 = 128
+pub const MAX_HTML_BYTES: u64 = 2 * 1024 * 1024
+pub const MAX_TEXT_BYTES: u64 = 4096
+pub const MAX_URL_BYTES: u64 = 4096
+pub const MAX_ID_BYTES: u64 = 256
+pub const MAX_EXT_BYTES: u64 = 64
+pub const MAX_PROTOCOL_BYTES: u64 = 64
+pub const MAX_MIME_BYTES: u64 = 128
+pub const MAX_FORMATS: u64 = 64
+pub const MAX_ATTRS_PER_TAG: u64 = 32
+pub const MAX_TAG_NAME_BYTES: u64 = 64
+pub const MAX_DIMENSION: u64 = 1000000
+pub const MAX_DURATION_SECONDS: u64 = 1000000000000
+
+priv fn extract_error(kind: ExtractErrorKind, message: str) -> ExtractError {
+    ExtractError { kind, message: message.clone() }
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(ascii_lower_byte(text.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_space_or_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_nul(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn valid_key(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_KEY_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn validate_extractor(extractor: Extractor) -> () fails { ExtractError } {
+    if !valid_key(extractor.key) {
+        fail extract_error(.InvalidExtractor, "extractor key must be lowercase letters, digits, '_' or '-' and at most ${MAX_KEY_BYTES} bytes")
+    }
+    if extractor.name.is_empty() || extractor.name.len() > MAX_NAME_BYTES {
+        fail extract_error(.InvalidExtractor, "extractor name must be non-empty and at most ${MAX_NAME_BYTES} bytes")
+    }
+    if has_nul(extractor.name) {
+        fail extract_error(.InvalidExtractor, "extractor name must not contain NUL bytes")
+    }
+}
+
+priv fn clone_extractor(extractor: Extractor) -> Extractor {
+    Extractor {
+        key: extractor.key.clone(),
+        name: extractor.name.clone(),
+        priority: extractor.priority,
+        matches: extractor.matches,
+        extract: extractor.extract,
+    }
+}
+
+pub fn empty_registry() -> ExtractorRegistry {
+    ExtractorRegistry { extractors: Vec.new() }
+}
+
+pub fn register(mut registry: ExtractorRegistry, extractor: Extractor) -> () fails { ExtractError } {
+    validate_extractor(extractor)?
+    if registry.extractors.len() >= MAX_EXTRACTORS {
+        fail extract_error(.InvalidExtractor, "extractor registry exceeds ${MAX_EXTRACTORS} entries")
+    }
+    for existing in registry.extractors {
+        if existing.key == extractor.key {
+            fail extract_error(.DuplicateExtractor, "extractor key '${extractor.key}' is already registered")
+        }
+    }
+    registry.extractors.push(clone_extractor(extractor))
+}
+
+priv fn find_best(registry: ExtractorRegistry, target: app.targets.Target) -> Option<Extractor> {
+    let best: Option<Extractor> = .None
+    let candidate = target.clone()
+    for extractor in registry.extractors {
+        let matcher = extractor.matches
+        if matcher(candidate) {
+            match best {
+                .None => best = .Some(clone_extractor(extractor)),
+                .Some(current) => {
+                    if extractor.priority > current.priority {
+                        best = .Some(clone_extractor(extractor))
+                    }
+                },
+            }
+        }
+    }
+    best
+}
+
+pub fn route(registry: ExtractorRegistry, target: app.targets.Target) -> Extractor fails { ExtractError } {
+    if find_best(registry, target) is .Some(found) {
+        return found
+    }
+    fail extract_error(.UnsupportedUrl, "no extractor supports URL ${app.errors.redact(target.canonical)}")
+}
+
+priv fn find_literal(text: str, from: u64, needle: str) -> Option<u64> {
+    if needle.is_empty() || from + needle.len() > text.len() {
+        return .None
+    }
+    let i = from
+    while i + needle.len() <= text.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if text.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_byte_from(text: str, from: u64, wanted: u8) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        if text.byte(i) == wanted {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() {
+        return false
+    }
+    match find_literal(text, at, needle) {
+        .Some(found) => found == at,
+        .None => false,
+    }
+}
+
+priv fn ci_equal_at(text: str, at: u64, lower_needle: str) -> bool {
+    if at + lower_needle.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lower_needle.len() {
+        if ascii_lower_byte(text.byte(at + i)) != lower_needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn http_scheme_length(url: str) -> u64 {
+    if ci_equal_at(url, 0, "https://") {
+        8
+    } else if ci_equal_at(url, 0, "http://") {
+        7
+    } else {
+        0
+    }
+}
+
+priv fn find_close_tag(text: str, from: u64, tag_name: str) -> Option<u64> {
+    let needle_len = tag_name.len()
+    if needle_len == 0 || from + needle_len + 2 > text.len() {
+        return .None
+    }
+    let i = from
+    while i + needle_len + 2 <= text.len() {
+        if text.byte(i) == '<' && text.byte(i + 1) == '/' && ci_equal_at(text, i + 2, tag_name) {
+            let after = i + 2 + needle_len
+            if after >= text.len() {
+                return .Some(i)
+            }
+            let b = text.byte(after)
+            if is_space_byte(b) || b == '>' || b == '/' {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn origin_of(url: str) -> str {
+    let start = http_scheme_length(url)
+    if start == 0 {
+        return ""
+    }
+    let i = start
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        i += 1
+    }
+    "${ascii_lower(url[..start])}${url[start..i]}"
+}
+
+priv fn path_of(url: str) -> str {
+    let start = http_scheme_length(url)
+    if start == 0 {
+        return ""
+    }
+    let i = start
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        i += 1
+    }
+    if i >= url.len() || url.byte(i) != '/' {
+        return ""
+    }
+    let path_start = i
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            break
+        }
+        i += 1
+    }
+    url[path_start..i].clone()
+}
+
+priv fn normalize_url_path(path_with_suffix: str) -> str {
+    let suffix_start: u64 = path_with_suffix.len()
+    let mut_i: u64 = 0
+    while mut_i < path_with_suffix.len() {
+        let b = path_with_suffix.byte(mut_i)
+        if b == '?' || b == '#' {
+            suffix_start = mut_i
+            break
+        }
+        mut_i += 1
+    }
+    let raw_path = path_with_suffix[..suffix_start]
+    let suffix = path_with_suffix[suffix_start..]
+    let segs: Vec<str> = []
+    let start = if raw_path.starts_with("/") { 1 } else { 0 }
+    let seg_start = start
+    let i = start
+    while i <= raw_path.len() {
+        if i == raw_path.len() || raw_path.byte(i) == '/' {
+            let seg = raw_path[seg_start..i]
+            if !seg.is_empty() && seg != "." {
+                if seg == ".." {
+                    if !segs.is_empty() {
+                        segs.truncate(segs.len() - 1)
+                    }
+                } else {
+                    segs.push(seg.clone())
+                }
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(raw_path.len() + suffix.len() + 1)
+    out.push_byte('/')
+    let k: u64 = 0
+    while k < segs.len() {
+        if k > 0 {
+            out.push_byte('/')
+        }
+        out.push_str(segs[k])
+        k += 1
+    }
+    out.push_str(suffix)
+    out.to_str() ?? "/"
+}
+
+priv fn base_directory(base_url: str) -> str {
+    let path = path_of(base_url)
+    if path.is_empty() {
+        return "/"
+    }
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            return path[..i + 1].clone()
+        }
+    }
+    "/"
+}
+
+priv fn resolve_url(base_url: str, raw: str) -> str {
+    let value = raw.trim().clone()
+    if value.is_empty() {
+        return ""
+    }
+    let scheme_len = http_scheme_length(value)
+    if scheme_len > 0 {
+        return "${ascii_lower(value[..scheme_len])}${value[scheme_len..]}"
+    }
+    let colon = find_byte_from(value, 0, ':')
+    let slash = find_byte_from(value, 0, '/')
+    let query = find_byte_from(value, 0, '?')
+    let hash = find_byte_from(value, 0, '#')
+    let boundary = value.len()
+    match slash {
+        .Some(v) => { if v < boundary { boundary = v } },
+        .None => {},
+    }
+    match query {
+        .Some(v) => { if v < boundary { boundary = v } },
+        .None => {},
+    }
+    match hash {
+        .Some(v) => { if v < boundary { boundary = v } },
+        .None => {},
+    }
+    if colon is .Some(c) && c < boundary {
+        return ""
+    }
+    let origin = origin_of(base_url)
+    if origin.is_empty() {
+        return ""
+    }
+    if value.starts_with("?") {
+        let path = path_of(base_url)
+        let resolved_path = if path.is_empty() { "/" } else { path }
+        return "${origin}${resolved_path}${value}"
+    }
+    if value.starts_with("#") {
+        let hash_at = find_byte_from(base_url, 0, '#')
+        let base_prefix = match hash_at {
+            .Some(found) => base_url[..found],
+            .None => base_url,
+        }
+        return "${base_prefix}${value}"
+    }
+    if value.starts_with("//") {
+        if http_scheme_length(base_url) == 8 {
+            return "https:${value}"
+        }
+        return "http:${value}"
+    }
+    if value.starts_with("/") {
+        return "${origin}${normalize_url_path(value)}"
+    }
+    let dir = base_directory(base_url)
+    return "${origin}${normalize_url_path("${dir}${value}")}"
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        Option.Some((b - '0').to_u64())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u64() + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u64() + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn percent_decode(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() {
+            match (hex_val(text.byte(i + 1)), hex_val(text.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi * 16 + lo).to_u8())
+                    i += 3
+                    continue
+                },
+                _ => {},
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn find_entity_end(text: str, from: u64) -> Option<u64> {
+    let limit = if from + 16 < text.len() { from + 16 } else { text.len() }
+    let i = from
+    while i < limit {
+        let b = text.byte(i)
+        if b == ';' {
+            return .Some(i)
+        }
+        if b == '&' || is_space_byte(b) || b == '<' {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_named_entity(name: str) -> Option<str> {
+    if name == "amp" {
+        .Some("&")
+    } else if name == "lt" {
+        .Some("<")
+    } else if name == "gt" {
+        .Some(">")
+    } else if name == "quot" {
+        .Some("\"")
+    } else if name == "apos" {
+        .Some("'")
+    } else if name == "nbsp" {
+        .Some(" ")
+    } else {
+        .None
+    }
+}
+
+priv fn parse_numeric_entity(body: str) -> Option<u32> {
+    let len = body.len()
+    if len < 2 || body.byte(0) != '#' {
+        return .None
+    }
+    let hex = body.byte(1) == 'x' || body.byte(1) == 'X'
+    let start = if hex { 2 } else { 1 }
+    if start >= len {
+        return .None
+    }
+    let value: u64 = 0
+    let digits: u64 = 0
+    let invalid = false
+    let i = start
+    while i < len {
+        let b = body.byte(i)
+        let digit: Option<u64> = if hex {
+            hex_val(b)
+        } else if is_digit_byte(b) {
+            Option.Some((b - '0').to_u64())
+        } else {
+            Option.None
+        }
+        match digit {
+            .Some(d) => {
+                if !invalid {
+                    value = value * (if hex { 16 } else { 10 }) + d
+                    if value > 1114111 {
+                        invalid = true
+                    }
+                }
+                digits += 1
+            },
+            .None => return .None,
+        }
+        i += 1
+    }
+    if digits == 0 {
+        return .None
+    }
+    if invalid {
+        return .Some(0xFFFD)
+    }
+    .Some(value.to_u32())
+}
+
+priv fn decode_entities(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b != '&' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let semi = find_entity_end(text, i + 1)
+        if semi is .None {
+            out.push_byte('&')
+            i += 1
+            continue
+        }
+        let end = semi ?? 0
+        let body = text[i + 1..end]
+        if !body.is_empty() && body.byte(0) == '#' {
+            match parse_numeric_entity(body) {
+                .Some(cp) => {
+                    let scalar = if cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF) { 0xFFFD } else { cp }
+                    let _ = out.push_scalar(scalar)
+                    i = end + 1
+                    continue
+                },
+                .None => {
+                    out.push_byte('&')
+                    i += 1
+                    continue
+                },
+            }
+        }
+        match parse_named_entity(body) {
+            .Some(replacement) => {
+                out.push_str(replacement)
+                i = end + 1
+                continue
+            },
+            .None => {
+                out.push_byte('&')
+                i += 1
+                continue
+            },
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn collapse_text(text: str, label: str) -> Option<str> fails { ExtractError } {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let started = false
+    let pending_space = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if is_space_byte(b) {
+            if started {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            out.push_byte(b)
+            started = true
+        }
+        i += 1
+    }
+    let value = out.to_str() ?? ""
+    if value.len() > MAX_TEXT_BYTES {
+        fail extract_error(.InvalidMetadata, "${label} exceeds ${MAX_TEXT_BYTES} bytes")
+    }
+    if value.is_empty() {
+        .None
+    } else {
+        .Some(value)
+    }
+}
+
+priv fn clean_text(raw: str, label: str) -> Option<str> fails { ExtractError } {
+    collapse_text(decode_entities(raw), label)?
+}
+
+priv fn normalize_mime(raw: Option<str>) -> Option<str> fails { ExtractError } {
+    if raw is .None {
+        return .None
+    }
+    let text = (raw ?? "").trim().clone()
+    if text.is_empty() {
+        return .None
+    }
+    let end = match find_byte_from(text, 0, ';') {
+        .Some(found) => found,
+        .None => text.len(),
+    }
+    let base = ascii_lower(text[..end].trim())
+    if base.is_empty() {
+        return .None
+    }
+    if base.len() > MAX_MIME_BYTES {
+        fail extract_error(.InvalidMetadata, "MIME type exceeds ${MAX_MIME_BYTES} bytes")
+    }
+    if has_space_or_control(base) {
+        fail extract_error(.InvalidMetadata, "MIME type contains whitespace or control bytes")
+    }
+    .Some(base)
+}
+
+priv fn mime_to_ext(mime: str) -> Option<str> {
+    if mime == "video/mp4" || mime == "audio/mp4" {
+        .Some("mp4")
+    } else if mime == "video/webm" || mime == "audio/webm" {
+        if mime == "video/webm" { .Some("webm") } else { .Some("weba") }
+    } else if mime == "video/x-matroska" || mime == "video/mkv" {
+        .Some("mkv")
+    } else if mime == "video/quicktime" {
+        .Some("mov")
+    } else if mime == "video/x-msvideo" {
+        .Some("avi")
+    } else if mime == "video/mpeg" {
+        .Some("mpeg")
+    } else if mime == "video/ogg" {
+        .Some("ogv")
+    } else if mime == "audio/ogg" {
+        .Some("ogg")
+    } else if mime == "video/mp2t" {
+        .Some("ts")
+    } else if mime == "audio/mpeg" {
+        .Some("mp3")
+    } else if mime == "audio/wav" || mime == "audio/x-wav" {
+        .Some("wav")
+    } else if mime == "audio/flac" {
+        .Some("flac")
+    } else if mime == "application/x-mpegurl" || mime == "application/vnd.apple.mpegurl" || mime == "audio/mpegurl" {
+        .Some("m3u8")
+    } else if mime == "application/dash+xml" {
+        .Some("mpd")
+    } else {
+        .None
+    }
+}
+
+priv fn path_extension(url: str) -> Option<str> {
+    let path = path_of(url)
+    if path.is_empty() {
+        return .None
+    }
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed = path[..end]
+    let slash: u64 = 0
+    let i = trimmed.len()
+    while i > 0 {
+        i -= 1
+        if trimmed.byte(i) == '/' {
+            slash = i + 1
+            break
+        }
+    }
+    let segment = trimmed[slash..]
+    if segment.len() < 2 {
+        return .None
+    }
+    let dot = match find_last_dot(segment) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if dot == 0 || dot + 1 >= segment.len() {
+        return .None
+    }
+    let ext = ascii_lower(segment[dot + 1..])
+    if ext.len() > MAX_EXT_BYTES {
+        return .None
+    }
+    let j: u64 = 0
+    while j < ext.len() {
+        let b = ext.byte(j)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+            return .None
+        }
+        j += 1
+    }
+    .Some(ext)
+}
+
+priv fn find_last_dot(text: str) -> Option<u64> {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == '.' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_duration(text: str) -> Option<u64> {
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lower = ascii_lower(trimmed)
+    if !lower.starts_with("pt") {
+        let seconds = parse_u64_text(lower)
+        return match seconds {
+            .Some(v) => if v > 0 && v <= MAX_DURATION_SECONDS { .Some(v) } else { .None },
+            .None => .None,
+        }
+    }
+    let i: u64 = 2
+    let total: u64 = 0
+    let parts: u64 = 0
+    while i < lower.len() {
+        let start = i
+        while i < lower.len() && is_digit_byte(lower.byte(i)) {
+            i += 1
+        }
+        if i == start || i >= lower.len() {
+            return .None
+        }
+        let amount = match parse_u64_text(lower[start..i]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let unit = lower.byte(i)
+        i += 1
+        let add = if unit == 'h' {
+            if amount > MAX_DURATION_SECONDS / 3600 { return .None }
+            amount * 3600
+        } else if unit == 'm' {
+            if amount > MAX_DURATION_SECONDS / 60 { return .None }
+            amount * 60
+        } else if unit == 's' {
+            amount
+        } else {
+            return .None
+        }
+        if add > MAX_DURATION_SECONDS - total {
+            return .None
+        }
+        total += add
+        parts += 1
+    }
+    if parts == 0 || total == 0 || total > MAX_DURATION_SECONDS {
+        .None
+    } else {
+        .Some(total)
+    }
+}
+
+priv fn parse_dimension_value(text: str) -> Option<u64> {
+    let value = parse_u64_text(text)
+    match value {
+        .Some(n) => if n > 0 && n <= MAX_DIMENSION { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+priv struct Attr {
+    name: str
+    value: str
+}
+
+priv struct Tag {
+    name: str
+    attrs: Vec<Attr>
+    self_closing: bool
+    end: u64
+}
+
+priv fn attr_value(attrs: Vec<Attr>, name: str) -> Option<str> {
+    for attr in attrs {
+        if attr.name == name {
+            return .Some(attr.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn first_attr_value(attrs: Vec<Attr>, names: Vec<str>) -> Option<str> {
+    for name in names {
+        if attr_value(attrs, name) is .Some(value) && !value.trim().is_empty() {
+            return .Some(value.trim().clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_start_tag(body: str, start: u64) -> Tag fails { ExtractError } {
+    let i = start + 1
+    let name_start = i
+    while i < body.len() {
+        let b = body.byte(i)
+        if is_space_byte(b) || b == '>' || b == '/' {
+            break
+        }
+        i += 1
+    }
+    if i == name_start || i - name_start > MAX_TAG_NAME_BYTES {
+        fail extract_error(.InvalidHtml, "HTML tag name is missing or too long")
+    }
+    let name = ascii_lower(body[name_start..i])
+    let attrs: Vec<Attr> = []
+    while true {
+        while i < body.len() && is_space_byte(body.byte(i)) {
+            i += 1
+        }
+        if i >= body.len() {
+            fail extract_error(.InvalidHtml, "unterminated <${name}> tag")
+        }
+        let b = body.byte(i)
+        if b == '>' {
+            return Tag { name, attrs, self_closing: false, end: i + 1 }
+        }
+        if b == '/' {
+            if i + 1 < body.len() && body.byte(i + 1) == '>' {
+                return Tag { name, attrs, self_closing: true, end: i + 2 }
+            }
+            i += 1
+            continue
+        }
+        let attr_start = i
+        while i < body.len() {
+            let c = body.byte(i)
+            if is_space_byte(c) || c == '=' || c == '>' || c == '/' {
+                break
+            }
+            i += 1
+        }
+        if i == attr_start {
+            fail extract_error(.InvalidHtml, "malformed attribute in <${name}> tag")
+        }
+        let attr_name = ascii_lower(body[attr_start..i])
+        while i < body.len() && is_space_byte(body.byte(i)) {
+            i += 1
+        }
+        let value = ""
+        if i < body.len() && body.byte(i) == '=' {
+            i += 1
+            while i < body.len() && is_space_byte(body.byte(i)) {
+                i += 1
+            }
+            if i >= body.len() {
+                fail extract_error(.InvalidHtml, "unterminated attribute value in <${name}> tag")
+            }
+            let q = body.byte(i)
+            if q == '"' || q == '\'' {
+                i += 1
+                let value_start = i
+                while i < body.len() && body.byte(i) != q {
+                    i += 1
+                }
+                if i >= body.len() {
+                    fail extract_error(.InvalidHtml, "unterminated attribute value in <${name}> tag")
+                }
+                value = decode_entities(body[value_start..i])
+                i += 1
+            } else {
+                let value_start = i
+                while i < body.len() {
+                    let c = body.byte(i)
+                    if is_space_byte(c) || c == '>' {
+                        break
+                    }
+                    i += 1
+                }
+                value = decode_entities(body[value_start..i])
+            }
+        }
+        if attrs.len() >= MAX_ATTRS_PER_TAG {
+            fail extract_error(.InvalidHtml, "tag <${name}> exceeds ${MAX_ATTRS_PER_TAG} attributes")
+        }
+        attrs.push(Attr { name: attr_name, value })
+    }
+    fail extract_error(.InvalidHtml, "unterminated <${name}> tag")
+}
+
+priv struct MetaState {
+    og_title: Option<str>
+    meta_title: Option<str>
+    twitter_title: Option<str>
+    title_tag: Option<str>
+    og_description: Option<str>
+    twitter_description: Option<str>
+    meta_description: Option<str>
+    og_image: Option<str>
+    og_image_secure: Option<str>
+    twitter_image: Option<str>
+    poster: Option<str>
+    meta_author: Option<str>
+    article_author: Option<str>
+    duration: Option<u64>
+    meta_mime: Option<str>
+    meta_width: Option<u64>
+    meta_height: Option<u64>
+    formats: Vec<ExtractedFormat>
+}
+
+priv fn new_state() -> MetaState {
+    MetaState {
+        og_title: .None,
+        meta_title: .None,
+        twitter_title: .None,
+        title_tag: .None,
+        og_description: .None,
+        twitter_description: .None,
+        meta_description: .None,
+        og_image: .None,
+        og_image_secure: .None,
+        twitter_image: .None,
+        poster: .None,
+        meta_author: .None,
+        article_author: .None,
+        duration: .None,
+        meta_mime: .None,
+        meta_width: .None,
+        meta_height: .None,
+        formats: Vec.new(),
+    }
+}
+
+priv fn set_text_once(target: Option<str>, value: Option<str>) -> Option<str> {
+    if target is .Some(existing) {
+        return Option.Some(existing.clone())
+    }
+    value.clone()
+}
+
+priv fn set_duration_once(target: Option<u64>, raw: Option<str>) -> Option<u64> {
+    if target is .Some(existing) {
+        return .Some(existing)
+    }
+    if raw is .Some(text) {
+        return parse_duration(text)
+    }
+    .None
+}
+
+priv fn format_protocol(url: str, ext: Option<str>) -> str {
+    if ext is .Some(value) {
+        if value == "m3u8" {
+            return "m3u8_native"
+        }
+        if value == "mpd" {
+            return "http_dash_segments"
+        }
+    }
+    if http_scheme_length(url) == 8 {
+        return "https"
+    }
+    "http"
+}
+
+priv fn add_format(
+    mut state: MetaState,
+    base_url: str,
+    raw_url: str,
+    mime: Option<str>,
+    width: Option<u64>,
+    height: Option<u64>,
+) -> () fails { ExtractError } {
+    let resolved = resolve_url(base_url, raw_url)
+    if resolved.is_empty() {
+        return
+    }
+    if resolved.len() > MAX_URL_BYTES {
+        fail extract_error(.InvalidMetadata, "media URL exceeds ${MAX_URL_BYTES} bytes")
+    }
+    if has_space_or_control(resolved) {
+        fail extract_error(.InvalidMetadata, "media URL contains whitespace or control bytes")
+    }
+    for existing in state.formats {
+        if existing.url == resolved {
+            return
+        }
+    }
+    if state.formats.len() >= MAX_FORMATS {
+        fail extract_error(.InvalidMetadata, "media format count exceeds ${MAX_FORMATS}")
+    }
+    let normalized_mime = normalize_mime(mime)?
+    let ext = match normalized_mime {
+        .Some(value) => match mime_to_ext(value) {
+            Option.Some(found) => Option.Some(found),
+            .None => path_extension(resolved),
+        },
+        .None => path_extension(resolved),
+    }
+    let format_id = "generic-${state.formats.len() + 1}"
+    let protocol = format_protocol(resolved, ext)
+    state.formats.push(ExtractedFormat {
+        format_id,
+        url: resolved,
+        ext,
+        protocol,
+        mime_type: normalized_mime,
+        width,
+        height,
+    })
+}
+
+priv fn handle_meta(mut state: MetaState, attrs: Vec<Attr>, base_url: str) -> () fails { ExtractError } {
+    let content = match attr_value(attrs, "content") {
+        .Some(value) => value,
+        .None => return,
+    }
+    let prop = ascii_lower((attr_value(attrs, "property") ?? "").trim())
+    let name = ascii_lower((attr_value(attrs, "name") ?? "").trim())
+    let itemprop = ascii_lower((attr_value(attrs, "itemprop") ?? "").trim())
+
+    if prop == "og:title" {
+        state.og_title = set_text_once(state.og_title.clone(), collapse_text(content, "title")?)
+    }
+    if prop == "og:description" {
+        state.og_description = set_text_once(state.og_description.clone(), collapse_text(content, "description")?)
+    }
+    if prop == "og:image" {
+        if state.og_image is .None {
+            let trimmed = content.trim().clone()
+            if !trimmed.is_empty() {
+                state.og_image = .Some(trimmed)
+            }
+        }
+    }
+    if prop == "og:image:secure_url" || prop == "og:image:url" {
+        if prop == "og:image:secure_url" {
+            if state.og_image_secure is .None {
+                let trimmed = content.trim().clone()
+                if !trimmed.is_empty() {
+                    state.og_image_secure = .Some(trimmed)
+                }
+            }
+        } else if state.og_image is .None {
+            let trimmed = content.trim().clone()
+            if !trimmed.is_empty() {
+                state.og_image = .Some(trimmed)
+            }
+        }
+    }
+    if prop == "og:video" || prop == "og:video:url" || prop == "og:video:secure_url" {
+        add_format(mut state, base_url, content, .None, .None, .None)?
+    }
+    if prop == "og:video:type" {
+        let mime = normalize_mime(.Some(content.clone()))?
+        if state.meta_mime is .None && mime is .Some(value) {
+            state.meta_mime = .Some(value.clone())
+        }
+    }
+    if prop == "og:video:width" {
+        if state.meta_width is .None && content.trim().len() > 0 {
+            state.meta_width = parse_dimension_value(content)
+        }
+    }
+    if prop == "og:video:height" {
+        if state.meta_height is .None && content.trim().len() > 0 {
+            state.meta_height = parse_dimension_value(content)
+        }
+    }
+    if prop == "video:duration" || prop == "og:video:duration" {
+        state.duration = set_duration_once(state.duration, .Some(content.clone()))
+    }
+    if prop == "article:author" {
+        let cleaned = collapse_text(content, "uploader")?
+        state.article_author = set_text_once(state.article_author, cleaned)
+    }
+
+    if name == "title" {
+        state.meta_title = set_text_once(state.meta_title.clone(), collapse_text(content, "title")?)
+    }
+    if name == "description" {
+        state.meta_description = set_text_once(state.meta_description.clone(), collapse_text(content, "description")?)
+    }
+    if name == "author" || name == "dc.creator" {
+        let cleaned = collapse_text(content, "uploader")?
+        state.meta_author = set_text_once(state.meta_author, cleaned)
+    }
+    if name == "twitter:title" {
+        state.twitter_title = set_text_once(state.twitter_title.clone(), collapse_text(content, "title")?)
+    }
+    if name == "twitter:description" {
+        state.twitter_description = set_text_once(state.twitter_description.clone(), collapse_text(content, "description")?)
+    }
+    if name == "twitter:image" || name == "twitter:image:src" {
+        if state.twitter_image is .None {
+            let trimmed = content.trim().clone()
+            if !trimmed.is_empty() {
+                state.twitter_image = .Some(trimmed)
+            }
+        }
+    }
+    if name == "twitter:player:stream" {
+        add_format(mut state, base_url, content, .None, .None, .None)?
+    }
+    if name == "duration" {
+        state.duration = set_duration_once(state.duration, .Some(content.clone()))
+    }
+    if itemprop == "duration" {
+        state.duration = set_duration_once(state.duration, .Some(content.clone()))
+    }
+}
+
+priv fn handle_media_tag(
+    mut state: MetaState,
+    attrs: Vec<Attr>,
+    base_url: str,
+    allow_poster: bool,
+) -> () fails { ExtractError } {
+    let names: Vec<str> = ["src", "data-video-src", "data-src", "data-source"]
+    let media = first_attr_value(attrs, names)
+    let mime = attr_value(attrs, "type")
+    let width = parse_dimension_value(attr_value(attrs, "width") ?? "")
+    let height = parse_dimension_value(attr_value(attrs, "height") ?? "")
+    if media is .Some(raw) {
+        add_format(mut state, base_url, raw, mime, width, height)?
+    }
+    if allow_poster {
+        let poster = match attr_value(attrs, "poster") {
+            .Some(value) => value.trim().clone(),
+            .None => "",
+        }
+        if !poster.is_empty() && state.poster is .None {
+            state.poster = .Some(poster)
+        }
+    }
+}
+
+priv fn choose_text(
+    first: Option<str>,
+    second: Option<str>,
+    third: Option<str>,
+    fourth: Option<str>,
+) -> Option<str> {
+    if first is .Some(value) {
+        return .Some(value.clone())
+    }
+    if second is .Some(value) {
+        return .Some(value.clone())
+    }
+    if third is .Some(value) {
+        return .Some(value.clone())
+    }
+    if fourth is .Some(value) {
+        return .Some(value.clone())
+    }
+    .None
+}
+
+priv fn choose_url(base_url: str, raw: Option<str>, label: str) -> Option<str> fails { ExtractError } {
+    if raw is .None {
+        return .None
+    }
+    let resolved = resolve_url(base_url, raw ?? "")
+    if resolved.is_empty() {
+        return .None
+    }
+    if resolved.len() > MAX_URL_BYTES {
+        fail extract_error(.InvalidMetadata, "${label} exceeds ${MAX_URL_BYTES} bytes")
+    }
+    if has_space_or_control(resolved) {
+        fail extract_error(.InvalidMetadata, "${label} contains whitespace or control bytes")
+    }
+    .Some(resolved)
+}
+
+priv fn strip_trailing_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' {
+        end -= 1
+    }
+    text[..end].clone()
+}
+
+priv fn strip_extension(name: str) -> str {
+    match find_last_dot(name) {
+        .Some(dot) => {
+            if dot > 0 {
+                name[..dot].clone()
+            } else {
+                name.clone()
+            }
+        },
+        .None => name.clone(),
+    }
+}
+
+priv fn basename_of_path(path: str) -> str {
+    let trimmed = strip_trailing_slashes(path)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let i = trimmed.len()
+    let start: u64 = 0
+    while i > 0 {
+        i -= 1
+        if trimmed.byte(i) == '/' {
+            start = i + 1
+            break
+        }
+    }
+    trimmed[start..].clone()
+}
+
+priv fn host_of(url: str) -> str {
+    let origin = origin_of(url)
+    if origin.is_empty() {
+        return ""
+    }
+    let rest = if origin.starts_with("https://") {
+        origin[8..].clone()
+    } else {
+        origin[7..].clone()
+    }
+    let at = {
+        let i = rest.len()
+        while i > 0 {
+            i -= 1
+            if rest.byte(i) == '@' {
+                break
+            }
+        }
+        if rest.len() > 0 && rest.byte(i) == '@' { i + 1 } else { 0 }
+    }
+    let authority = rest[at..]
+    let colon = find_byte_from(authority, 0, ':')
+    let host = match colon {
+        .Some(index) => authority[..index].clone(),
+        .None => authority.clone(),
+    }
+    host
+}
+
+priv fn sanitize_id(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b == 127 {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn generic_id(url: str) -> str fails { ExtractError } {
+    let path = path_of(url)
+    let base = basename_of_path(path)
+    let stem = strip_extension(base)
+    let decoded = percent_decode(stem)
+    let cleaned = sanitize_id(decoded)
+    if cleaned.is_empty() {
+        let host = sanitize_id(host_of(url))
+        if host.is_empty() {
+            fail extract_error(.InvalidMetadata, "could not derive a media id from the URL")
+        }
+        if host.len() > MAX_ID_BYTES {
+            fail extract_error(.InvalidMetadata, "media id derived from URL exceeds ${MAX_ID_BYTES} bytes")
+        }
+        return host
+    }
+    if cleaned.len() > MAX_ID_BYTES {
+        fail extract_error(.InvalidMetadata, "media id derived from URL exceeds ${MAX_ID_BYTES} bytes")
+    }
+    cleaned
+}
+
+priv fn fallback_title(url: str) -> Option<str> fails { ExtractError } {
+    let base = basename_of_path(path_of(url))
+    let stem = strip_extension(base)
+    let decoded = percent_decode(stem)
+    collapse_text(decoded, "title")?
+}
+
+priv fn validate_url_field(url: str, label: str) -> () fails { ExtractError } {
+    if url.is_empty() {
+        fail extract_error(.InvalidMetadata, "${label} must not be empty")
+    }
+    if url.len() > MAX_URL_BYTES {
+        fail extract_error(.InvalidMetadata, "${label} exceeds ${MAX_URL_BYTES} bytes")
+    }
+    if http_scheme_length(url) == 0 {
+        fail extract_error(.InvalidMetadata, "${label} must use http or https")
+    }
+    if has_space_or_control(url) {
+        fail extract_error(.InvalidMetadata, "${label} contains whitespace or control bytes")
+    }
+}
+
+priv fn validate_optional_text(value: Option<str>, max_bytes: u64, label: str) -> () fails { ExtractError } {
+    if value is .Some(text) {
+        if text.len() > max_bytes {
+            fail extract_error(.InvalidMetadata, "${label} exceeds ${max_bytes} bytes")
+        }
+        if has_nul(text) {
+            fail extract_error(.InvalidMetadata, "${label} must not contain NUL bytes")
+        }
+    }
+}
+
+priv fn validate_media(media: ExtractedMedia, expected_key: str, expected_name: str) -> () fails { ExtractError } {
+    if media.extractor_key != expected_key {
+        fail extract_error(.InvalidMetadata, "extractor returned mismatched extractor key")
+    }
+    if media.extractor != expected_name {
+        fail extract_error(.InvalidMetadata, "extractor returned mismatched extractor name")
+    }
+    if !valid_key(media.extractor_key) {
+        fail extract_error(.InvalidMetadata, "extractor key is invalid")
+    }
+    if media.extractor.is_empty() || media.extractor.len() > MAX_NAME_BYTES || has_nul(media.extractor) {
+        fail extract_error(.InvalidMetadata, "extractor name is invalid")
+    }
+    if media.id.is_empty() {
+        fail extract_error(.InvalidMetadata, "media id must not be empty")
+    }
+    if media.id.len() > MAX_ID_BYTES {
+        fail extract_error(.InvalidMetadata, "media id exceeds ${MAX_ID_BYTES} bytes")
+    }
+    if has_space_or_control(media.id) {
+        fail extract_error(.InvalidMetadata, "media id contains whitespace or control bytes")
+    }
+    validate_optional_text(media.title, MAX_TEXT_BYTES, "title")?
+    validate_optional_text(media.uploader, MAX_TEXT_BYTES, "uploader")?
+    validate_optional_text(media.description, MAX_TEXT_BYTES, "description")?
+    if media.duration is .Some(duration) && duration > MAX_DURATION_SECONDS {
+        fail extract_error(.InvalidMetadata, "duration exceeds ${MAX_DURATION_SECONDS} seconds")
+    }
+    validate_url_field(media.webpage_url, "webpage_url")?
+    if media.thumbnail_url is .Some(thumb) {
+        validate_url_field(thumb, "thumbnail_url")?
+    }
+    if media.formats.is_empty() {
+        fail extract_error(.NoMedia, "extractor returned no media formats")
+    }
+    if media.formats.len() > MAX_FORMATS {
+        fail extract_error(.InvalidMetadata, "format count exceeds ${MAX_FORMATS}")
+    }
+    let i: u64 = 0
+    while i < media.formats.len() {
+        let format = media.formats[i]
+        if format.format_id.is_empty() || format.format_id.len() > MAX_ID_BYTES {
+            fail extract_error(.InvalidMetadata, "format_id must be non-empty and at most ${MAX_ID_BYTES} bytes")
+        }
+        if has_space_or_control(format.format_id) {
+            fail extract_error(.InvalidMetadata, "format_id contains whitespace or control bytes")
+        }
+        validate_url_field(format.url, "format URL")?
+        if format.ext is .Some(ext) {
+            if ext.is_empty() || ext.len() > MAX_EXT_BYTES || has_space_or_control(ext) {
+                fail extract_error(.InvalidMetadata, "format ext is invalid")
+            }
+        }
+        if format.protocol.is_empty() || format.protocol.len() > MAX_PROTOCOL_BYTES {
+            fail extract_error(.InvalidMetadata, "format protocol must be non-empty and at most ${MAX_PROTOCOL_BYTES} bytes")
+        }
+        if has_space_or_control(format.protocol) {
+            fail extract_error(.InvalidMetadata, "format protocol contains whitespace or control bytes")
+        }
+        if format.mime_type is .Some(mime) {
+            if mime.is_empty() || mime.len() > MAX_MIME_BYTES || has_space_or_control(mime) {
+                fail extract_error(.InvalidMetadata, "format mime_type is invalid")
+            }
+        }
+        if format.width is .Some(width) && (width == 0 || width > MAX_DIMENSION) {
+            fail extract_error(.InvalidMetadata, "format width must be between 1 and ${MAX_DIMENSION}")
+        }
+        if format.height is .Some(height) && (height == 0 || height > MAX_DIMENSION) {
+            fail extract_error(.InvalidMetadata, "format height must be between 1 and ${MAX_DIMENSION}")
+        }
+        let j: u64 = 0
+        while j < i {
+            if media.formats[j].format_id == format.format_id {
+                fail extract_error(.InvalidMetadata, "duplicate format_id '${format.format_id}'")
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn is_html_content_type(value: Option<str>) -> bool {
+    if value is .None {
+        return true
+    }
+    let raw = (value ?? "").trim().clone()
+    if raw.is_empty() {
+        return false
+    }
+    let end = match find_byte_from(raw, 0, ';') {
+        .Some(found) => found,
+        .None => raw.len(),
+    }
+    let base = ascii_lower(raw[..end].trim())
+    base == "text/html" || base == "application/xhtml+xml"
+}
+
+priv fn parse_generic(input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
+    if input.body.len() > MAX_HTML_BYTES {
+        fail extract_error(.ContentTooLarge, "HTML body exceeds ${MAX_HTML_BYTES} bytes")
+    }
+    if !is_html_content_type(input.content_type) {
+        fail extract_error(.InvalidContentType, "content type is not HTML")
+    }
+    if input.body.trim().is_empty() {
+        fail extract_error(.InvalidHtml, "HTML body is empty")
+    }
+    if has_nul(input.body) {
+        fail extract_error(.InvalidHtml, "HTML body contains NUL bytes")
+    }
+    let state = new_state()
+    let base_url = input.url.clone()
+    let body = input.body
+    let i: u64 = 0
+    while i < body.len() {
+        if body.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        if i + 1 >= body.len() {
+            i += 1
+            continue
+        }
+        let next = body.byte(i + 1)
+        if next == '!' {
+            if has_at(body, i, "<!--") {
+                let close = find_literal(body, i + 4, "-->")
+                if close is .None {
+                    fail extract_error(.InvalidHtml, "unterminated HTML comment")
+                }
+                i = (close ?? 0) + 3
+            } else {
+                let close = find_byte_from(body, i + 2, '>')
+                if close is .None {
+                    fail extract_error(.InvalidHtml, "unterminated HTML declaration")
+                }
+                i = (close ?? 0) + 1
+            }
+            continue
+        }
+        if next == '?' {
+            let close = find_byte_from(body, i + 2, '>')
+            if close is .None {
+                fail extract_error(.InvalidHtml, "unterminated HTML processing instruction")
+            }
+            i = (close ?? 0) + 1
+            continue
+        }
+        if next == '/' {
+            let close = find_byte_from(body, i + 2, '>')
+            if close is .None {
+                fail extract_error(.InvalidHtml, "unterminated HTML closing tag")
+            }
+            i = (close ?? 0) + 1
+            continue
+        }
+        if !is_alpha_byte(next) {
+            i += 1
+            continue
+        }
+        let tag = parse_start_tag(body, i)?
+        if tag.name == "script" || tag.name == "style" {
+            let close = find_close_tag(body, tag.end, tag.name)
+            if close is .None {
+                fail extract_error(.InvalidHtml, "unterminated <${tag.name}> element")
+            }
+            let close_end = find_byte_from(body, close ?? 0, '>')
+            if close_end is .None {
+                fail extract_error(.InvalidHtml, "unterminated </${tag.name}> closing tag")
+            }
+            i = (close_end ?? 0) + 1
+            continue
+        }
+        if tag.name == "title" {
+            let close = find_close_tag(body, tag.end, "title")
+            if close is .None {
+                fail extract_error(.InvalidHtml, "unterminated <title> element")
+            }
+            let raw_title = body[tag.end..close ?? 0]
+            if state.title_tag is .None {
+                let cleaned = clean_text(raw_title, "title")?
+                if cleaned is .Some(value) {
+                    state.title_tag = .Some(value)
+                }
+            }
+            let close_end = find_byte_from(body, close ?? 0, '>')
+            if close_end is .None {
+                fail extract_error(.InvalidHtml, "unterminated </title> closing tag")
+            }
+            i = (close_end ?? 0) + 1
+            continue
+        }
+        if tag.name == "meta" {
+            handle_meta(mut state, tag.attrs, base_url)?
+            i = tag.end
+            continue
+        }
+        if tag.name == "video" {
+            handle_media_tag(mut state, tag.attrs, base_url, true)?
+            i = tag.end
+            continue
+        }
+        if tag.name == "source" {
+            handle_media_tag(mut state, tag.attrs, base_url, false)?
+            i = tag.end
+            continue
+        }
+        i = tag.end
+    }
+
+    let format_index: u64 = 0
+    while format_index < state.formats.len() {
+        let old = state.formats[format_index].clone()
+        let meta_mime = state.meta_mime.clone()
+        let mime: Option<str> = match old.mime_type {
+            Option.Some(value) => Option.Some(value.clone())
+            Option.None => match meta_mime {
+                Option.Some(value) => Option.Some(value.clone())
+                Option.None => Option.None,
+            },
+        }
+        let ext = match old.ext {
+            Option.Some(value) => Option.Some(value.clone()),
+            Option.None => match mime {
+                Option.Some(value) => mime_to_ext(value)
+                Option.None => path_extension(old.url),
+            },
+        }
+        let width: Option<u64> = match old.width {
+            Option.Some(value) => Option.Some(value),
+            Option.None => state.meta_width,
+        }
+        let height: Option<u64> = match old.height {
+            Option.Some(value) => Option.Some(value),
+            Option.None => state.meta_height,
+        }
+        state.formats[format_index] = ExtractedFormat {
+            format_id: old.format_id.clone(),
+            url: old.url.clone(),
+            ext,
+            protocol: old.protocol.clone(),
+            mime_type: mime,
+            width,
+            height,
+        }
+        format_index += 1
+    }
+
+    if state.formats.is_empty() {
+        fail extract_error(.NoMedia, "no media formats found on page ${app.errors.redact(input.url)}")
+    }
+
+    let id = generic_id(input.url)?
+    let chosen_title = choose_text(
+        state.og_title,
+        state.title_tag,
+        state.meta_title,
+        state.twitter_title,
+    )
+    let title = match chosen_title {
+        .Some(value) => value,
+        .None => match fallback_title(input.url)? {
+            .Some(value) => value,
+            .None => "video",
+        },
+    }
+    let description = choose_text(
+        state.og_description,
+        state.twitter_description,
+        state.meta_description,
+        .None,
+    )
+    let uploader = choose_text(
+        state.meta_author,
+        state.article_author,
+        .None,
+        .None,
+    )
+    let thumbnail_raw: Option<str> = match state.og_image_secure {
+        Option.Some(value) => Option.Some(value),
+        Option.None => match state.og_image {
+            Option.Some(value) => Option.Some(value),
+            Option.None => match state.twitter_image {
+                Option.Some(value) => Option.Some(value),
+                Option.None => state.poster.clone(),
+            },
+        },
+    }
+    let thumbnail_url = choose_url(base_url, thumbnail_raw, "thumbnail URL")?
+    ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id,
+        title: .Some(title),
+        uploader,
+        duration: state.duration,
+        description,
+        thumbnail_url,
+        webpage_url: input.url.clone(),
+        formats: state.formats,
+    }
+}
+
+priv fn generic_matches(target: app.targets.Target) -> bool {
+    target.kind == .Url && http_scheme_length(target.canonical) > 0
+}
+
+priv fn generic_extract(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    let result: std.Result<ExtractedMedia, ExtractError> = try {
+        .Ok { value: parse_generic(input)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    result
+}
+
+priv fn generic_extractor() -> Extractor {
+    Extractor {
+        key: "generic",
+        name: "Generic",
+        priority: 0,
+        matches: generic_matches,
+        extract: generic_extract,
+    }
+}
+
+pub fn builtin_registry() -> ExtractorRegistry {
+    let extractors: Vec<Extractor> = Vec.new()
+    extractors.push(generic_extractor())
+    ExtractorRegistry { extractors }
+}
+
+pub fn extract_page(extractor: Extractor, input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
+    if input.url.is_empty() {
+        fail extract_error(.InvalidRequest, "extraction URL must not be empty")
+    }
+    if http_scheme_length(input.url) == 0 {
+        fail extract_error(.InvalidRequest, "extraction URL must use http or https")
+    }
+    if input.url.len() > MAX_URL_BYTES || has_space_or_control(input.url) {
+        fail extract_error(.InvalidRequest, "extraction URL is invalid or exceeds ${MAX_URL_BYTES} bytes")
+    }
+    let handler = extractor.extract
+    let outcome = handler(input.clone())
+    match outcome {
+        .Ok { value } => {
+            validate_media(value.clone(), extractor.key, extractor.name)?
+            value.clone()
+        },
+        .Err { error } => fail error.clone(),
+    }
+}
+
+priv fn response_content_type(headers: Vec<(str, str)>) -> Option<str> {
+    for (key, value) in headers {
+        if ascii_lower(key) == "content-type" {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn from_http_error(err: app.http.HttpError) -> ExtractError {
+    match err.kind {
+        .InvalidRequest => extract_error(.InvalidRequest, err.message),
+        .Timeout => extract_error(.Timeout, err.message),
+        .Network => extract_error(.Network, err.message),
+        .Cancelled => extract_error(.Cancelled, err.message),
+        .RedirectLimit => extract_error(.RedirectLimit, err.message),
+        .ResponseTooLarge => extract_error(.ContentTooLarge, err.message),
+        .HttpStatus => extract_error(.HttpStatus, err.message),
+    }
+}
+
+pub fn extract_with(
+    registry: ExtractorRegistry,
+    target: app.targets.Target,
+    fetch: app.http.Request -> std.Result<app.http.Response, app.http.HttpError>,
+) -> ExtractedMedia fails { ExtractError } {
+    let extractor = route(registry, target)?
+    let request = app.http.Request {
+        url: target.canonical.clone(),
+        method: "GET",
+        headers: Vec.new(),
+        range: .None,
+        timeout_ms: 30000,
+    }
+    let response = try {
+        fetch(request)?
+    } catch {
+        e => fail from_http_error(e),
+    }
+    let input = ExtractionInput {
+        url: response.url.clone(),
+        content_type: response_content_type(response.headers),
+        body: response.body.clone(),
+    }
+    extract_page(extractor, input)?
+}
