@@ -1,0 +1,83 @@
+{
+  "playabilityStatus": {
+    "status": "OK"
+  },
+  "videoDetails": {
+    "videoId": "dQw4w9WgXcQ",
+    "title": "Caption Fixture Video",
+    "lengthSeconds": "60",
+    "shortDescription": "Sanitized caption fixture.",
+    "author": "Fixture Author",
+    "channelId": "UCcaption1234",
+    "viewCount": "42",
+    "isLiveContent": false
+  },
+  "streamingData": {
+    "formats": [
+      {
+        "itag": 18,
+        "url": "https://media.example.test/videoplayback?itag=18",
+        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+        "bitrate": 444226,
+        "width": 640,
+        "height": 360
+      }
+    ]
+  },
+  "captions": {
+    "playerCaptionsTracklistRenderer": {
+      "captionTracks": [
+        {
+          "baseUrl": "https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=srv3",
+          "name": {
+            "simpleText": "English"
+          },
+          "vssId": ".en",
+          "languageCode": "en",
+          "isTranslatable": true
+        },
+        {
+          "baseUrl": "https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&lang=es&kind=asr&fmt=json3",
+          "name": {
+            "runs": [
+              {
+                "text": "Spanish (auto-generated)"
+              }
+            ]
+          },
+          "vssId": "a.es",
+          "languageCode": "es",
+          "kind": "asr",
+          "isTranslatable": false
+        },
+        {
+          "baseUrl": "",
+          "name": {
+            "simpleText": "French (unavailable)"
+          },
+          "vssId": "",
+          "languageCode": "fr",
+          "isTranslatable": false
+        }
+      ],
+      "translationLanguages": [
+        {
+          "languageCode": "de",
+          "languageName": {
+            "simpleText": "German"
+          }
+        },
+        {
+          "languageCode": "fr",
+          "languageName": {
+            "runs": [
+              {
+                "text": "French"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
