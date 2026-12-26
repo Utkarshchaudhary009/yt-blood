@@ -168,3 +168,19 @@ test "playlist fixture parses metadata and modern lockup entries" {
         assert third.duration == .Some(121)
     }
 }
+
+test "playlist classic renderer fixture parses entry" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/youtube/playlist_classic.json")?
+        let playlist = app.youtube.parse_playlist_initial_data(body)?
+        assert playlist.id == "PLCLASSIC"
+        assert playlist.title == .Some("Classic Playlist")
+        assert playlist.entries.len() == 1
+        let entry = playlist.entries[0]
+        assert entry.id == "classic123"
+        assert entry.title == "Classic Entry"
+        assert entry.uploader == .Some("Classic Uploader")
+        assert entry.duration == .Some(123)
+        assert entry.view_count == .Some(1200000)
+    }
+}
