@@ -192,6 +192,29 @@ test "js return respects line terminators" {
     assert number_value(evaluate("function f() { return 5; } f()", default_limits())?) == 5.0
 }
 
+test "js bounds runtime string conversion and nesting" {
+    let limits = JsLimits { max_string_bytes: 32 }
+    assert error_kind("var a = ['x']; for (var i = 0; i < 8; i++) { a = [a, a]; } a + '';", limits) == "TooComplex"
+    let depth_limits = JsLimits { max_string_bytes: 1024 }
+    assert error_kind("var a = []; for (var i = 0; i < 70; i++) { a = [a]; } a + '';", depth_limits) == "TooComplex"
+}
+
+test "js assignment preserves evaluated targets across RHS rebinds" {
+    assert number_value(evaluate("var a = {x: 1}; var b = {x: 2}; a.x = (a = b) && 7; a.x", default_limits())?) == 2.0
+    assert number_value(evaluate("var a = {b: {x: 1}}; var c = {x: 2}; a.b.x = (a.b = c) && 7; a.b.x", default_limits())?) == 2.0
+    let merged = evaluate("var a = {b: {x: 1}, y: 0}; a.b.x = (a.y = 2) && 5; [a.y, a.b.x]", default_limits())?
+    assert merged == JsValue.Array { items: [JsValue.Number { value: 2.0 }, JsValue.Number { value: 5.0 }] }
+    assert number_value(evaluate("var a = 1; a = (a = 2) && 3; a", default_limits())?) == 3.0
+    assert number_value(evaluate("var a = [{x: 1}]; var o = {x: 9}; a[(a = [o]) && 0].x = 5; a[0].x", default_limits())?) == 9.0
+}
+
+test "js line terminators split comments returns and postfix updates" {
+    assert number_value(evaluate("// comment\rvar x = 1; x", default_limits())?) == 1.0
+    assert evaluate("function f() { return // comment\r5; } f()", default_limits())? == JsValue.Undefined
+    let result = evaluate("var a = 1; var b = 2; a\n++b; [a, b]", default_limits())?
+    assert result == JsValue.Array { items: [JsValue.Number { value: 1.0 }, JsValue.Number { value: 3.0 }] }
+}
+
 test "js evaluation is deterministic" {
     let source = "function fact(n) { if (n <= 1) { return 1; } return n * fact(n - 1); } fact(6)"
     let first = evaluate(source, default_limits())?

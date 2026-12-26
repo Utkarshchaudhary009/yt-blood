@@ -9,6 +9,7 @@ pub const DEFAULT_MAX_STEPS: u64 = 10000
 pub const MAX_CALL_DEPTH: u64 = 64
 pub const MAX_ARRAY_ITEMS: u64 = 4096
 pub const MAX_OBJECT_KEYS: u64 = 1024
+pub const MAX_STRINGIFY_DEPTH: u64 = 64
 
 @derive(Copy, Eq, Show)
 pub enum JsErrorKind {
@@ -298,7 +299,7 @@ pub fn lex(source: str, limits: JsLimits) -> Vec<Token> fails { JsError } {
         }
         else if b == '/' && i + 1 < len && source.byte(i + 1) == '/' {
             i = i + 2
-            while i < len && source.byte(i) != '\n' { i = i + 1 }
+            while i < len && source.byte(i) != '\n' && source.byte(i) != '\r' { i = i + 1 }
         } else if b == '/' && i + 1 < len && source.byte(i + 1) == '*' {
             let start = i
             i = i + 2
@@ -981,12 +982,16 @@ enum Accessor {
 
 struct ResolvedTarget {
     root: str
+    root_epoch: u64
     accessors: Vec<Accessor>
+    path_values: Vec<JsValue>
 }
 
 struct Env {
     names: Vec<str>
     values: Vec<JsValue>
+    rebind_epochs: Vec<u64>
+    next_epoch: u64
 }
 
 @derive(Eq, Show)
@@ -1026,6 +1031,29 @@ fn env_set(mut env: Env, name: str, value: JsValue) {
     }
     env.names.push(name.clone())
     env.values.push(value.clone())
+    env.rebind_epochs.push(0)
+}
+
+fn env_binding_epoch(env: Env, name: str) -> u64 {
+    let i = env.names.len()
+    while i > 0 {
+        i = i - 1
+        if env.names[i] == name { return env.rebind_epochs[i] }
+    }
+    0
+}
+
+fn env_rebind(mut env: Env, name: str, value: JsValue) {
+    env_set(mut env, name, value)
+    env.next_epoch = env.next_epoch + 1
+    let i = env.names.len()
+    while i > 0 {
+        i = i - 1
+        if env.names[i] == name {
+            env.rebind_epochs[i] = env.next_epoch
+            return
+        }
+    }
 }
 
 fn tick(mut state: ExecState) -> () fails { JsError } {
@@ -1077,26 +1105,40 @@ fn number_to_string(value: f64) -> str {
     "${value}"
 }
 
-fn to_string(input: JsValue) -> str {
+fn append_string_text(out: str, text: str, max_bytes: u64, step: u64) -> str fails { JsError } {
+    if text.len() > max_bytes || out.len() > max_bytes - text.len() {
+        fail runtime_error(.TooComplex, "string exceeds ${max_bytes} bytes", step)
+    }
+    "${out}${text}"
+}
+
+fn append_value_string(out: str, input: JsValue, limits: JsLimits, step: u64, depth: u64) -> str fails { JsError } {
+    if depth > MAX_STRINGIFY_DEPTH {
+        fail runtime_error(.TooComplex, "string conversion exceeds ${MAX_STRINGIFY_DEPTH} levels", step)
+    }
     match input {
-        .Undefined => "undefined",
-        .Null => "null",
-        .Bool { value } => if value { "true" } else { "false" },
-        .Number { value } => number_to_string(value),
-        .Str { value } => value.clone(),
+        .Undefined => append_string_text(out, "undefined", limits.max_string_bytes, step)?,
+        .Null => append_string_text(out, "null", limits.max_string_bytes, step)?,
+        .Bool { value } => append_string_text(out, if value { "true" } else { "false" }, limits.max_string_bytes, step)?,
+        .Number { value } => append_string_text(out, number_to_string(value), limits.max_string_bytes, step)?,
+        .Str { value } => append_string_text(out, value, limits.max_string_bytes, step)?,
         .Array { items } => {
-            let out = ""
+            let result = out.clone()
             let i: u64 = 0
             while i < items.len() {
-                if i > 0 { out = "${out}," }
-                out = "${out}${to_string(items[i].clone())}"
+                if i > 0 { result = append_string_text(result, ",", limits.max_string_bytes, step)? }
+                result = append_value_string(result, items[i].clone(), limits, step, depth + 1)?
                 i = i + 1
             }
-            out
+            result
         }
-        .Object { .. } => "[object Object]",
-        .Function { .. } => "[function]",
+        .Object { .. } => append_string_text(out, "[object Object]", limits.max_string_bytes, step)?,
+        .Function { .. } => append_string_text(out, "[function]", limits.max_string_bytes, step)?,
     }
+}
+
+fn to_string_checked(input: JsValue, limits: JsLimits, step: u64) -> str fails { JsError } {
+    append_value_string("", input, limits, step, 0)?
 }
 
 fn is_nullish(value: JsValue) -> bool {
@@ -1215,12 +1257,9 @@ fn apply_binary(op: BinaryOp, left: JsValue, right: JsValue, limits: JsLimits, s
     match op {
         .Add => {
             if is_string_value(left) || is_string_value(right) {
-                let left_text = to_string(left)
-                let right_text = to_string(right)
-                if left_text.len() + right_text.len() > limits.max_string_bytes {
-                    fail runtime_error(.TooComplex, "string exceeds ${limits.max_string_bytes} bytes", step)
-                }
-                return JsValue.Str { value: "${left_text}${right_text}" }
+                let left_text = to_string_checked(left, limits, step)?
+                let combined = append_value_string(left_text, right, limits, step, 0)?
+                return JsValue.Str { value: combined }
             }
             JsValue.Number { value: to_number(left) + to_number(right) }
         }
@@ -1297,7 +1336,7 @@ fn get_property(object: JsValue, property: str) -> JsValue {
     }
 }
 
-fn get_index(object: JsValue, index: JsValue) -> JsValue {
+fn get_index(object: JsValue, index: JsValue, limits: JsLimits, step: u64) -> JsValue fails { JsError } {
     let key = to_number(index)
     match object {
         .Array { items } => {
@@ -1319,7 +1358,7 @@ fn get_index(object: JsValue, index: JsValue) -> JsValue {
             JsValue.Undefined
         }
         .Object { keys, values } => {
-            let property = to_string(index)
+            let property = to_string_checked(index, limits, step)?
             let i: u64 = 0
             while i < keys.len() {
                 if keys[i] == property { return values[i].clone() }
@@ -1388,72 +1427,89 @@ fn set_index_value(base: JsValue, index: JsValue, value: JsValue, limits: JsLimi
             }
             JsValue.Array { items: new_items }
         }
-        .Object { .. } => set_property_value(base, to_string(index), value, limits)?,
+        .Object { .. } => set_property_value(base, to_string_checked(index, limits, 0)?, value, limits)?,
         _ => fail runtime_error(.TypeError, "cannot set index on non-object", 0),
     }
 }
 
 fn resolve_target(target: Expr, mut env: Env, mut state: ExecState) -> ResolvedTarget fails { JsError } {
     match target {
-        .Identifier { name } => ResolvedTarget { root: name.clone(), accessors: [] },
+        .Identifier { name } => match env_get(env, name) {
+            .Some(value) => ResolvedTarget {
+                root: name.clone(),
+                root_epoch: env_binding_epoch(env, name),
+                accessors: [],
+                path_values: [value],
+            },
+            .None => fail runtime_error(.UnknownIdentifier, "undefined variable '${name}'", state.steps),
+        },
         .Member { object, property } => {
             let inner = resolve_target(object, mut env, mut state)?
             let root = inner.root
+            let root_epoch = inner.root_epoch
             let accessors = inner.accessors
+            let path_values = inner.path_values
+            let parent = path_values[path_values.len() - 1].clone()
+            let child = get_property(parent, property)
             accessors.push(Accessor.Property { name: property.clone() })
-            ResolvedTarget { root: root, accessors: accessors }
+            path_values.push(child)
+            ResolvedTarget { root: root, root_epoch: root_epoch, accessors: accessors, path_values: path_values }
         }
         .Index { object, index } => {
             let inner = resolve_target(object, mut env, mut state)?
             let root = inner.root
+            let root_epoch = inner.root_epoch
             let accessors = inner.accessors
+            let path_values = inner.path_values
+            let parent = path_values[path_values.len() - 1].clone()
             let key = eval_expr(index, mut env, mut state)?
+            let child = get_index(parent, key, state.limits, state.steps)?
             accessors.push(Accessor.Index { key: key })
-            ResolvedTarget { root: root, accessors: accessors }
+            path_values.push(child)
+            ResolvedTarget { root: root, root_epoch: root_epoch, accessors: accessors, path_values: path_values }
         }
         _ => fail runtime_error(.RuntimeError, "invalid assignment target", state.steps),
     }
 }
 
-fn base_for_target(target: ResolvedTarget, env: Env, step: u64) -> JsValue fails { JsError } {
-    match env_get(env, target.root) {
-        .Some(value) => value,
-        .None => fail runtime_error(.UnknownIdentifier, "undefined variable '${target.root}'", step),
-    }
-}
-
-fn read_path(base: JsValue, accessors: Vec<Accessor>) -> JsValue {
-    let current = base.clone()
-    let i: u64 = 0
-    while i < accessors.len() {
-        let accessor = accessors[i].clone()
-        match accessor {
-            .Property { name } => current = get_property(current, name),
-            .Index { key } => current = get_index(current, key),
-        }
-        i = i + 1
-    }
-    current
-}
-
-fn update_path_at(base: JsValue, accessors: Vec<Accessor>, at: u64, value: JsValue, limits: JsLimits) -> JsValue fails { JsError } {
+fn update_path_at(base: JsValue, accessors: Vec<Accessor>, at: u64, value: JsValue, limits: JsLimits, step: u64) -> JsValue fails { JsError } {
     if at >= accessors.len() {
         return value.clone()
     }
     let accessor = accessors[at].clone()
     let child = match accessor.clone() {
         .Property { name } => get_property(base, name),
-        .Index { key } => get_index(base, key),
+        .Index { key } => get_index(base, key, limits, step)?,
     }
-    let updated_child = update_path_at(child, accessors, at + 1, value, limits)?
+    let updated_child = update_path_at(child, accessors, at + 1, value, limits, step)?
     match accessor {
         .Property { name } => set_property_value(base, name, updated_child, limits)?,
         .Index { key } => set_index_value(base, key, updated_child, limits)?,
     }
 }
 
-fn write_resolved(mut env: Env, target: ResolvedTarget, base: JsValue, value: JsValue, state: ExecState) -> () fails { JsError } {
-    let updated = update_path_at(base, target.accessors, 0, value, state.limits)?
+fn write_resolved(mut env: Env, target: ResolvedTarget, value: JsValue, state: ExecState) -> () fails { JsError } {
+    if target.accessors.len() == 0 {
+        env_rebind(mut env, target.root, value)
+        return
+    }
+    if env_binding_epoch(env, target.root) != target.root_epoch { return }
+    let current_root = match env_get(env, target.root) {
+        .Some(bound) => bound,
+        .None => return,
+    }
+    let current = current_root.clone()
+    let checked: u64 = target.accessors.len() - 1
+    let k: u64 = 0
+    while k < checked {
+        current = match target.accessors[k].clone() {
+            .Property { name } => get_property(current, name),
+            .Index { key } => get_index(current, key, state.limits, state.steps)?,
+        }
+        if current != target.path_values[k + 1] { return }
+        k = k + 1
+    }
+    let updated = update_path_at(current_root, target.accessors, 0, value, state.limits, state.steps)?
     env_set(mut env, target.root, updated)
 }
 
@@ -1543,11 +1599,11 @@ fn eval_expr(expr: Expr, mut env: Env, mut state: ExecState) -> JsValue fails { 
         }
         .Update { op, target, prefix } => {
             let resolved = resolve_target(target, mut env, mut state)?
-            let base = base_for_target(resolved, env, state.steps)?
-            let old = to_number(read_path(base, resolved.accessors))
+            let last_value = resolved.path_values[resolved.path_values.len() - 1].clone()
+            let old = to_number(last_value)
             let new_value = if op == .Increment { old + 1.0 } else { old - 1.0 }
             let boxed = JsValue.Number { value: new_value }
-            write_resolved(mut env, resolved, base, boxed, state)?
+            write_resolved(mut env, resolved, boxed, state)?
             if prefix { boxed } else { JsValue.Number { value: old } }
         }
         .Binary { op, left, right } => {
@@ -1574,12 +1630,11 @@ fn eval_expr(expr: Expr, mut env: Env, mut state: ExecState) -> JsValue fails { 
         }
         .Assign { op, target, value } => {
             let resolved = resolve_target(target, mut env, mut state)?
-            let base = base_for_target(resolved, env, state.steps)?
             let final_value: JsValue = JsValue.Undefined
             if op == .Assign {
                 final_value = eval_expr(value, mut env, mut state)?
             } else {
-                let current = read_path(base, resolved.accessors)
+                let current = resolved.path_values[resolved.path_values.len() - 1].clone()
                 let evaluated = eval_expr(value, mut env, mut state)?
                 let bin = if op == .AddAssign { BinaryOp.Add }
                     else if op == .SubAssign { BinaryOp.Sub }
@@ -1588,7 +1643,7 @@ fn eval_expr(expr: Expr, mut env: Env, mut state: ExecState) -> JsValue fails { 
                     else { BinaryOp.Mod }
                 final_value = apply_binary(bin, current, evaluated, state.limits, state.steps)?
             }
-            write_resolved(mut env, resolved, base, final_value, state)?
+            write_resolved(mut env, resolved, final_value, state)?
             final_value.clone()
         }
         .Member { object, property } => {
@@ -1598,7 +1653,7 @@ fn eval_expr(expr: Expr, mut env: Env, mut state: ExecState) -> JsValue fails { 
         .Index { object, index } => {
             let base = eval_expr(object, mut env, mut state)?
             let key = eval_expr(index, mut env, mut state)?
-            get_index(base, key)
+            get_index(base, key, state.limits, state.steps)?
         }
         .Call { callee, args } => {
             let function_value = eval_expr(callee, mut env, mut state)?
@@ -1751,7 +1806,7 @@ fn exec_statement(stmt: Stmt, mut env: Env, mut state: ExecState) -> Flow fails 
 
 pub fn evaluate(source: str, limits: JsLimits) -> JsValue fails { JsError } {
     let program = parse(source, limits)?
-    let env = Env { names: [], values: [] }
+    let env = Env { names: [], values: [], rebind_epochs: [], next_epoch: 0 }
     let state = ExecState { limits: limits, steps: 0, call_depth: 0, last_value: JsValue.Undefined }
     let flow = exec_statements(program, mut env, mut state)?
     match flow {
