@@ -1,0 +1,1698 @@
+// Bounded JavaScript challenge lexer, parser, AST, and evaluator.
+
+pub const MAX_SOURCE_BYTES: u64 = 65536
+pub const MAX_TOKENS: u64 = 4096
+pub const MAX_PARSE_DEPTH: u64 = 64
+pub const MAX_AST_NODES: u64 = 8192
+pub const MAX_STRING_BYTES: u64 = 65536
+pub const DEFAULT_MAX_STEPS: u64 = 10000
+pub const MAX_CALL_DEPTH: u64 = 64
+pub const MAX_ARRAY_ITEMS: u64 = 4096
+pub const MAX_OBJECT_KEYS: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum JsErrorKind {
+    InvalidToken
+    MalformedInput
+    UnsupportedSyntax
+    TooComplex
+    Timeout
+    RecursionLimit
+    UnknownIdentifier
+    RuntimeError
+    TypeError
+}
+
+pub struct JsError {
+    pub kind: JsErrorKind
+    pub message: str
+    pub position: Option<u64>
+    pub step: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct JsLimits {
+    pub max_source_bytes: u64 = MAX_SOURCE_BYTES
+    pub max_string_bytes: u64 = MAX_STRING_BYTES
+    pub max_steps: u64 = DEFAULT_MAX_STEPS
+    pub max_call_depth: u64 = MAX_CALL_DEPTH
+    pub max_array_items: u64 = MAX_ARRAY_ITEMS
+    pub max_object_keys: u64 = MAX_OBJECT_KEYS
+}
+
+pub fn default_limits() -> JsLimits {
+    JsLimits {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Word
+    Number
+    Str
+    Symbol
+    Eof
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub text: str
+    pub position: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Negative
+    Positive
+    Not
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdateOp {
+    Increment
+    Decrement
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Eq
+    Ne
+    StrictEq
+    StrictNe
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogicalOp {
+    And
+    Or
+}
+
+@derive(Copy, Eq, Show)
+pub enum AssignOp {
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+}
+
+@derive(Eq, Show)
+pub struct Binding {
+    pub name: str
+    pub init: Option<Expr>
+}
+
+@derive(Eq, Show)
+pub enum Expr {
+    Number { value: f64 }
+    Str { value: str }
+    Bool { value: bool }
+    Null
+    Undefined
+    Identifier { name: str }
+    Array { items: Vec<Expr> }
+    Object { keys: Vec<str>, values: Vec<Expr> }
+    Function { name: Option<str>, params: Vec<str>, body: Vec<Stmt> }
+    Unary { op: UnaryOp, operand: Expr }
+    Update { op: UpdateOp, target: Expr, prefix: bool }
+    Binary { op: BinaryOp, left: Expr, right: Expr }
+    Logical { op: LogicalOp, left: Expr, right: Expr }
+    Conditional { condition: Expr, then_expr: Expr, else_expr: Expr }
+    Assign { op: AssignOp, target: Expr, value: Expr }
+    Member { object: Expr, property: str }
+    Index { object: Expr, index: Expr }
+    Call { callee: Expr, args: Vec<Expr> }
+}
+
+@derive(Eq, Show)
+pub enum Stmt {
+    Declare { bindings: Vec<Binding> }
+    FunctionDecl { name: str, params: Vec<str>, body: Vec<Stmt> }
+    Expr { expr: Expr }
+    Return { value: Option<Expr> }
+    If { condition: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt> }
+    While { condition: Expr, body: Vec<Stmt> }
+    For { init: Option<Stmt>, condition: Option<Expr>, update: Option<Expr>, body: Vec<Stmt> }
+    Block { body: Vec<Stmt> }
+    Break
+    Continue
+}
+
+@derive(Eq, Show)
+pub enum JsValue {
+    Undefined
+    Null
+    Bool { value: bool }
+    Number { value: f64 }
+    Str { value: str }
+    Array { items: Vec<JsValue> }
+    Object { keys: Vec<str>, values: Vec<JsValue> }
+    Function { params: Vec<str>, body: Vec<Stmt> }
+}
+
+fn make_error(kind: JsErrorKind, message: str, position: Option<u64>, step: u64) -> JsError {
+    JsError { kind: kind, message: message.clone(), position: position, step: step }
+}
+
+fn parse_error(kind: JsErrorKind, message: str, position: u64) -> JsError {
+    make_error(kind, message, Option<u64>.Some(position), 0)
+}
+
+fn runtime_error(kind: JsErrorKind, message: str, step: u64) -> JsError {
+    make_error(kind, message, Option<u64>.None, step)
+}
+
+fn is_word_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+fn is_word_part(b: u8) -> bool {
+    is_word_start(b) || (b >= '0' && b <= '9')
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn is_supported_word(word: str) -> bool {
+    word == "var" || word == "let" || word == "const" || word == "function" || word == "return"
+        || word == "if" || word == "else" || word == "while" || word == "for" || word == "break"
+        || word == "continue" || word == "true" || word == "false" || word == "null" || word == "undefined"
+}
+
+fn is_unsupported_word(word: str) -> bool {
+    word == "class" || word == "try" || word == "catch" || word == "finally" || word == "throw"
+        || word == "new" || word == "switch" || word == "case" || word == "default" || word == "do"
+        || word == "with" || word == "import" || word == "export" || word == "async" || word == "await"
+        || word == "yield" || word == "delete" || word == "typeof" || word == "instanceof"
+        || word == "super" || word == "extends" || word == "static" || word == "debugger"
+        || word == "in" || word == "of" || word == "void" || word == "this"
+}
+
+fn describe_token(token: Token) -> str {
+    if token.kind == .Eof {
+        "end of input"
+    } else {
+        "'${token.text}'"
+    }
+}
+
+fn push_token(mut tokens: Vec<Token>, kind: TokenKind, text: str, position: u64) -> () fails { JsError } {
+    if tokens.len() >= MAX_TOKENS {
+        fail parse_error(.TooComplex, "JavaScript source exceeds ${MAX_TOKENS} tokens", position)
+    }
+    tokens.push(Token { kind: kind, text: text.clone(), position: position })
+}
+
+fn parse_string_literal(source: str, quote: u8, start: u64, mut i: u64, limit: u64) -> (str, u64) fails { JsError } {
+    let len = source.len()
+    let out = std.bytes.Bytes.new()
+    i = i + 1
+    while i < len {
+        let b = source.byte(i)
+        if b == quote {
+            let text = out.to_str() ?? ""
+            return (text, i + 1)
+        }
+        if b == '\\' {
+            if i + 1 >= len {
+                fail parse_error(.MalformedInput, "unterminated string escape", i)
+            }
+            let esc = source.byte(i + 1)
+            if esc == 'u' || esc == 'x' {
+                fail parse_error(.UnsupportedSyntax, "only simple string escapes are supported", i)
+            }
+            if esc == 'n' { out.push_byte(10) }
+            else if esc == 'r' { out.push_byte(13) }
+            else if esc == 't' { out.push_byte(9) }
+            else if esc == 'b' { out.push_byte(8) }
+            else if esc == 'f' { out.push_byte(12) }
+            else if esc == 'v' { out.push_byte(11) }
+            else if esc == '0' { out.push_byte(0) }
+            else if esc == '\\' { out.push_byte(92) }
+            else if esc == '"' { out.push_byte(34) }
+            else if esc == '\'' { out.push_byte(39) }
+            else { out.push_byte(esc) }
+            if out.len() > limit {
+                fail parse_error(.TooComplex, "string literal exceeds ${limit} bytes", start)
+            }
+            i = i + 2
+        } else {
+            out.push_byte(b)
+            if out.len() > limit {
+                fail parse_error(.TooComplex, "string literal exceeds ${limit} bytes", start)
+            }
+            i = i + 1
+        }
+    }
+    fail parse_error(.MalformedInput, "unterminated string literal", start)
+}
+
+fn parse_number_literal(source: str, start: u64, mut i: u64) -> (str, u64) fails { JsError } {
+    let len = source.len()
+    while i < len && is_digit(source.byte(i)) { i = i + 1 }
+    if i + 1 < len && source.byte(i) == '.' && is_digit(source.byte(i + 1)) {
+        i = i + 1
+        while i < len && is_digit(source.byte(i)) { i = i + 1 }
+    }
+    if i < len && (source.byte(i) == 'e' || source.byte(i) == 'E') {
+        let j = i + 1
+        if j < len && (source.byte(j) == '+' || source.byte(j) == '-') { j = j + 1 }
+        if j < len && is_digit(source.byte(j)) {
+            i = j + 1
+            while i < len && is_digit(source.byte(i)) { i = i + 1 }
+        }
+    }
+    if i < len && is_word_start(source.byte(i)) {
+        fail parse_error(.InvalidToken, "unexpected character after number", i)
+    }
+    return (source[start..i].clone(), i)
+}
+
+pub fn lex(source: str, limits: JsLimits) -> Vec<Token> fails { JsError } {
+    let len = source.len()
+    if len > limits.max_source_bytes {
+        fail parse_error(.TooComplex, "JavaScript source exceeds ${limits.max_source_bytes} bytes", 0)
+    }
+    let tokens: Vec<Token> = []
+    let i: u64 = 0
+    while i < len {
+        let b = source.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i = i + 1 }
+        else if b == '/' && i + 1 < len && source.byte(i + 1) == '/' {
+            i = i + 2
+            while i < len && source.byte(i) != '\n' { i = i + 1 }
+        } else if b == '/' && i + 1 < len && source.byte(i + 1) == '*' {
+            let start = i
+            i = i + 2
+            let closed = false
+            while i + 1 < len {
+                if source.byte(i) == '*' && source.byte(i + 1) == '/' {
+                    i = i + 2
+                    closed = true
+                    break
+                }
+                i = i + 1
+            }
+            if !closed { fail parse_error(.MalformedInput, "unterminated block comment", start) }
+        } else if is_word_start(b) {
+            let start = i
+            i = i + 1
+            while i < len && is_word_part(source.byte(i)) { i = i + 1 }
+            let word = source[start..i].clone()
+            if is_unsupported_word(word) {
+                fail parse_error(.UnsupportedSyntax, "unsupported JavaScript keyword '${word}'", start)
+            }
+            push_token(mut tokens, .Word, word, start)?
+        } else if is_digit(b) || (b == '.' && i + 1 < len && is_digit(source.byte(i + 1))) {
+            let start = i
+            let (text, next) = parse_number_literal(source, start, mut i)?
+            i = next
+            push_token(mut tokens, .Number, text, start)?
+        } else if b == '"' || b == '\'' {
+            let start = i
+            let (text, next) = parse_string_literal(source, b, start, mut i, limits.max_string_bytes)?
+            i = next
+            push_token(mut tokens, .Str, text, start)?
+        } else if b == '`' {
+            fail parse_error(.UnsupportedSyntax, "template literals are not supported", i)
+        } else {
+            let start = i
+            let text = ""
+            let next_b = if i + 1 < len { source.byte(i + 1) } else { 0 }
+            let next2_b = if i + 2 < len { source.byte(i + 2) } else { 0 }
+            if b == '=' {
+                if next_b == '=' && next2_b == '=' { text = "==="; i = i + 3 }
+                else if next_b == '=' { text = "=="; i = i + 2 }
+                else if next_b == '>' { fail parse_error(.UnsupportedSyntax, "arrow functions are not supported", i) }
+                else { text = "="; i = i + 1 }
+            } else if b == '!' {
+                if next_b == '=' && next2_b == '=' { text = "!=="; i = i + 3 }
+                else if next_b == '=' { text = "!="; i = i + 2 }
+                else { text = "!"; i = i + 1 }
+            } else if b == '<' {
+                if next_b == '=' { text = "<="; i = i + 2 }
+                else if next_b == '<' { fail parse_error(.UnsupportedSyntax, "bitwise operators are not supported", i) }
+                else { text = "<"; i = i + 1 }
+            } else if b == '>' {
+                if next_b == '=' { text = ">="; i = i + 2 }
+                else if next_b == '>' { fail parse_error(.UnsupportedSyntax, "bitwise operators are not supported", i) }
+                else { text = ">"; i = i + 1 }
+            } else if b == '+' {
+                if next_b == '+' { text = "++"; i = i + 2 }
+                else if next_b == '=' { text = "+="; i = i + 2 }
+                else { text = "+"; i = i + 1 }
+            } else if b == '-' {
+                if next_b == '-' { text = "--"; i = i + 2 }
+                else if next_b == '=' { text = "-="; i = i + 2 }
+                else { text = "-"; i = i + 1 }
+            } else if b == '*' {
+                if next_b == '*' { fail parse_error(.UnsupportedSyntax, "exponentiation is not supported", i) }
+                else if next_b == '=' { text = "*="; i = i + 2 }
+                else { text = "*"; i = i + 1 }
+            } else if b == '/' {
+                if next_b == '=' { text = "/="; i = i + 2 }
+                else { text = "/"; i = i + 1 }
+            } else if b == '%' {
+                if next_b == '=' { text = "%="; i = i + 2 }
+                else { text = "%"; i = i + 1 }
+            } else if b == '&' {
+                if next_b == '&' { text = "&&"; i = i + 2 }
+                else { fail parse_error(.UnsupportedSyntax, "bitwise operators are not supported", i) }
+            } else if b == '|' {
+                if next_b == '|' { text = "||"; i = i + 2 }
+                else { fail parse_error(.UnsupportedSyntax, "bitwise operators are not supported", i) }
+            } else if b == '?' {
+                if next_b == '?' { fail parse_error(.UnsupportedSyntax, "nullish coalescing is not supported", i) }
+                text = "?"; i = i + 1
+            } else if b == '(' || b == ')' || b == '{' || b == '}' || b == '[' || b == ']'
+                || b == ',' || b == ';' || b == ':' || b == '.' {
+                text = source[start..start + 1].clone()
+                i = i + 1
+            } else if b == '~' || b == '^' || b == '@' || b == '#' {
+                fail parse_error(.UnsupportedSyntax, "unsupported character '${source[start..start + 1]}'", i)
+            } else {
+                fail parse_error(.InvalidToken, "unexpected character '${source[start..start + 1]}'", i)
+            }
+            push_token(mut tokens, .Symbol, text, start)?
+        }
+    }
+    tokens.push(Token { kind: .Eof, text: "", position: len })
+    tokens
+}
+
+struct Parser {
+    tokens: Vec<Token>
+    index: u64
+    nodes: u64
+}
+
+fn current(parser: Parser) -> Token {
+    if parser.index < parser.tokens.len() {
+        parser.tokens[parser.index].clone()
+    } else {
+        parser.tokens[parser.tokens.len() - 1].clone()
+    }
+}
+
+fn lookahead(parser: Parser, offset: u64) -> Token {
+    let idx = parser.index + offset
+    if idx < parser.tokens.len() {
+        parser.tokens[idx].clone()
+    } else {
+        parser.tokens[parser.tokens.len() - 1].clone()
+    }
+}
+
+fn at_text(parser: Parser, text: str) -> bool {
+    current(parser).text == text
+}
+
+fn advance(mut parser: Parser) -> Token {
+    let token = current(parser)
+    if parser.index < parser.tokens.len() { parser.index = parser.index + 1 }
+    token
+}
+
+fn consume_text(mut parser: Parser, text: str) -> bool {
+    if at_text(parser, text) {
+        parser.index = parser.index + 1
+        true
+    } else {
+        false
+    }
+}
+
+fn expect_text(mut parser: Parser, text: str) -> Token fails { JsError } {
+    let token = current(parser)
+    if token.text == text {
+        parser.index = parser.index + 1
+        return token
+    }
+    fail parse_error(.MalformedInput, "expected '${text}' but found ${describe_token(token)}", token.position)
+}
+
+fn expect_identifier(mut parser: Parser) -> Token fails { JsError } {
+    let token = current(parser)
+    if token.kind != .Word || is_supported_word(token.text) || is_unsupported_word(token.text) {
+        fail parse_error(.MalformedInput, "expected identifier but found ${describe_token(token)}", token.position)
+    }
+    parser.index = parser.index + 1
+    token
+}
+
+fn check_depth(depth: u64, position: u64) -> () fails { JsError } {
+    if depth > MAX_PARSE_DEPTH {
+        fail parse_error(.TooComplex, "JavaScript nesting exceeds ${MAX_PARSE_DEPTH}", position)
+    }
+}
+
+fn note_node(mut parser: Parser) -> () fails { JsError } {
+    parser.nodes = parser.nodes + 1
+    if parser.nodes > MAX_AST_NODES {
+        fail parse_error(.TooComplex, "JavaScript AST exceeds ${MAX_AST_NODES} nodes", current(parser).position)
+    }
+}
+
+pub fn parse(source: str, limits: JsLimits) -> Vec<Stmt> fails { JsError } {
+    let tokens = lex(source, limits)?
+    let parser = Parser { tokens: tokens, index: 0, nodes: 0 }
+    parse_statements_until(mut parser, 0, false)?
+}
+
+fn parse_statements_until(mut parser: Parser, depth: u64, stop_at_brace: bool) -> Vec<Stmt> fails { JsError } {
+    let statements: Vec<Stmt> = []
+    while true {
+        let token = current(parser)
+        if token.kind == .Eof {
+            if stop_at_brace { fail parse_error(.MalformedInput, "expected '}' before end of input", token.position) }
+            break
+        }
+        if stop_at_brace && token.text == "}" { break }
+        if token.text == ";" { parser.index = parser.index + 1; continue }
+        statements.push(parse_statement(mut parser, depth)?)
+    }
+    statements
+}
+
+fn parse_block_body(mut parser: Parser, depth: u64) -> Vec<Stmt> fails { JsError } {
+    check_depth(depth, current(parser).position)?
+    expect_text(mut parser, "{")?
+    let statements = parse_statements_until(mut parser, depth + 1, true)?
+    expect_text(mut parser, "}")?
+    statements
+}
+
+fn parse_body_list(mut parser: Parser, depth: u64) -> Vec<Stmt> fails { JsError } {
+    if at_text(parser, "{") {
+        parse_block_body(mut parser, depth)?
+    } else {
+        let statements: Vec<Stmt> = []
+        statements.push(parse_statement(mut parser, depth)?)
+        statements
+    }
+}
+
+fn parse_statement(mut parser: Parser, depth: u64) -> Stmt fails { JsError } {
+    check_depth(depth, current(parser).position)?
+    note_node(mut parser)?
+    let token = current(parser)
+    if token.kind == .Word {
+        if token.text == "var" || token.text == "let" || token.text == "const" {
+            parser.index = parser.index + 1
+            let bindings: Vec<Binding> = []
+            while true {
+                let name = expect_identifier(mut parser)?
+                let init: Option<Expr> = Option<Expr>.None
+                if consume_text(mut parser, "=") {
+                    init = Option<Expr>.Some(parse_expression(mut parser, depth + 1)?)
+                }
+                bindings.push(Binding { name: name.text.clone(), init: init })
+                if !consume_text(mut parser, ",") { break }
+            }
+            consume_text(mut parser, ";")
+            return Stmt.Declare { bindings: bindings }
+        }
+        if token.text == "function" {
+            let info = parse_function_definition(mut parser, depth, true)?
+            let name = match info.0 { .Some(n) => n, .None => fail parse_error(.MalformedInput, "function declaration needs a name", token.position) }
+            return Stmt.FunctionDecl { name: name, params: info.1, body: info.2 }
+        }
+        if token.text == "return" {
+            parser.index = parser.index + 1
+            let value: Option<Expr> = Option<Expr>.None
+            if !at_text(parser, ";") && !at_text(parser, "}") && current(parser).kind != .Eof {
+                value = Option<Expr>.Some(parse_expression(mut parser, depth + 1)?)
+            }
+            consume_text(mut parser, ";")
+            return Stmt.Return { value: value }
+        }
+        if token.text == "if" {
+            parser.index = parser.index + 1
+            expect_text(mut parser, "(")?
+            let condition = parse_expression(mut parser, depth + 1)?
+            expect_text(mut parser, ")")?
+            let then_body = parse_body_list(mut parser, depth + 1)?
+            let else_body: Vec<Stmt> = []
+            if at_text(parser, "else") {
+                parser.index = parser.index + 1
+                else_body = parse_body_list(mut parser, depth + 1)?
+            }
+            return Stmt.If { condition: condition, then_body: then_body, else_body: else_body }
+        }
+        if token.text == "while" {
+            parser.index = parser.index + 1
+            expect_text(mut parser, "(")?
+            let condition = parse_expression(mut parser, depth + 1)?
+            expect_text(mut parser, ")")?
+            let body = parse_body_list(mut parser, depth + 1)?
+            return Stmt.While { condition: condition, body: body }
+        }
+        if token.text == "for" {
+            parser.index = parser.index + 1
+            expect_text(mut parser, "(")?
+            let init: Option<Stmt> = Option<Stmt>.None
+            if !at_text(parser, ";") {
+                let init_tok = current(parser)
+                if init_tok.kind == .Word && (init_tok.text == "var" || init_tok.text == "let" || init_tok.text == "const") {
+                    init = Option<Stmt>.Some(parse_statement(mut parser, depth + 1)?)
+                } else {
+                    let expr = parse_expression(mut parser, depth + 1)?
+                    expect_text(mut parser, ";")?
+                    init = Option<Stmt>.Some(Stmt.Expr { expr: expr })
+                }
+            } else {
+                parser.index = parser.index + 1
+            }
+            let condition: Option<Expr> = Option<Expr>.None
+            if !at_text(parser, ";") {
+                condition = Option<Expr>.Some(parse_expression(mut parser, depth + 1)?)
+            }
+            expect_text(mut parser, ";")?
+            let update: Option<Expr> = Option<Expr>.None
+            if !at_text(parser, ")") {
+                update = Option<Expr>.Some(parse_expression(mut parser, depth + 1)?)
+            }
+            expect_text(mut parser, ")")?
+            let body = parse_body_list(mut parser, depth + 1)?
+            return Stmt.For { init: init, condition: condition, update: update, body: body }
+        }
+        if token.text == "else" || token.text == "break" || token.text == "continue" {
+            if token.text == "break" {
+                parser.index = parser.index + 1
+                consume_text(mut parser, ";")
+                return Stmt.Break
+            }
+            if token.text == "continue" {
+                parser.index = parser.index + 1
+                consume_text(mut parser, ";")
+                return Stmt.Continue
+            }
+            fail parse_error(.MalformedInput, "unexpected 'else' without matching 'if'", token.position)
+        }
+    }
+    if token.text == "{" {
+        let body = parse_block_body(mut parser, depth + 1)?
+        return Stmt.Block { body: body }
+    }
+    let expr = parse_expression(mut parser, depth)?
+    consume_text(mut parser, ";")
+    Stmt.Expr { expr: expr }
+}
+
+fn parse_function_definition(mut parser: Parser, depth: u64, require_name: bool) -> (Option<str>, Vec<str>, Vec<Stmt>) fails { JsError } {
+    check_depth(depth, current(parser).position)?
+    expect_text(mut parser, "function")?
+    let name: Option<str> = Option<str>.None
+    let token = current(parser)
+    if token.kind == .Word && !is_supported_word(token.text) && !is_unsupported_word(token.text) {
+        parser.index = parser.index + 1
+        name = Option<str>.Some(token.text.clone())
+    } else if require_name {
+        fail parse_error(.MalformedInput, "function declaration needs a name", token.position)
+    }
+    expect_text(mut parser, "(")?
+    let params: Vec<str> = []
+    if !at_text(parser, ")") {
+        while true {
+            if at_text(parser, ")") { break }
+            let param = expect_identifier(mut parser)?
+            params.push(param.text.clone())
+            if !consume_text(mut parser, ",") { break }
+        }
+    }
+    expect_text(mut parser, ")")?
+    let body = parse_block_body(mut parser, depth + 1)?
+    (name, params, body)
+}
+
+fn parse_expression(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    parse_assignment(mut parser, depth)?
+}
+
+fn assign_op_from_text(text: str) -> Option<AssignOp> {
+    if text == "=" { Option<AssignOp>.Some(.Assign) }
+    else if text == "+=" { Option<AssignOp>.Some(.AddAssign) }
+    else if text == "-=" { Option<AssignOp>.Some(.SubAssign) }
+    else if text == "*=" { Option<AssignOp>.Some(.MulAssign) }
+    else if text == "/=" { Option<AssignOp>.Some(.DivAssign) }
+    else if text == "%=" { Option<AssignOp>.Some(.ModAssign) }
+    else { Option<AssignOp>.None }
+}
+
+fn is_lvalue(expr: Expr) -> bool {
+    match expr {
+        .Identifier { .. } => true,
+        .Member { .. } => true,
+        .Index { .. } => true,
+        _ => false,
+    }
+}
+
+fn parse_assignment(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    check_depth(depth, current(parser).position)?
+    let left = parse_conditional(mut parser, depth)?
+    let token = current(parser)
+    let maybe_op = assign_op_from_text(token.text)
+    match maybe_op {
+        .Some(op) => {
+            if !is_lvalue(left) {
+                fail parse_error(.MalformedInput, "invalid assignment target", token.position)
+            }
+            parser.index = parser.index + 1
+            let right = parse_assignment(mut parser, depth + 1)?
+            note_node(mut parser)?
+            Expr.Assign { op: op, target: left, value: right }
+        }
+        .None => left,
+    }
+}
+
+fn parse_conditional(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    let condition = parse_logical_or(mut parser, depth)?
+    if consume_text(mut parser, "?") {
+        let then_expr = parse_assignment(mut parser, depth + 1)?
+        expect_text(mut parser, ":")?
+        let else_expr = parse_assignment(mut parser, depth + 1)?
+        note_node(mut parser)?
+        return Expr.Conditional { condition: condition, then_expr: then_expr, else_expr: else_expr }
+    }
+    condition
+}
+
+fn parse_logical_or(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    let left = parse_logical_and(mut parser, depth)?
+    while at_text(parser, "||") {
+        parser.index = parser.index + 1
+        let right = parse_logical_and(mut parser, depth)?
+        note_node(mut parser)?
+        left = Expr.Logical { op: .Or, left: left, right: right }
+    }
+    left
+}
+
+fn parse_logical_and(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    let left = parse_equality(mut parser, depth)?
+    while at_text(parser, "&&") {
+        parser.index = parser.index + 1
+        let right = parse_equality(mut parser, depth)?
+        note_node(mut parser)?
+        left = Expr.Logical { op: .And, left: left, right: right }
+    }
+    left
+}
+
+fn parse_equality(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    let left = parse_relational(mut parser, depth)?
+    while true {
+        let text = current(parser).text
+        let op: Option<BinaryOp> = Option<BinaryOp>.None
+        if text == "==" { op = Option<BinaryOp>.Some(.Eq) }
+        else if text == "!=" { op = Option<BinaryOp>.Some(.Ne) }
+        else if text == "===" { op = Option<BinaryOp>.Some(.StrictEq) }
+        else if text == "!==" { op = Option<BinaryOp>.Some(.StrictNe) }
+        match op {
+            .Some(found) => {
+                parser.index = parser.index + 1
+                let right = parse_relational(mut parser, depth)?
+                note_node(mut parser)?
+                left = Expr.Binary { op: found, left: left, right: right }
+            }
+            .None => break,
+        }
+    }
+    left
+}
+
+fn parse_relational(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    let left = parse_additive(mut parser, depth)?
+    while true {
+        let text = current(parser).text
+        let op: Option<BinaryOp> = Option<BinaryOp>.None
+        if text == "<" { op = Option<BinaryOp>.Some(.Lt) }
+        else if text == "<=" { op = Option<BinaryOp>.Some(.Le) }
+        else if text == ">" { op = Option<BinaryOp>.Some(.Gt) }
+        else if text == ">=" { op = Option<BinaryOp>.Some(.Ge) }
+        match op {
+            .Some(found) => {
+                parser.index = parser.index + 1
+                let right = parse_additive(mut parser, depth)?
+                note_node(mut parser)?
+                left = Expr.Binary { op: found, left: left, right: right }
+            }
+            .None => break,
+        }
+    }
+    left
+}
+
+fn parse_additive(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    let left = parse_multiplicative(mut parser, depth)?
+    while true {
+        let text = current(parser).text
+        let op: Option<BinaryOp> = Option<BinaryOp>.None
+        if text == "+" { op = Option<BinaryOp>.Some(.Add) }
+        else if text == "-" { op = Option<BinaryOp>.Some(.Sub) }
+        match op {
+            .Some(found) => {
+                parser.index = parser.index + 1
+                let right = parse_multiplicative(mut parser, depth)?
+                note_node(mut parser)?
+                left = Expr.Binary { op: found, left: left, right: right }
+            }
+            .None => break,
+        }
+    }
+    left
+}
+
+fn parse_multiplicative(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    let left = parse_unary(mut parser, depth)?
+    while true {
+        let text = current(parser).text
+        let op: Option<BinaryOp> = Option<BinaryOp>.None
+        if text == "*" { op = Option<BinaryOp>.Some(.Mul) }
+        else if text == "/" { op = Option<BinaryOp>.Some(.Div) }
+        else if text == "%" { op = Option<BinaryOp>.Some(.Mod) }
+        match op {
+            .Some(found) => {
+                parser.index = parser.index + 1
+                let right = parse_unary(mut parser, depth)?
+                note_node(mut parser)?
+                left = Expr.Binary { op: found, left: left, right: right }
+            }
+            .None => break,
+        }
+    }
+    left
+}
+
+fn parse_unary(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    check_depth(depth, current(parser).position)?
+    let token = current(parser)
+    if token.text == "!" || token.text == "-" || token.text == "+" || token.text == "++" || token.text == "--" {
+        parser.index = parser.index + 1
+        let operand = parse_unary(mut parser, depth + 1)?
+        if token.text == "++" || token.text == "--" {
+            if !is_lvalue(operand) {
+                fail parse_error(.MalformedInput, "invalid update target", token.position)
+            }
+            note_node(mut parser)?
+            let op = if token.text == "++" { UpdateOp.Increment } else { UpdateOp.Decrement }
+            return Expr.Update { op: op, target: operand, prefix: true }
+        }
+        note_node(mut parser)?
+        let op = if token.text == "!" { UnaryOp.Not } else if token.text == "-" { UnaryOp.Negative } else { UnaryOp.Positive }
+        return Expr.Unary { op: op, operand: operand }
+    }
+    parse_postfix(mut parser, depth)?
+}
+
+fn parse_postfix(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    let expr = parse_primary(mut parser, depth)?
+    while true {
+        if consume_text(mut parser, "(") {
+            let args: Vec<Expr> = []
+            if !at_text(parser, ")") {
+                while true {
+                    if at_text(parser, ")") { break }
+                    args.push(parse_expression(mut parser, depth + 1)?)
+                    if !consume_text(mut parser, ",") { break }
+                }
+            }
+            expect_text(mut parser, ")")?
+            note_node(mut parser)?
+            expr = Expr.Call { callee: expr, args: args }
+        } else if consume_text(mut parser, ".") {
+            let prop = expect_identifier(mut parser)?
+            note_node(mut parser)?
+            expr = Expr.Member { object: expr, property: prop.text.clone() }
+        } else if consume_text(mut parser, "[") {
+            let index = parse_expression(mut parser, depth + 1)?
+            expect_text(mut parser, "]")?
+            note_node(mut parser)?
+            expr = Expr.Index { object: expr, index: index }
+        } else if current(parser).text == "++" || current(parser).text == "--" {
+            let token = advance(mut parser)
+            if !is_lvalue(expr) {
+                fail parse_error(.MalformedInput, "invalid update target", token.position)
+            }
+            note_node(mut parser)?
+            let op = if token.text == "++" { UpdateOp.Increment } else { UpdateOp.Decrement }
+            expr = Expr.Update { op: op, target: expr, prefix: false }
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+fn parse_primary(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
+    check_depth(depth, current(parser).position)?
+    let token = current(parser)
+    if token.kind == .Number {
+        parser.index = parser.index + 1
+        let value = std.num.parse_f64(token.text) ?? fail parse_error(.InvalidToken, "invalid number literal '${token.text}'", token.position)
+        note_node(mut parser)?
+        return Expr.Number { value: value }
+    }
+    if token.kind == .Str {
+        parser.index = parser.index + 1
+        note_node(mut parser)?
+        return Expr.Str { value: token.text.clone() }
+    }
+    if token.text == "true" || token.text == "false" {
+        parser.index = parser.index + 1
+        note_node(mut parser)?
+        return Expr.Bool { value: token.text == "true" }
+    }
+    if token.text == "null" {
+        parser.index = parser.index + 1
+        note_node(mut parser)?
+        return Expr.Null
+    }
+    if token.text == "undefined" {
+        parser.index = parser.index + 1
+        note_node(mut parser)?
+        return Expr.Undefined
+    }
+    if token.kind == .Word {
+        if token.text == "function" {
+            let info = parse_function_definition(mut parser, depth, false)?
+            note_node(mut parser)?
+            return Expr.Function { name: info.0, params: info.1, body: info.2 }
+        }
+        if is_supported_word(token.text) || is_unsupported_word(token.text) {
+            fail parse_error(.MalformedInput, "unexpected keyword '${token.text}'", token.position)
+        }
+        parser.index = parser.index + 1
+        note_node(mut parser)?
+        return Expr.Identifier { name: token.text.clone() }
+    }
+    if token.text == "(" {
+        parser.index = parser.index + 1
+        let expr = parse_expression(mut parser, depth + 1)?
+        expect_text(mut parser, ")")?
+        return expr
+    }
+    if token.text == "[" {
+        parser.index = parser.index + 1
+        let items: Vec<Expr> = []
+        if !at_text(parser, "]") {
+            while true {
+                if at_text(parser, "]") { break }
+                if at_text(parser, ",") { fail parse_error(.UnsupportedSyntax, "array holes are not supported", current(parser).position) }
+                items.push(parse_expression(mut parser, depth + 1)?)
+                if !consume_text(mut parser, ",") { break }
+            }
+        }
+        expect_text(mut parser, "]")?
+        note_node(mut parser)?
+        return Expr.Array { items: items }
+    }
+    if token.text == "{" {
+        parser.index = parser.index + 1
+        let keys: Vec<str> = []
+        let values: Vec<Expr> = []
+        while !at_text(parser, "}") {
+            let key_tok = current(parser)
+            let key = ""
+            if key_tok.kind == .Word || key_tok.kind == .Str || key_tok.kind == .Number {
+                key = key_tok.text.clone()
+                parser.index = parser.index + 1
+            } else if key_tok.text == "}" {
+                break
+            } else {
+                fail parse_error(.MalformedInput, "expected object property name", key_tok.position)
+            }
+            let value: Expr = Expr.Undefined
+            if consume_text(mut parser, ":") {
+                value = parse_expression(mut parser, depth + 1)?
+            } else if key_tok.kind == .Word {
+                value = Expr.Identifier { name: key_tok.text.clone() }
+            } else {
+                fail parse_error(.MalformedInput, "expected ':' after object property name", current(parser).position)
+            }
+            keys.push(key)
+            values.push(value)
+            if !consume_text(mut parser, ",") { break }
+        }
+        expect_text(mut parser, "}")?
+        note_node(mut parser)?
+        return Expr.Object { keys: keys, values: values }
+    }
+    fail parse_error(.MalformedInput, "unexpected token ${describe_token(token)}", token.position)
+}
+
+struct Env {
+    names: Vec<str>
+    values: Vec<JsValue>
+}
+
+@derive(Eq, Show)
+enum Flow {
+    Normal
+    Return { value: JsValue }
+    Break
+    Continue
+}
+
+struct ExecState {
+    limits: JsLimits
+    steps: u64
+    call_depth: u64
+    last_value: JsValue
+}
+
+fn env_get(env: Env, name: str) -> Option<JsValue> {
+    let i = env.names.len()
+    while i > 0 {
+        i = i - 1
+        if env.names[i] == name {
+            return Option<JsValue>.Some(env.values[i].clone())
+        }
+    }
+    Option<JsValue>.None
+}
+
+fn env_set(mut env: Env, name: str, value: JsValue) {
+    let i = env.names.len()
+    while i > 0 {
+        i = i - 1
+        if env.names[i] == name {
+            env.values[i] = value.clone()
+            return
+        }
+    }
+    env.names.push(name.clone())
+    env.values.push(value.clone())
+}
+
+fn tick(mut state: ExecState) -> () fails { JsError } {
+    if state.steps >= state.limits.max_steps {
+        fail runtime_error(.Timeout, "JavaScript execution exceeded ${state.limits.max_steps} steps", state.steps)
+    }
+    state.steps = state.steps + 1
+}
+
+fn to_bool(input: JsValue) -> bool {
+    match input {
+        .Undefined => false,
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => value != 0.0 && !(std.f64.is_nan(value)),
+        .Str { value } => !value.is_empty(),
+        _ => true,
+    }
+}
+
+fn string_to_number(text: str) -> f64 {
+    let trimmed = std.text.trim(text)
+    if trimmed.is_empty() {
+        return 0.0
+    }
+    std.num.parse_f64(trimmed) ?? std.f64.NAN
+}
+
+fn to_number(input: JsValue) -> f64 {
+    match input {
+        .Undefined => std.f64.NAN,
+        .Null => 0.0,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Number { value } => value,
+        .Str { value } => string_to_number(value),
+        _ => std.f64.NAN,
+    }
+}
+
+fn number_to_string(value: f64) -> str {
+    if std.f64.is_nan(value) { return "NaN" }
+    if value > 0.0 && !(std.f64.is_finite(value)) { return "Infinity" }
+    if value < 0.0 && !(std.f64.is_finite(value)) { return "-Infinity" }
+    if value == 0.0 { return "0" }
+    let integer = value.to_i64()
+    if value == integer.to_f64() {
+        return "${integer}"
+    }
+    "${value}"
+}
+
+fn to_string(input: JsValue) -> str {
+    match input {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => number_to_string(value),
+        .Str { value } => value.clone(),
+        .Array { items } => {
+            let out = ""
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 { out = "${out}," }
+                out = "${out}${to_string(items[i].clone())}"
+                i = i + 1
+            }
+            out
+        }
+        .Object { .. } => "[object Object]",
+        .Function { .. } => "[function]",
+    }
+}
+
+fn is_nullish(value: JsValue) -> bool {
+    match value {
+        .Undefined => true,
+        .Null => true,
+        _ => false,
+    }
+}
+
+fn is_string_value(value: JsValue) -> bool {
+    match value {
+        .Str { .. } => true,
+        _ => false,
+    }
+}
+
+fn strict_equal(left: JsValue, right: JsValue) -> bool {
+    match left {
+        .Undefined => match right { .Undefined => true, _ => false },
+        .Null => match right { .Null => true, _ => false },
+        .Bool { value } => match right { .Bool { value: other } => value == other, _ => false },
+        .Number { value } => match right { .Number { value: other } => value == other, _ => false },
+        .Str { value } => match right { .Str { value: other } => value == other, _ => false },
+        .Array { items } => match right {
+            .Array { items: other } => items.len() == other.len() && arrays_equal(items, other, true),
+            _ => false,
+        },
+        .Object { keys, values } => match right {
+            .Object { keys: other_keys, values: other_values } => {
+                if keys.len() != other_keys.len() { return false }
+                let i: u64 = 0
+                while i < keys.len() {
+                    if keys[i] != other_keys[i] || !strict_equal(values[i].clone(), other_values[i].clone()) { return false }
+                    i = i + 1
+                }
+                true
+            }
+            _ => false,
+        },
+        .Function { .. } => false,
+    }
+}
+
+fn arrays_equal(left: Vec<JsValue>, right: Vec<JsValue>, strict: bool) -> bool {
+    if left.len() != right.len() { return false }
+    let i: u64 = 0
+    while i < left.len() {
+        if strict {
+            if !strict_equal(left[i].clone(), right[i].clone()) { return false }
+        } else {
+            if !loose_equal(left[i].clone(), right[i].clone()) { return false }
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn loose_equal(left: JsValue, right: JsValue) -> bool {
+    if is_nullish(left) || is_nullish(right) {
+        return is_nullish(left) && is_nullish(right)
+    }
+    match left {
+        .Bool { .. } => to_number(left) == to_number(right),
+        .Number { .. } => match right {
+            .Str { .. } => to_number(left) == to_number(right),
+            .Bool { .. } => to_number(left) == to_number(right),
+            .Number { .. } => to_number(left) == to_number(right),
+            _ => false,
+        },
+        .Str { .. } => match right {
+            .Number { .. } => to_number(left) == to_number(right),
+            .Bool { .. } => to_number(left) == to_number(right),
+            .Str { .. } => strict_equal(left, right),
+            _ => false,
+        },
+        .Array { items } => match right {
+            .Array { items: other } => arrays_equal(items, other, false),
+            _ => false,
+        },
+        .Object { keys, values } => match right {
+            .Object { keys: other_keys, values: other_values } => {
+                if keys.len() != other_keys.len() { return false }
+                let i: u64 = 0
+                while i < keys.len() {
+                    if keys[i] != other_keys[i] || !loose_equal(values[i].clone(), other_values[i].clone()) { return false }
+                    i = i + 1
+                }
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn compare_strings(left: str, right: str) -> i64 {
+    let i: u64 = 0
+    let left_len = left.len()
+    let right_len = right.len()
+    let min_len = left_len
+    if right_len < min_len { min_len = right_len }
+    while i < min_len {
+        let a = left.byte(i)
+        let b = right.byte(i)
+        if a < b { return -1 }
+        if a > b { return 1 }
+        i = i + 1
+    }
+    if left_len < right_len { return -1 }
+    if left_len > right_len { return 1 }
+    0
+}
+
+fn apply_binary(op: BinaryOp, left: JsValue, right: JsValue) -> JsValue {
+    match op {
+        .Add => {
+            if is_string_value(left) || is_string_value(right) {
+                return JsValue.Str { value: "${to_string(left)}${to_string(right)}" }
+            }
+            JsValue.Number { value: to_number(left) + to_number(right) }
+        }
+        .Sub => JsValue.Number { value: to_number(left) - to_number(right) },
+        .Mul => JsValue.Number { value: to_number(left) * to_number(right) },
+        .Div => {
+            let a = to_number(left)
+            let b = to_number(right)
+            if b == 0.0 {
+                if a == 0.0 || std.f64.is_nan(a) {
+                    return JsValue.Number { value: std.f64.NAN }
+                }
+                if a > 0.0 { return JsValue.Number { value: std.f64.INFINITY } }
+                return JsValue.Number { value: -std.f64.INFINITY }
+            }
+            JsValue.Number { value: a / b }
+        }
+        .Mod => {
+            let a = to_number(left)
+            let b = to_number(right)
+            if b == 0.0 || !(std.f64.is_finite(a)) || std.f64.is_nan(a) {
+                return JsValue.Number { value: std.f64.NAN }
+            }
+            JsValue.Number { value: a % b }
+        }
+        .Eq => JsValue.Bool { value: loose_equal(left, right) },
+        .Ne => JsValue.Bool { value: !loose_equal(left, right) },
+        .StrictEq => JsValue.Bool { value: strict_equal(left, right) },
+        .StrictNe => JsValue.Bool { value: !strict_equal(left, right) },
+        .Lt => relational(left, right, .Lt),
+        .Le => relational(left, right, .Le),
+        .Gt => relational(left, right, .Gt),
+        .Ge => relational(left, right, .Ge),
+    }
+}
+
+fn relational(left: JsValue, right: JsValue, op: BinaryOp) -> JsValue {
+    let a = 0.0
+    let b = 0.0
+    if is_string_value(left) && is_string_value(right) {
+        let cmp = compare_strings(match left { .Str { value } => value, _ => "" }, match right { .Str { value } => value, _ => "" })
+        if op == .Lt { return JsValue.Bool { value: cmp < 0 } }
+        if op == .Le { return JsValue.Bool { value: cmp <= 0 } }
+        if op == .Gt { return JsValue.Bool { value: cmp > 0 } }
+        return JsValue.Bool { value: cmp >= 0 }
+    }
+    a = to_number(left)
+    b = to_number(right)
+    if op == .Lt { return JsValue.Bool { value: a < b } }
+    if op == .Le { return JsValue.Bool { value: a <= b } }
+    if op == .Gt { return JsValue.Bool { value: a > b } }
+    JsValue.Bool { value: a >= b }
+}
+
+fn get_property(object: JsValue, property: str) -> JsValue {
+    match object {
+        .Array { items } => {
+            if property == "length" { return JsValue.Number { value: items.len().to_f64() } }
+            JsValue.Undefined
+        }
+        .Str { value } => {
+            if property == "length" { return JsValue.Number { value: value.len().to_f64() } }
+            JsValue.Undefined
+        }
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == property { return values[i].clone() }
+                i = i + 1
+            }
+            JsValue.Undefined
+        }
+        _ => JsValue.Undefined,
+    }
+}
+
+fn get_index(object: JsValue, index: JsValue) -> JsValue {
+    let key = to_number(index)
+    match object {
+        .Array { items } => {
+            if std.f64.is_finite(key) && key >= 0.0 {
+                let idx = key.to_u64()
+                if key == idx.to_f64() && idx < items.len() {
+                    return items[idx].clone()
+                }
+            }
+            JsValue.Undefined
+        }
+        .Str { value } => {
+            if std.f64.is_finite(key) && key >= 0.0 {
+                let idx = key.to_u64()
+                if key == idx.to_f64() && idx < value.len() {
+                    return JsValue.Str { value: value[idx..idx + 1].clone() }
+                }
+            }
+            JsValue.Undefined
+        }
+        .Object { keys, values } => {
+            let property = to_string(index)
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == property { return values[i].clone() }
+                i = i + 1
+            }
+            JsValue.Undefined
+        }
+        _ => JsValue.Undefined,
+    }
+}
+
+fn set_property_value(base: JsValue, property: str, value: JsValue, limits: JsLimits) -> JsValue fails { JsError } {
+    match base {
+        .Array { items } => {
+            if property == "length" {
+                fail runtime_error(.RuntimeError, "array length is read-only", 0)
+            }
+            base
+        }
+        .Object { keys, values } => {
+            let new_keys = keys.clone()
+            let new_values = values.clone()
+            let i: u64 = 0
+            while i < new_keys.len() {
+                if new_keys[i] == property {
+                    new_values[i] = value.clone()
+                    return JsValue.Object { keys: new_keys, values: new_values }
+                }
+                i = i + 1
+            }
+            if new_keys.len() >= limits.max_object_keys {
+                fail runtime_error(.TooComplex, "object exceeds ${limits.max_object_keys} keys", 0)
+            }
+            new_keys.push(property.clone())
+            new_values.push(value.clone())
+            JsValue.Object { keys: new_keys, values: new_values }
+        }
+        _ => fail runtime_error(.TypeError, "cannot set property '${property}' on non-object", 0),
+    }
+}
+
+fn set_index_value(base: JsValue, index: JsValue, value: JsValue, limits: JsLimits) -> JsValue fails { JsError } {
+    match base {
+        .Array { items } => {
+            let key = to_number(index)
+            if !(std.f64.is_finite(key)) || key < 0.0 {
+                fail runtime_error(.RuntimeError, "array index must be a non-negative integer", 0)
+            }
+            let idx = key.to_u64()
+            if key != idx.to_f64() {
+                fail runtime_error(.RuntimeError, "array index must be an integer", 0)
+            }
+            let new_items = items.clone()
+            if idx < new_items.len() {
+                new_items[idx] = value.clone()
+            } else {
+                if idx >= limits.max_array_items {
+                    fail runtime_error(.TooComplex, "array index exceeds ${limits.max_array_items}", 0)
+                }
+                let needed = idx + 1
+                new_items.reserve(needed - new_items.len())
+                while new_items.len() < needed {
+                    new_items.push(JsValue.Undefined)
+                }
+                new_items[idx] = value.clone()
+            }
+            JsValue.Array { items: new_items }
+        }
+        .Object { .. } => set_property_value(base, to_string(index), value, limits)?,
+        _ => fail runtime_error(.TypeError, "cannot set index on non-object", 0),
+    }
+}
+
+fn read_target(target: Expr, mut env: Env, mut state: ExecState) -> JsValue fails { JsError } {
+    match target {
+        .Identifier { name } => match env_get(env, name) {
+            .Some(value) => value,
+            .None => fail runtime_error(.UnknownIdentifier, "undefined variable '${name}'", state.steps),
+        },
+        .Member { object, property } => {
+            let base = eval_expr(object, mut env, mut state)?
+            get_property(base, property)
+        }
+        .Index { object, index } => {
+            let base = eval_expr(object, mut env, mut state)?
+            let key = eval_expr(index, mut env, mut state)?
+            get_index(base, key)
+        }
+        _ => fail runtime_error(.RuntimeError, "invalid assignment target", state.steps),
+    }
+}
+
+fn assign_target(target: Expr, value: JsValue, mut env: Env, mut state: ExecState) -> () fails { JsError } {
+    match target {
+        .Identifier { name } => env_set(mut env, name, value),
+        .Member { object, property } => {
+            let base = eval_expr(object, mut env, mut state)?
+            let updated = set_property_value(base, property, value, state.limits)?
+            assign_target(object, updated, mut env, mut state)?
+        }
+        .Index { object, index } => {
+            let base = eval_expr(object, mut env, mut state)?
+            let key = eval_expr(index, mut env, mut state)?
+            let updated = set_index_value(base, key, value, state.limits)?
+            assign_target(object, updated, mut env, mut state)?
+        }
+        _ => fail runtime_error(.RuntimeError, "invalid assignment target", state.steps),
+    }
+}
+
+fn call_function(params: Vec<str>, body: Vec<Stmt>, args: Vec<JsValue>, base_env: Env, mut state: ExecState) -> JsValue fails { JsError } {
+    if state.call_depth >= state.limits.max_call_depth {
+        fail runtime_error(.RecursionLimit, "JavaScript call depth exceeds ${state.limits.max_call_depth}", state.steps)
+    }
+    state.call_depth = state.call_depth + 1
+    let local = base_env.clone()
+    let i: u64 = 0
+    while i < params.len() {
+        let arg = if i < args.len() { args[i].clone() } else { JsValue.Undefined }
+        env_set(mut local, params[i].clone(), arg)
+        i = i + 1
+    }
+    env_set(mut local, "arguments", JsValue.Array { items: args.clone() })
+    let flow = exec_statements(body, mut local, mut state)?
+    state.call_depth = state.call_depth - 1
+    match flow {
+        .Normal => JsValue.Undefined,
+        .Return { value } => value,
+        .Break => fail runtime_error(.RuntimeError, "break outside loop", state.steps),
+        .Continue => fail runtime_error(.RuntimeError, "continue outside loop", state.steps),
+    }
+}
+
+fn eval_expr(expr: Expr, mut env: Env, mut state: ExecState) -> JsValue fails { JsError } {
+    tick(mut state)?
+    match expr {
+        .Number { value } => JsValue.Number { value: value },
+        .Str { value } => JsValue.Str { value: value.clone() },
+        .Bool { value } => JsValue.Bool { value: value },
+        .Null => JsValue.Null,
+        .Undefined => JsValue.Undefined,
+        .Identifier { name } => match env_get(env, name) {
+            .Some(value) => value,
+            .None => fail runtime_error(.UnknownIdentifier, "undefined variable '${name}'", state.steps),
+        },
+        .Array { items } => {
+            let out: Vec<JsValue> = []
+            let i: u64 = 0
+            while i < items.len() {
+                if out.len() >= state.limits.max_array_items {
+                    fail runtime_error(.TooComplex, "array exceeds ${state.limits.max_array_items} items", state.steps)
+                }
+                out.push(eval_expr(items[i].clone(), mut env, mut state)?)
+                i = i + 1
+            }
+            JsValue.Array { items: out }
+        }
+        .Object { keys, values } => {
+            let out_keys: Vec<str> = []
+            let out_values: Vec<JsValue> = []
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                let value = eval_expr(values[i].clone(), mut env, mut state)?
+                let found = false
+                let j: u64 = 0
+                while j < out_keys.len() {
+                    if out_keys[j] == key {
+                        out_values[j] = value.clone()
+                        found = true
+                        break
+                    }
+                    j = j + 1
+                }
+                if !found {
+                    if out_keys.len() >= state.limits.max_object_keys {
+                        fail runtime_error(.TooComplex, "object exceeds ${state.limits.max_object_keys} keys", state.steps)
+                    }
+                    out_keys.push(key)
+                    out_values.push(value)
+                }
+                i = i + 1
+            }
+            JsValue.Object { keys: out_keys, values: out_values }
+        }
+        .Function { name: _name, params, body } => JsValue.Function { params: params.clone(), body: body.clone() },
+        .Unary { op, operand } => {
+            let value = eval_expr(operand, mut env, mut state)?
+            match op {
+                .Negative => JsValue.Number { value: -to_number(value) },
+                .Positive => JsValue.Number { value: to_number(value) },
+                .Not => JsValue.Bool { value: !to_bool(value) },
+            }
+        }
+        .Update { op, target, prefix } => {
+            let old = to_number(read_target(target, mut env, mut state)?)
+            let new_value = if op == .Increment { old + 1.0 } else { old - 1.0 }
+            let boxed = JsValue.Number { value: new_value }
+            assign_target(target, boxed, mut env, mut state)?
+            if prefix { boxed } else { JsValue.Number { value: old } }
+        }
+        .Binary { op, left, right } => {
+            let left_value = eval_expr(left, mut env, mut state)?
+            let right_value = eval_expr(right, mut env, mut state)?
+            apply_binary(op, left_value, right_value)
+        }
+        .Logical { op, left, right } => {
+            let left_value = eval_expr(left, mut env, mut state)?
+            if op == .And {
+                if !to_bool(left_value) { return left_value }
+            } else {
+                if to_bool(left_value) { return left_value }
+            }
+            eval_expr(right, mut env, mut state)?
+        }
+        .Conditional { condition, then_expr, else_expr } => {
+            let cond = eval_expr(condition, mut env, mut state)?
+            if to_bool(cond) {
+                eval_expr(then_expr, mut env, mut state)?
+            } else {
+                eval_expr(else_expr, mut env, mut state)?
+            }
+        }
+        .Assign { op, target, value } => {
+            let right_value = value;
+            let final_value: JsValue = JsValue.Undefined
+            if op == .Assign {
+                final_value = eval_expr(right_value, mut env, mut state)?
+            } else {
+                let current = read_target(target, mut env, mut state)?
+                let evaluated = eval_expr(right_value, mut env, mut state)?
+                let bin = if op == .AddAssign { BinaryOp.Add }
+                    else if op == .SubAssign { BinaryOp.Sub }
+                    else if op == .MulAssign { BinaryOp.Mul }
+                    else if op == .DivAssign { BinaryOp.Div }
+                    else { BinaryOp.Mod }
+                final_value = apply_binary(bin, current, evaluated)
+            }
+            assign_target(target, final_value, mut env, mut state)?
+            final_value.clone()
+        }
+        .Member { object, property } => {
+            let base = eval_expr(object, mut env, mut state)?
+            get_property(base, property)
+        }
+        .Index { object, index } => {
+            let base = eval_expr(object, mut env, mut state)?
+            let key = eval_expr(index, mut env, mut state)?
+            get_index(base, key)
+        }
+        .Call { callee, args } => {
+            let function_value = eval_expr(callee, mut env, mut state)?
+            let evaluated: Vec<JsValue> = []
+            let i: u64 = 0
+            while i < args.len() {
+                evaluated.push(eval_expr(args[i].clone(), mut env, mut state)?)
+                i = i + 1
+            }
+            match function_value {
+                .Function { params, body } => call_function(params, body, evaluated, env, mut state)?,
+                _ => fail runtime_error(.TypeError, "value is not callable", state.steps),
+            }
+        }
+    }
+}
+
+fn eval_optional_condition(expr: Option<Expr>, mut env: Env, mut state: ExecState) -> bool fails { JsError } {
+    match expr {
+        .Some(e) => to_bool(eval_expr(e, mut env, mut state)?),
+        .None => true,
+    }
+}
+
+fn eval_optional_update(expr: Option<Expr>, mut env: Env, mut state: ExecState) -> () fails { JsError } {
+    match expr {
+        .Some(e) => {
+            let _ = eval_expr(e, mut env, mut state)?
+        }
+        .None => {},
+    }
+}
+
+fn exec_statements(statements: Vec<Stmt>, mut env: Env, mut state: ExecState) -> Flow fails { JsError } {
+    let i: u64 = 0
+    while i < statements.len() {
+        match statements[i].clone() {
+            .FunctionDecl { name, params, body } => {
+                env_set(mut env, name, JsValue.Function { params: params, body: body })
+            }
+            _ => {}
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < statements.len() {
+        let stmt = statements[i].clone()
+        let declare = match stmt { .FunctionDecl { .. } => true, _ => false }
+        if !declare {
+            let flow = exec_statement(stmt, mut env, mut state)?
+            match flow {
+                .Normal => {},
+                _ => return flow,
+            }
+        }
+        i = i + 1
+    }
+    Flow.Normal
+}
+
+fn exec_statement(stmt: Stmt, mut env: Env, mut state: ExecState) -> Flow fails { JsError } {
+    tick(mut state)?
+    match stmt {
+        .Declare { bindings } => {
+            let i: u64 = 0
+            while i < bindings.len() {
+                let binding = bindings[i].clone()
+                let value = match binding.init {
+                    .Some(expr) => eval_expr(expr, mut env, mut state)?,
+                    .None => JsValue.Undefined,
+                }
+                env_set(mut env, binding.name, value)
+                i = i + 1
+            }
+            Flow.Normal
+        }
+        .FunctionDecl { .. } => Flow.Normal,
+        .Expr { expr } => {
+            let value = eval_expr(expr, mut env, mut state)?
+            state.last_value = value
+            Flow.Normal
+        }
+        .Return { value } => {
+            let result = match value {
+                .Some(expr) => eval_expr(expr, mut env, mut state)?,
+                .None => JsValue.Undefined,
+            }
+            Flow.Return { value: result }
+        }
+        .If { condition, then_body, else_body } => {
+            let cond = eval_expr(condition, mut env, mut state)?
+            if to_bool(cond) {
+                exec_statements(then_body, mut env, mut state)?
+            } else {
+                exec_statements(else_body, mut env, mut state)?
+            }
+        }
+        .While { condition, body } => {
+            let loop_condition = condition.clone()
+            let loop_body = body.clone()
+            while true {
+                tick(mut state)?
+                let cond = eval_expr(loop_condition, mut env, mut state)?
+                if !to_bool(cond) { break }
+                let flow = exec_statements(loop_body, mut env, mut state)?
+                match flow {
+                    .Normal => {},
+                    .Continue => continue,
+                    .Break => break,
+                    .Return { value } => return Flow.Return { value: value },
+                }
+            }
+            Flow.Normal
+        }
+        .For { init, condition, update, body } => {
+            let loop_condition = condition.clone()
+            let loop_update = update.clone()
+            let loop_body = body.clone()
+            match init {
+                .Some(init_stmt) => {
+                    let flow = exec_statement(init_stmt, mut env, mut state)?
+                    match flow {
+                        .Return { value } => return Flow.Return { value: value },
+                        .Break => return Flow.Normal,
+                        _ => {},
+                    }
+                }
+                .None => {},
+            }
+            while true {
+                tick(mut state)?
+                if !eval_optional_condition(loop_condition, mut env, mut state)? {
+                    break
+                }
+                let flow = exec_statements(loop_body, mut env, mut state)?
+                match flow {
+                    .Return { value } => return Flow.Return { value: value },
+                    .Break => break,
+                    _ => {},
+                }
+                eval_optional_update(loop_update, mut env, mut state)?
+            }
+            Flow.Normal
+        }
+        .Block { body } => exec_statements(body, mut env, mut state)?,
+        .Break => Flow.Break,
+        .Continue => Flow.Continue,
+    }
+}
+
+pub fn evaluate(source: str, limits: JsLimits) -> JsValue fails { JsError } {
+    let program = parse(source, limits)?
+    let env = Env { names: [], values: [] }
+    let state = ExecState { limits: limits, steps: 0, call_depth: 0, last_value: JsValue.Undefined }
+    let flow = exec_statements(program, mut env, mut state)?
+    match flow {
+        .Normal => state.last_value,
+        .Return { .. } => fail runtime_error(.RuntimeError, "return outside function", state.steps),
+        .Break => fail runtime_error(.RuntimeError, "break outside loop", state.steps),
+        .Continue => fail runtime_error(.RuntimeError, "continue outside loop", state.steps),
+    }
+}

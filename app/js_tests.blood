@@ -1,0 +1,169 @@
+namespace app.js
+
+priv fn error_kind_name(kind: JsErrorKind) -> str {
+    match kind {
+        .InvalidToken => "InvalidToken",
+        .MalformedInput => "MalformedInput",
+        .UnsupportedSyntax => "UnsupportedSyntax",
+        .TooComplex => "TooComplex",
+        .Timeout => "Timeout",
+        .RecursionLimit => "RecursionLimit",
+        .UnknownIdentifier => "UnknownIdentifier",
+        .RuntimeError => "RuntimeError",
+        .TypeError => "TypeError",
+    }
+}
+
+priv fn error_kind(source: str, limits: JsLimits) -> str {
+    try {
+        let _ = evaluate(source, limits)?
+        "none"
+    } catch {
+        e => error_kind_name(e.kind)
+    }
+}
+
+priv fn number_value(input: JsValue) -> f64 {
+    match input {
+        .Number { value } => value,
+        _ => std.f64.NAN,
+    }
+}
+
+priv fn bool_value(input: JsValue) -> bool {
+    match input {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn string_value(input: JsValue) -> str {
+    match input {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+test "js lexer and parser expose bounded program structure" {
+    let tokens = lex("var x = 1; // comment\n/* block */ x + 2", default_limits())?
+    assert tokens.len() == 9
+    assert tokens[0].text == "var"
+    assert tokens[0].kind == .Word
+    assert tokens[1].text == "x"
+    assert tokens[2].text == "="
+    assert tokens[3].kind == .Number
+    let program = parse("1 + 2;", default_limits())?
+    assert program.len() == 1
+}
+
+test "js evaluates precedence numeric operators and comparisons" {
+    assert number_value(evaluate("1 + 2 * 3", default_limits())?) == 7.0
+    assert number_value(evaluate("(1 + 2) * 3", default_limits())?) == 9.0
+    assert number_value(evaluate("10 / 4", default_limits())?) == 2.5
+    assert number_value(evaluate("10 % 3", default_limits())?) == 1.0
+    assert number_value(evaluate("-3 + +2", default_limits())?) == -1.0
+    assert number_value(evaluate("1 / 0", default_limits())?) == std.f64.INFINITY
+    assert number_value(evaluate("-1 / 0", default_limits())?) == -std.f64.INFINITY
+    assert std.f64.is_nan(number_value(evaluate("0 / 0", default_limits())?))
+    assert std.f64.is_nan(number_value(evaluate("1 % 0", default_limits())?))
+}
+
+test "js evaluates boolean logic equality and conditional expressions" {
+    assert bool_value(evaluate("1 < 2 && 2 <= 2 && 3 > 2 && 3 >= 3", default_limits())?)
+    assert !bool_value(evaluate("1 > 2 || 2 > 3", default_limits())?)
+    assert bool_value(evaluate("0 == false", default_limits())?)
+    assert bool_value(evaluate("1 == '1'", default_limits())?)
+    assert !bool_value(evaluate("1 === '1'", default_limits())?)
+    assert bool_value(evaluate("1 !== '1'", default_limits())?)
+    assert bool_value(evaluate("null == undefined", default_limits())?)
+    assert !bool_value(evaluate("null === undefined", default_limits())?)
+    assert number_value(evaluate("true ? 10 : 20", default_limits())?) == 10.0
+    assert !bool_value(evaluate("false ? true : false", default_limits())?)
+    assert string_value(evaluate("1 && 'right'", default_limits())?) == "right"
+    assert number_value(evaluate("0 || 42", default_limits())?) == 42.0
+}
+
+test "js evaluates strings escapes length and concatenation" {
+    assert string_value(evaluate("'hello'", default_limits())?) == "hello"
+    assert string_value(evaluate("'a\\nb'", default_limits())?) == "a\nb"
+    assert string_value(evaluate("'it\\'s ok'", default_limits())?) == "it's ok"
+    assert string_value(evaluate("\"quoted\"", default_limits())?) == "quoted"
+    assert string_value(evaluate("'a' + 1 + true", default_limits())?) == "a1true"
+    assert number_value(evaluate("'hello'.length", default_limits())?) == 5.0
+    assert string_value(evaluate("'abc'[1]", default_limits())?) == "b"
+}
+
+test "js evaluates arrays objects and member mutations" {
+    assert number_value(evaluate("var a = [1, 2, 3]; a[1] = 5; a[0] + a[1] + a[2]", default_limits())?) == 9.0
+    assert number_value(evaluate("var a = [1, 2]; a[4] = 9; a.length", default_limits())?) == 5.0
+    let sparse = evaluate("var a = [1, 2]; a[4] = 9; a[3]", default_limits())?
+    assert sparse == JsValue.Undefined
+}
+
+test "js evaluates object literals members and nested assignment" {
+    assert number_value(evaluate("var o = {a: 1, b: 2}; o.b = 5; o['a'] + o.b", default_limits())?) == 6.0
+    assert number_value(evaluate("var x = 4; var o = {x}; o.x", default_limits())?) == 4.0
+    assert number_value(evaluate("var o = {inner: {x: 1}}; o.inner.x = 7; o.inner.x", default_limits())?) == 7.0
+    assert bool_value(evaluate("var o = {'a': 1}; o.a === 1", default_limits())?)
+}
+
+test "js evaluates functions calls recursion and arguments" {
+    assert number_value(evaluate("function add(a, b) { return a + b; } add(2, 3)", default_limits())?) == 5.0
+    assert number_value(evaluate("var f = function (x) { return x * 2; }; f(4)", default_limits())?) == 8.0
+    assert number_value(evaluate("function fact(n) { if (n <= 1) { return 1; } return n * fact(n - 1); } fact(5)", default_limits())?) == 120.0
+    assert number_value(evaluate("function count() { return arguments.length; } count(1, 2, 3)", default_limits())?) == 3.0
+    assert number_value(evaluate("f(); function f() { return 3; }", default_limits())?) == 3.0
+}
+
+test "js evaluates loops updates assignment and comments" {
+    assert number_value(evaluate("var sum = 0; for (var i = 0; i < 5; i++) { sum += i; } sum", default_limits())?) == 10.0
+    assert number_value(evaluate("var x = 1; x += 2; x *= 3; x++; x", default_limits())?) == 10.0
+    assert number_value(evaluate("var x = 5; var y = x++ + ++x; y", default_limits())?) == 12.0
+    assert number_value(evaluate("var x = 5; while (x > 0) { x--; if (x == 2) { break; } } x", default_limits())?) == 2.0
+    assert number_value(evaluate("var sum = 0; for (var i = 0; i < 10; i++) { if (i % 2 == 0) { continue; } if (i > 7) { break; } sum += i; } sum", default_limits())?) == 16.0
+    assert number_value(evaluate("// line\nvar x = 1; /* block */ x + 2", default_limits())?) == 3.0
+}
+
+test "js rejects malformed input and invalid runtime operations" {
+    assert error_kind("function f( {", default_limits()) == "MalformedInput"
+    assert error_kind("var x = 1 + ;", default_limits()) == "MalformedInput"
+    assert error_kind("var s = 'unterminated", default_limits()) == "MalformedInput"
+    assert error_kind("var x = 1abc;", default_limits()) == "InvalidToken"
+    assert error_kind("var x = missing;", default_limits()) == "UnknownIdentifier"
+    assert error_kind("var x = 1; x();", default_limits()) == "TypeError"
+    assert error_kind("return 1;", default_limits()) == "RuntimeError"
+    assert error_kind("var o = {a: 1}; o.a.b = 2;", default_limits()) == "TypeError"
+    let limits = JsLimits { max_steps: 20 }
+    assert error_kind("while (true) {}", limits) == "Timeout"
+    assert error_kind("for (;;) {}", limits) == "Timeout"
+    let recursion_limits = JsLimits { max_call_depth: 8 }
+    assert error_kind("function f(n) { return f(n + 1); } f(0)", recursion_limits) == "RecursionLimit"
+    let array_limits = JsLimits { max_array_items: 5 }
+    assert error_kind("var a = []; a[10] = 1;", array_limits) == "TooComplex"
+    let object_limits = JsLimits { max_object_keys: 2 }
+    assert error_kind("var o = {a: 1, b: 2, c: 3};", object_limits) == "TooComplex"
+    let source_limits = JsLimits { max_source_bytes: 4 }
+    assert error_kind("var x = 1;", source_limits) == "TooComplex"
+    let string_limits = JsLimits { max_string_bytes: 3 }
+    assert error_kind("var s = 'abcd';", string_limits) == "TooComplex"
+}
+
+test "js rejects unsupported syntax explicitly" {
+    assert error_kind("class A {}", default_limits()) == "UnsupportedSyntax"
+    assert error_kind("var f = () => 1;", default_limits()) == "UnsupportedSyntax"
+    assert error_kind("var x = `hi`;", default_limits()) == "UnsupportedSyntax"
+    assert error_kind("var x = 1 << 2;", default_limits()) == "UnsupportedSyntax"
+    assert error_kind("var x = 1 & 2;", default_limits()) == "UnsupportedSyntax"
+    assert error_kind("try { var x = 1; } catch (e) {}", default_limits()) == "UnsupportedSyntax"
+    assert error_kind("var x = new Foo();", default_limits()) == "UnsupportedSyntax"
+    assert error_kind("var x = 1 ?? 2;", default_limits()) == "UnsupportedSyntax"
+    assert error_kind("function f() { return typeof 1; }", default_limits()) == "UnsupportedSyntax"
+}
+
+test "js evaluation is deterministic" {
+    let source = "function fact(n) { if (n <= 1) { return 1; } return n * fact(n - 1); } fact(6)"
+    let first = evaluate(source, default_limits())?
+    let second = evaluate(source, default_limits())?
+    assert first == second
+    assert number_value(first) == 720.0
+}
