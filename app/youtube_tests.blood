@@ -53,6 +53,20 @@ test "player_video fixture parses metadata, formats, and generic mapping" {
         assert generic.format_id == f251.format_id
         assert generic.ext == f251.ext
         assert generic.protocol == f251.protocol
+        assert generic.vcodec == f251.vcodec
+        assert generic.acodec == f251.acodec
+        assert generic.width == f251.width
+        assert generic.height == f251.height
+        assert generic.fps == f251.fps
+        assert generic.tbr == f251.tbr
+        assert generic.abr == f251.abr
+        assert generic.vbr == f251.vbr
+        assert generic.filesize == f251.filesize
+        assert generic.filesize_approx == f251.filesize_approx
+        assert generic.asr == f251.asr
+        assert generic.audio_channels == f251.audio_channels
+        assert generic.format_note == f251.format_note
+        assert generic.dynamic_range == f251.dynamic_range
         assert generic.quality == f251.quality
     }
 }
