@@ -158,8 +158,8 @@ test "playlist fixture parses metadata and modern lockup entries" {
         assert playlist.description == .Some("Searches can become stories. Some are inspiring, some change the way we see the world, and some just make us laugh. Here are a few of our favorites.")
         assert playlist.uploader == .Some("Google Search Stories")
         assert playlist.view_count == .Some(102768)
-        assert playlist.thumbnail_url == .Some("https://i.ytimg.example.test/thumb.jpg")
-        assert playlist.thumbnails.len() == 1
+        assert playlist.thumbnail_url == .Some("https://i.ytimg.example.test/thumb-micro.jpg")
+        assert playlist.thumbnails.len() == 5
         assert playlist.entries.len() == 3
 
         let first = playlist.entries[0]
