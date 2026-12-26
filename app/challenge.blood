@@ -206,6 +206,9 @@ priv fn challenge_normalize_http_url(raw: str) -> Option<str> {
     }
     let scheme = lower[..scheme_len].clone()
     let rest = trimmed[scheme_len..].clone()
+    if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#") {
+        return Option<str>.None
+    }
     Option<str>.Some("${scheme}${rest}")
 }
 
@@ -310,6 +313,7 @@ priv fn challenge_map_js_error(kind: app.js.JsErrorKind) -> ChallengeError {
 }
 
 pub fn url_has_n(url: str) -> bool {
+    if url.len() > MAX_CHALLENGE_URL_BYTES { return false }
     match challenge_query_param(url, "n") {
         .Some(_) => true,
         .None => false,
@@ -426,6 +430,15 @@ pub fn decipher_cipher_prepared(
     limits: app.js.JsLimits,
 ) -> str fails { ChallengeError } {
     let data = parse_cipher(cipher)?
+    decipher_cipher_data_prepared(program, functions, data, limits)?
+}
+
+pub fn decipher_cipher_data_prepared(
+    program: app.js.JsProgram,
+    functions: ChallengeFunctions,
+    data: CipherData,
+    limits: app.js.JsLimits,
+) -> str fails { ChallengeError } {
     let url = match data.s {
         .Some(signature) => {
             let solved = solve_prepared(program, functions.sig_name, signature, limits)?
@@ -450,6 +463,14 @@ pub fn decipher_cipher(
     cipher: str,
     limits: app.js.JsLimits,
 ) -> str fails { ChallengeError } {
+    let data = parse_cipher(cipher)?
+    match data.s {
+        .None => match data.n {
+            .None => return data.url,
+            .Some(_) => {},
+        },
+        .Some(_) => {},
+    }
     let program = prepare(source, limits)?
-    decipher_cipher_prepared(program, functions, cipher, limits)?
+    decipher_cipher_data_prepared(program, functions, data, limits)?
 }

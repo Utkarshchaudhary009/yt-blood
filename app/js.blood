@@ -2487,6 +2487,7 @@ pub fn evaluate(source: str, limits: JsLimits) -> JsValue fails { JsError } {
 pub struct JsProgram {
     priv env: Env
     priv last_value: JsValue
+    priv steps: u64
 }
 
 pub fn prepare_program(source: str, limits: JsLimits) -> JsProgram fails { JsError } {
@@ -2495,7 +2496,7 @@ pub fn prepare_program(source: str, limits: JsLimits) -> JsProgram fails { JsErr
     let state = ExecState { limits: limits, steps: 0, call_depth: 0, last_value: JsValue.Undefined }
     let flow = exec_statements(program, mut env, mut state)?
     match flow {
-        .Normal => JsProgram { env: env, last_value: state.last_value.clone() },
+        .Normal => JsProgram { env: env, last_value: state.last_value.clone(), steps: state.steps },
         .Return { .. } => fail runtime_error(.RuntimeError, "return outside function", state.steps),
         .Break => fail runtime_error(.RuntimeError, "break outside loop", state.steps),
         .Continue => fail runtime_error(.RuntimeError, "continue outside loop", state.steps),
@@ -2503,7 +2504,7 @@ pub fn prepare_program(source: str, limits: JsLimits) -> JsProgram fails { JsErr
 }
 
 pub fn call_program(program: JsProgram, name: str, args: Vec<JsValue>, limits: JsLimits) -> JsValue fails { JsError } {
-    let state = ExecState { limits: limits, steps: 0, call_depth: 0, last_value: program.last_value.clone() }
+    let state = ExecState { limits: limits, steps: program.steps, call_depth: 0, last_value: program.last_value.clone() }
     let target: JsValue = if name.is_empty() {
         program.last_value.clone()
     } else {

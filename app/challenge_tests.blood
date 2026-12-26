@@ -279,3 +279,76 @@ test "challenge prepared programs and youtube deciphering are reusable and idemp
             == deciphered.formats[1]
     }
 }
+
+test "challenge validates cipher URLs and prepares only when execution is needed" {
+    let limits = app.js.default_limits()
+    let functions = app.challenge.ChallengeFunctions { sig_name: "sig", n_name: "n" }
+    let no_host: Option<app.challenge.ChallengeError> = try {
+        let _ = app.challenge.parse_cipher("url=https%3A%2F%2F")?
+        Option<app.challenge.ChallengeError>.None
+    } catch {
+        e => .Some(e)
+    }
+    match no_host {
+        .Some(error) => assert error.kind == .InvalidCipher,
+        .None => assert false,
+    }
+    let plain = app.challenge.decipher_cipher(
+        "function broken( {",
+        functions,
+        "url=https%3A%2F%2Fmedia.example.test%2Fvideoplayback%3Fitag%3D18",
+        limits,
+    )?
+    assert plain == "https://media.example.test/videoplayback?itag=18"
+    let malformed: Option<app.challenge.ChallengeError> = try {
+        let _ = app.challenge.decipher_cipher("function broken( {", functions, "s=abc", limits)?
+        Option<app.challenge.ChallengeError>.None
+    } catch {
+        e => .Some(e)
+    }
+    match malformed {
+        .Some(error) => assert error.kind == .InvalidCipher,
+        .None => assert false,
+    }
+}
+
+test "youtube decipher APIs reject oversized URLs without unbounded preflight" {
+    provide { std.sys.Host } {
+        let source = challenge_test_fixture("tests/fixtures/youtube/challenge_player.js")?
+        let limits = app.js.default_limits()
+        let functions = app.challenge.ChallengeFunctions { sig_name: "sig", n_name: "n" }
+        let huge = "https://media.example.test/vp?x=${challenge_repeat_char("a", 4100)}"
+        assert !app.challenge.url_has_n(huge)
+        let huge_format = app.youtube.YoutubeFormat {
+            format_id: "big",
+            url: Option<str>.Some(huge),
+            mime_type: "video/mp4",
+            ext: "mp4",
+            protocol: "https",
+            vcodec: "none",
+            acodec: "none",
+        }
+        let single: Option<app.youtube.YoutubeError> = try {
+            let _ = app.youtube.decipher_format(huge_format, source, functions, limits)?
+            Option<app.youtube.YoutubeError>.None
+        } catch {
+            e => .Some(e)
+        }
+        match single {
+            .Some(error) => assert error.kind == .ChallengeFailed,
+            .None => assert false,
+        }
+        let formats: Vec<app.youtube.YoutubeFormat> = []
+        formats.push(huge_format.clone())
+        let many: Option<app.youtube.YoutubeError> = try {
+            let _ = app.youtube.decipher_formats(formats, source, functions, limits)?
+            Option<app.youtube.YoutubeError>.None
+        } catch {
+            e => .Some(e)
+        }
+        match many {
+            .Some(error) => assert error.kind == .ChallengeFailed,
+            .None => assert false,
+        }
+    }
+}

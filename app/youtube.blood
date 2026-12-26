@@ -1604,7 +1604,7 @@ priv fn format_needs_challenge(format: YoutubeFormat) -> bool {
         return true
     }
     match format.url {
-        .Some(url) => app.challenge.url_has_n(url),
+        .Some(url) => url.len() > app.challenge.MAX_CHALLENGE_URL_BYTES || app.challenge.url_has_n(url),
         .None => false,
     }
 }

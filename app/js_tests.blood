@@ -303,3 +303,31 @@ test "js native searches honor interpreter step budget" {
     assert number_value(evaluate("var s = '${haystack}'; s.length", limits)?) == 512.0
     assert error_kind("var s = '${haystack}'; s.indexOf('${needle}')", limits) == "Timeout"
 }
+
+priv fn js_test_declarations(count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out = "${out}var a${i} = 0; "
+        i = i + 1
+    }
+    out
+}
+
+test "js prepared programs preserve preparation step usage" {
+    let source = "${js_test_declarations(50)}function f(x) { return x; }"
+    let args: Vec<JsValue> = []
+    args.push(JsValue.Str { value: "ok" })
+    let program = prepare_program(source, JsLimits { max_steps: 100 })?
+    let tight: Option<JsError> = try {
+        let _ = call_program(program, "f", args, JsLimits { max_steps: 100 })?
+        Option<JsError>.None
+    } catch {
+        e => .Some(e)
+    }
+    match tight {
+        .Some(error) => assert error.kind == .Timeout,
+        .None => assert false,
+    }
+    assert string_value(call_program(program, "f", args, JsLimits { max_steps: 200 })?) == "ok"
+}
