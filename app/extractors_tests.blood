@@ -795,6 +795,9 @@ test "extract_page validates requests, invokes handlers, and maps plugin failure
 test "resolve_url handles absolute, relative, query, fragment, and rejected forms" {
     let cases: [(str, str, str)] = [
         ("https://example.com/a/b/page.html", "https://cdn.example/x.mp4", "https://cdn.example/x.mp4"),
+        ("https://example.com/a/b/page.html", "HTTPS://CDN.Example/X.mp4", "https://CDN.Example/X.mp4"),
+        ("HTTPS://EXAMPLE.COM/a/b", "HTTP://cdn.example/x.mp4", "http://cdn.example/x.mp4"),
+        ("HTTPS://EXAMPLE.COM/a/b", "//cdn.example/x.mp4", "https://cdn.example/x.mp4"),
         ("https://example.com/a/b/page.html", "//cdn.example/x.mp4", "https://cdn.example/x.mp4"),
         ("http://example.com/a/b/page.html", "//cdn.example/x.mp4", "http://cdn.example/x.mp4"),
         ("https://example.com/a/b/page.html", "/root/x.mp4", "https://example.com/root/x.mp4"),
