@@ -1,0 +1,905 @@
+namespace app.extractors
+
+priv struct ErrorCapture {
+    kind: ExtractErrorKind
+    message: str
+}
+
+priv struct ErrorRun {
+    error: ErrorCapture
+    sent: Vec<app.http.Request>
+    sleeps: Vec<u64>
+}
+
+priv fn require_error(capture: Option<ErrorCapture>) -> ErrorCapture {
+    match capture {
+        .Some(value) => ErrorCapture { kind: value.kind, message: value.message.clone() },
+        .None => {
+            assert false
+            ErrorCapture { kind: .Network, message: "" }
+        },
+    }
+}
+
+priv fn make_url_target(url: str) -> app.targets.Target {
+    app.targets.Target {
+        original: url.clone(),
+        canonical: url.clone(),
+        kind: .Url,
+        id: "",
+    }
+}
+
+priv fn make_video_target(url: str) -> app.targets.Target {
+    app.targets.Target {
+        original: url.clone(),
+        canonical: url.clone(),
+        kind: .Video,
+        id: "dQw4w9WgXcQ",
+    }
+}
+
+priv fn make_input(url: str, content_type: Option<str>, body: str) -> ExtractionInput {
+    ExtractionInput {
+        url: url.clone(),
+        content_type: content_type.clone(),
+        body: body.clone(),
+    }
+}
+
+priv fn route_error(registry: ExtractorRegistry, target: app.targets.Target) -> Option<ErrorCapture> {
+    try {
+        let _ = route(registry, target)?
+        .None
+    } catch {
+        e => .Some(ErrorCapture { kind: e.kind, message: e.message.clone() })
+    }
+}
+
+priv fn register_error(registry: ExtractorRegistry, extractor: Extractor) -> Option<ErrorCapture> {
+    let scratch = registry.clone()
+    try {
+        register(mut scratch, extractor)?
+        .None
+    } catch {
+        e => .Some(ErrorCapture { kind: e.kind, message: e.message.clone() })
+    }
+}
+
+priv fn parse_error(input: ExtractionInput) -> Option<ErrorCapture> {
+    try {
+        let _ = parse_generic(input)?
+        .None
+    } catch {
+        e => .Some(ErrorCapture { kind: e.kind, message: e.message.clone() })
+    }
+}
+
+priv fn page_error(extractor: Extractor, input: ExtractionInput) -> Option<ErrorCapture> {
+    try {
+        let _ = extract_page(extractor, input)?
+        .None
+    } catch {
+        e => .Some(ErrorCapture { kind: e.kind, message: e.message.clone() })
+    }
+}
+
+priv fn always_match(target: app.targets.Target) -> bool {
+    let _ = target
+    true
+}
+
+priv fn never_match(target: app.targets.Target) -> bool {
+    let _ = target
+    false
+}
+
+priv fn matches_example(target: app.targets.Target) -> bool {
+    target.canonical.starts_with("https://example.com/")
+}
+
+priv fn extract_example(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    .Ok { value: ExtractedMedia {
+        extractor_key: "example",
+        extractor: "Example",
+        id: "custom-id",
+        title: .Some("Custom"),
+        webpage_url: input.url.clone(),
+        formats: [ExtractedFormat {
+            format_id: "example-1",
+            url: "https://cdn.example/custom.mp4",
+            ext: .Some("mp4"),
+            protocol: "http",
+            mime_type: .Some("video/mp4"),
+        }],
+    } }
+}
+
+priv fn extract_failure(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    let _ = input
+    .Err { error: ExtractError { kind: .NoMedia, message: "fixture failure: media missing" } }
+}
+
+priv fn extract_with_error(
+    target: app.targets.Target,
+    fetch: app.http.Request -> std.Result<app.http.Response, app.http.HttpError>,
+) -> ErrorCapture {
+    let captured: Option<ErrorCapture> = try {
+        let _ = extract_with(builtin_registry(), target, fetch)?
+        .None
+    } catch {
+        e => .Some(ErrorCapture { kind: e.kind, message: e.message.clone() })
+    }
+    require_error(captured)
+}
+
+priv fn base_media() -> ExtractedMedia {
+    ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id: "abc",
+        title: .Some("Title"),
+        webpage_url: "https://example.com/v",
+        formats: [ExtractedFormat {
+            format_id: "generic-1",
+            url: "https://example.com/v.mp4",
+            ext: .Some("mp4"),
+            protocol: "http",
+            mime_type: .Some("video/mp4"),
+            width: .Some(1280),
+            height: .Some(720),
+        }],
+    }
+}
+
+priv fn media_with_format(format: ExtractedFormat) -> ExtractedMedia {
+    ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id: "abc",
+        webpage_url: "https://example.com/v",
+        formats: [format.clone()],
+    }
+}
+
+priv fn base_format() -> ExtractedFormat {
+    ExtractedFormat {
+        format_id: "generic-1",
+        url: "https://example.com/v.mp4",
+        ext: .Some("mp4"),
+        protocol: "http",
+        mime_type: .Some("video/mp4"),
+        width: .Some(1280),
+        height: .Some(720),
+    }
+}
+
+priv fn validate_error_kind(media: ExtractedMedia, key: str, name: str) -> Option<ExtractErrorKind> {
+    try {
+        validate_media(media, key, name)?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+}
+
+priv fn normalize_mime_error_kind(raw: Option<str>) -> Option<ExtractErrorKind> {
+    try {
+        let _ = normalize_mime(raw)?
+        .None
+    } catch {
+        e => .Some(e.kind)
+    }
+}
+
+test "registry routes generic pages and reports unknown URLs" {
+    let registry = builtin_registry()
+    assert registry.extractors.len() == 1
+    assert registry.extractors[0].key == "generic"
+    assert registry.extractors[0].name == "Generic"
+    assert registry.extractors[0].priority == 0
+
+    let target = make_url_target("https://example.com/watch/demo")
+    let best = find_best(registry, target)
+    if best is .Some(found) {
+        assert found.key == "generic"
+    } else {
+        assert false
+    }
+    let routed = route(registry, target)?
+    assert routed.key == "generic"
+
+    let video = make_video_target("https://www.youtube.com/watch?v=dQw4w9WgXcQ&token=topsecret")
+    assert find_best(registry, video) is .None
+    let err = require_error(route_error(registry, video))
+    assert err.kind == .UnsupportedUrl
+    assert err.message.contains("token=[REDACTED]")
+    assert !err.message.contains("topsecret")
+
+    assert generic_matches(make_url_target("https://example.com/v"))
+    assert generic_matches(make_url_target("http://example.com/v"))
+    assert !generic_matches(make_video_target("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+    let ftp = app.targets.Target {
+        original: "ftp://example.com/v",
+        canonical: "ftp://example.com/v",
+        kind: .Url,
+        id: "",
+    }
+    assert !generic_matches(ftp)
+}
+
+test "registry validates registration, priorities, duplicates, and caps" {
+    let empty = empty_registry()
+    assert empty.extractors.is_empty()
+    let unknown = make_url_target("https://example.com/v")
+    let unknown_err = require_error(route_error(empty, unknown))
+    assert unknown_err.kind == .UnsupportedUrl
+    assert unknown_err.message.contains("https://example.com/v")
+
+    let registry = empty_registry()
+    let low = Extractor {
+        key: "low",
+        name: "Low",
+        priority: 1,
+        matches: always_match,
+        extract: generic_extract,
+    }
+    register(mut registry, low)?
+    let peer = Extractor {
+        key: "peer",
+        name: "Peer",
+        priority: 1,
+        matches: always_match,
+        extract: generic_extract,
+    }
+    register(mut registry, peer)?
+    let tied = route(registry, unknown)?
+    assert tied.key == "low"
+
+    let high = Extractor {
+        key: "high",
+        name: "High",
+        priority: 5,
+        matches: always_match,
+        extract: generic_extract,
+    }
+    register(mut registry, high)?
+    let winner = route(registry, unknown)?
+    assert winner.key == "high"
+
+    let duplicate = Extractor {
+        key: "high",
+        name: "Duplicate",
+        priority: 99,
+        matches: always_match,
+        extract: generic_extract,
+    }
+    let duplicate_err = require_error(register_error(registry, duplicate))
+    assert duplicate_err.kind == .DuplicateExtractor
+    assert duplicate_err.message.contains("'high'")
+
+    let invalid_key = Extractor {
+        key: "Bad Key",
+        name: "Bad",
+        priority: 0,
+        matches: never_match,
+        extract: generic_extract,
+    }
+    assert require_error(register_error(registry, invalid_key)).kind == .InvalidExtractor
+    let long_key = Extractor {
+        key: "k".repeat(MAX_KEY_BYTES + 1),
+        name: "Long",
+        priority: 0,
+        matches: never_match,
+        extract: generic_extract,
+    }
+    assert require_error(register_error(registry, long_key)).kind == .InvalidExtractor
+    let empty_name = Extractor {
+        key: "empty-name",
+        name: "",
+        priority: 0,
+        matches: never_match,
+        extract: generic_extract,
+    }
+    assert require_error(register_error(registry, empty_name)).kind == .InvalidExtractor
+    let long_name = Extractor {
+        key: "long-name",
+        name: "n".repeat(MAX_NAME_BYTES + 1),
+        priority: 0,
+        matches: never_match,
+        extract: generic_extract,
+    }
+    assert require_error(register_error(registry, long_name)).kind == .InvalidExtractor
+
+    let many = empty_registry()
+    let i: u64 = 0
+    while i < MAX_EXTRACTORS {
+        let item = Extractor {
+            key: "k${i}",
+            name: "N",
+            priority: 0,
+            matches: never_match,
+            extract: generic_extract,
+        }
+        register(mut many, item)?
+        i += 1
+    }
+    assert many.extractors.len() == MAX_EXTRACTORS
+    let extra = Extractor {
+        key: "overflow",
+        name: "Overflow",
+        priority: 0,
+        matches: never_match,
+        extract: generic_extract,
+    }
+    let overflow_err = require_error(register_error(many, extra))
+    assert overflow_err.kind == .InvalidExtractor
+    assert overflow_err.message.contains("${MAX_EXTRACTORS}")
+}
+
+test "full generic page fixture maps metadata and formats" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractors/full_video.html")?
+        let input = make_input(
+            "https://example.com/watch/demo-media?x=1#top",
+            .Some("text/html; charset=utf-8"),
+            body,
+        )
+        let media = parse_generic(input)?
+        assert media.extractor_key == "generic"
+        assert media.extractor == "Generic"
+        assert media.id == "demo-media"
+        assert media.title == .Some("Demo & Title 🎬")
+        assert media.uploader == .Some("Demo & Uploader")
+        assert media.duration == .Some(93)
+        assert media.description == .Some("Line one line two")
+        assert media.thumbnail_url == .Some("https://example.com/secure/poster.jpg")
+        assert media.webpage_url == "https://example.com/watch/demo-media?x=1#top"
+
+        assert media.formats.len() == 4
+        assert media.formats[0].format_id == "generic-1"
+        assert media.formats[0].url == "https://example.com/media/clip.mp4"
+        assert media.formats[0].ext == .Some("mp4")
+        assert media.formats[0].protocol == "http"
+        assert media.formats[0].mime_type == .Some("video/mp4")
+        assert media.formats[0].width == .Some(1920)
+        assert media.formats[0].height == .Some(1080)
+
+        assert media.formats[1].format_id == "generic-2"
+        assert media.formats[1].url == "https://example.com/files/clip.webm"
+        assert media.formats[1].ext == .Some("webm")
+        assert media.formats[1].mime_type == .Some("video/webm")
+        assert media.formats[1].width == .Some(1920)
+        assert media.formats[1].height == .Some(1080)
+
+        assert media.formats[2].format_id == "generic-3"
+        assert media.formats[2].url == "https://example.com/watch/dup.mp4"
+        assert media.formats[2].ext == .Some("mp4")
+        assert media.formats[2].mime_type == .Some("video/mp4")
+
+        assert media.formats[3].format_id == "generic-4"
+        assert media.formats[3].url == "https://cdn.example/video.m3u8"
+        assert media.formats[3].ext == .Some("m3u8")
+        assert media.formats[3].mime_type == .Some("application/x-mpegurl")
+    }
+}
+
+test "minimal generic page fixture uses title, poster, and URL fallbacks" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractors/minimal_video.html")?
+        let input = make_input(
+            "https://media.example/path/clip.webm?token=secret",
+            .None,
+            body,
+        )
+        let media = parse_generic(input)?
+        assert media.id == "clip"
+        assert media.title == .Some("Minimal & Video")
+        assert media.uploader == .None
+        assert media.duration == .None
+        assert media.description == .None
+        assert media.thumbnail_url == .Some("https://media.example/thumb.png")
+        assert media.formats.len() == 1
+        assert media.formats[0].format_id == "generic-1"
+        assert media.formats[0].url == "https://media.example/path/clip.mp4"
+        assert media.formats[0].ext == .Some("mp4")
+        assert media.formats[0].protocol == "http"
+        assert media.formats[0].mime_type == .None
+        assert media.formats[0].width == .None
+        assert media.formats[0].height == .None
+
+        let fallback = parse_generic(make_input(
+            "https://media.example/",
+            .None,
+            "<video src='/v.mp4'></video>",
+        ))?
+        assert fallback.id == "media.example"
+        assert fallback.title == .Some("video")
+        assert fallback.thumbnail_url == .None
+        assert fallback.formats[0].url == "https://media.example/v.mp4"
+        assert fallback.formats[0].ext == .Some("mp4")
+    }
+}
+
+test "generic page fixture decodes entities once and resolves URLs" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractors/entities.html")?
+        let media = parse_generic(make_input(
+            "https://example.com/page",
+            .Some("application/xhtml+xml"),
+            body,
+        ))?
+        assert media.id == "page"
+        assert media.title == .Some("Raw & Title")
+        assert media.description == .Some("A &amp; B <x> 'q' &unknown; 😀")
+        assert media.formats.len() == 1
+        assert media.formats[0].url == "https://example.com/media/a.mp4?x=1&y=2"
+        assert media.formats[0].mime_type == .Some("video/mp4")
+        assert media.formats[0].ext == .Some("mp4")
+    }
+}
+
+test "generic extractor rejects invalid content types, bodies, and malformed HTML" {
+    provide { std.sys.Host } {
+        let no_media_body = std.sys.Fs.read_text("tests/fixtures/extractors/no_media.html")?
+        let no_media = require_error(parse_error(make_input(
+            "https://example.com/empty?token=topsecret",
+            .None,
+            no_media_body,
+        )))
+        assert no_media.kind == .NoMedia
+        assert no_media.message.contains("no media formats found")
+        assert no_media.message.contains("token=[REDACTED]")
+        assert !no_media.message.contains("topsecret")
+
+        assert require_error(parse_error(make_input(
+            "https://example.com/v",
+            .Some("text/plain"),
+            "<video src='v.mp4'></video>",
+        ))).kind == .InvalidContentType
+        assert require_error(parse_error(make_input(
+            "https://example.com/v",
+            .Some("application/json"),
+            "<video src='v.mp4'></video>",
+        ))).kind == .InvalidContentType
+        assert require_error(parse_error(make_input(
+            "https://example.com/v",
+            .Some("   "),
+            "<video src='v.mp4'></video>",
+        ))).kind == .InvalidContentType
+
+        assert require_error(parse_error(make_input(
+            "https://example.com/v",
+            .None,
+            "",
+        ))).kind == .InvalidHtml
+        assert require_error(parse_error(make_input(
+            "https://example.com/v",
+            .None,
+            "  \n\t ",
+        ))).kind == .InvalidHtml
+
+        let nul_body = std.bytes.Bytes.with_capacity(8)
+        nul_body.push_str("<video")
+        nul_body.push_byte(0)
+        nul_body.push_str(">")
+        let nul_text = nul_body.to_str() ?? ""
+        let nul_err = require_error(parse_error(make_input(
+            "https://example.com/v",
+            .None,
+            nul_text,
+        )))
+        assert nul_err.kind == .InvalidHtml
+        assert nul_err.message.contains("NUL")
+
+        let oversized = require_error(parse_error(make_input(
+            "https://example.com/v",
+            .None,
+            "x".repeat(MAX_HTML_BYTES + 1),
+        )))
+        assert oversized.kind == .ContentTooLarge
+        assert oversized.message.contains("${MAX_HTML_BYTES}")
+    }
+}
+
+test "generic extractor reports malformed HTML and metadata errors" {
+    let malformed: [(str, str)] = [
+        ("<div", "unterminated <div> tag"),
+        ("<video src=\"clip.mp4\"", "unterminated <video> tag"),
+        ("<video src=\"clip.mp4>", "unterminated attribute value"),
+        ("</div", "unterminated HTML closing tag"),
+        ("<!-- open", "unterminated HTML comment"),
+        ("<!DOCTYPE", "unterminated HTML declaration"),
+        ("<?xml", "unterminated HTML processing instruction"),
+        ("<script>var x = 1;", "unterminated <script> element"),
+        ("<style>.x { color: red; }", "unterminated <style> element"),
+        ("<title>open", "unterminated <title> element"),
+        ("<title>open</title", "unterminated </title> closing tag"),
+        ("<video =bad>", "malformed attribute in <video> tag"),
+    ]
+    for (body, expected) in malformed {
+        let err = require_error(parse_error(make_input(
+            "https://example.com/v",
+            .None,
+            body,
+        )))
+        assert err.kind == .InvalidHtml
+        assert err.message.contains(expected)
+    }
+
+    let many_attrs = " a='1'".repeat(MAX_ATTRS_PER_TAG + 1)
+    let attr_err = require_error(parse_error(make_input(
+        "https://example.com/v",
+        .None,
+        "<video${many_attrs} src='v.mp4'></video>",
+    )))
+    assert attr_err.kind == .InvalidHtml
+    assert attr_err.message.contains("${MAX_ATTRS_PER_TAG} attributes")
+
+    let long_tag = require_error(parse_error(make_input(
+        "https://example.com/v",
+        .None,
+        "<${"a".repeat(MAX_TAG_NAME_BYTES + 1)}>",
+    )))
+    assert long_tag.kind == .InvalidHtml
+    assert long_tag.message.contains("tag name")
+
+    let long_title = require_error(parse_error(make_input(
+        "https://example.com/v",
+        .None,
+        "<title>${"x".repeat(MAX_TEXT_BYTES + 1)}</title><video src='v.mp4'></video>",
+    )))
+    assert long_title.kind == .InvalidMetadata
+    assert long_title.message.contains("title exceeds ${MAX_TEXT_BYTES}")
+
+    let long_url = require_error(parse_error(make_input(
+        "https://example.com/v",
+        .None,
+        "<video src='${"a".repeat(MAX_URL_BYTES + 1)}'></video>",
+    )))
+    assert long_url.kind == .InvalidMetadata
+    assert long_url.message.contains("media URL exceeds ${MAX_URL_BYTES}")
+
+    let bad_url = require_error(parse_error(make_input(
+        "https://example.com/v",
+        .None,
+        "<video src=\"bad url.mp4\"></video>",
+    )))
+    assert bad_url.kind == .InvalidMetadata
+    assert bad_url.message.contains("whitespace or control")
+
+    let long_mime = require_error(parse_error(make_input(
+        "https://example.com/v",
+        .None,
+        "<video src='v.mp4' type='${"v".repeat(MAX_MIME_BYTES + 1)}'></video>",
+    )))
+    assert long_mime.kind == .InvalidMetadata
+    assert long_mime.message.contains("MIME type exceeds ${MAX_MIME_BYTES}")
+
+    let bad_scheme = require_error(parse_error(make_input(
+        "https://example.com/v",
+        .None,
+        "<video src='javascript:alert(1)'></video>",
+    )))
+    assert bad_scheme.kind == .NoMedia
+    assert bad_scheme.message.contains("no media formats found")
+}
+
+test "metadata validation enforces extractor output contract" {
+    assert validate_error_kind(base_media(), "generic", "Generic") == .None
+    assert validate_error_kind(base_media(), "other", "Generic") == .Some(.InvalidMetadata)
+    assert validate_error_kind(base_media(), "generic", "Other") == .Some(.InvalidMetadata)
+    assert validate_error_kind(media_with_format(base_format()), "generic", "Generic") == .None
+
+    let no_formats = ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id: "abc",
+        webpage_url: "https://example.com/v",
+        formats: Vec.new(),
+    }
+    assert validate_error_kind(no_formats, "generic", "Generic") == .Some(.NoMedia)
+
+    let bad_id = ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id: "has space",
+        webpage_url: "https://example.com/v",
+        formats: [base_format()],
+    }
+    assert validate_error_kind(bad_id, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let long_id = ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id: "x".repeat(MAX_ID_BYTES + 1),
+        webpage_url: "https://example.com/v",
+        formats: [base_format()],
+    }
+    assert validate_error_kind(long_id, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let long_title = ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id: "abc",
+        title: .Some("t".repeat(MAX_TEXT_BYTES + 1)),
+        webpage_url: "https://example.com/v",
+        formats: [base_format()],
+    }
+    assert validate_error_kind(long_title, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let long_duration = ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id: "abc",
+        duration: .Some(MAX_DURATION_SECONDS + 1),
+        webpage_url: "https://example.com/v",
+        formats: [base_format()],
+    }
+    assert validate_error_kind(long_duration, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let bad_webpage = ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id: "abc",
+        webpage_url: "ftp://example.com/v",
+        formats: [base_format()],
+    }
+    assert validate_error_kind(bad_webpage, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let bad_thumb = ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id: "abc",
+        thumbnail_url: .Some("https://example.com/bad thumb.png"),
+        webpage_url: "https://example.com/v",
+        formats: [base_format()],
+    }
+    assert validate_error_kind(bad_thumb, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let empty_format_id = media_with_format(ExtractedFormat {
+        format_id: "",
+        url: "https://example.com/v.mp4",
+        protocol: "http",
+    })
+    assert validate_error_kind(empty_format_id, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let bad_format_url = media_with_format(ExtractedFormat {
+        format_id: "generic-1",
+        url: "ftp://example.com/v.mp4",
+        protocol: "http",
+    })
+    assert validate_error_kind(bad_format_url, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let bad_ext = media_with_format(ExtractedFormat {
+        format_id: "generic-1",
+        url: "https://example.com/v.mp4",
+        ext: .Some("bad ext"),
+        protocol: "http",
+    })
+    assert validate_error_kind(bad_ext, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let zero_width = media_with_format(ExtractedFormat {
+        format_id: "generic-1",
+        url: "https://example.com/v.mp4",
+        protocol: "http",
+        width: .Some(0),
+    })
+    assert validate_error_kind(zero_width, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let huge_height = media_with_format(ExtractedFormat {
+        format_id: "generic-1",
+        url: "https://example.com/v.mp4",
+        protocol: "http",
+        height: .Some(MAX_DIMENSION + 1),
+    })
+    assert validate_error_kind(huge_height, "generic", "Generic") == .Some(.InvalidMetadata)
+
+    let duplicate_ids = ExtractedMedia {
+        extractor_key: "generic",
+        extractor: "Generic",
+        id: "abc",
+        webpage_url: "https://example.com/v",
+        formats: [base_format(), base_format()],
+    }
+    assert validate_error_kind(duplicate_ids, "generic", "Generic") == .Some(.InvalidMetadata)
+}
+
+test "extract_page validates requests, invokes handlers, and maps plugin failures" {
+    let extractor = generic_extractor()
+    let body = "<video src='v.mp4'></video>"
+    let invalid: [(str, str)] = [
+        ("", "must not be empty"),
+        ("ftp://example.com/v", "must use http or https"),
+        ("https://example.com/a b", "invalid or exceeds"),
+        ("https://example.com/${"a".repeat(MAX_URL_BYTES)}", "invalid or exceeds"),
+    ]
+    for (url, expected) in invalid {
+        let err = require_error(page_error(extractor, make_input(url, .None, body)))
+        assert err.kind == .InvalidRequest
+        assert err.message.contains(expected)
+    }
+
+    let registry = builtin_registry()
+    let custom = Extractor {
+        key: "example",
+        name: "Example",
+        priority: 10,
+        matches: matches_example,
+        extract: extract_example,
+    }
+    register(mut registry, custom)?
+    let target = make_url_target("https://example.com/clip")
+    let routed = route(registry, target)?
+    assert routed.key == "example"
+    let media = extract_page(routed, make_input("https://example.com/clip", .None, "<html></html>"))?
+    assert media.extractor_key == "example"
+    assert media.id == "custom-id"
+    assert media.title == .Some("Custom")
+    assert media.formats[0].url == "https://cdn.example/custom.mp4"
+
+    let generic_target = make_url_target("https://other.example/clip")
+    let generic = route(registry, generic_target)?
+    assert generic.key == "generic"
+
+    let low = Extractor {
+        key: "example-low",
+        name: "Example Low",
+        priority: -1,
+        matches: matches_example,
+        extract: extract_example,
+    }
+    register(mut registry, low)?
+    let tied_target = make_url_target("https://example.com/clip")
+    let still_custom = route(registry, tied_target)?
+    assert still_custom.key == "example"
+
+    let failing = Extractor {
+        key: "failing",
+        name: "Failing",
+        priority: 5,
+        matches: always_match,
+        extract: extract_failure,
+    }
+    let failure = require_error(page_error(
+        failing,
+        make_input("https://example.com/v", .None, "<html></html>"),
+    ))
+    assert failure.kind == .NoMedia
+    assert failure.message == "fixture failure: media missing"
+
+    let mismatch = Extractor {
+        key: "other",
+        name: "Other",
+        priority: 5,
+        matches: always_match,
+        extract: generic_extract,
+    }
+    let mismatch_err = require_error(page_error(
+        mismatch,
+        make_input("https://example.com/v", .None, body),
+    ))
+    assert mismatch_err.kind == .InvalidMetadata
+    assert mismatch_err.message.contains("mismatched extractor key")
+}
+
+test "resolve_url handles absolute, relative, query, fragment, and rejected forms" {
+    let cases: [(str, str, str)] = [
+        ("https://example.com/a/b/page.html", "https://cdn.example/x.mp4", "https://cdn.example/x.mp4"),
+        ("https://example.com/a/b/page.html", "//cdn.example/x.mp4", "https://cdn.example/x.mp4"),
+        ("http://example.com/a/b/page.html", "//cdn.example/x.mp4", "http://cdn.example/x.mp4"),
+        ("https://example.com/a/b/page.html", "/root/x.mp4", "https://example.com/root/x.mp4"),
+        ("https://example.com/a/b/page.html", "../media/x.mp4", "https://example.com/a/media/x.mp4"),
+        ("https://example.com/a/b/page.html", "clips//./x.mp4", "https://example.com/a/b/clips/x.mp4"),
+        ("https://example.com/a/b/page.html", "  clips/x.mp4  ", "https://example.com/a/b/clips/x.mp4"),
+        ("https://example.com/a/b/page.html", "?v=2", "https://example.com/a/b/page.html?v=2"),
+        ("https://example.com/a/b/page.html", "#top", "https://example.com/a/b/page.html#top"),
+        ("https://example.com/a/b/page.html?v=1#old", "?v=2", "https://example.com/a/b/page.html?v=2"),
+        ("https://example.com/a/b/page.html?v=1#old", "#new", "https://example.com/a/b/page.html?v=1#new"),
+        ("https://example.com", "/x.mp4", "https://example.com/x.mp4"),
+        ("https://example.com/a/b", "javascript:alert(1)", ""),
+        ("https://example.com/a/b", "data:text/plain,hi", ""),
+        ("https://example.com/a/b", "mailto:a@example.com", ""),
+        ("https://example.com/a/b", "", ""),
+        ("not-a-url", "/x.mp4", ""),
+    ]
+    for (base_url, raw, expected) in cases {
+        assert resolve_url(base_url, raw) == expected
+    }
+}
+
+test "duration, dimension, and MIME parsers enforce bounds" {
+    assert parse_duration("93") == .Some(93)
+    assert parse_duration(" PT1M33S ") == .Some(93)
+    assert parse_duration("pt45s") == .Some(45)
+    assert parse_duration("PT1H2M3S") == .Some(3723)
+    assert parse_duration("0") == .None
+    assert parse_duration("PT0S") == .None
+    assert parse_duration("PT") == .None
+    assert parse_duration("P1D") == .None
+    assert parse_duration("PT1H2") == .None
+    assert parse_duration("PT1X") == .None
+    assert parse_duration("-5") == .None
+    assert parse_duration("${MAX_DURATION_SECONDS + 1}") == .None
+    assert parse_duration("PT999999999999999999999999999S") == .None
+
+    assert parse_dimension_value("1920") == .Some(1920)
+    assert parse_dimension_value(" 720 ") == .Some(720)
+    assert parse_dimension_value("0") == .None
+    assert parse_dimension_value("${MAX_DIMENSION + 1}") == .None
+    assert parse_dimension_value("abc") == .None
+
+    assert normalize_mime(.None)? == .None
+    assert normalize_mime(.Some("   "))? == .None
+    assert normalize_mime(.Some(" Video/MP4; codecs=avc1 "))? == .Some("video/mp4")
+    assert normalize_mime_error_kind(.Some("v".repeat(MAX_MIME_BYTES + 1))) == .Some(.InvalidMetadata)
+}
+
+test "extract_with uses injected fetch and maps transport errors" {
+    let sent: Vec<app.http.Request> = []
+    let media = extract_with(
+        builtin_registry(),
+        make_url_target("https://example.com/page"),
+        { req => {
+            sent.push(req.clone())
+            .Ok { value: app.http.Response {
+                url: "https://example.com/final/page.html",
+                status: 200,
+                headers: [("content-type", "text/html; charset=UTF-8")],
+                body: "<html><head><title>Fetched</title></head><body><video src='media/v.mp4'></video></body></html>",
+                redirects: 0,
+            } }
+        } },
+    )?
+    assert sent.len() == 1
+    assert sent[0].url == "https://example.com/page"
+    assert sent[0].method == "GET"
+    assert sent[0].range == .None
+    assert sent[0].timeout_ms == 30000
+    assert media.title == .Some("Fetched")
+    assert media.webpage_url == "https://example.com/final/page.html"
+    assert media.formats[0].url == "https://example.com/final/media/v.mp4"
+    assert media.formats[0].ext == .Some("mp4")
+
+    let unknown = extract_with_error(
+        make_video_target("https://www.youtube.com/watch?v=dQw4w9WgXcQ&token=topsecret"),
+        { req => {
+            let _ = req
+            .Err { error: app.http.HttpError { kind: .Network, status: 0, message: "must not fetch" } }
+        } },
+    )
+    assert unknown.kind == .UnsupportedUrl
+    assert unknown.message.contains("token=[REDACTED]")
+    assert !unknown.message.contains("topsecret")
+
+    let timed_out = extract_with_error(
+        make_url_target("https://example.com/slow"),
+        { req => {
+            let _ = req
+            .Err { error: app.http.HttpError { kind: .Timeout, status: 0, message: "timed out" } }
+        } },
+    )
+    assert timed_out.kind == .Timeout
+    assert timed_out.message == "timed out"
+}
+
+test "HTTP errors map to typed extraction errors without losing messages" {
+    let cases: [(app.http.HttpErrorKind, ExtractErrorKind)] = [
+        (.InvalidRequest, .InvalidRequest),
+        (.Timeout, .Timeout),
+        (.Network, .Network),
+        (.Cancelled, .Cancelled),
+        (.RedirectLimit, .RedirectLimit),
+        (.ResponseTooLarge, .ContentTooLarge),
+        (.HttpStatus, .HttpStatus),
+    ]
+    for (source, expected) in cases {
+        let mapped = from_http_error(app.http.HttpError {
+            kind: source,
+            status: 418,
+            message: "upstream detail",
+        })
+        assert mapped.kind == expected
+        assert mapped.message == "upstream detail"
+    }
+}

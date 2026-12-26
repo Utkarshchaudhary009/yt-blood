@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Ignored &amp; Title</title>
+  <meta property="og:title" content="Demo &amp; Title &#x1F3AC;">
+  <meta property="og:description" content="  Line one
+      line two  ">
+  <meta property="og:image" content="images/poster.png">
+  <meta property="og:image:secure_url" content="/secure/poster.jpg">
+  <meta property="og:video" content="../media/clip.mp4">
+  <meta property="og:video:type" content="video/mp4; codecs=avc1">
+  <meta property="og:video:width" content="1920">
+  <meta property="og:video:height" content="1080">
+  <meta property="video:duration" content="PT1M33S">
+  <meta name="author" content="Demo &amp; Uploader">
+  <meta name="twitter:image" content="https://cdn.example/twitter.jpg">
+  <style>.hidden { color: red; } <video src="bad.mp4"></video></style>
+  <script>var x = "<video src='bad2.mp4'>";</script>
+</head>
+<body>
+  <!-- <video src="comment.mp4"></video> -->
+  <video poster="thumb.jpg" width="1280" height="720">
+    <source src="/files/clip.webm" type="video/webm">
+    <source src="dup.mp4" type="video/mp4">
+    <source src="../media/clip.mp4" type="video/mp4">
+  </video>
+  <video src="https://cdn.example/video.m3u8" type="application/x-mpegURL"></video>
+  <div data-src="ignored.mp4"></div>
+</body>
+</html>
