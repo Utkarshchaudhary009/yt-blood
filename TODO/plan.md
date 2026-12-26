@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: P00-P20 are complete; P21-P39 are pending.
+Status: P00-P21 are complete; P22-P39 are pending.
 
 Every phase is one PR off up-to-date `main`, budgeted at 1 hour or less, and ticks its
 checkbox in the same PR. If a phase exceeds that budget, split it and update this file
@@ -102,7 +102,7 @@ Add packages only when a phase needs them; do not create empty stubs.
 | [x] P18 YouTube metadata, formats, playlists | 1h | P17 | Parse player responses, videos, formats, playlists, availability/age/region errors, and map upstream fields into typed models. | Captured fixture tests cover video, playlist, unavailable video, malformed player payload, and format mapping. Done when fixtures pass and parity gaps are recorded. |
 | [x] P19 JavaScript challenge parser and evaluator | 1h | P06 | Build a bounded lexer, parser, AST, and interpreter for challenge snippets with step/timeouts and explicit unsupported syntax errors. | Unit tests cover expressions, calls, strings, arrays, objects, operators, malformed input, infinite-loop timeout, and unsupported syntax. Done when evaluation is deterministic and bounded. |
 | [x] P20 JS challenge bridge and decipher | 1h | P18 P19 | Add challenge native functions, signature and n-parameter transformation, fixture bridge, and timeout/error mapping into YouTube extraction. | Captured player fixtures compare outputs and bounded failures. Done when required challenge cases reproduce fixture results without external runtimes. |
-| [ ] P21 YouTube channels, feeds, search, live | 1h | P18 | Add pagination, search, channels, feeds, live/scheduled entries, rate/empty states, and continuation limits. | Fixture tests cover multi-page traversal, continuation loop detection, empty results, and live/scheduled mapping. Done when pagination is bounded and duplicate entries are suppressed deterministically. |
+| [x] P21 YouTube channels, feeds, search, live | 1h | P18 | Add pagination, search, channels, feeds, live/scheduled entries, rate/empty states, and continuation limits. | Fixture tests cover multi-page traversal, continuation loop detection, empty results, and live/scheduled mapping. Done when pagination is bounded and duplicate entries are suppressed deterministically. |
 | [ ] P22 Extractor auth, cookies, args, consent | 1h | P10 P18 | Thread extractor options, cookie/auth inputs, consent/age/region handling, and login-required errors through the extraction boundary. | Tests cover authenticated fixture path, missing auth, invalid extractor args, and redacted diagnostics. Done when auth failures are actionable and no secret leaks. |
 | [ ] P23 YouTube subtitle track mapping | 1h | P18 | Map caption tracks and timedtext metadata into a typed transcript source contract with language, kind, format, and availability. | Fixture tests cover manual/auto tracks, translations, missing captions, and malformed metadata. Done when transcript phases consume the fixture without re-parsing player data. |
 | [ ] P24 Transcript source and track selection | 45m | P07 P23 | Add transcript input parsing, language preference/auto fallback, case handling, missing/empty/disabled caption errors, and track selection. | Table tests cover IDs/URLs, language lists, auto preference, no tracks, and disabled transcripts. Done when selected track or typed error is deterministic. |

@@ -1,0 +1,368 @@
+namespace app.youtube_feeds_tests
+
+priv fn feed_test_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn feed_test_repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out = "${out}${ch}"
+        i += 1
+    }
+    out
+}
+
+priv fn feed_test_error(action: u64) -> Option<app.youtube.YoutubeError> {
+    let token_repeat = feed_test_repeat_char("t", 8200)
+    try {
+        match action {
+            0 => {
+                let body = "{\"contents\":{}}"
+                let _ = app.youtube.parse_channel_response(body)?
+            }
+            1 => {
+                let _ = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_pages: 0 })?
+            }
+            2 => {
+                let _ = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_pages: 101 })?
+            }
+            3 => {
+                let _ = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_entries: 0 })?
+            }
+            4 => {
+                let _ = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_continuation_bytes: 0 })?
+            }
+            5 => {
+                let _ = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_continuation_bytes: 9000 })?
+            }
+            6 => {
+                let body = "{\"contents\":{\"continuationItemRenderer\":{\"continuationEndpoint\":{\"continuationCommand\":{\"token\":\"${token_repeat}\"}}}}}"
+                let _ = app.youtube.parse_continuation_response(body)?
+            }
+            _ => {
+                let _ = app.youtube.parse_feed_response("{not json")?
+            }
+        }
+        Option<app.youtube.YoutubeError>.None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "search response maps video, live, scheduled, channel, and playlist entries" {
+    provide { std.sys.Host } {
+        let body = feed_test_fixture("tests/fixtures/youtube/search_page.json")?
+        let page = app.youtube.parse_search_response(body)?
+        assert page.estimated_results == .Some(42)
+        assert page.continuation == .Some("SEARCH_PAGE_2")
+        assert page.entries.len() == 5
+        assert page.empty == false
+        assert page.rate_limited == false
+        assert page.notice == .None
+
+        let normal = page.entries[0]
+        assert normal.id == "vidnormal1"
+        assert normal.title == "Fixture Video One"
+        assert normal.kind == .Video
+        assert normal.uploader == .Some("Fixture Channel")
+        assert normal.channel_id == .Some("UCsearchchan")
+        assert normal.duration == .Some(225)
+        assert normal.view_count == .Some(1234)
+        assert normal.description == .Some("Fixture video description")
+        assert normal.scheduled_start == .None
+        assert normal.thumbnails.len() == 1
+
+        let live = page.entries[1]
+        assert live.id == "vidlive001"
+        assert live.kind == .Live
+        assert live.view_count == .Some(2000)
+        assert live.scheduled_start == .None
+
+        let scheduled = page.entries[2]
+        assert scheduled.id == "vidsched01"
+        assert scheduled.kind == .Scheduled
+        assert scheduled.uploader == .Some("Premiere Channel")
+        assert scheduled.scheduled_start == .Some(1700000000)
+        assert scheduled.duration == .None
+
+        let channel = page.entries[3]
+        assert channel.id == "UCchannel001"
+        assert channel.kind == .Channel
+        assert channel.channel_id == .Some("UCchannel001")
+        assert channel.subscriber_count == .Some(1200000)
+        assert channel.video_count == .Some(345)
+        assert channel.description == .Some("Channel fixture description")
+
+        let playlist = page.entries[4]
+        assert playlist.id == "PLsearch001"
+        assert playlist.kind == .Playlist
+        assert playlist.uploader == .Some("Playlist Author")
+        assert playlist.video_count == .Some(12)
+        assert playlist.view_count == .Some(9999)
+    }
+}
+
+test "feed pagination traverses pages, suppresses duplicates, and bounds traversal" {
+    provide { std.sys.Host } {
+        let page1_body = feed_test_fixture("tests/fixtures/youtube/feed_page1.json")?
+        let page2_body = feed_test_fixture("tests/fixtures/youtube/feed_page2.json")?
+        let page3_body = feed_test_fixture("tests/fixtures/youtube/feed_page3.json")?
+        let page1 = app.youtube.parse_feed_response(page1_body)?
+        assert page1.entries.len() == 2
+        assert page1.continuation == .Some("CONT_PAGE_2")
+
+        let pager = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_pages: 5 })?
+        app.youtube.feed_pager_accept(mut pager, page1)?
+        assert app.youtube.feed_pager_has_next(pager)
+        assert app.youtube.feed_pager_next_token(pager) == .Some("CONT_PAGE_2")
+        assert pager.page_count == 1
+
+        let page2 = app.youtube.parse_continuation_response(page2_body)?
+        app.youtube.feed_pager_accept(mut pager, page2)?
+        assert app.youtube.feed_pager_next_token(pager) == .Some("CONT_PAGE_3")
+
+        let page3 = app.youtube.parse_continuation_response(page3_body)?
+        app.youtube.feed_pager_accept(mut pager, page3)?
+        assert app.youtube.feed_pager_has_next(pager) == false
+        assert app.youtube.feed_pager_next_token(pager) == .None
+        assert pager.page_count == 3
+        assert pager.stop_reason == .Some(.Complete)
+        assert pager.entries.len() == 4
+        assert pager.entries[0].id == "pagevid1"
+        assert pager.entries[1].id == "pagevid2"
+        assert pager.entries[1].title == "Page One B"
+        assert pager.entries[2].id == "pagevid3"
+        assert pager.entries[3].id == "pagevid4"
+        assert pager.entries[3].kind == .Video
+        let aggregated = app.youtube.feed_pager_page(pager)
+        assert aggregated.entries.len() == 4
+        assert aggregated.continuation == .None
+        assert aggregated.empty == false
+
+        let loop_pager = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_pages: 5 })?
+        app.youtube.feed_pager_accept(mut loop_pager, page1)?
+        let repeated = app.youtube.parse_feed_response(page1_body)?
+        app.youtube.feed_pager_accept(mut loop_pager, repeated)?
+        assert loop_pager.stop_reason == .Some(.ContinuationLoop)
+        assert app.youtube.feed_pager_has_next(loop_pager) == false
+        assert loop_pager.page_count == 2
+        assert loop_pager.entries.len() == 2
+
+        let page_limited = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_pages: 1 })?
+        app.youtube.feed_pager_accept(mut page_limited, page1)?
+        assert page_limited.stop_reason == .Some(.MaxPages)
+        assert app.youtube.feed_pager_has_next(page_limited) == false
+        assert page_limited.entries.len() == 2
+
+        let entry_limited = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_entries: 1 })?
+        app.youtube.feed_pager_accept(mut entry_limited, page1)?
+        assert entry_limited.stop_reason == .Some(.MaxEntries)
+        assert app.youtube.feed_pager_has_next(entry_limited) == false
+        assert entry_limited.entries.len() == 1
+
+        let tight_token = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_continuation_bytes: 4 })?
+        app.youtube.feed_pager_accept(mut tight_token, page1)?
+        assert tight_token.stop_reason == .Some(.ContinuationTooLarge)
+        assert app.youtube.feed_pager_has_next(tight_token) == false
+    }
+}
+
+test "empty and rate-limited feed states are classified" {
+    provide { std.sys.Host } {
+        let empty_body = feed_test_fixture("tests/fixtures/youtube/feed_empty.json")?
+        let empty_page = app.youtube.parse_search_response(empty_body)?
+        assert empty_page.entries.is_empty()
+        assert empty_page.continuation == .None
+        assert empty_page.estimated_results == .Some(0)
+        assert empty_page.empty
+        assert empty_page.rate_limited == false
+        assert empty_page.notice == .Some("No results found")
+        let empty_pager = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions {})?
+        app.youtube.feed_pager_accept(mut empty_pager, empty_page)?
+        assert empty_pager.stop_reason == .Some(.Empty)
+        assert empty_pager.empty
+        assert empty_pager.entries.is_empty()
+        assert app.youtube.feed_pager_has_next(empty_pager) == false
+
+        let rate_body = feed_test_fixture("tests/fixtures/youtube/feed_rate_limited.json")?
+        let rate_page = app.youtube.parse_feed_response(rate_body)?
+        assert rate_page.entries.is_empty()
+        assert rate_page.rate_limited
+        assert rate_page.empty == false
+        assert rate_page.notice == .Some("Too many requests. Try again later.")
+        let rate_pager = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions {})?
+        app.youtube.feed_pager_accept(mut rate_pager, rate_page)?
+        assert rate_pager.stop_reason == .Some(.RateLimited)
+        assert rate_pager.rate_limited
+        assert rate_pager.empty == false
+        assert rate_pager.notice == .Some("Too many requests. Try again later.")
+        assert app.youtube.feed_pager_has_next(rate_pager) == false
+
+        let nested_body = "{\"onResponseReceivedActions\":[{\"showActionFeedbackCommand\":{\"message\":{\"simpleText\":\"Too many requests. Try again later.\"}}}],\"contents\":[]}"
+        let nested_page = app.youtube.parse_continuation_response(nested_body)?
+        assert nested_page.rate_limited
+        assert nested_page.empty == false
+        assert nested_page.notice == .Some("Too many requests. Try again later.")
+        let nested_pager = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions {})?
+        app.youtube.feed_pager_accept(mut nested_pager, nested_page)?
+        assert nested_pager.stop_reason == .Some(.RateLimited)
+    }
+}
+
+test "channel response parses metadata and continuation entries" {
+    provide { std.sys.Host } {
+        let body = feed_test_fixture("tests/fixtures/youtube/channel_page.json")?
+        let channel = app.youtube.parse_channel_response(body)?
+        assert channel.id == "UCchannel001"
+        assert channel.title == .Some("Fixture Channel")
+        assert channel.description == .Some("Channel fixture description")
+        assert channel.handle == .Some("@fixturechannel")
+        assert channel.subscriber_count == .Some(1200000)
+        assert channel.video_count == .Some(345)
+        assert channel.thumbnails.len() == 2
+        assert channel.thumbnails[0].url == "https://i.ytimg.example.test/avatar.jpg"
+        assert channel.thumbnails[1].url == "https://i.ytimg.example.test/banner.jpg"
+        assert channel.page.entries.len() == 2
+        assert channel.page.continuation == .Some("CHANNEL_PAGE_2")
+        assert channel.page.empty == false
+        assert channel.page.rate_limited == false
+        let first = channel.page.entries[0]
+        assert first.id == "chanvid001"
+        assert first.title == "Channel Video One"
+        assert first.kind == .Video
+        assert first.duration == .Some(310)
+        assert first.view_count == .Some(5000)
+        let second = channel.page.entries[1]
+        assert second.id == "chanvid002"
+        assert second.kind == .Video
+        assert second.duration == .Some(380)
+        assert second.view_count == .Some(6000)
+
+        let pager = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_pages: 5 })?
+        app.youtube.feed_pager_accept(mut pager, channel.page)?
+        assert app.youtube.feed_pager_next_token(pager) == .Some("CHANNEL_PAGE_2")
+        assert pager.entries.len() == 2
+    }
+}
+
+test "feed parsing maps continuation, channel, and bounds errors" {
+    match feed_test_error(0) {
+        .Some(error) => assert error.kind == .MissingChannel,
+        .None => assert false,
+    }
+    match feed_test_error(1) {
+        .Some(error) => assert error.kind == .InvalidPayload,
+        .None => assert false,
+    }
+    match feed_test_error(2) {
+        .Some(error) => assert error.kind == .TooManyEntries,
+        .None => assert false,
+    }
+    match feed_test_error(3) {
+        .Some(error) => assert error.kind == .InvalidPayload,
+        .None => assert false,
+    }
+    match feed_test_error(4) {
+        .Some(error) => assert error.kind == .InvalidPayload,
+        .None => assert false,
+    }
+    match feed_test_error(5) {
+        .Some(error) => assert error.kind == .PayloadTooLarge,
+        .None => assert false,
+    }
+    match feed_test_error(6) {
+        .Some(error) => assert error.kind == .PayloadTooLarge,
+        .None => assert false,
+    }
+    match feed_test_error(7) {
+        .Some(error) => assert error.kind == .InvalidPayload,
+        .None => assert false,
+    }
+
+    let button_body = "{\"contents\":{\"continuationItemRenderer\":{\"button\":{\"buttonRenderer\":{\"command\":{\"continuationCommand\":{\"token\":\"BUTTON_TOKEN\"}}}}}}}"
+    let button_page = app.youtube.parse_feed_response(button_body)?
+    assert button_page.continuation == .Some("BUTTON_TOKEN")
+    assert button_page.entries.is_empty()
+    assert button_page.empty == false
+
+    let stopped = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions { max_pages: 1 })?
+    let page = app.youtube.parse_feed_response("{\"contents\":{\"videoRenderer\":{\"videoId\":\"v1\",\"title\":{\"simpleText\":\"V\"}}}}")?
+    app.youtube.feed_pager_accept(mut stopped, page)?
+    assert stopped.stop_reason == .Some(.Complete)
+    let second: Option<app.youtube.YoutubeError> = try {
+        app.youtube.feed_pager_accept(mut stopped, app.youtube.YoutubeFeedPage {})?
+        Option<app.youtube.YoutubeError>.None
+    } catch {
+        e => .Some(e)
+    }
+    match second {
+        .Some(error) => assert error.kind == .InvalidPayload,
+        .None => assert false,
+    }
+}
+
+test "feed entries map overlay-only statuses and microformat channel fallback" {
+    let body = "{\"contents\":[{\"videoRenderer\":{\"videoId\":\"overlaylive\",\"title\":{\"simpleText\":\"Overlay Live\"},\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRenderer\":{\"style\":\"LIVE\"}}]}},{\"videoRenderer\":{\"videoId\":\"overlaysoon\",\"title\":{\"simpleText\":\"Overlay Scheduled\"},\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRenderer\":{\"style\":\"UPCOMING\"}}]}},{\"videoRenderer\":{\"videoId\":\"badgelive\",\"title\":{\"simpleText\":\"Badge Live\"},\"badges\":[{\"metadataBadgeRenderer\":{\"label\":\"LIVE\"}}]}}]}"
+    let page = app.youtube.parse_feed_response(body)?
+    assert page.entries.len() == 3
+    assert page.entries[0].kind == .Live
+    assert page.entries[1].kind == .Scheduled
+    assert page.entries[1].scheduled_start == .None
+    assert page.entries[2].kind == .Live
+
+    let channel_body = "{\"microformat\":{\"microformatDataRenderer\":{\"title\":\"Micro Channel\",\"description\":\"Micro description\",\"urlCanonical\":\"https://www.youtube.com/channel/UCmicro001\",\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.example.test/micro.jpg\",\"width\":88,\"height\":88}]}}},\"contents\":[]}"
+    let channel = app.youtube.parse_channel_response(channel_body)?
+    assert channel.id == "UCmicro001"
+    assert channel.title == .Some("Micro Channel")
+    assert channel.description == .Some("Micro description")
+    assert channel.handle == .None
+    assert channel.thumbnails.len() == 1
+    assert channel.thumbnails[0].url == "https://i.ytimg.example.test/micro.jpg"
+    assert channel.page.empty
+    assert channel.page.notice == .None
+}
+
+test "alternate renderers preserve metadata and choose first continuation" {
+    provide { std.sys.Host } {
+        let body = feed_test_fixture("tests/fixtures/youtube/feed_alternate.json")?
+        let page = app.youtube.parse_feed_response(body)?
+        assert page.continuation == .Some("FIRST_TOKEN")
+        assert page.entries.len() == 4
+
+        let live = page.entries[0]
+        assert live.id == "locklive1"
+        assert live.kind == .Live
+        assert live.title == "Lockup Live"
+        assert live.uploader == .Some("Lockup Channel")
+        assert live.channel_id == .Some("UClockchan")
+        assert live.thumbnails.len() == 1
+        assert live.thumbnails[0].url == "https://i.ytimg.example.test/locklive1.jpg"
+
+        let scheduled = page.entries[1]
+        assert scheduled.id == "locksoon1"
+        assert scheduled.kind == .Scheduled
+        assert scheduled.scheduled_start == .Some(1800000000)
+        assert scheduled.channel_id == .Some("UClockchan")
+        assert scheduled.thumbnails.len() == 1
+
+        let playlist = page.entries[2]
+        assert playlist.id == "PLlockup01"
+        assert playlist.kind == .Playlist
+        assert playlist.uploader == .Some("Playlist Channel")
+        assert playlist.channel_id == .Some("UClockplaylist")
+        assert playlist.thumbnails.len() == 1
+        assert playlist.thumbnails[0].url == "https://i.ytimg.example.test/PLlockup01.jpg"
+
+        let classic = page.entries[3]
+        assert classic.id == "classicvid1"
+        assert classic.kind == .Video
+        assert classic.uploader == .Some("Classic Channel")
+        assert classic.channel_id == .Some("UCclassic")
+        assert classic.duration == .Some(245)
+        assert classic.view_count == .Some(77)
+        assert classic.thumbnails.len() == 1
+        assert classic.thumbnails[0].url == "https://i.ytimg.example.test/classicvid1.jpg"
+    }
+}

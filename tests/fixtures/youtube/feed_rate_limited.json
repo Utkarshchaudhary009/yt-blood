@@ -1,0 +1,13 @@
+{
+  "alerts": [
+    {
+      "alertRenderer": {
+        "type": "ERROR",
+        "text": {
+          "runs": [{ "text": "Too many requests. Try again later." }]
+        }
+      }
+    }
+  ],
+  "contents": {}
+}
