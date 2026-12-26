@@ -222,3 +222,45 @@ test "js evaluation is deterministic" {
     assert first == second
     assert number_value(first) == 720.0
 }
+
+test "js native globals and methods support challenge idioms" {
+    assert string_value(evaluate("var b = 'abcdef'.split(''); b.reverse(); b.splice(0, 2); b.push('X'); b.unshift('Z'); b.join('')", default_limits())?) == "ZdcbaX"
+    assert string_value(evaluate("String.fromCharCode(65, 66, 67)", default_limits())?) == "ABC"
+    assert number_value(evaluate("parseInt('ff', 16)", default_limits())?) == 255.0
+    assert number_value(evaluate("parseInt('  -42')", default_limits())?) == -42.0
+    assert std.f64.is_nan(number_value(evaluate("parseInt('nope')", default_limits())?))
+    assert string_value(evaluate("decodeURIComponent('a%2Db%3Ac')", default_limits())?) == "a-b:c"
+    assert string_value(evaluate("encodeURIComponent('a-b:c')", default_limits())?) == "a-b%3Ac"
+    assert string_value(evaluate("decodeURIComponent(encodeURIComponent('a b:c'))", default_limits())?) == "a b:c"
+    assert string_value(evaluate("'hello'.slice(1, -1)", default_limits())?) == "ell"
+    assert string_value(evaluate("'hello'.substring(3, 1)", default_limits())?) == "el"
+    assert string_value(evaluate("'hello'.charAt(1)", default_limits())?) == "e"
+    assert string_value(evaluate("'hello'.charAt(20)", default_limits())?) == ""
+    assert number_value(evaluate("'hello'.charCodeAt(0)", default_limits())?) == 104.0
+    assert number_value(evaluate("'hello'.indexOf('l')", default_limits())?) == 2.0
+    assert number_value(evaluate("'hello'.indexOf('z')", default_limits())?) == -1.0
+    assert string_value(evaluate("var a = [1, 2, 3]; a.splice(1, 1, 9); a.join('-')", default_limits())?) == "1-9-3"
+    assert string_value(evaluate("var a = [1, 2, 3]; a.push(4); a.pop(); a.shift(); a.unshift(7); a.join('')", default_limits())?) == "723"
+    assert string_value(evaluate("var a = [1, 2, 3]; a.slice(-2).reverse().join('')", default_limits())?) == "32"
+    assert number_value(evaluate("var a = [1, 2, 3]; a.indexOf(2)", default_limits())?) == 1.0
+    assert bool_value(evaluate("var a = [1, 2]; var b = a; b.push(3); a.length == 2", default_limits())?)
+}
+
+test "js evaluate_function invokes named and last function values" {
+    let args: Vec<JsValue> = []
+    args.push(JsValue.Str { value: "abc" })
+    assert string_value(evaluate_function("function f(x) { return x + '!'; }", "f", args, default_limits())?) == "abc!"
+    assert string_value(evaluate_function("var f = function(x) { return x + '?'; }; f", "", args, default_limits())?) == "abc?"
+    assert error_kind("function f(x) { return x; }", default_limits()) == "none"
+    let limits = JsLimits { max_steps: 20 }
+    let err: Option<JsError> = try {
+        let _ = evaluate_function("function f(x) { while (true) {} return x; }", "f", [], limits)?
+        Option<JsError>.None
+    } catch {
+        e => .Some(e)
+    }
+    match err {
+        .Some(value) => assert value.kind == .Timeout,
+        .None => assert false,
+    }
+}

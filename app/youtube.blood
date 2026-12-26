@@ -87,6 +87,10 @@ pub enum YoutubeErrorKind {
     RegionBlocked
     LoginRequired
     LiveNotStarted
+    InvalidCipher
+    ChallengeTimeout
+    ChallengeUnsupported
+    ChallengeFailed
 }
 
 @derive(Eq, Show)
@@ -1569,6 +1573,81 @@ pub fn parse_player_response(text: str) -> YoutubeVideo fails { YoutubeError } {
         dash_manifest_url,
         is_live,
     }
+}
+
+priv fn map_challenge_error(kind: app.challenge.ChallengeErrorKind, message: str) -> YoutubeError {
+    match kind {
+        .InvalidCipher => youtube_error(.InvalidCipher, "format cipher is invalid"),
+        .Timeout => youtube_error(.ChallengeTimeout, "JavaScript challenge timed out"),
+        .UnsupportedSyntax => youtube_error(.ChallengeUnsupported, "JavaScript challenge uses unsupported syntax"),
+        .TooLarge => youtube_error(.ChallengeFailed, "JavaScript challenge exceeded size limits"),
+        .ScriptError => youtube_error(.ChallengeFailed, "JavaScript challenge failed: ${message}"),
+        .InvalidResult => youtube_error(.ChallengeFailed, "JavaScript challenge returned an invalid result"),
+    }
+}
+
+pub fn decipher_format(
+    format: YoutubeFormat,
+    source: str,
+    functions: app.challenge.ChallengeFunctions,
+    limits: app.js.JsLimits,
+) -> YoutubeFormat fails { YoutubeError } {
+    let cipher: Option<str> = match format.signature_cipher {
+        .Some(value) => Option<str>.Some(value.clone()),
+        .None => format.cipher.clone(),
+    }
+    match cipher {
+        .Some(value) => {
+            let url = try {
+                app.challenge.decipher_cipher(source, functions, value, limits)?
+            } catch {
+                app.challenge.ChallengeError { kind, message } => fail map_challenge_error(kind, message),
+            }
+            let updated = format.clone()
+            updated.url = Option<str>.Some(url)
+            updated
+        },
+        .None => match format.url {
+            .Some(value) => {
+                let url = try {
+                    app.challenge.transform_n(source, functions.n_name, value, limits)?
+                } catch {
+                    app.challenge.ChallengeError { kind, message } => fail map_challenge_error(kind, message),
+                }
+                let updated = format.clone()
+                updated.url = Option<str>.Some(url)
+                updated
+            },
+            .None => format,
+        },
+    }
+}
+
+pub fn decipher_formats(
+    formats: Vec<YoutubeFormat>,
+    source: str,
+    functions: app.challenge.ChallengeFunctions,
+    limits: app.js.JsLimits,
+) -> Vec<YoutubeFormat> fails { YoutubeError } {
+    let out: Vec<YoutubeFormat> = []
+    let i: u64 = 0
+    while i < formats.len() {
+        out.push(decipher_format(formats[i].clone(), source, functions, limits)?)
+        i = i + 1
+    }
+    out
+}
+
+pub fn decipher_video(
+    video: YoutubeVideo,
+    source: str,
+    functions: app.challenge.ChallengeFunctions,
+    limits: app.js.JsLimits,
+) -> YoutubeVideo fails { YoutubeError } {
+    let formats = decipher_formats(video.formats, source, functions, limits)?
+    let updated = video.clone()
+    updated.formats = formats
+    updated
 }
 
 pub fn format_to_generic(format: YoutubeFormat) -> app.formats.Format {

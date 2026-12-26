@@ -1,0 +1,183 @@
+namespace app.challenge_tests
+
+priv fn challenge_test_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn challenge_repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out = "${out}${ch}"
+        i = i + 1
+    }
+    out
+}
+
+priv fn challenge_error_for(action: u64) -> Option<app.challenge.ChallengeError> {
+    let limits = app.js.JsLimits { max_steps: 40, max_call_depth: 8 }
+    let loop_source = "function loop(s) { while (true) {} return s; }"
+    let bad_source = "function bad(s) { return new Foo(); }"
+    let boom_source = "function boom(s) { return missing + s; }"
+    let number_source = "function number(s) { return 1; }"
+    try {
+        match action {
+            0 => { let _ = app.challenge.parse_cipher("s=abc")? }
+            1 => { let _ = app.challenge.parse_cipher("s=abc&url=ftp%3A%2F%2Fexample.test%2Fa")? }
+            2 => { let _ = app.challenge.parse_cipher("s=%ZZ&url=https%3A%2F%2Fmedia.example.test%2Fa")? }
+            3 => { let _ = app.challenge.solve_function(loop_source, "loop", "x", limits)? }
+            4 => { let _ = app.challenge.solve_function(bad_source, "bad", "x", limits)? }
+            5 => { let _ = app.challenge.solve_function(boom_source, "boom", "x", limits)? }
+            6 => { let _ = app.challenge.solve_function(number_source, "number", "x", limits)? }
+            7 => { let _ = app.challenge.transform_n(loop_source, "loop", "https://media.example.test/a?n=x", limits)? }
+            _ => { let _ = app.challenge.parse_cipher("")? }
+        }
+        Option<app.challenge.ChallengeError>.None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "challenge parses signature ciphers and rejects malformed input" {
+    let cipher = "s=abcdef&sp=sig&url=https%3A%2F%2Fmedia.example.test%2Fvideoplayback%3Fitag%3D18%26n%3Da%252Db-c"
+    let parsed = app.challenge.parse_cipher(cipher)?
+    assert parsed.url == "https://media.example.test/videoplayback?itag=18&n=a%2Db-c"
+    assert parsed.s == .Some("abcdef")
+    assert parsed.sp == "sig"
+    assert parsed.n == .Some("a-b-c")
+    let plain = app.challenge.parse_cipher("url=https%3A%2F%2Fmedia.example.test%2Fvideoplayback%3Fitag%3D18")?
+    assert plain.s == .None
+    assert plain.sp == "signature"
+    assert plain.n == .None
+    match challenge_error_for(0) {
+        .Some(error) => assert error.kind == .InvalidCipher,
+        .None => assert false,
+    }
+    match challenge_error_for(1) {
+        .Some(error) => assert error.kind == .InvalidCipher,
+        .None => assert false,
+    }
+    match challenge_error_for(2) {
+        .Some(error) => assert error.kind == .InvalidCipher,
+        .None => assert false,
+    }
+    let oversized = "s=${challenge_repeat_char("x", 9000)}"
+    let err: Option<app.challenge.ChallengeError> = try {
+        let _ = app.challenge.parse_cipher(oversized)?
+        Option<app.challenge.ChallengeError>.None
+    } catch {
+        e => .Some(e)
+    }
+    match err {
+        .Some(error) => assert error.kind == .TooLarge,
+        .None => assert false,
+    }
+}
+
+test "challenge solves signature and n functions with fixture player" {
+    provide { std.sys.Host } {
+        let source = challenge_test_fixture("tests/fixtures/youtube/challenge_player.js")?
+        let limits = app.js.default_limits()
+        assert app.challenge.solve_function(source, "sig", "abcdef", limits)? == "ZdcbaX"
+        assert app.challenge.solve_function(source, "n", "a-b-c", limits)? == ":b-AB:c"
+        let direct = app.challenge.transform_n(
+            source,
+            "n",
+            "https://media.example.test/videoplayback?itag=251&n=a%2Db-c",
+            limits,
+        )?
+        assert direct == "https://media.example.test/videoplayback?itag=251&n=%3Ab-AB%3Ac"
+        let cipher = "s=abcdef&sp=sig&url=https%3A%2F%2Fmedia.example.test%2Fvideoplayback%3Fitag%3D22%26n%3Da%252Db-c"
+        let deciphered = app.challenge.decipher_cipher(source, app.challenge.ChallengeFunctions { sig_name: "sig", n_name: "n" }, cipher, limits)?
+        assert deciphered == "https://media.example.test/videoplayback?itag=22&n=%3Ab-AB%3Ac&sig=ZdcbaX"
+        let unchanged = app.challenge.transform_n(source, "n", "https://media.example.test/videoplayback?itag=18", limits)?
+        assert unchanged == "https://media.example.test/videoplayback?itag=18"
+    }
+}
+
+test "challenge maps script failures and bounds" {
+    match challenge_error_for(3) {
+        .Some(error) => assert error.kind == .Timeout,
+        .None => assert false,
+    }
+    match challenge_error_for(4) {
+        .Some(error) => assert error.kind == .UnsupportedSyntax,
+        .None => assert false,
+    }
+    match challenge_error_for(5) {
+        .Some(error) => assert error.kind == .ScriptError,
+        .None => assert false,
+    }
+    match challenge_error_for(6) {
+        .Some(error) => assert error.kind == .InvalidResult,
+        .None => assert false,
+    }
+    match challenge_error_for(7) {
+        .Some(error) => assert error.kind == .Timeout,
+        .None => assert false,
+    }
+    match challenge_error_for(8) {
+        .Some(error) => assert error.kind == .InvalidCipher,
+        .None => assert false,
+    }
+}
+
+test "youtube fixture bridge deciphers player formats and maps bounded failures" {
+    provide { std.sys.Host } {
+        let source = challenge_test_fixture("tests/fixtures/youtube/challenge_player.js")?
+        let body = challenge_test_fixture("tests/fixtures/youtube/challenge_player.json")?
+        let video = app.youtube.parse_player_response(body)?
+        assert video.formats.len() == 3
+        let deciphered = app.youtube.decipher_video(video, source, app.challenge.ChallengeFunctions { sig_name: "sig", n_name: "n" }, app.js.default_limits())?
+        assert deciphered.formats[0].url == .Some("https://media.example.test/videoplayback?itag=18")
+        assert deciphered.formats[1].url == .Some("https://media.example.test/videoplayback?itag=22&n=%3Ab-AB%3Ac&sig=ZdcbaX")
+        assert deciphered.formats[2].url == .Some("https://media.example.test/videoplayback?itag=251&n=%3Ab-AB%3Ac")
+
+        let bad_source = "function sig(s) { return new Foo(); } function n(s) { return s; }"
+        let unsupported: Option<app.youtube.YoutubeError> = try {
+            let _ = app.youtube.decipher_video(video, bad_source, app.challenge.ChallengeFunctions { sig_name: "sig", n_name: "n" }, app.js.default_limits())?
+            Option<app.youtube.YoutubeError>.None
+        } catch {
+            e => .Some(e)
+        }
+        match unsupported {
+            .Some(error) => assert error.kind == .ChallengeUnsupported,
+            .None => assert false,
+        }
+
+        let timeout_source = "function sig(s) { while (true) {} return s; } function n(s) { return s; }"
+        let timeout_limits = app.js.JsLimits { max_steps: 25 }
+        let timed_out: Option<app.youtube.YoutubeError> = try {
+            let _ = app.youtube.decipher_video(video, timeout_source, app.challenge.ChallengeFunctions { sig_name: "sig", n_name: "n" }, timeout_limits)?
+            Option<app.youtube.YoutubeError>.None
+        } catch {
+            e => .Some(e)
+        }
+        match timed_out {
+            .Some(error) => assert error.kind == .ChallengeTimeout,
+            .None => assert false,
+        }
+
+        let invalid_format = app.youtube.YoutubeFormat {
+            format_id: "x",
+            url: Option<str>.Some("https://media.example.test/videoplayback?itag=1&n=a%2Db-c"),
+            signature_cipher: Option<str>.Some("s=abc"),
+            cipher: Option<str>.None,
+            mime_type: "video/mp4",
+            ext: "mp4",
+            protocol: "https",
+            vcodec: "none",
+            acodec: "none",
+        }
+        let invalid: Option<app.youtube.YoutubeError> = try {
+            let _ = app.youtube.decipher_format(invalid_format, source, app.challenge.ChallengeFunctions { sig_name: "sig", n_name: "n" }, app.js.default_limits())?
+            Option<app.youtube.YoutubeError>.None
+        } catch {
+            e => .Some(e)
+        }
+        match invalid {
+            .Some(error) => assert error.kind == .InvalidCipher,
+            .None => assert false,
+        }
+    }
+}

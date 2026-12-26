@@ -1,4 +1,4 @@
-// Bounded JavaScript challenge lexer, parser, AST, and evaluator.
+namespace app.js
 
 pub const MAX_SOURCE_BYTES: u64 = 65536
 pub const MAX_TOKENS: u64 = 4096
@@ -162,6 +162,30 @@ pub enum JsValue {
     Array { items: Vec<JsValue> }
     Object { keys: Vec<str>, values: Vec<JsValue> }
     Function { params: Vec<str>, body: Vec<Stmt> }
+    Native { function: NativeFunction, receiver: Vec<JsValue> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NativeFunction {
+    StringFromCharCode
+    ParseInt
+    DecodeUriComponent
+    EncodeUriComponent
+    StringSplit
+    StringSlice
+    StringSubstring
+    StringCharAt
+    StringCharCodeAt
+    StringIndexOf
+    ArrayJoin
+    ArrayReverse
+    ArraySlice
+    ArraySplice
+    ArrayPush
+    ArrayPop
+    ArrayShift
+    ArrayUnshift
+    ArrayIndexOf
 }
 
 fn make_error(kind: JsErrorKind, message: str, position: Option<u64>, step: u64) -> JsError {
@@ -432,7 +456,13 @@ fn lookahead(parser: Parser, offset: u64) -> Token {
 }
 
 fn at_text(parser: Parser, text: str) -> bool {
-    current(parser).text == text
+    let token = current(parser)
+    (token.kind == .Word || token.kind == .Symbol) && token.text == text
+}
+
+fn symbol_text(parser: Parser) -> str {
+    let token = current(parser)
+    if token.kind == .Symbol { token.text.clone() } else { "" }
 }
 
 fn advance(mut parser: Parser) -> Token {
@@ -452,7 +482,7 @@ fn consume_text(mut parser: Parser, text: str) -> bool {
 
 fn expect_text(mut parser: Parser, text: str) -> Token fails { JsError } {
     let token = current(parser)
-    if token.text == text {
+    if at_text(parser, text) {
         parser.index = parser.index + 1
         return token
     }
@@ -495,8 +525,8 @@ fn parse_statements_until(mut parser: Parser, depth: u64, stop_at_brace: bool) -
             if stop_at_brace { fail parse_error(.MalformedInput, "expected '}' before end of input", token.position) }
             break
         }
-        if stop_at_brace && token.text == "}" { break }
-        if token.text == ";" { parser.index = parser.index + 1; continue }
+        if stop_at_brace && at_text(parser, "}") { break }
+        if at_text(parser, ";") { parser.index = parser.index + 1; continue }
         statements.push(parse_statement(mut parser, depth)?)
     }
     statements
@@ -618,7 +648,7 @@ fn parse_statement(mut parser: Parser, depth: u64) -> Stmt fails { JsError } {
             fail parse_error(.MalformedInput, "unexpected 'else' without matching 'if'", token.position)
         }
     }
-    if token.text == "{" {
+    if at_text(parser, "{") {
         let body = parse_block_body(mut parser, depth + 1)?
         return Stmt.Block { body: body }
     }
@@ -680,7 +710,7 @@ fn parse_assignment(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
     check_depth(depth, current(parser).position)?
     let left = parse_conditional(mut parser, depth)?
     let token = current(parser)
-    let maybe_op = assign_op_from_text(token.text)
+    let maybe_op = if token.kind == .Symbol { assign_op_from_text(token.text) } else { Option<AssignOp>.None }
     match maybe_op {
         .Some(op) => {
             if !is_lvalue(left) {
@@ -732,7 +762,7 @@ fn parse_logical_and(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
 fn parse_equality(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
     let left = parse_relational(mut parser, depth)?
     while true {
-        let text = current(parser).text
+        let text = symbol_text(parser)
         let op: Option<BinaryOp> = Option<BinaryOp>.None
         if text == "==" { op = Option<BinaryOp>.Some(.Eq) }
         else if text == "!=" { op = Option<BinaryOp>.Some(.Ne) }
@@ -754,7 +784,7 @@ fn parse_equality(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
 fn parse_relational(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
     let left = parse_additive(mut parser, depth)?
     while true {
-        let text = current(parser).text
+        let text = symbol_text(parser)
         let op: Option<BinaryOp> = Option<BinaryOp>.None
         if text == "<" { op = Option<BinaryOp>.Some(.Lt) }
         else if text == "<=" { op = Option<BinaryOp>.Some(.Le) }
@@ -776,7 +806,7 @@ fn parse_relational(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
 fn parse_additive(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
     let left = parse_multiplicative(mut parser, depth)?
     while true {
-        let text = current(parser).text
+        let text = symbol_text(parser)
         let op: Option<BinaryOp> = Option<BinaryOp>.None
         if text == "+" { op = Option<BinaryOp>.Some(.Add) }
         else if text == "-" { op = Option<BinaryOp>.Some(.Sub) }
@@ -796,7 +826,7 @@ fn parse_additive(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
 fn parse_multiplicative(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
     let left = parse_unary(mut parser, depth)?
     while true {
-        let text = current(parser).text
+        let text = symbol_text(parser)
         let op: Option<BinaryOp> = Option<BinaryOp>.None
         if text == "*" { op = Option<BinaryOp>.Some(.Mul) }
         else if text == "/" { op = Option<BinaryOp>.Some(.Div) }
@@ -817,7 +847,7 @@ fn parse_multiplicative(mut parser: Parser, depth: u64) -> Expr fails { JsError 
 fn parse_unary(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
     check_depth(depth, current(parser).position)?
     let token = current(parser)
-    if token.text == "!" || token.text == "-" || token.text == "+" || token.text == "++" || token.text == "--" {
+    if token.kind == .Symbol && (token.text == "!" || token.text == "-" || token.text == "+" || token.text == "++" || token.text == "--") {
         parser.index = parser.index + 1
         let operand = parse_unary(mut parser, depth + 1)?
         if token.text == "++" || token.text == "--" {
@@ -859,7 +889,7 @@ fn parse_postfix(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
             expect_text(mut parser, "]")?
             note_node(mut parser)?
             expr = Expr.Index { object: expr, index: index }
-        } else if !current(parser).line_break_before && (current(parser).text == "++" || current(parser).text == "--") {
+        } else if !current(parser).line_break_before && current(parser).kind == .Symbol && (current(parser).text == "++" || current(parser).text == "--") {
             let token = advance(mut parser)
             if !is_lvalue(expr) {
                 fail parse_error(.MalformedInput, "invalid update target", token.position)
@@ -877,7 +907,7 @@ fn parse_postfix(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
 fn parse_primary(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
     check_depth(depth, current(parser).position)?
     let token = current(parser)
-    if token.text == "/" || token.text == "/=" {
+    if token.kind == .Symbol && (token.text == "/" || token.text == "/=") {
         fail parse_error(.UnsupportedSyntax, "regular expression literals are not supported", token.position)
     }
     if token.kind == .Number {
@@ -919,13 +949,13 @@ fn parse_primary(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
         note_node(mut parser)?
         return Expr.Identifier { name: token.text.clone() }
     }
-    if token.text == "(" {
+    if at_text(parser, "(") {
         parser.index = parser.index + 1
         let expr = parse_expression(mut parser, depth + 1)?
         expect_text(mut parser, ")")?
         return expr
     }
-    if token.text == "[" {
+    if at_text(parser, "[") {
         parser.index = parser.index + 1
         let items: Vec<Expr> = []
         if !at_text(parser, "]") {
@@ -940,7 +970,7 @@ fn parse_primary(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
         note_node(mut parser)?
         return Expr.Array { items: items }
     }
-    if token.text == "{" {
+    if at_text(parser, "{") {
         parser.index = parser.index + 1
         let keys: Vec<str> = []
         let values: Vec<Expr> = []
@@ -950,7 +980,7 @@ fn parse_primary(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
             if key_tok.kind == .Word || key_tok.kind == .Str || key_tok.kind == .Number {
                 key = key_tok.text.clone()
                 parser.index = parser.index + 1
-            } else if key_tok.text == "}" {
+            } else if key_tok.kind == .Symbol && key_tok.text == "}" {
                 break
             } else {
                 fail parse_error(.MalformedInput, "expected object property name", key_tok.position)
@@ -1134,6 +1164,7 @@ fn append_value_string(out: str, input: JsValue, limits: JsLimits, step: u64, de
         }
         .Object { .. } => append_string_text(out, "[object Object]", limits.max_string_bytes, step)?,
         .Function { .. } => append_string_text(out, "[function]", limits.max_string_bytes, step)?,
+        .Native { .. } => append_string_text(out, "[function]", limits.max_string_bytes, step)?,
     }
 }
 
@@ -1180,6 +1211,7 @@ fn strict_equal(left: JsValue, right: JsValue) -> bool {
             _ => false,
         },
         .Function { .. } => false,
+        .Native { .. } => false,
     }
 }
 
@@ -1314,14 +1346,521 @@ fn relational(left: JsValue, right: JsValue, op: BinaryOp) -> JsValue {
     JsValue.Bool { value: a >= b }
 }
 
+struct NativeResult {
+    value: JsValue
+    receiver_update: Option<JsValue>
+}
+
+fn native_hex_value(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    99
+}
+
+fn native_hex_byte(value: u8) -> u8 {
+    let v = value.to_u64()
+    if v < 10 { (48 + v).to_u8() } else { (55 + v).to_u8() }
+}
+
+fn native_append_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 + (cp >> 6)).to_u8())
+        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 + (cp >> 12)).to_u8())
+        out.push_byte((0x80 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 + (cp >> 18)).to_u8())
+        out.push_byte((0x80 + ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+    }
+}
+
+fn native_is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '!' || b == '~'
+        || b == '*' || b == '\'' || b == '(' || b == ')'
+}
+
+fn native_decode_uri_component(text: str, step: u64) -> str fails { JsError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '%' {
+            if i + 2 >= text.len() {
+                fail runtime_error(.TypeError, "malformed URI escape", step)
+            }
+            let hi = native_hex_value(text.byte(i + 1))
+            let lo = native_hex_value(text.byte(i + 2))
+            if hi > 15 || lo > 15 {
+                fail runtime_error(.TypeError, "malformed URI escape", step)
+            }
+            out.push_byte((hi * 16 + lo).to_u8())
+            i = i + 3
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn native_encode_uri_component(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if native_is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(native_hex_byte(b >> 4))
+            out.push_byte(native_hex_byte(b & 15))
+        }
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+fn native_find_bytes(haystack: str, needle: str, start: u64) -> i64 {
+    if needle.is_empty() { return start.to_i64() }
+    if needle.len() > haystack.len() { return -1 }
+    let last = haystack.len() - needle.len()
+    let i = start
+    while i <= last {
+        let j: u64 = 0
+        let matched = true
+        while j < needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j = j + 1
+        }
+        if matched { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+fn native_slice_index(value: JsValue, len: u64, fallback: u64) -> u64 {
+    match value {
+        .Undefined => fallback,
+        _ => {
+            let n = to_number(value)
+            if std.f64.is_nan(n) { return 0 }
+            let truncated = n.to_i64()
+            if truncated < 0 {
+                let magnitude = -truncated
+                if magnitude.to_u64() >= len { return 0 }
+                len - magnitude.to_u64()
+            } else {
+                let idx = truncated.to_u64()
+                if idx > len { len } else { idx }
+            }
+        },
+    }
+}
+
+fn native_parse_int(args: Vec<JsValue>, limits: JsLimits, step: u64) -> JsValue fails { JsError } {
+    if args.len() == 0 { return JsValue.Number { value: std.f64.NAN } }
+    let text = to_string_checked(args[0].clone(), limits, step)?
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i = i + 1 } else { break }
+    }
+    let sign: f64 = 1.0
+    if i < text.len() && (text.byte(i) == '+' || text.byte(i) == '-') {
+        if text.byte(i) == '-' { sign = -1.0 }
+        i = i + 1
+    }
+    let radix: u64 = if args.len() > 1 && args[1] != JsValue.Undefined {
+        let raw = to_number(args[1].clone())
+        if std.f64.is_nan(raw) { 0 } else { raw.to_i64().to_u64() }
+    } else { 0 }
+    if radix != 0 && (radix < 2 || radix > 36) {
+        return JsValue.Number { value: std.f64.NAN }
+    }
+    if radix == 16 || radix == 0 {
+        if i + 1 < text.len() && text.byte(i) == '0' && (text.byte(i + 1) == 'x' || text.byte(i + 1) == 'X') {
+            i = i + 2
+            radix = 16
+        }
+    }
+    let actual_radix = if radix == 0 { 10 } else { radix }
+    let value: f64 = 0.0
+    let digits: u64 = 0
+    while i < text.len() {
+        let v = native_hex_value(text.byte(i))
+        if v >= actual_radix { break }
+        value = value * actual_radix.to_f64() + v.to_f64()
+        digits = digits + 1
+        i = i + 1
+    }
+    if digits == 0 { return JsValue.Number { value: std.f64.NAN } }
+    JsValue.Number { value: sign * value }
+}
+
+fn native_string_split(text: str, args: Vec<JsValue>, limits: JsLimits, step: u64) -> Vec<JsValue> {
+    let out: Vec<JsValue> = []
+    let separator: Option<str> = if args.len() == 0 || args[0] == JsValue.Undefined {
+        Option<str>.None
+    } else {
+        match args[0].clone() {
+            .Str { value } => Option<str>.Some(value),
+            _ => Option<str>.None,
+        }
+    }
+    match separator {
+        .None => out.push(JsValue.Str { value: text.clone() }),
+        .Some(sep) => {
+            if sep.is_empty() {
+                let i: u64 = 0
+                while i < text.len() && out.len() < limits.max_array_items {
+                    out.push(JsValue.Str { value: text[i..i + 1].clone() })
+                    i = i + 1
+                }
+            } else {
+                let start: u64 = 0
+                let i: u64 = 0
+                while i <= text.len() && out.len() < limits.max_array_items {
+                    let found = native_find_bytes(text, sep, i)
+                    if found < 0 {
+                        out.push(JsValue.Str { value: text[start..].clone() })
+                        break
+                    }
+                    let at = found.to_u64()
+                    out.push(JsValue.Str { value: text[start..at].clone() })
+                    start = at + sep.len()
+                    i = start
+                }
+            }
+        },
+    }
+    out
+}
+
+fn native_array_join(items: Vec<JsValue>, args: Vec<JsValue>, limits: JsLimits, step: u64) -> JsValue fails { JsError } {
+    let sep = if args.len() > 0 && args[0] != JsValue.Undefined {
+        to_string_checked(args[0].clone(), limits, step)?
+    } else { "," }
+    let out = ""
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { out = append_string_text(out, sep, limits.max_string_bytes, step)? }
+        let piece = match items[i].clone() {
+            .Undefined => "",
+            .Null => "",
+            other => to_string_checked(other, limits, step)?,
+        }
+        out = append_string_text(out, piece, limits.max_string_bytes, step)?
+        i = i + 1
+    }
+    JsValue.Str { value: out }
+}
+
+fn native_require_string(receiver: Vec<JsValue>, step: u64) -> str fails { JsError } {
+    if receiver.len() == 0 { fail runtime_error(.TypeError, "missing method receiver", step) }
+    match receiver[0].clone() {
+        .Str { value } => value,
+        _ => fail runtime_error(.TypeError, "method requires a string receiver", step),
+    }
+}
+
+fn native_require_array(receiver: Vec<JsValue>, step: u64) -> Vec<JsValue> fails { JsError } {
+    if receiver.len() == 0 { fail runtime_error(.TypeError, "missing method receiver", step) }
+    match receiver[0].clone() {
+        .Array { items } => items,
+        _ => fail runtime_error(.TypeError, "method requires an array receiver", step),
+    }
+}
+
+fn call_native(function: NativeFunction, receiver: Vec<JsValue>, args: Vec<JsValue>, limits: JsLimits, step: u64) -> NativeResult fails { JsError } {
+    match function {
+        .StringFromCharCode => {
+            let out = std.bytes.Bytes.new()
+            let i: u64 = 0
+            while i < args.len() {
+                let raw = to_number(args[i].clone())
+                let code: u64 = if std.f64.is_nan(raw) || raw <= 0.0 {
+                    0
+                } else {
+                    let truncated = raw.to_i64()
+                    if truncated < 0 { 0 } else { truncated.to_u64() % 65536 }
+                }
+                if out.len() + 4 > limits.max_string_bytes {
+                    fail runtime_error(.TooComplex, "string exceeds ${limits.max_string_bytes} bytes", step)
+                }
+                native_append_codepoint(mut out, code)
+                i = i + 1
+            }
+            NativeResult { value: JsValue.Str { value: out.to_str() ?? "" }, receiver_update: Option<JsValue>.None }
+        },
+        .ParseInt => NativeResult { value: native_parse_int(args, limits, step)?, receiver_update: Option<JsValue>.None },
+        .DecodeUriComponent => {
+            let text = if args.len() > 0 { to_string_checked(args[0].clone(), limits, step)? } else { "undefined" }
+            let decoded = native_decode_uri_component(text, step)?
+            NativeResult { value: JsValue.Str { value: decoded }, receiver_update: Option<JsValue>.None }
+        },
+        .EncodeUriComponent => {
+            let text = if args.len() > 0 { to_string_checked(args[0].clone(), limits, step)? } else { "undefined" }
+            NativeResult { value: JsValue.Str { value: native_encode_uri_component(text) }, receiver_update: Option<JsValue>.None }
+        },
+        .StringSplit => {
+            let text = native_require_string(receiver, step)?
+            NativeResult { value: JsValue.Array { items: native_string_split(text, args, limits, step) }, receiver_update: Option<JsValue>.None }
+        },
+        .StringSlice => {
+            let text = native_require_string(receiver, step)?
+            let start = if args.len() > 0 { native_slice_index(args[0].clone(), text.len(), 0) } else { 0 }
+            let end = if args.len() > 1 { native_slice_index(args[1].clone(), text.len(), text.len()) } else { text.len() }
+            let result = if start >= end { "" } else { text[start..end].clone() }
+            NativeResult { value: JsValue.Str { value: result }, receiver_update: Option<JsValue>.None }
+        },
+        .StringSubstring => {
+            let text = native_require_string(receiver, step)?
+            let raw_start = if args.len() > 0 && args[0] != JsValue.Undefined { to_number(args[0].clone()) } else { 0.0 }
+            let raw_end = if args.len() > 1 && args[1] != JsValue.Undefined { to_number(args[1].clone()) } else { text.len().to_f64() }
+            let start_num = if std.f64.is_nan(raw_start) { 0.0 } else { raw_start }
+            let end_num = if std.f64.is_nan(raw_end) { 0.0 } else { raw_end }
+            let a: u64 = if start_num <= 0.0 { 0 } else { let v = start_num.to_i64(); if v < 0 { 0 } else { v.to_u64() } }
+            let b: u64 = if end_num <= 0.0 { 0 } else { let v = end_num.to_i64(); if v < 0 { 0 } else { v.to_u64() } }
+            let low = if a <= b { a } else { b }
+            let high = if a <= b { b } else { a }
+            let start_idx = if low > text.len() { text.len() } else { low }
+            let end_idx = if high > text.len() { text.len() } else { high }
+            let result = if start_idx >= end_idx {
+                ""
+            } else {
+                text[start_idx..end_idx].clone()
+            }
+            NativeResult { value: JsValue.Str { value: result }, receiver_update: Option<JsValue>.None }
+        },
+        .StringCharAt => {
+            let text = native_require_string(receiver, step)?
+            let idx = if args.len() > 0 { to_number(args[0].clone()) } else { 0.0 }
+            let result = if std.f64.is_nan(idx) || idx < 0.0 || !(std.f64.is_finite(idx)) || idx.to_u64() >= text.len() {
+                ""
+            } else {
+                let at = idx.to_u64()
+                text[at..at + 1].clone()
+            }
+            NativeResult { value: JsValue.Str { value: result }, receiver_update: Option<JsValue>.None }
+        },
+        .StringCharCodeAt => {
+            let text = native_require_string(receiver, step)?
+            let idx = if args.len() > 0 { to_number(args[0].clone()) } else { 0.0 }
+            if std.f64.is_nan(idx) || idx < 0.0 || !(std.f64.is_finite(idx)) || idx.to_u64() >= text.len() {
+                NativeResult { value: JsValue.Number { value: std.f64.NAN }, receiver_update: Option<JsValue>.None }
+            } else {
+                let at = idx.to_u64()
+                NativeResult { value: JsValue.Number { value: text.byte(at).to_f64() }, receiver_update: Option<JsValue>.None }
+            }
+        },
+        .StringIndexOf => {
+            let text = native_require_string(receiver, step)?
+            let needle = if args.len() > 0 { to_string_checked(args[0].clone(), limits, step)? } else { "undefined" }
+            let start: u64 = if args.len() > 1 && args[1] != JsValue.Undefined {
+                let raw = to_number(args[1].clone())
+                if std.f64.is_nan(raw) || raw <= 0.0 { 0 } else { raw.to_i64().to_u64() }
+            } else { 0 }
+            let found = native_find_bytes(text, needle, start)
+            NativeResult { value: JsValue.Number { value: found.to_f64() }, receiver_update: Option<JsValue>.None }
+        },
+        .ArrayJoin => {
+            let items = native_require_array(receiver, step)?
+            NativeResult { value: native_array_join(items, args, limits, step)?, receiver_update: Option<JsValue>.None }
+        },
+        .ArrayReverse => {
+            let items = native_require_array(receiver, step)?
+            let out: Vec<JsValue> = []
+            let i = items.len()
+            while i > 0 {
+                i = i - 1
+                out.push(items[i].clone())
+            }
+            NativeResult {
+                value: JsValue.Array { items: out.clone() },
+                receiver_update: Option<JsValue>.Some(JsValue.Array { items: out }),
+            }
+        },
+        .ArraySlice => {
+            let items = native_require_array(receiver, step)?
+            let start = if args.len() > 0 { native_slice_index(args[0].clone(), items.len(), 0) } else { 0 }
+            let end = if args.len() > 1 { native_slice_index(args[1].clone(), items.len(), items.len()) } else { items.len() }
+            let out: Vec<JsValue> = []
+            let i = start
+            while i < end {
+                out.push(items[i].clone())
+                i = i + 1
+            }
+            NativeResult { value: JsValue.Array { items: out }, receiver_update: Option<JsValue>.None }
+        },
+        .ArraySplice => {
+            let items = native_require_array(receiver, step)?
+            let len = items.len()
+            let start = if args.len() > 0 { native_slice_index(args[0].clone(), len, 0) } else { 0 }
+            let delete_count: u64 = if args.len() < 2 {
+                len - start
+            } else if args[1] == JsValue.Undefined {
+                len - start
+            } else {
+                let raw = to_number(args[1].clone())
+                if std.f64.is_nan(raw) || raw <= 0.0 { 0 } else {
+                    let v = raw.to_i64()
+                    let wanted = if v < 0 { 0 } else { v.to_u64() }
+                    if wanted > len - start { len - start } else { wanted }
+                }
+            }
+            let removed: Vec<JsValue> = []
+            let updated: Vec<JsValue> = []
+            let i: u64 = 0
+            while i < start {
+                updated.push(items[i].clone())
+                i = i + 1
+            }
+            let removed_end = start + delete_count
+            while i < removed_end {
+                removed.push(items[i].clone())
+                i = i + 1
+            }
+            let extra: u64 = if args.len() > 2 { args.len() - 2 } else { 0 }
+            if updated.len() + extra + (len - removed_end) > limits.max_array_items {
+                fail runtime_error(.TooComplex, "array exceeds ${limits.max_array_items} items", step)
+            }
+            let j: u64 = 2
+            while j < args.len() {
+                updated.push(args[j].clone())
+                j = j + 1
+            }
+            while i < len {
+                updated.push(items[i].clone())
+                i = i + 1
+            }
+            NativeResult {
+                value: JsValue.Array { items: removed },
+                receiver_update: Option<JsValue>.Some(JsValue.Array { items: updated }),
+            }
+        },
+        .ArrayPush => {
+            let items = native_require_array(receiver, step)?
+            let updated = items.clone()
+            if updated.len() + args.len() > limits.max_array_items {
+                fail runtime_error(.TooComplex, "array exceeds ${limits.max_array_items} items", step)
+            }
+            let i: u64 = 0
+            while i < args.len() {
+                updated.push(args[i].clone())
+                i = i + 1
+            }
+            let new_len = updated.len().to_f64()
+            NativeResult {
+                value: JsValue.Number { value: new_len },
+                receiver_update: Option<JsValue>.Some(JsValue.Array { items: updated }),
+            }
+        },
+        .ArrayPop => {
+            let items = native_require_array(receiver, step)?
+            if items.len() == 0 {
+                NativeResult { value: JsValue.Undefined, receiver_update: Option<JsValue>.None }
+            } else {
+                let updated = items.clone()
+                let popped = updated.pop() ?? JsValue.Undefined
+                NativeResult {
+                    value: popped,
+                    receiver_update: Option<JsValue>.Some(JsValue.Array { items: updated }),
+                }
+            }
+        },
+        .ArrayShift => {
+            let items = native_require_array(receiver, step)?
+            if items.len() == 0 {
+                NativeResult { value: JsValue.Undefined, receiver_update: Option<JsValue>.None }
+            } else {
+                let first = items[0].clone()
+                let updated: Vec<JsValue> = []
+                let i: u64 = 1
+                while i < items.len() {
+                    updated.push(items[i].clone())
+                    i = i + 1
+                }
+                NativeResult {
+                    value: first,
+                    receiver_update: Option<JsValue>.Some(JsValue.Array { items: updated }),
+                }
+            }
+        },
+        .ArrayUnshift => {
+            let items = native_require_array(receiver, step)?
+            if items.len() + args.len() > limits.max_array_items {
+                fail runtime_error(.TooComplex, "array exceeds ${limits.max_array_items} items", step)
+            }
+            let updated: Vec<JsValue> = []
+            let i: u64 = 0
+            while i < args.len() {
+                updated.push(args[i].clone())
+                i = i + 1
+            }
+            let j: u64 = 0
+            while j < items.len() {
+                updated.push(items[j].clone())
+                j = j + 1
+            }
+            let new_len = updated.len().to_f64()
+            NativeResult {
+                value: JsValue.Number { value: new_len },
+                receiver_update: Option<JsValue>.Some(JsValue.Array { items: updated }),
+            }
+        },
+        .ArrayIndexOf => {
+            let items = native_require_array(receiver, step)?
+            let needle = if args.len() > 0 { args[0].clone() } else { JsValue.Undefined }
+            let found: i64 = -1
+            let i: u64 = 0
+            while i < items.len() {
+                if strict_equal(items[i], needle) {
+                    found = i.to_i64()
+                    break
+                }
+                i = i + 1
+            }
+            NativeResult { value: JsValue.Number { value: found.to_f64() }, receiver_update: Option<JsValue>.None }
+        },
+    }
+}
+
 fn get_property(object: JsValue, property: str) -> JsValue {
     match object {
         .Array { items } => {
             if property == "length" { return JsValue.Number { value: items.len().to_f64() } }
+            let receiver = JsValue.Array { items: items.clone() }
+            if property == "join" { return JsValue.Native { function: .ArrayJoin, receiver: [receiver] } }
+            if property == "reverse" { return JsValue.Native { function: .ArrayReverse, receiver: [receiver] } }
+            if property == "slice" { return JsValue.Native { function: .ArraySlice, receiver: [receiver] } }
+            if property == "splice" { return JsValue.Native { function: .ArraySplice, receiver: [receiver] } }
+            if property == "push" { return JsValue.Native { function: .ArrayPush, receiver: [receiver] } }
+            if property == "pop" { return JsValue.Native { function: .ArrayPop, receiver: [receiver] } }
+            if property == "shift" { return JsValue.Native { function: .ArrayShift, receiver: [receiver] } }
+            if property == "unshift" { return JsValue.Native { function: .ArrayUnshift, receiver: [receiver] } }
+            if property == "indexOf" { return JsValue.Native { function: .ArrayIndexOf, receiver: [receiver] } }
             JsValue.Undefined
         }
         .Str { value } => {
             if property == "length" { return JsValue.Number { value: value.len().to_f64() } }
+            let receiver = JsValue.Str { value: value.clone() }
+            if property == "split" { return JsValue.Native { function: .StringSplit, receiver: [receiver] } }
+            if property == "slice" { return JsValue.Native { function: .StringSlice, receiver: [receiver] } }
+            if property == "substring" { return JsValue.Native { function: .StringSubstring, receiver: [receiver] } }
+            if property == "charAt" { return JsValue.Native { function: .StringCharAt, receiver: [receiver] } }
+            if property == "charCodeAt" { return JsValue.Native { function: .StringCharCodeAt, receiver: [receiver] } }
+            if property == "indexOf" { return JsValue.Native { function: .StringIndexOf, receiver: [receiver] } }
             JsValue.Undefined
         }
         .Object { keys, values } => {
@@ -1655,18 +2194,114 @@ fn eval_expr(expr: Expr, mut env: Env, mut state: ExecState) -> JsValue fails { 
             let key = eval_expr(index, mut env, mut state)?
             get_index(base, key, state.limits, state.steps)?
         }
-        .Call { callee, args } => {
+        .Call { callee, args } => eval_call(callee, args, mut env, mut state)?,
+    }
+}
+
+fn eval_args(args: Vec<Expr>, mut env: Env, mut state: ExecState) -> Vec<JsValue> fails { JsError } {
+    let evaluated: Vec<JsValue> = []
+    let i: u64 = 0
+    while i < args.len() {
+        evaluated.push(eval_expr(args[i].clone(), mut env, mut state)?)
+        i = i + 1
+    }
+    evaluated
+}
+
+fn invoke_callable(
+    function_value: JsValue,
+    receiver: Option<JsValue>,
+    evaluated: Vec<JsValue>,
+    env: Env,
+    mut state: ExecState,
+) -> (JsValue, Option<JsValue>) fails { JsError } {
+    match function_value {
+        .Function { params, body } => {
+            let value = call_function(params, body, evaluated, env, mut state)?
+            (value, Option<JsValue>.None)
+        }
+        .Native { function, receiver: _ } => {
+            let receivers: Vec<JsValue> = match receiver {
+                .Some(value) => [value.clone()],
+                .None => [],
+            }
+            let result = call_native(function, receivers, evaluated, state.limits, state.steps)?
+            (result.value, result.receiver_update)
+        }
+        _ => fail runtime_error(.TypeError, "value is not callable", state.steps),
+    }
+}
+
+fn eval_call(callee: Expr, args: Vec<Expr>, mut env: Env, mut state: ExecState) -> JsValue fails { JsError } {
+    match callee {
+        .Member { object, property } => {
+            let receiver_target: Option<ResolvedTarget> = Option<ResolvedTarget>.None
+            let receiver_value: JsValue = JsValue.Undefined
+            if is_lvalue(object) {
+                let resolved = resolve_target(object, mut env, mut state)?
+                receiver_value = resolved.path_values[resolved.path_values.len() - 1].clone()
+                receiver_target = Option<ResolvedTarget>.Some(resolved)
+            } else {
+                receiver_value = eval_expr(object, mut env, mut state)?
+            }
+            let function_value = get_property(receiver_value, property)
+            let evaluated = eval_args(args, mut env, mut state)?
+            let (result, update) = invoke_callable(
+                function_value,
+                Option<JsValue>.Some(receiver_value),
+                evaluated,
+                env,
+                mut state,
+            )?
+            match update {
+                .Some(updated) => match receiver_target {
+                    .Some(target) => write_resolved(mut env, target, updated, state)?,
+                    .None => {},
+                },
+                .None => {},
+            }
+            result
+        }
+        .Index { object, index } => {
+            let receiver_target: Option<ResolvedTarget> = Option<ResolvedTarget>.None
+            let receiver_value: JsValue = JsValue.Undefined
+            if is_lvalue(object) {
+                let resolved = resolve_target(object, mut env, mut state)?
+                receiver_value = resolved.path_values[resolved.path_values.len() - 1].clone()
+                receiver_target = Option<ResolvedTarget>.Some(resolved)
+            } else {
+                receiver_value = eval_expr(object, mut env, mut state)?
+            }
+            let key = eval_expr(index, mut env, mut state)?
+            let function_value = get_index(receiver_value, key, state.limits, state.steps)?
+            let evaluated = eval_args(args, mut env, mut state)?
+            let (result, update) = invoke_callable(
+                function_value,
+                Option<JsValue>.Some(receiver_value),
+                evaluated,
+                env,
+                mut state,
+            )?
+            match update {
+                .Some(updated) => match receiver_target {
+                    .Some(target) => write_resolved(mut env, target, updated, state)?,
+                    .None => {},
+                },
+                .None => {},
+            }
+            result
+        }
+        _ => {
             let function_value = eval_expr(callee, mut env, mut state)?
-            let evaluated: Vec<JsValue> = []
-            let i: u64 = 0
-            while i < args.len() {
-                evaluated.push(eval_expr(args[i].clone(), mut env, mut state)?)
-                i = i + 1
-            }
-            match function_value {
-                .Function { params, body } => call_function(params, body, evaluated, env, mut state)?,
-                _ => fail runtime_error(.TypeError, "value is not callable", state.steps),
-            }
+            let evaluated = eval_args(args, mut env, mut state)?
+            let (result, _update) = invoke_callable(
+                function_value,
+                Option<JsValue>.None,
+                evaluated,
+                env,
+                mut state,
+            )?
+            result
         }
     }
 }
@@ -1804,9 +2439,22 @@ fn exec_statement(stmt: Stmt, mut env: Env, mut state: ExecState) -> Flow fails 
     }
 }
 
+fn make_env() -> Env {
+    let env = Env { names: [], values: [], rebind_epochs: [], next_epoch: 0 }
+    env_set(mut env, "decodeURIComponent", JsValue.Native { function: .DecodeUriComponent, receiver: [] })
+    env_set(mut env, "encodeURIComponent", JsValue.Native { function: .EncodeUriComponent, receiver: [] })
+    env_set(mut env, "parseInt", JsValue.Native { function: .ParseInt, receiver: [] })
+    let string_keys: Vec<str> = []
+    string_keys.push("fromCharCode")
+    let string_values: Vec<JsValue> = []
+    string_values.push(JsValue.Native { function: .StringFromCharCode, receiver: [] })
+    env_set(mut env, "String", JsValue.Object { keys: string_keys, values: string_values })
+    env
+}
+
 pub fn evaluate(source: str, limits: JsLimits) -> JsValue fails { JsError } {
     let program = parse(source, limits)?
-    let env = Env { names: [], values: [], rebind_epochs: [], next_epoch: 0 }
+    let env = make_env()
     let state = ExecState { limits: limits, steps: 0, call_depth: 0, last_value: JsValue.Undefined }
     let flow = exec_statements(program, mut env, mut state)?
     match flow {
@@ -1814,5 +2462,30 @@ pub fn evaluate(source: str, limits: JsLimits) -> JsValue fails { JsError } {
         .Return { .. } => fail runtime_error(.RuntimeError, "return outside function", state.steps),
         .Break => fail runtime_error(.RuntimeError, "break outside loop", state.steps),
         .Continue => fail runtime_error(.RuntimeError, "continue outside loop", state.steps),
+    }
+}
+
+pub fn evaluate_function(source: str, name: str, args: Vec<JsValue>, limits: JsLimits) -> JsValue fails { JsError } {
+    let program = parse(source, limits)?
+    let env = make_env()
+    let state = ExecState { limits: limits, steps: 0, call_depth: 0, last_value: JsValue.Undefined }
+    let flow = exec_statements(program, mut env, mut state)?
+    match flow {
+        .Normal => {},
+        .Return { .. } => fail runtime_error(.RuntimeError, "return outside function", state.steps),
+        .Break => fail runtime_error(.RuntimeError, "break outside loop", state.steps),
+        .Continue => fail runtime_error(.RuntimeError, "continue outside loop", state.steps),
+    }
+    let target: JsValue = if name.is_empty() {
+        state.last_value.clone()
+    } else {
+        match env_get(env, name) {
+            .Some(value) => value,
+            .None => fail runtime_error(.UnknownIdentifier, "undefined variable '${name}'", state.steps),
+        }
+    }
+    match target.clone() {
+        .Function { params, body } => call_function(params, body, args, env, mut state)?,
+        _ => fail runtime_error(.TypeError, "value is not callable", state.steps),
     }
 }
