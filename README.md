@@ -85,10 +85,13 @@ fetch/timing/payload errors. P26 adds deterministic text, timestamps, JSON
 (`schema_version: 1` envelope), SRT, and VTT formatters with golden fixtures,
 smart defaults (`text`, or `json` with `--json`), `--lang`/`--prefer-auto`/
 `--no-prefer-auto`/`--translate`/`--transcript-format` CLI/config/env options,
-and updated transcript help documenting output streams and exit codes. Templates,
-format selection, playlist selection, P16 metadata-output helpers, P17 extractor
-helpers, P18-P24 YouTube helpers, and P25-P26 transcript helpers are not wired
-to live network extraction yet; the CLI validates P16 options, print templates,
+and updated transcript help documenting output streams and exit codes. P27 adds
+HLS/DASH manifest planning with URL resolution, byte ranges, and DRM rejection,
+and P28 adds bounded concurrent fragment downloading, retry/backoff/cancel
+cleanup, streamed ordered assembly, and pure-Blood AES-128-CBC decryption.
+Templates, format selection, playlist selection, P16 metadata-output helpers,
+P17 extractor helpers, P18-P24 YouTube helpers, P25-P26 transcript helpers, and
+P27-P28 manifest/fragment helpers are not wired to live network extraction yet; the CLI validates P16 options, print templates,
 P22 extractor args, and P26 transcript options before reaching the pipeline gap.
 
 - Implementation plan: [`TODO/plan.md`](TODO/plan.md)

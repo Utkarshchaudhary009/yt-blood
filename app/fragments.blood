@@ -46,6 +46,7 @@ pub struct FragmentRequest {
     pub url: str
     pub byte_range: Option<app.manifest.ByteRange> = .None
     pub attempt: u64 = 0
+    pub max_bytes: u64 = DEFAULT_MAX_FRAGMENT_BYTES
 }
 
 @derive(Eq, Show)
@@ -67,7 +68,7 @@ pub enum FragmentPoll {
 pub enum TransportOp {
     Start { req: FragmentRequest }
     Poll
-    FetchKey { uri: str }
+    FetchKey { uri: str, max_bytes: u64 }
     Cancelled
     Sleep { ms: u64 }
 }
@@ -639,7 +640,7 @@ priv fn frag_temp_path(final_path: str, index: u64) -> str {
 }
 
 priv fn assembly_temp_path(final_path: str) -> str {
-    "${final_path}.part"
+    "${final_path}.frag-assembly.part"
 }
 
 priv fn cleanup_path(path: str) -> bool needs { std.sys.Fs } {
@@ -659,8 +660,8 @@ priv fn cleanup_path(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn cleanup_all(paths: Vec<str>, assembly_path: str) -> bool needs { std.sys.Fs } {
-    let ok = cleanup_path(assembly_path)
+priv fn cleanup_temps(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    let ok = true
     for p in paths {
         if !cleanup_path(p) {
             ok = false
@@ -711,35 +712,61 @@ priv fn resolve_segment_key(
     options: FragmentOptions,
     mut cache: Vec<CachedKey>,
     transport: (TransportOp) -> TransportReply,
-) -> Vec<u8> fails { FragmentError } {
+) -> (Vec<u8>, u64) fails { FragmentError } {
     let raw_uri = match key.uri {
         .Some(u) => u,
         .None => fail fragment_error(.InvalidKey, "AES-128 segment key is missing URI"),
     }
     let safe_uri = validate_key_uri(raw_uri, options.allow_http_keys)?
     if lookup_cached_key(cache, safe_uri) is .Some(cached) {
-        return cached
+        return (cached, 0)
     }
-    let outcome = match transport(.FetchKey { uri: safe_uri.clone() }) {
-        .KeyResult { outcome } => outcome,
-        _ => fail fragment_error(.HttpFailed, "transport returned unexpected reply for FetchKey"),
+    let attempt: u64 = 0
+    let retries_used: u64 = 0
+    while true {
+        if transport_cancelled(transport) {
+            fail fragment_error(.Cancelled, "download cancelled during key fetch")
+        }
+        let outcome = match transport(.FetchKey { uri: safe_uri.clone(), max_bytes: AES128_KEY_BYTES }) {
+            .KeyResult { outcome } => outcome,
+            _ => fail fragment_error(.HttpFailed, "transport returned unexpected reply for FetchKey"),
+        }
+        match outcome {
+            .Ok { status, body, retry_after_ms } => {
+                if is_retryable_status(status) {
+                    if attempt < options.max_retries {
+                        let delay = retry_delay_ms(options, attempt, retry_after_ms)
+                        transport_sleep(transport, delay)
+                        attempt += 1
+                        retries_used += 1
+                        continue
+                    }
+                    fail fragment_error(.RetryExhausted, "key fetch exhausted retries after HTTP ${status}")
+                }
+                if status < 200 || status >= 300 {
+                    fail fragment_error(.HttpFailed, "key fetch failed with HTTP status ${status}")
+                }
+                if body.len() != AES128_KEY_BYTES {
+                    fail fragment_error(.InvalidKey, "AES-128 key response must be exactly 16 bytes, got ${body.len()}")
+                }
+                cache.push(CachedKey { uri: safe_uri, bytes: body.clone() })
+                return (body, retries_used)
+            },
+            .TransientError { message } => {
+                if attempt < options.max_retries {
+                    let delay = retry_delay_ms(options, attempt, .None)
+                    transport_sleep(transport, delay)
+                    attempt += 1
+                    retries_used += 1
+                    continue
+                }
+                fail fragment_error(.RetryExhausted, "key fetch exhausted retries: ${message}")
+            },
+            .FatalError { message } => fail fragment_error(.HttpFailed, "key fetch failed: ${message}"),
+            .Cancelled => fail fragment_error(.Cancelled, "download cancelled during key fetch"),
+        }
     }
-    let key_bytes = match outcome {
-        .Ok { status, body, .. } => {
-            if status < 200 || status >= 300 {
-                fail fragment_error(.HttpFailed, "key fetch failed with HTTP status ${status}")
-            }
-            if body.len() != AES128_KEY_BYTES {
-                fail fragment_error(.InvalidKey, "AES-128 key response must be exactly 16 bytes, got ${body.len()}")
-            }
-            body
-        },
-        .TransientError { message } => fail fragment_error(.HttpFailed, "key fetch failed: ${message}"),
-        .FatalError { message } => fail fragment_error(.HttpFailed, "key fetch failed: ${message}"),
-        .Cancelled => fail fragment_error(.Cancelled, "download cancelled during key fetch"),
-    }
-    cache.push(CachedKey { uri: safe_uri, bytes: key_bytes.clone() })
-    key_bytes
+    fail fragment_error(.HttpFailed, "key fetch ended without a result")
 }
 
 priv fn validate_options(options: FragmentOptions, segments: [app.manifest.ManifestSegment], output_path: str) fails { FragmentError } {
@@ -849,6 +876,8 @@ pub fn download_fragments(
                 let _ = validate_key_uri(raw_uri, options.allow_http_keys)?
                 if k.iv is .Some(iv_raw) {
                     let _ = parse_iv_hex(iv_raw)?
+                } else if segments[i].is_init {
+                    fail fragment_error(.InvalidIv, "AES-128 encrypted initialization section requires an explicit IV")
                 }
             }
         }
@@ -869,7 +898,7 @@ pub fn download_fragments(
         )?
     } catch {
         e => {
-            let cleaned = cleanup_all(created_temps, assembly_path)
+            let cleaned = cleanup_temps(created_temps)
             if cleaned {
                 fail e
             } else {
@@ -898,6 +927,7 @@ priv fn download_fragments_inner(
             url: segments[p].url.clone(),
             byte_range: segments[p].byte_range,
             attempt: 0,
+            max_bytes: options.max_fragment_bytes,
         })
         p += 1
     }
@@ -925,6 +955,7 @@ priv fn download_fragments_inner(
                 url: pending[next_pending].url.clone(),
                 byte_range: pending[next_pending].byte_range,
                 attempt: pending[next_pending].attempt,
+                max_bytes: pending[next_pending].max_bytes,
             }
             next_pending += 1
             let req_index = req.index
@@ -977,6 +1008,7 @@ priv fn download_fragments_inner(
                                 url: job.url,
                                 byte_range: job.byte_range,
                                 attempt: job.attempt + 1,
+                                max_bytes: options.max_fragment_bytes,
                             })
                         } else {
                             fail fragment_error(.RetryExhausted, "fragment ${job.index} exhausted retries: ${message}")
@@ -994,6 +1026,7 @@ priv fn download_fragments_inner(
                                     url: job.url,
                                     byte_range: job.byte_range,
                                     attempt: job.attempt + 1,
+                                    max_bytes: options.max_fragment_bytes,
                                 })
                             } else {
                                 fail fragment_error(.RetryExhausted, "fragment ${job.index} exhausted retries after HTTP ${status}")
@@ -1011,10 +1044,16 @@ priv fn download_fragments_inner(
                             let final_bytes = match segments[job.index].key {
                                 .Some(seg_key) => {
                                     if seg_key.method == .Aes128 {
-                                        let key_bytes = resolve_segment_key(seg_key, options, mut key_cache, transport)?
+                                        let (key_bytes, key_retries) = resolve_segment_key(seg_key, options, mut key_cache, transport)?
+                                        retries_used += key_retries
                                         let iv = match seg_key.iv {
                                             .Some(iv_raw) => parse_iv_hex(iv_raw)?,
-                                            .None => sequence_iv(job.sequence),
+                                            .None => {
+                                                if segments[job.index].is_init {
+                                                    fail fragment_error(.InvalidIv, "AES-128 encrypted initialization section requires an explicit IV")
+                                                }
+                                                sequence_iv(job.sequence)
+                                            },
                                         }
                                         aes128_cbc_decrypt(key_bytes, iv, body)?
                                     } else {
@@ -1041,41 +1080,56 @@ priv fn download_fragments_inner(
     if transport_cancelled(transport) {
         fail fragment_error(.Cancelled, "download cancelled before assembly")
     }
-    let assembled = std.bytes.Bytes.new()
     let hasher = std.hash.Blake3.new()
     let total_written: u64 = 0
-    let idx: u64 = 0
-    while idx < segments.len() {
-        if transport_cancelled(transport) {
-            fail fragment_error(.Cancelled, "download cancelled during assembly")
-        }
-        let path = frag_paths[idx].clone()
-        let data = try {
-            std.sys.Fs.read(path)?
-        } catch {
-            std.sys.IoError { .. } => fail fragment_error(.Io, "could not read temporary fragment ${idx}"),
-        }
-        if data.len() > options.max_total_bytes - total_written {
-            fail fragment_error(.TotalTooLarge, "assembled output exceeds max_total_bytes")
-        }
-        total_written += data.len()
-        assembled.push_bytes(data)
-        hasher.update(data)
-        idx += 1
-    }
-    let digest = hasher.finish()
-    let digest_vec: Vec<u8> = Vec.with_capacity(32)
-    let d: u64 = 0
-    while d < 32 {
-        digest_vec.push(digest[d])
-        d += 1
-    }
-    let hex_digest = encode_hex(digest_vec)
-    try {
-        std.sys.Fs.write(assembly_path, std.bytes.Bytes.into_vec(move assembled))?
+    let assembly_exists = try {
+        std.sys.Fs.exists(assembly_path)?
     } catch {
-        std.sys.IoError { .. } => fail fragment_error(.Io, "could not write assembled output file"),
+        std.sys.IoError { .. } => fail fragment_error(.Io, "could not inspect assembly staging file"),
     }
+    if assembly_exists {
+        fail fragment_error(.Collision, "assembly staging file already exists")
+    }
+    let out_fd = try {
+        std.sys.Fs.open(assembly_path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { .. } => fail fragment_error(.Io, "could not open assembly staging file"),
+    }
+    created_temps.push(assembly_path.clone())
+    let hex_digest = try {
+        defer std.sys.Fs.close_quiet(move out_fd)
+        let idx: u64 = 0
+        while idx < segments.len() {
+            if transport_cancelled(transport) {
+                fail fragment_error(.Cancelled, "download cancelled during assembly")
+            }
+            let path = frag_paths[idx].clone()
+            let data = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                std.sys.IoError { .. } => fail fragment_error(.Io, "could not read temporary fragment ${idx}"),
+            }
+            if data.len() > options.max_total_bytes - total_written {
+                fail fragment_error(.TotalTooLarge, "assembled output exceeds max_total_bytes")
+            }
+            total_written += data.len()
+            try {
+                std.sys.Fs.write_all(out_fd, data)?
+            } catch {
+                std.sys.IoError { .. } => fail fragment_error(.Io, "could not stream fragment ${idx} into assembly file"),
+            }
+            hasher.update(data)
+            idx += 1
+        }
+        let digest = hasher.finish()
+        let digest_vec: Vec<u8> = Vec.with_capacity(32)
+        let d: u64 = 0
+        while d < 32 {
+            digest_vec.push(digest[d])
+            d += 1
+        }
+        encode_hex(digest_vec)
+    }?
     if transport_cancelled(transport) {
         fail fragment_error(.Cancelled, "download cancelled before rename")
     }
@@ -1084,14 +1138,16 @@ priv fn download_fragments_inner(
     } catch {
         std.sys.IoError { .. } => fail fragment_error(.Io, "could not finalize assembled output file"),
     }
-    let cleaned = cleanup_all(created_temps, assembly_path)
+    if !cleanup_temps(created_temps) {
+        fail fragment_error(.Io, "download finalized but temporary fragment cleanup failed")
+    }
     FragmentResult {
         final_path: final_path.clone(),
         fragment_count: segments.len(),
         bytes_written: total_written,
         peak_in_flight,
         retries_used,
-        temp_cleaned: cleaned,
+        temp_cleaned: true,
         blake3_hex: hex_digest,
     }
 }
