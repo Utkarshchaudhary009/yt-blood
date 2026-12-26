@@ -1,0 +1,213 @@
+namespace app.ffmpeg
+
+test "probe_tool parses ffmpeg version fixture and codec capabilities" {
+    let fixture = provide { std.sys.Host } {
+        std.sys.Fs.read_text("tests/fixtures/ffmpeg/version_6_1.txt")?
+    }
+    let seen_program = ""
+    let seen_args: Vec<str> = []
+    let seen_timeout: u64 = 0
+    let seen_cap: u64 = 0
+
+    let caps = probe_tool(
+        .Ffmpeg,
+        default_options(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { req } => {
+                seen_program = req.program.clone()
+                seen_args = req.args.clone()
+                seen_timeout = req.timeout_ms
+                seen_cap = req.max_output_bytes
+                .Exited { status: 0, stdout: fixture.clone(), stderr: "" }
+            },
+        } },
+    )?
+
+    assert seen_program == "ffmpeg"
+    assert seen_args == ["-hide_banner", "-version"]
+    assert seen_timeout == PROBE_TIMEOUT_MS
+    assert seen_cap == PROBE_MAX_OUTPUT_BYTES
+    assert caps.version_raw == "6.1.1-3ubuntu5"
+    assert caps.major == .Some(6)
+    assert caps.minor == .Some(1)
+    assert caps.patch == .Some(1)
+    assert caps.has_libx264
+    assert caps.has_libopus
+    assert caps.has_libmp3lame
+    assert caps.has_aac
+
+    // Git snapshot version yields None semver while preserving raw version.
+    let git_caps = parse_tool_version("ffprobe version N-115000-gabcdef0123\n", .Ffprobe, "/usr/bin/ffprobe")?
+    assert git_caps.tool == .Ffprobe
+    assert git_caps.path == "/usr/bin/ffprobe"
+    assert git_caps.version_raw == "N-115000-gabcdef0123"
+    assert git_caps.major is .None
+    assert !git_caps.has_aac
+}
+
+test "run_ffmpeg executes shell-free argv with -nostdin and rejects missing/nonzero/timeout/cancel/oversize" {
+    let seen_args: Vec<str> = []
+    let args = argv_new()
+    argv_flag(mut args, "-hide_banner")?
+    argv_input(mut args, "my video; rm -rf /.mp4")?
+    argv_kv(mut args, "-c", "copy")?
+    argv_output(mut args, "out file $(whoami).mkv")?
+
+    let ok = run_ffmpeg(
+        args,
+        .Some("work dir"),
+        default_options(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { req } => {
+                seen_args = req.args.clone()
+                assert req.cwd == .Some("work dir")
+                .Exited { status: 0, stdout: "done", stderr: "" }
+            },
+        } },
+    )?
+    match ok {
+        .Exited { status, stdout, .. } => {
+            assert status == 0
+            assert stdout == "done"
+        },
+        _ => assert false,
+    }
+    assert seen_args == [
+        "-nostdin",
+        "-hide_banner",
+        "-i",
+        "my video; rm -rf /.mp4",
+        "-c",
+        "copy",
+        "out file $(whoami).mkv",
+    ]
+
+    // Missing tool maps to actionable MissingTool
+    let missing = try {
+        let _ = probe_tool(.Ffmpeg, default_options(), { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .NotFound,
+        } })?
+        false
+    } catch { e => e.kind == .MissingTool && e.message.contains("ffmpeg") }
+    assert missing
+
+    // Nonzero exit redacts secrets in stderr
+    let nonzero = try {
+        let _ = run_ffmpeg(["-version"], .None, default_options(), { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .Exited {
+                status: 1,
+                stdout: "",
+                stderr: "Authorization: Bearer super-secret-token failed",
+            },
+        } })?
+        false
+    } catch {
+        e => e.kind == .NonZeroExit
+            && e.exit_code == .Some(1)
+            && !e.message.contains("super-secret-token")
+    }
+    assert nonzero
+
+    // Timeout
+    let timed_out = try {
+        let _ = run_ffmpeg(["-version"], .None, default_options(), { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .TimedOut,
+        } })?
+        false
+    } catch { e => e.kind == .Timeout }
+    assert timed_out
+
+    // Cancellation before spawn does not run the process
+    let ran = false
+    let cancelled = try {
+        let _ = run_ffmpeg(["-version"], .None, default_options(), { op => match op {
+            .Cancelled => .Cancelled,
+            .Run { .. } => {
+                ran = true
+                .Exited { status: 0, stdout: "", stderr: "" }
+            },
+        } })?
+        false
+    } catch { e => e.kind == .Cancelled }
+    assert cancelled
+    assert !ran
+
+    // Oversized output rejected even if transport returned Exited
+    let small_opts = default_options()
+    small_opts.max_output_bytes = 5
+    let too_big = try {
+        let _ = run_ffmpeg(["-version"], .None, small_opts, { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .Exited { status: 0, stdout: "123456", stderr: "" },
+        } })?
+        false
+    } catch { e => e.kind == .OutputTooLarge }
+    assert too_big
+}
+
+test "argv builders reject option injection, protocol prefixes, control chars, and arg limits" {
+    let args = argv_new()
+
+    // Leading dash in input/output path blocked
+    let dash_in = try {
+        argv_input(mut args, "-filter_complex")?
+        false
+    } catch { e => e.kind == .ArgumentInjection }
+    assert dash_in
+
+    let dash_out = try {
+        argv_output(mut args, "-y")?
+        false
+    } catch { e => e.kind == .ArgumentInjection }
+    assert dash_out
+
+    // Protocol prefixes blocked on local file paths
+    let proto_concat = try {
+        argv_input(mut args, "concat:/etc/passwd")?
+        false
+    } catch { e => e.kind == .ArgumentInjection }
+    assert proto_concat
+
+    let proto_file = try {
+        argv_input(mut args, "FILE:///etc/shadow")?
+        false
+    } catch { e => e.kind == .ArgumentInjection }
+    assert proto_file
+
+    // Bad executable path
+    let bad_bin_opts = default_options()
+    bad_bin_opts.ffmpeg_path = .Some("-evil")
+    let bad_bin = try {
+        let _ = probe_tool(.Ffmpeg, bad_bin_opts, { _op => .NotFound })?
+        false
+    } catch { e => e.kind == .ArgumentInjection }
+    assert bad_bin
+
+    // Control characters in args rejected
+    let crlf_arg = try {
+        argv_kv(mut args, "-metadata", "title=bad\nline")?
+        false
+    } catch { e => e.kind == .InvalidArg }
+    assert crlf_arg
+
+    // Flag with injected separator rejected
+    let bad_flag = try {
+        argv_flag(mut args, "-c;id")?
+        false
+    } catch { e => e.kind == .ArgumentInjection }
+    assert bad_flag
+
+    // Max arg count cap enforced
+    let tiny_opts = default_options()
+    tiny_opts.max_args = 2
+    let too_many = try {
+        let _ = run_ffmpeg(["-hide_banner", "-version"], .None, tiny_opts, { _op => .NotFound })?
+        false
+    } catch { e => e.kind == .TooManyArgs }
+    assert too_many
+}
