@@ -22,6 +22,8 @@ pub enum TranscriptFormat {
 @derive(Copy, Eq, Show)
 pub enum TranscriptAvailability {
     Available
+    Empty
+    Disabled
     Missing
 }
 
@@ -50,15 +52,290 @@ pub struct TranscriptSource {
     pub translation_languages: Vec<TranscriptLanguage> = []
 }
 
+@derive(Copy, Eq, Show)
+pub enum TranscriptSelectionErrorKind {
+    InvalidInput
+    UnsupportedTarget
+    InvalidLanguagePreference
+    MissingCaptions
+    EmptyCaptions
+    DisabledCaptions
+    NoMatchingTrack
+}
+
+@derive(Eq, Show)
+pub struct TranscriptSelectionError {
+    pub kind: TranscriptSelectionErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct TranscriptInput {
+    pub original: str
+    pub video_id: str
+    pub canonical_url: str
+}
+
+@derive(Eq, Show)
+pub struct TranscriptSelectionOptions {
+    pub languages: Vec<str> = []
+    pub prefer_auto: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TranscriptSelection {
+    pub track: TranscriptTrack
+    pub matched_language: str
+    pub preference_index: Option<u64> = .None
+    pub used_auto_fallback: bool = false
+}
+
 pub const MAX_TRANSCRIPT_TRACKS: u64 = 256
 pub const MAX_TRANSCRIPT_LANGUAGE_BYTES: u64 = 64
 pub const MAX_TRANSCRIPT_LANGUAGE_NAME_BYTES: u64 = 256
 pub const MAX_TRANSCRIPT_LANGUAGES: u64 = 256
+pub const MAX_TRANSCRIPT_LANGUAGE_PREFERENCES: u64 = 64
+pub const MAX_TRANSCRIPT_LANGUAGE_PREFERENCE_BYTES: u64 = 64
+pub const MAX_TRANSCRIPT_LANGUAGE_LIST_BYTES: u64 = 8192
 
 pub fn empty_transcript_source() -> TranscriptSource {
     TranscriptSource {
         availability: .Missing,
         tracks: [],
         translation_languages: [],
+    }
+}
+
+priv fn selection_error(
+    kind: TranscriptSelectionErrorKind,
+    message: str,
+) -> TranscriptSelectionError {
+    TranscriptSelectionError { kind: kind, message: message.clone() }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn fold_language_code(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let lowered = ascii_lower_byte(text.byte(i))
+        if lowered == '_' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(lowered)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn normalize_language_token(raw: str) -> str fails { TranscriptSelectionError } {
+    if raw.is_empty() {
+        fail selection_error(.InvalidLanguagePreference, "transcript language preference is empty")
+    }
+    if raw.len() > MAX_TRANSCRIPT_LANGUAGE_PREFERENCE_BYTES {
+        fail selection_error(.InvalidLanguagePreference, "transcript language preference is too long")
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        let digit = b >= '0' && b <= '9'
+        if !(alpha || digit || b == '-' || b == '_') {
+            fail selection_error(.InvalidLanguagePreference, "transcript language preference contains invalid characters")
+        }
+        let lowered = ascii_lower_byte(b)
+        if lowered == '_' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(lowered)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_language_preference(token: str, mut out: Vec<str>) fails { TranscriptSelectionError } {
+    let normalized = normalize_language_token(token)?
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i] == normalized {
+            return
+        }
+        i += 1
+    }
+    if out.len() >= MAX_TRANSCRIPT_LANGUAGE_PREFERENCES {
+        fail selection_error(.InvalidLanguagePreference, "too many transcript language preferences")
+    }
+    out.push(normalized)
+}
+
+pub fn parse_language_preferences(raw: str) -> Vec<str> fails { TranscriptSelectionError } {
+    if raw.len() > MAX_TRANSCRIPT_LANGUAGE_LIST_BYTES {
+        fail selection_error(.InvalidLanguagePreference, "transcript language list is too long")
+    }
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        fail selection_error(.InvalidLanguagePreference, "transcript language list is empty")
+    }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == ',' {
+            let token = text[start..i].trim().clone()
+            push_language_preference(token, mut out)?
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn normalize_selection_languages(languages: Vec<str>) -> Vec<str> fails { TranscriptSelectionError } {
+    if languages.len() > MAX_TRANSCRIPT_LANGUAGE_PREFERENCES {
+        fail selection_error(.InvalidLanguagePreference, "too many transcript language preferences")
+    }
+    let out: Vec<str> = []
+    for raw in languages {
+        let token = raw.trim().clone()
+        push_language_preference(token, mut out)?
+    }
+    out
+}
+
+pub fn parse_input(raw: str) -> TranscriptInput fails { TranscriptSelectionError } {
+    let target = try {
+        app.targets.normalize(raw)?
+    } catch {
+        e => match e {
+            app.targets.TargetError.Empty => fail selection_error(.InvalidInput, "transcript input is empty"),
+            app.targets.TargetError.MalformedUrl => fail selection_error(.InvalidInput, "transcript input must be a YouTube video ID or URL"),
+            app.targets.TargetError.InvalidVideoId => fail selection_error(.InvalidInput, "invalid YouTube video ID"),
+            app.targets.TargetError.InvalidPlaylistId => fail selection_error(.UnsupportedTarget, "transcript input must reference a single YouTube video"),
+            app.targets.TargetError.UnsupportedYoutubeUrl => fail selection_error(.InvalidInput, "unsupported YouTube video URL"),
+        }
+    }
+    match target.kind {
+        .Video => TranscriptInput {
+            original: target.original.clone(),
+            video_id: target.id.clone(),
+            canonical_url: target.canonical.clone(),
+        },
+        .Playlist => fail selection_error(.UnsupportedTarget, "transcript input must reference a single YouTube video"),
+        .Url => fail selection_error(.UnsupportedTarget, "transcript input must reference a single YouTube video"),
+    }
+}
+
+priv fn track_kind_rank(kind: TranscriptKind, prefer_auto: bool) -> u64 {
+    if kind == .Manual {
+        if prefer_auto { 2 } else { 0 }
+    } else if kind == .Auto {
+        if prefer_auto { 0 } else { 2 }
+    } else {
+        1
+    }
+}
+
+pub fn select_track(
+    source: TranscriptSource,
+    options: TranscriptSelectionOptions,
+) -> TranscriptSelection fails { TranscriptSelectionError } {
+    if source.availability == .Disabled {
+        fail selection_error(.DisabledCaptions, "captions are disabled for this video")
+    }
+    if source.availability == .Empty {
+        fail selection_error(.EmptyCaptions, "video has no available caption tracks")
+    }
+    if source.tracks.is_empty() {
+        fail selection_error(.MissingCaptions, "video has no captions")
+    }
+    let candidates: Vec<TranscriptTrack> = []
+    let i: u64 = 0
+    while i < source.tracks.len() {
+        let track = source.tracks[i].clone()
+        if track.available && track.url.is_some() {
+            candidates.push(track)
+        }
+        i += 1
+    }
+    if candidates.is_empty() {
+        fail selection_error(.EmptyCaptions, "video has no available caption tracks")
+    }
+    let preferences = normalize_selection_languages(options.languages)?
+    if preferences.is_empty() {
+        let found = false
+        let best_index: u64 = 0
+        let best_rank: u64 = 0
+        let j: u64 = 0
+        while j < candidates.len() {
+            let rank = track_kind_rank(candidates[j].kind, options.prefer_auto)
+            if !found || rank < best_rank {
+                best_index = j
+                best_rank = rank
+                found = true
+            }
+            j += 1
+        }
+        let track = candidates[best_index].clone()
+        let matched_language = track.language_code.clone()
+        let used_auto_fallback = !options.prefer_auto && track.kind == .Auto
+        return TranscriptSelection {
+            track: track,
+            matched_language: matched_language,
+            preference_index: .None,
+            used_auto_fallback: used_auto_fallback,
+        }
+    }
+    let selected = false
+    let selected_index: u64 = 0
+    let selected_preference: u64 = 0
+    let p: u64 = 0
+    while p < preferences.len() {
+        if selected {
+            break
+        }
+        let wanted = preferences[p].clone()
+        let found = false
+        let best_index: u64 = 0
+        let best_rank: u64 = 0
+        let j: u64 = 0
+        while j < candidates.len() {
+            if fold_language_code(candidates[j].language_code.clone()) == wanted {
+                let rank = track_kind_rank(candidates[j].kind, options.prefer_auto)
+                if !found || rank < best_rank {
+                    best_index = j
+                    best_rank = rank
+                    found = true
+                }
+            }
+            j += 1
+        }
+        if found {
+            selected = true
+            selected_index = best_index
+            selected_preference = p
+        }
+        p += 1
+    }
+    if !selected {
+        fail selection_error(.NoMatchingTrack, "no transcript track matches the requested languages")
+    }
+    let track = candidates[selected_index].clone()
+    let matched_language = track.language_code.clone()
+    let used_auto_fallback = !options.prefer_auto && track.kind == .Auto
+    TranscriptSelection {
+        track: track,
+        matched_language: matched_language,
+        preference_index: .Some(selected_preference),
+        used_auto_fallback: used_auto_fallback,
     }
 }

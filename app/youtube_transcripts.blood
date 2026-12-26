@@ -22,9 +22,11 @@ pub fn parse_transcript_source(root: std.json.Value) -> app.transcript.Transcrip
     let languages = parse_translation_languages(renderer)?
     let tracks: Vec<app.transcript.TranscriptTrack> = []
     let any_available = false
+    let saw_track_list = false
     match field(renderer, "captionTracks") {
         .Some(value) => match value {
             .List { items } => {
+                saw_track_list = true
                 if items.len() > app.transcript.MAX_TRANSCRIPT_TRACKS {
                     fail youtube_error(.TooManyEntries, "caption track count exceeds ${app.transcript.MAX_TRANSCRIPT_TRACKS}")
                 }
@@ -46,12 +48,15 @@ pub fn parse_transcript_source(root: std.json.Value) -> app.transcript.Transcrip
         },
         .None => {},
     }
+    let availability = if any_available {
+        app.transcript.TranscriptAvailability.Available
+    } else if !saw_track_list || tracks.is_empty() {
+        app.transcript.TranscriptAvailability.Disabled
+    } else {
+        app.transcript.TranscriptAvailability.Empty
+    }
     app.transcript.TranscriptSource {
-        availability: if any_available {
-            app.transcript.TranscriptAvailability.Available
-        } else {
-            app.transcript.TranscriptAvailability.Missing
-        },
+        availability: availability,
         tracks,
         translation_languages: languages,
     }
