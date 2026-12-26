@@ -1,0 +1,602 @@
+namespace app.fragments
+
+priv fn parse_vector_rows() -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let text = std.sys.Fs.read_text("tests/fixtures/fragments/aes128_cbc_vectors.tsv")?
+    let rows: Vec<Vec<str>> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        rows.push(line.split("\t"))
+    }
+    rows
+}
+
+priv fn make_segment(sequence: u64, url: str, key: Option<app.manifest.SegmentKey>) -> app.manifest.ManifestSegment {
+    app.manifest.ManifestSegment {
+        sequence,
+        url: url.clone(),
+        duration_ms: .Some(2000),
+        byte_range: .None,
+        key: key.clone(),
+        is_init: false,
+    }
+}
+
+priv fn list_part_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let out: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".part") {
+            out.push(entry.name.clone())
+        }
+    }
+    out
+}
+
+test "FIPS-197 block and OpenSSL AES-128-CBC fixture vectors decrypt exactly" {
+    let rows = provide { std.sys.Host } { parse_vector_rows()? }
+    assert rows.len() == 3
+
+    let key0 = decode_hex(rows[0][1])?
+    let ct0 = decode_hex(rows[0][3])?
+    let pt0 = decode_hex(rows[0][4])?
+    let enc0 = aes128_encrypt_block(key0, pt0)?
+    let enc_vec: Vec<u8> = []
+    let i: u64 = 0
+    while i < 16 {
+        enc_vec.push(enc0[i])
+        i += 1
+    }
+    assert enc_vec == ct0
+
+    let key1 = decode_hex(rows[1][1])?
+    let iv1 = parse_iv_hex("0x${rows[1][2]}")?
+    let ct1 = decode_hex(rows[1][3])?
+    let pt1 = decode_hex(rows[1][4])?
+    let dec1 = aes128_cbc_decrypt(key1, iv1, ct1)?
+    assert dec1 == pt1
+    assert std.text.from_utf8_slice(dec1)? == "hello-yt-blood-fragment-00"
+
+    let key2 = decode_hex(rows[2][1])?
+    let iv2 = sequence_iv(7)
+    let ct2 = decode_hex(rows[2][3])?
+    let pt2 = decode_hex(rows[2][4])?
+    let dec2 = aes128_cbc_decrypt(key2, iv2, ct2)?
+    assert dec2 == pt2
+    assert std.text.from_utf8_slice(dec2)? == "second-segment-payload-encrypted"
+
+    let bad_ct = ct1.clone()
+    bad_ct[bad_ct.len() - 1] = bad_ct[bad_ct.len() - 1] ^ 0x01
+    let pad_failed = try {
+        let _ = aes128_cbc_decrypt(key1, iv1, bad_ct)?
+        false
+    } catch {
+        e => e.kind == .DecryptFailed,
+    }
+    assert pad_failed
+}
+
+test "bounded concurrency cap, out-of-order completion, and ordered assembly" {
+    provide { std.sys.MemFs } {
+        let segments: Vec<app.manifest.ManifestSegment> = [
+            make_segment(0, "https://cdn.example/s0.ts", .None),
+            make_segment(1, "https://cdn.example/s1.ts", .None),
+            make_segment(2, "https://cdn.example/s2.ts", .None),
+            make_segment(3, "https://cdn.example/s3.ts", .None),
+            make_segment(4, "https://cdn.example/s4.ts", .None),
+        ]
+        let opts = default_options()
+        opts.max_concurrency = 2
+
+        let next_handle: u64 = 1
+        let active_handles: Vec<(u64, u64)> = []
+        let max_observed: u64 = 0
+        let started_count: u64 = 0
+
+        let result = download_fragments(
+            segments,
+            "/video.ts",
+            opts,
+            { op => match op {
+                .Cancelled => .CancelStatus { cancelled: false },
+                .Sleep { .. } => .Slept,
+                .FetchKey { .. } => .KeyResult { outcome: .Cancelled },
+                .Start { req } => {
+                    let h = next_handle
+                    next_handle += 1
+                    started_count += 1
+                    active_handles.push((h, req.index))
+                    if active_handles.len() > max_observed {
+                        max_observed = active_handles.len()
+                    }
+                    .Started { handle: h }
+                },
+                .Poll => {
+                    let last = active_handles.pop() ?? (0, 0)
+                    let payload = std.bytes.of_str("[seg${last.1}]")
+                    .PollResult {
+                        poll: .Ready {
+                            handle: last.0,
+                            outcome: .Ok { status: 200, body: payload, retry_after_ms: .None },
+                        },
+                    }
+                },
+            } },
+        )?
+
+        assert started_count == 5
+        assert max_observed == 2
+        assert result.peak_in_flight == 2
+        assert result.fragment_count == 5
+        assert result.retries_used == 0
+        assert result.temp_cleaned
+        let expected = "[seg0][seg1][seg2][seg3][seg4]"
+        let got = std.sys.Fs.read_text("/video.ts")?
+        assert got == expected
+        assert result.bytes_written == expected.len()
+        assert result.blake3_hex == blake3_hex(std.bytes.of_str(expected))
+        assert list_part_files("/")?.is_empty()
+    }
+}
+
+test "retryable HTTP and transient failures retry with backoff and Retry-After" {
+    provide { std.sys.MemFs } {
+        let segments: Vec<app.manifest.ManifestSegment> = [
+            make_segment(0, "https://cdn.example/s0.ts", .None),
+            make_segment(1, "https://cdn.example/s1.ts", .None),
+        ]
+        let opts = default_options()
+        opts.max_concurrency = 2
+        opts.max_retries = 2
+        opts.backoff_base_ms = 100
+        opts.backoff_cap_ms = 500
+
+        let next_handle: u64 = 1
+        let queue: Vec<(u64, u64, u64)> = []
+        let sleeps: Vec<u64> = []
+
+        let result = download_fragments(
+            segments,
+            "/retry.ts",
+            opts,
+            { op => match op {
+                .Cancelled => .CancelStatus { cancelled: false },
+                .Sleep { ms } => {
+                    sleeps.push(ms)
+                    .Slept
+                },
+                .FetchKey { .. } => .KeyResult { outcome: .Cancelled },
+                .Start { req } => {
+                    let h = next_handle
+                    next_handle += 1
+                    queue.push((h, req.index, req.attempt))
+                    .Started { handle: h }
+                },
+                .Poll => {
+                    let item = queue.pop() ?? (0, 0, 0)
+                    let outcome = if item.1 == 0 && item.2 == 0 {
+                        FragmentFetchOutcome.Ok { status: 429, body: [], retry_after_ms: .Some(350) }
+                    } else if item.1 == 1 && item.2 == 0 {
+                        FragmentFetchOutcome.TransientError { message: "connection reset" }
+                    } else {
+                        FragmentFetchOutcome.Ok { status: 200, body: std.bytes.of_str("part${item.1}"), retry_after_ms: .None }
+                    }
+                    .PollResult { poll: .Ready { handle: item.0, outcome } }
+                },
+            } },
+        )?
+
+        assert result.retries_used == 2
+        assert sleeps.len() == 2
+        assert sleeps.contains(350)
+        assert sleeps.contains(100)
+        assert std.sys.Fs.read_text("/retry.ts")? == "part0part1"
+        assert list_part_files("/")?.is_empty()
+
+        let exhaust_handle: u64 = 1
+        let exhaust_q: Vec<u64> = []
+        let exhaust_opts = default_options()
+        exhaust_opts.max_retries = 1
+        let exhausted = try {
+            let _ = download_fragments(
+                [make_segment(0, "https://cdn.example/fail.ts", .None)],
+                "/exhaust.ts",
+                exhaust_opts,
+                { op => match op {
+                    .Cancelled => .CancelStatus { cancelled: false },
+                    .Sleep { .. } => .Slept,
+                    .FetchKey { .. } => .KeyResult { outcome: .Cancelled },
+                    .Start { .. } => {
+                        let h = exhaust_handle
+                        exhaust_handle += 1
+                        exhaust_q.push(h)
+                        .Started { handle: h }
+                    },
+                    .Poll => {
+                        let h = exhaust_q.pop() ?? 0
+                        .PollResult {
+                            poll: .Ready {
+                                handle: h,
+                                outcome: .Ok { status: 503, body: [], retry_after_ms: .None },
+                            },
+                        }
+                    },
+                } },
+            )?
+            false
+        } catch {
+            e => e.kind == .RetryExhausted,
+        }
+        assert exhausted
+        assert !std.sys.Fs.exists("/exhaust.ts")?
+        assert list_part_files("/")?.is_empty()
+    }
+}
+
+test "cancellation mid-flight cleans up written fragment temps and leaves no final file" {
+    provide { std.sys.MemFs } {
+        let segments: Vec<app.manifest.ManifestSegment> = [
+            make_segment(0, "https://cdn.example/s0.ts", .None),
+            make_segment(1, "https://cdn.example/s1.ts", .None),
+            make_segment(2, "https://cdn.example/s2.ts", .None),
+        ]
+        let opts = default_options()
+        opts.max_concurrency = 1
+        let cancel_flag = false
+        let next_handle: u64 = 1
+        let current_handle: u64 = 0
+        let polls: u64 = 0
+
+        let was_cancelled = try {
+            let _ = download_fragments(
+                segments,
+                "/cancel.ts",
+                opts,
+                { op => match op {
+                    .Cancelled => .CancelStatus { cancelled: cancel_flag },
+                    .Sleep { .. } => .Slept,
+                    .FetchKey { .. } => .KeyResult { outcome: .Cancelled },
+                    .Start { .. } => {
+                        let h = next_handle
+                        next_handle += 1
+                        current_handle = h
+                        .Started { handle: h }
+                    },
+                    .Poll => {
+                        polls += 1
+                        if polls == 2 {
+                            cancel_flag = true
+                        }
+                        .PollResult {
+                            poll: .Ready {
+                                handle: current_handle,
+                                outcome: .Ok { status: 200, body: std.bytes.of_str("chunk"), retry_after_ms: .None },
+                            },
+                        }
+                    },
+                } },
+            )?
+            false
+        } catch {
+            e => e.kind == .Cancelled,
+        }
+        assert was_cancelled
+        assert !std.sys.Fs.exists("/cancel.ts")?
+        assert list_part_files("/")?.is_empty()
+    }
+}
+
+test "encrypted fragment fixture download verifies decrypted output and blake3 hash" {
+    let rows = provide { std.sys.Host } { parse_vector_rows()? }
+    let key_bytes = decode_hex(rows[1][1])?
+    let ct1 = decode_hex(rows[1][3])?
+    let ct2 = decode_hex(rows[2][3])?
+
+    provide { std.sys.MemFs } {
+        let key1 = app.manifest.SegmentKey {
+            method: .Aes128,
+            uri: .Some("https://keys.example/video.key"),
+            iv: .Some("0x${rows[1][2]}"),
+        }
+        let key2 = app.manifest.SegmentKey {
+            method: .Aes128,
+            uri: .Some("https://keys.example/video.key"),
+            iv: .None,
+        }
+        let segments: Vec<app.manifest.ManifestSegment> = [
+            make_segment(6, "https://cdn.example/s6.ts", .Some(key1)),
+            make_segment(7, "https://cdn.example/s7.ts", .Some(key2)),
+        ]
+        let key_fetches: u64 = 0
+        let queue: Vec<(u64, u64)> = []
+        let next_handle: u64 = 1
+
+        let result = download_fragments(
+            segments,
+            "/encrypted.ts",
+            default_options(),
+            { op => match op {
+                .Cancelled => .CancelStatus { cancelled: false },
+                .Sleep { .. } => .Slept,
+                .FetchKey { uri, max_bytes } => {
+                    assert uri == "https://keys.example/video.key"
+                    assert max_bytes == AES128_KEY_BYTES
+                    key_fetches += 1
+                    .KeyResult { outcome: .Ok { status: 200, body: key_bytes.clone(), retry_after_ms: .None } }
+                },
+                .Start { req } => {
+                    let h = next_handle
+                    next_handle += 1
+                    queue.push((h, req.index))
+                    .Started { handle: h }
+                },
+                .Poll => {
+                    let item = queue.pop() ?? (0, 0)
+                    let body = if item.1 == 0 { ct1.clone() } else { ct2.clone() }
+                    .PollResult {
+                        poll: .Ready {
+                            handle: item.0,
+                            outcome: .Ok { status: 200, body, retry_after_ms: .None },
+                        },
+                    }
+                },
+            } },
+        )?
+
+        let expected = "hello-yt-blood-fragment-00second-segment-payload-encrypted"
+        assert key_fetches == 1
+        assert std.sys.Fs.read_text("/encrypted.ts")? == expected
+        assert result.bytes_written == expected.len()
+        assert result.blake3_hex == blake3_hex(std.bytes.of_str(expected))
+        assert list_part_files("/")?.is_empty()
+    }
+}
+
+test "unsafe keys, wrong key length, invalid IV, and oversized fragments are rejected" {
+    let bad_http = try {
+        let _ = validate_key_uri("http://keys.example/k", false)?
+        false
+    } catch { e => e.kind == .UnsafeKey }
+    assert bad_http
+
+    let bad_file = try {
+        let _ = validate_key_uri("file:///etc/passwd", true)?
+        false
+    } catch { e => e.kind == .UnsafeKey }
+    assert bad_file
+
+    let bad_userinfo = try {
+        let _ = validate_key_uri("https://user:secret@keys.example/k", false)?
+        false
+    } catch { e => e.kind == .UnsafeKey }
+    assert bad_userinfo
+
+    assert validate_key_uri("HTTPS://keys.example/k", false)? == "https://keys.example/k"
+    assert validate_key_uri("http://127.0.0.1/k", true)? == "http://127.0.0.1/k"
+
+    provide { std.sys.MemFs } {
+        let bad_iv_seg = make_segment(
+            0,
+            "https://cdn.example/s0.ts",
+            .Some(app.manifest.SegmentKey {
+                method: .Aes128,
+                uri: .Some("https://keys.example/ok.key"),
+                iv: .Some("0x1234"),
+            }),
+        )
+        let bad_iv = try {
+            let _ = download_fragments(
+                [bad_iv_seg],
+                "/badiv.ts",
+                default_options(),
+                { _op => .Slept },
+            )?
+            false
+        } catch { e => e.kind == .InvalidIv }
+        assert bad_iv
+
+        let init_no_iv = app.manifest.ManifestSegment {
+            sequence: 0,
+            url: "https://cdn.example/init.mp4",
+            duration_ms: .None,
+            byte_range: .None,
+            key: .Some(app.manifest.SegmentKey {
+                method: .Aes128,
+                uri: .Some("https://keys.example/ok.key"),
+                iv: .None,
+            }),
+            is_init: true,
+        }
+        let init_iv_err = try {
+            let _ = download_fragments(
+                [init_no_iv],
+                "/init_no_iv.mp4",
+                default_options(),
+                { _op => .Slept },
+            )?
+            false
+        } catch { e => e.kind == .InvalidIv }
+        assert init_iv_err
+
+        let key_seg = make_segment(
+            0,
+            "https://cdn.example/s0.ts",
+            .Some(app.manifest.SegmentKey {
+                method: .Aes128,
+                uri: .Some("https://keys.example/bad.key"),
+                iv: .Some("0x000102030405060708090a0b0c0d0e0f"),
+            }),
+        )
+        let bad_key_len = try {
+            let _ = download_fragments(
+                [key_seg],
+                "/badkey.ts",
+                default_options(),
+                { op => match op {
+                    .Cancelled => .CancelStatus { cancelled: false },
+                    .Sleep { .. } => .Slept,
+                    .FetchKey { .. } => .KeyResult { outcome: .Ok { status: 200, body: std.bytes.of_str("too-short"), retry_after_ms: .None } },
+                    .Start { .. } => .Started { handle: 1 },
+                    .Poll => .PollResult {
+                        poll: .Ready {
+                            handle: 1,
+                            outcome: .Ok { status: 200, body: std.bytes.of_str("0123456789abcdef"), retry_after_ms: .None },
+                        },
+                    },
+                } },
+            )?
+            false
+        } catch { e => e.kind == .InvalidKey }
+        assert bad_key_len
+        assert !std.sys.Fs.exists("/badkey.ts")?
+        assert list_part_files("/")?.is_empty()
+
+        let small_opts = default_options()
+        small_opts.max_fragment_bytes = 4
+        let seen_max_bytes: u64 = 0
+        let too_big = try {
+            let _ = download_fragments(
+                [make_segment(0, "https://cdn.example/big.ts", .None)],
+                "/big.ts",
+                small_opts,
+                { op => match op {
+                    .Cancelled => .CancelStatus { cancelled: false },
+                    .Sleep { .. } => .Slept,
+                    .FetchKey { .. } => .KeyResult { outcome: .Cancelled },
+                    .Start { req } => {
+                        seen_max_bytes = req.max_bytes
+                        .Started { handle: 1 }
+                    },
+                    .Poll => .PollResult {
+                        poll: .Ready {
+                            handle: 1,
+                            outcome: .Ok { status: 200, body: std.bytes.of_str("12345"), retry_after_ms: .None },
+                        },
+                    },
+                } },
+            )?
+            false
+        } catch { e => e.kind == .FragmentTooLarge }
+        assert too_big
+        assert seen_max_bytes == 4
+        assert !std.sys.Fs.exists("/big.ts")?
+        assert list_part_files("/")?.is_empty()
+    }
+}
+
+test "byte ranges propagate, key fetches retry, and pre-existing .part files are preserved" {
+    let rows = provide { std.sys.Host } { parse_vector_rows()? }
+    let key_bytes = decode_hex(rows[1][1])?
+    let ct1 = decode_hex(rows[1][3])?
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/out.ts.part", std.bytes.of_str("resumable-data"))?
+
+        let ranged = app.manifest.ManifestSegment {
+            sequence: 0,
+            url: "https://cdn.example/ranged.ts",
+            duration_ms: .Some(2000),
+            byte_range: .Some(app.manifest.ByteRange { start: 100, end: 131 }),
+            key: .Some(app.manifest.SegmentKey {
+                method: .Aes128,
+                uri: .Some("https://keys.example/flaky.key"),
+                iv: .Some("0x${rows[1][2]}"),
+            }),
+            is_init: false,
+        }
+        let seen_range: Option<app.manifest.ByteRange> = .None
+        let key_calls: u64 = 0
+        let sleeps: Vec<u64> = []
+        let opts = default_options()
+        opts.max_retries = 2
+
+        let result = download_fragments(
+            [ranged],
+            "/out.ts",
+            opts,
+            { op => match op {
+                .Cancelled => .CancelStatus { cancelled: false },
+                .Sleep { ms } => {
+                    sleeps.push(ms)
+                    .Slept
+                },
+                .FetchKey { max_bytes, .. } => {
+                    assert max_bytes == AES128_KEY_BYTES
+                    key_calls += 1
+                    if key_calls == 1 {
+                        .KeyResult { outcome: .Ok { status: 429, body: [], retry_after_ms: .Some(200) } }
+                    } else {
+                        .KeyResult { outcome: .Ok { status: 200, body: key_bytes.clone(), retry_after_ms: .None } }
+                    }
+                },
+                .Start { req } => {
+                    seen_range = req.byte_range
+                    .Started { handle: 1 }
+                },
+                .Poll => .PollResult {
+                    poll: .Ready {
+                        handle: 1,
+                        outcome: .Ok { status: 200, body: ct1.clone(), retry_after_ms: .None },
+                    },
+                },
+            } },
+        )?
+        assert seen_range == .Some(app.manifest.ByteRange { start: 100, end: 131 })
+        assert key_calls == 2
+        assert result.retries_used == 1
+        assert sleeps.contains(200)
+        assert std.sys.Fs.read_text("/out.ts")? == "hello-yt-blood-fragment-00"
+        assert std.sys.Fs.read_text("/out.ts.part")? == "resumable-data"
+
+        std.sys.Fs.write("/preserve.ts.part", std.bytes.of_str("other-run-state"))?
+        let failed = try {
+            let _ = download_fragments(
+                [make_segment(0, "https://cdn.example/fail.ts", .None)],
+                "/preserve.ts",
+                default_options(),
+                { op => match op {
+                    .Cancelled => .CancelStatus { cancelled: false },
+                    .Sleep { .. } => .Slept,
+                    .FetchKey { .. } => .KeyResult { outcome: .Cancelled },
+                    .Start { .. } => .Started { handle: 1 },
+                    .Poll => .PollResult {
+                        poll: .Ready {
+                            handle: 1,
+                            outcome: .FatalError { message: "boom" },
+                        },
+                    },
+                } },
+            )?
+            false
+        } catch { e => e.kind == .HttpFailed }
+        assert failed
+        assert !std.sys.Fs.exists("/preserve.ts")?
+        // Pre-existing .part file from another run must not be deleted
+        assert std.sys.Fs.read_text("/preserve.ts.part")? == "other-run-state"
+
+        // Pre-existing assembly staging file fails .Collision before starting any fragment fetch
+        std.sys.Fs.write("/staged.ts.frag-assembly.part", std.bytes.of_str("busy"))?
+        let starts: u64 = 0
+        let collided = try {
+            let _ = download_fragments(
+                [make_segment(0, "https://cdn.example/s0.ts", .None)],
+                "/staged.ts",
+                default_options(),
+                { op => match op {
+                    .Cancelled => .CancelStatus { cancelled: false },
+                    .Start { .. } => {
+                        starts += 1
+                        .Started { handle: 1 }
+                    },
+                    _ => .Slept,
+                } },
+            )?
+            false
+        } catch { e => e.kind == .Collision }
+        assert collided
+        assert starts == 0
+        assert std.sys.Fs.read_text("/staged.ts.frag-assembly.part")? == "busy"
+    }
+}

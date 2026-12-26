@@ -1,0 +1,1150 @@
+namespace app.fragments
+
+@derive(Copy, Eq, Show)
+pub enum FragmentErrorKind {
+    InvalidOptions
+    InvalidManifest
+    InvalidUrl
+    UnsafeKey
+    InvalidKey
+    InvalidIv
+    DecryptFailed
+    HttpFailed
+    FragmentTooLarge
+    TotalTooLarge
+    TooManyFragments
+    RetryExhausted
+    Cancelled
+    Collision
+    Io
+}
+
+@derive(Eq, Show)
+pub struct FragmentError {
+    pub kind: FragmentErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct FragmentOptions {
+    pub max_concurrency: u64 = 4
+    pub max_retries: u64 = 3
+    pub backoff_base_ms: u64 = 250
+    pub backoff_cap_ms: u64 = 30000
+    pub max_fragment_bytes: u64 = DEFAULT_MAX_FRAGMENT_BYTES
+    pub max_total_bytes: u64 = DEFAULT_MAX_TOTAL_BYTES
+    pub max_fragments: u64 = DEFAULT_MAX_FRAGMENTS
+    pub allow_http_keys: bool = false
+    pub allow_collision_suffix: bool = false
+    pub max_collision_suffix: u64 = 1000
+}
+
+@derive(Eq, Show)
+pub struct FragmentRequest {
+    pub index: u64
+    pub sequence: u64
+    pub url: str
+    pub byte_range: Option<app.manifest.ByteRange> = .None
+    pub attempt: u64 = 0
+    pub max_bytes: u64 = DEFAULT_MAX_FRAGMENT_BYTES
+}
+
+@derive(Eq, Show)
+pub enum FragmentFetchOutcome {
+    Ok { status: u16, body: Vec<u8>, retry_after_ms: Option<u64> }
+    TransientError { message: str }
+    FatalError { message: str }
+    Cancelled
+}
+
+@derive(Eq, Show)
+pub enum FragmentPoll {
+    Pending
+    Ready { handle: u64, outcome: FragmentFetchOutcome }
+    Cancelled
+}
+
+@derive(Eq, Show)
+pub enum TransportOp {
+    Start { req: FragmentRequest }
+    Poll
+    FetchKey { uri: str, max_bytes: u64 }
+    Cancelled
+    Sleep { ms: u64 }
+}
+
+@derive(Eq, Show)
+pub enum TransportReply {
+    Started { handle: u64 }
+    PollResult { poll: FragmentPoll }
+    KeyResult { outcome: FragmentFetchOutcome }
+    CancelStatus { cancelled: bool }
+    Slept
+}
+
+@derive(Eq, Show)
+pub struct FragmentResult {
+    pub final_path: str
+    pub fragment_count: u64
+    pub bytes_written: u64
+    pub peak_in_flight: u64
+    pub retries_used: u64
+    pub temp_cleaned: bool
+    pub blake3_hex: str
+}
+
+pub const MAX_FRAGMENT_CONCURRENCY: u64 = 16
+pub const MAX_FRAGMENT_RETRIES: u64 = 10
+pub const MAX_KEY_URI_BYTES: u64 = 4096
+pub const AES128_KEY_BYTES: u64 = 16
+pub const AES128_BLOCK_BYTES: u64 = 16
+pub const DEFAULT_MAX_FRAGMENT_BYTES: u64 = 64 * 1024 * 1024
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024
+pub const DEFAULT_MAX_FRAGMENTS: u64 = 100000
+
+priv struct ActiveJob {
+    handle: u64
+    index: u64
+    sequence: u64
+    url: str
+    byte_range: Option<app.manifest.ByteRange>
+    attempt: u64
+}
+
+priv struct CachedKey {
+    uri: str
+    bytes: Vec<u8>
+}
+
+pub fn default_options() -> FragmentOptions {
+    FragmentOptions {
+        max_concurrency: 4,
+        max_retries: 3,
+        backoff_base_ms: 250,
+        backoff_cap_ms: 30000,
+        max_fragment_bytes: DEFAULT_MAX_FRAGMENT_BYTES,
+        max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+        max_fragments: DEFAULT_MAX_FRAGMENTS,
+        allow_http_keys: false,
+        allow_collision_suffix: false,
+        max_collision_suffix: 1000,
+    }
+}
+
+priv fn fragment_error(kind: FragmentErrorKind, message: str) -> FragmentError {
+    FragmentError { kind, message: message.clone() }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn starts_with_ci(text: str, lower_prefix: str) -> bool {
+    if text.len() < lower_prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lower_prefix.len() {
+        if ascii_lower_byte(text.byte(i)) != lower_prefix.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+pub fn decode_hex(raw: str) -> Vec<u8> fails { FragmentError } {
+    if raw.len() % 2 != 0 {
+        fail fragment_error(.InvalidIv, "hex string must have even length")
+    }
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2)
+    let i: u64 = 0
+    while i < raw.len() {
+        let hi = match hex_nibble(raw.byte(i)) {
+            .Some(v) => v,
+            .None => fail fragment_error(.InvalidIv, "invalid hex character"),
+        }
+        let lo = match hex_nibble(raw.byte(i + 1)) {
+            .Some(v) => v,
+            .None => fail fragment_error(.InvalidIv, "invalid hex character"),
+        }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+pub fn encode_hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        out.push_byte(digits.byte(((b >> 4) & 0x0f).to_u64()))
+        out.push_byte(digits.byte((b & 0x0f).to_u64()))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    let digest = std.hash.blake3(bytes)
+    let out: Vec<u8> = Vec.with_capacity(32)
+    let i: u64 = 0
+    while i < 32 {
+        out.push(digest[i])
+        i += 1
+    }
+    encode_hex(out)
+}
+
+pub fn parse_iv_hex(raw: str) -> [u8; 16] fails { FragmentError } {
+    let text = raw.trim().clone()
+    if text.len() != 34 || !starts_with_ci(text, "0x") {
+        fail fragment_error(.InvalidIv, "AES-128 IV must be 0x followed by 32 hex digits")
+    }
+    let bytes = decode_hex(text[2..34])?
+    if bytes.len() != 16 {
+        fail fragment_error(.InvalidIv, "AES-128 IV must decode to 16 bytes")
+    }
+    [
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15],
+    ]
+}
+
+pub fn sequence_iv(sequence: u64) -> [u8; 16] {
+    [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        ((sequence >> 56) & 0xff).to_u8(),
+        ((sequence >> 48) & 0xff).to_u8(),
+        ((sequence >> 40) & 0xff).to_u8(),
+        ((sequence >> 32) & 0xff).to_u8(),
+        ((sequence >> 24) & 0xff).to_u8(),
+        ((sequence >> 16) & 0xff).to_u8(),
+        ((sequence >> 8) & 0xff).to_u8(),
+        (sequence & 0xff).to_u8(),
+    ]
+}
+
+pub fn validate_key_uri(uri: str, allow_http_keys: bool) -> str fails { FragmentError } {
+    if uri.is_empty() {
+        fail fragment_error(.UnsafeKey, "encryption key URI is empty")
+    }
+    if uri.len() > MAX_KEY_URI_BYTES {
+        fail fragment_error(.UnsafeKey, "encryption key URI exceeds maximum length")
+    }
+    let i: u64 = 0
+    while i < uri.len() {
+        let b = uri.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            fail fragment_error(.UnsafeKey, "encryption key URI contains control or whitespace characters")
+        }
+        i += 1
+    }
+    let is_https = starts_with_ci(uri, "https://")
+    let is_http = starts_with_ci(uri, "http://")
+    if !is_https && !is_http {
+        fail fragment_error(.UnsafeKey, "encryption key URI must use https (or http when explicitly allowed)")
+    }
+    if is_http && !allow_http_keys {
+        fail fragment_error(.UnsafeKey, "insecure http:// encryption key URI rejected; https:// required")
+    }
+    let auth_start: u64 = if is_https { 8 } else { 7 }
+    let auth_end = auth_start
+    while auth_end < uri.len() {
+        let b = uri.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        auth_end += 1
+    }
+    if auth_end == auth_start {
+        fail fragment_error(.UnsafeKey, "encryption key URI has empty host")
+    }
+    let j = auth_start
+    while j < auth_end {
+        if uri.byte(j) == '@' {
+            fail fragment_error(.UnsafeKey, "encryption key URI must not contain userinfo")
+        }
+        j += 1
+    }
+    if is_https {
+        "https://${uri[8..uri.len()]}"
+    } else {
+        "http://${uri[7..uri.len()]}"
+    }
+}
+
+priv fn validate_fragment_url(url: str) -> bool fails { FragmentError } {
+    if url.is_empty() {
+        fail fragment_error(.InvalidUrl, "fragment URL is empty")
+    }
+    if url.len() > app.manifest.MAX_MANIFEST_URL_BYTES {
+        fail fragment_error(.InvalidUrl, "fragment URL exceeds maximum length")
+    }
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            fail fragment_error(.InvalidUrl, "fragment URL contains control or whitespace characters")
+        }
+        i += 1
+    }
+    if !starts_with_ci(url, "https://") && !starts_with_ci(url, "http://") {
+        fail fragment_error(.InvalidUrl, "fragment URL must use http or https")
+    }
+    true
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)
+}
+
+priv fn retry_delay_ms(options: FragmentOptions, attempt: u64, retry_after_ms: Option<u64>) -> u64 {
+    if retry_after_ms is .Some(ra) {
+        if ra > options.backoff_cap_ms {
+            return options.backoff_cap_ms
+        }
+        return ra
+    }
+    let delay = options.backoff_base_ms
+    let step: u64 = 0
+    while step < attempt {
+        if delay >= options.backoff_cap_ms / 2 {
+            return options.backoff_cap_ms
+        }
+        delay = delay * 2
+        step += 1
+    }
+    if delay > options.backoff_cap_ms {
+        options.backoff_cap_ms
+    } else {
+        delay
+    }
+}
+
+// --- FIPS-197 AES-128-CBC with PKCS#7 unpadding ---
+
+priv const AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+]
+
+priv const AES_INV_SBOX: [u8; 256] = [
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+]
+
+priv const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36]
+
+priv fn gf_xtime(a: u8) -> u8 {
+    if (a & 0x80) != 0 {
+        ((a << 1) & 0xff) ^ 0x1b
+    } else {
+        (a << 1) & 0xff
+    }
+}
+
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let p: u8 = 0
+    let aa = a
+    let bb = b
+    let i: u64 = 0
+    while i < 8 {
+        if (bb & 1) != 0 {
+            p = p ^ aa
+        }
+        aa = gf_xtime(aa)
+        bb = bb >> 1
+        i += 1
+    }
+    p
+}
+
+priv fn aes128_expand_key(key: [u8]) -> [u8; 176] {
+    let rk: [u8; 176] = [0; 176]
+    let i: u64 = 0
+    while i < 16 {
+        rk[i] = key[i]
+        i += 1
+    }
+    let round: u64 = 0
+    while round < 10 {
+        let prev = round * 16
+        let cur = prev + 16
+        rk[cur] = rk[prev] ^ AES_SBOX[rk[prev + 13].to_u64()] ^ AES_RCON[round]
+        rk[cur + 1] = rk[prev + 1] ^ AES_SBOX[rk[prev + 14].to_u64()]
+        rk[cur + 2] = rk[prev + 2] ^ AES_SBOX[rk[prev + 15].to_u64()]
+        rk[cur + 3] = rk[prev + 3] ^ AES_SBOX[rk[prev + 12].to_u64()]
+        let col: u64 = 4
+        while col < 16 {
+            rk[cur + col] = rk[prev + col] ^ rk[cur + col - 4]
+            col += 1
+        }
+        round += 1
+    }
+    rk
+}
+
+priv fn add_round_key(mut state: [u8; 16], rk: [u8; 176], offset: u64) {
+    let i: u64 = 0
+    while i < 16 {
+        state[i] = state[i] ^ rk[offset + i]
+        i += 1
+    }
+}
+
+priv fn shift_rows(mut s: [u8; 16]) {
+    let t = s[1]
+    s[1] = s[5]
+    s[5] = s[9]
+    s[9] = s[13]
+    s[13] = t
+
+    let t2a = s[2]
+    let t2b = s[6]
+    s[2] = s[10]
+    s[6] = s[14]
+    s[10] = t2a
+    s[14] = t2b
+
+    let t3 = s[15]
+    s[15] = s[11]
+    s[11] = s[7]
+    s[7] = s[3]
+    s[3] = t3
+}
+
+priv fn inv_shift_rows(mut s: [u8; 16]) {
+    let t = s[13]
+    s[13] = s[9]
+    s[9] = s[5]
+    s[5] = s[1]
+    s[1] = t
+
+    let t2a = s[2]
+    let t2b = s[6]
+    s[2] = s[10]
+    s[6] = s[14]
+    s[10] = t2a
+    s[14] = t2b
+
+    let t3 = s[3]
+    s[3] = s[7]
+    s[7] = s[11]
+    s[11] = s[15]
+    s[15] = t3
+}
+
+priv fn mix_columns(mut s: [u8; 16]) {
+    let c: u64 = 0
+    while c < 4 {
+        let base = c * 4
+        let a0 = s[base]
+        let a1 = s[base + 1]
+        let a2 = s[base + 2]
+        let a3 = s[base + 3]
+        s[base] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3
+        s[base + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3
+        s[base + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3)
+        s[base + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2)
+        c += 1
+    }
+}
+
+priv fn inv_mix_columns(mut s: [u8; 16]) {
+    let c: u64 = 0
+    while c < 4 {
+        let base = c * 4
+        let a0 = s[base]
+        let a1 = s[base + 1]
+        let a2 = s[base + 2]
+        let a3 = s[base + 3]
+        s[base] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9)
+        s[base + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13)
+        s[base + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11)
+        s[base + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14)
+        c += 1
+    }
+}
+
+pub fn aes128_encrypt_block(key: [u8], block: [u8]) -> [u8; 16] fails { FragmentError } {
+    if key.len() != AES128_KEY_BYTES {
+        fail fragment_error(.InvalidKey, "AES-128 key must be exactly 16 bytes")
+    }
+    if block.len() != AES128_BLOCK_BYTES {
+        fail fragment_error(.DecryptFailed, "AES-128 block must be exactly 16 bytes")
+    }
+    let rk = aes128_expand_key(key)
+    let state: [u8; 16] = [
+        block[0], block[1], block[2], block[3],
+        block[4], block[5], block[6], block[7],
+        block[8], block[9], block[10], block[11],
+        block[12], block[13], block[14], block[15],
+    ]
+    add_round_key(mut state, rk, 0)
+    let round: u64 = 1
+    while round < 10 {
+        let i: u64 = 0
+        while i < 16 {
+            state[i] = AES_SBOX[state[i].to_u64()]
+            i += 1
+        }
+        shift_rows(mut state)
+        mix_columns(mut state)
+        add_round_key(mut state, rk, round * 16)
+        round += 1
+    }
+    let j: u64 = 0
+    while j < 16 {
+        state[j] = AES_SBOX[state[j].to_u64()]
+        j += 1
+    }
+    shift_rows(mut state)
+    add_round_key(mut state, rk, 160)
+    state
+}
+
+priv fn aes128_decrypt_block_with_rk(rk: [u8; 176], block: [u8]) -> [u8; 16] {
+    let state: [u8; 16] = [
+        block[0], block[1], block[2], block[3],
+        block[4], block[5], block[6], block[7],
+        block[8], block[9], block[10], block[11],
+        block[12], block[13], block[14], block[15],
+    ]
+    add_round_key(mut state, rk, 160)
+    let round: u64 = 9
+    while round >= 1 {
+        inv_shift_rows(mut state)
+        let i: u64 = 0
+        while i < 16 {
+            state[i] = AES_INV_SBOX[state[i].to_u64()]
+            i += 1
+        }
+        add_round_key(mut state, rk, round * 16)
+        inv_mix_columns(mut state)
+        round -= 1
+    }
+    inv_shift_rows(mut state)
+    let j: u64 = 0
+    while j < 16 {
+        state[j] = AES_INV_SBOX[state[j].to_u64()]
+        j += 1
+    }
+    add_round_key(mut state, rk, 0)
+    state
+}
+
+pub fn aes128_cbc_decrypt(key: [u8], iv: [u8], ciphertext: [u8]) -> Vec<u8> fails { FragmentError } {
+    if key.len() != AES128_KEY_BYTES {
+        fail fragment_error(.InvalidKey, "AES-128 key must be exactly 16 bytes")
+    }
+    if iv.len() != AES128_BLOCK_BYTES {
+        fail fragment_error(.InvalidIv, "AES-128 IV must be exactly 16 bytes")
+    }
+    if ciphertext.is_empty() || ciphertext.len() % AES128_BLOCK_BYTES != 0 {
+        fail fragment_error(.DecryptFailed, "AES-128-CBC ciphertext must be a non-empty multiple of 16 bytes")
+    }
+    let rk = aes128_expand_key(key)
+    let out: Vec<u8> = Vec.with_capacity(ciphertext.len())
+    let prev: [u8; 16] = [
+        iv[0], iv[1], iv[2], iv[3],
+        iv[4], iv[5], iv[6], iv[7],
+        iv[8], iv[9], iv[10], iv[11],
+        iv[12], iv[13], iv[14], iv[15],
+    ]
+    let offset: u64 = 0
+    while offset < ciphertext.len() {
+        let block: [u8; 16] = [
+            ciphertext[offset], ciphertext[offset + 1], ciphertext[offset + 2], ciphertext[offset + 3],
+            ciphertext[offset + 4], ciphertext[offset + 5], ciphertext[offset + 6], ciphertext[offset + 7],
+            ciphertext[offset + 8], ciphertext[offset + 9], ciphertext[offset + 10], ciphertext[offset + 11],
+            ciphertext[offset + 12], ciphertext[offset + 13], ciphertext[offset + 14], ciphertext[offset + 15],
+        ]
+        let dec = aes128_decrypt_block_with_rk(rk, block)
+        let i: u64 = 0
+        while i < 16 {
+            out.push(dec[i] ^ prev[i])
+            prev[i] = block[i]
+            i += 1
+        }
+        offset += 16
+    }
+    let pad = out[out.len() - 1].to_u64()
+    let bad: u64 = 0
+    if pad == 0 || pad > 16 || pad > out.len() {
+        bad = 1
+    } else {
+        let check_start = out.len() - pad
+        let k = check_start
+        while k < out.len() {
+            if out[k].to_u64() != pad {
+                bad = 1
+            }
+            k += 1
+        }
+    }
+    if bad != 0 {
+        fail fragment_error(.DecryptFailed, "invalid PKCS#7 padding in decrypted fragment")
+    }
+    out.slice(0, out.len() - pad)
+}
+
+// --- Filesystem helpers ---
+
+priv fn frag_temp_path(final_path: str, index: u64) -> str {
+    "${final_path}.frag.${index}.part"
+}
+
+priv fn assembly_temp_path(final_path: str) -> str {
+    "${final_path}.frag-assembly.part"
+}
+
+priv fn cleanup_path(path: str) -> bool needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !exists {
+        return true
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cleanup_temps(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    let ok = true
+    for p in paths {
+        if !cleanup_path(p) {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn choose_final_path(base: str, options: FragmentOptions) -> str needs { std.sys.Fs } fails { FragmentError } {
+    let exists = try {
+        std.sys.Fs.exists(base)?
+    } catch {
+        std.sys.IoError { .. } => fail fragment_error(.Io, "could not inspect output path"),
+    }
+    if !exists {
+        return base.clone()
+    }
+    if !options.allow_collision_suffix {
+        fail fragment_error(.Collision, "output file already exists")
+    }
+    let idx: u64 = 1
+    while idx <= options.max_collision_suffix {
+        let candidate = "${base}.${idx}"
+        let taken = try {
+            std.sys.Fs.exists(candidate)?
+        } catch {
+            std.sys.IoError { .. } => fail fragment_error(.Io, "could not inspect output path"),
+        }
+        if !taken {
+            return candidate
+        }
+        idx += 1
+    }
+    fail fragment_error(.Collision, "could not find a free output path")
+}
+
+priv fn lookup_cached_key(cache: Vec<CachedKey>, uri: str) -> Option<Vec<u8>> {
+    for entry in cache {
+        if entry.uri == uri {
+            return .Some(entry.bytes.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_segment_key(
+    key: app.manifest.SegmentKey,
+    options: FragmentOptions,
+    mut cache: Vec<CachedKey>,
+    transport: (TransportOp) -> TransportReply,
+) -> (Vec<u8>, u64) fails { FragmentError } {
+    let raw_uri = match key.uri {
+        .Some(u) => u,
+        .None => fail fragment_error(.InvalidKey, "AES-128 segment key is missing URI"),
+    }
+    let safe_uri = validate_key_uri(raw_uri, options.allow_http_keys)?
+    if lookup_cached_key(cache, safe_uri) is .Some(cached) {
+        return (cached, 0)
+    }
+    let attempt: u64 = 0
+    let retries_used: u64 = 0
+    while true {
+        if transport_cancelled(transport) {
+            fail fragment_error(.Cancelled, "download cancelled during key fetch")
+        }
+        let outcome = match transport(.FetchKey { uri: safe_uri.clone(), max_bytes: AES128_KEY_BYTES }) {
+            .KeyResult { outcome } => outcome,
+            _ => fail fragment_error(.HttpFailed, "transport returned unexpected reply for FetchKey"),
+        }
+        match outcome {
+            .Ok { status, body, retry_after_ms } => {
+                if is_retryable_status(status) {
+                    if attempt < options.max_retries {
+                        let delay = retry_delay_ms(options, attempt, retry_after_ms)
+                        transport_sleep(transport, delay)
+                        attempt += 1
+                        retries_used += 1
+                        continue
+                    }
+                    fail fragment_error(.RetryExhausted, "key fetch exhausted retries after HTTP ${status}")
+                }
+                if status < 200 || status >= 300 {
+                    fail fragment_error(.HttpFailed, "key fetch failed with HTTP status ${status}")
+                }
+                if body.len() != AES128_KEY_BYTES {
+                    fail fragment_error(.InvalidKey, "AES-128 key response must be exactly 16 bytes, got ${body.len()}")
+                }
+                cache.push(CachedKey { uri: safe_uri, bytes: body.clone() })
+                return (body, retries_used)
+            },
+            .TransientError { message } => {
+                if attempt < options.max_retries {
+                    let delay = retry_delay_ms(options, attempt, .None)
+                    transport_sleep(transport, delay)
+                    attempt += 1
+                    retries_used += 1
+                    continue
+                }
+                fail fragment_error(.RetryExhausted, "key fetch exhausted retries: ${message}")
+            },
+            .FatalError { message } => fail fragment_error(.HttpFailed, "key fetch failed: ${message}"),
+            .Cancelled => fail fragment_error(.Cancelled, "download cancelled during key fetch"),
+        }
+    }
+    fail fragment_error(.HttpFailed, "key fetch ended without a result")
+}
+
+priv fn validate_options(options: FragmentOptions, segments: [app.manifest.ManifestSegment], output_path: str) fails { FragmentError } {
+    if output_path.is_empty() {
+        fail fragment_error(.InvalidOptions, "output path is empty")
+    }
+    if options.max_concurrency == 0 || options.max_concurrency > MAX_FRAGMENT_CONCURRENCY {
+        fail fragment_error(.InvalidOptions, "max_concurrency must be between 1 and ${MAX_FRAGMENT_CONCURRENCY}")
+    }
+    if options.max_retries > MAX_FRAGMENT_RETRIES {
+        fail fragment_error(.InvalidOptions, "max_retries must not exceed ${MAX_FRAGMENT_RETRIES}")
+    }
+    if segments.is_empty() {
+        fail fragment_error(.InvalidManifest, "no fragments to download")
+    }
+    if segments.len() > options.max_fragments {
+        fail fragment_error(.TooManyFragments, "fragment count exceeds configured limit")
+    }
+}
+
+priv fn find_active_job(active: Vec<ActiveJob>, handle: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < active.len() {
+        if active[i].handle == handle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn remove_active_job(mut active: Vec<ActiveJob>, pos: u64) -> ActiveJob {
+    let removed = ActiveJob {
+        handle: active[pos].handle,
+        index: active[pos].index,
+        sequence: active[pos].sequence,
+        url: active[pos].url.clone(),
+        byte_range: active[pos].byte_range,
+        attempt: active[pos].attempt,
+    }
+    let next: Vec<ActiveJob> = Vec.with_capacity(active.len() - 1)
+    let i: u64 = 0
+    while i < active.len() {
+        if i != pos {
+            next.push(ActiveJob {
+                handle: active[i].handle,
+                index: active[i].index,
+                sequence: active[i].sequence,
+                url: active[i].url.clone(),
+                byte_range: active[i].byte_range,
+                attempt: active[i].attempt,
+            })
+        }
+        i += 1
+    }
+    active = next
+    removed
+}
+
+priv fn transport_cancelled(transport: (TransportOp) -> TransportReply) -> bool {
+    match transport(.Cancelled) {
+        .CancelStatus { cancelled } => cancelled,
+        _ => false,
+    }
+}
+
+priv fn transport_start(transport: (TransportOp) -> TransportReply, move req: FragmentRequest) -> u64 fails { FragmentError } {
+    match transport(.Start { req: move req }) {
+        .Started { handle } => handle,
+        _ => fail fragment_error(.HttpFailed, "transport returned unexpected reply for Start"),
+    }
+}
+
+priv fn transport_poll(transport: (TransportOp) -> TransportReply) -> FragmentPoll fails { FragmentError } {
+    match transport(.Poll) {
+        .PollResult { poll } => poll,
+        _ => fail fragment_error(.HttpFailed, "transport returned unexpected reply for Poll"),
+    }
+}
+
+priv fn transport_sleep(transport: (TransportOp) -> TransportReply, ms: u64) {
+    let _ = transport(.Sleep { ms })
+}
+
+pub fn download_fragments(
+    segments: [app.manifest.ManifestSegment],
+    output_path: str,
+    options: FragmentOptions,
+    transport: (TransportOp) -> TransportReply,
+) -> FragmentResult needs { std.sys.Fs } fails { FragmentError } {
+    validate_options(options, segments, output_path)?
+    if transport_cancelled(transport) {
+        fail fragment_error(.Cancelled, "download cancelled before starting fragments")
+    }
+    let final_path = choose_final_path(output_path, options)?
+    let assembly_path = assembly_temp_path(final_path)
+    let frag_paths: Vec<str> = Vec.with_capacity(segments.len())
+    let i: u64 = 0
+    while i < segments.len() {
+        let _ = validate_fragment_url(segments[i].url)?
+        if segments[i].key is .Some(k) {
+            if k.method == .Aes128 {
+                let raw_uri = match k.uri {
+                    .Some(u) => u,
+                    .None => fail fragment_error(.InvalidKey, "AES-128 segment key is missing URI"),
+                }
+                let _ = validate_key_uri(raw_uri, options.allow_http_keys)?
+                if k.iv is .Some(iv_raw) {
+                    let _ = parse_iv_hex(iv_raw)?
+                } else if segments[i].is_init {
+                    fail fragment_error(.InvalidIv, "AES-128 encrypted initialization section requires an explicit IV")
+                }
+            }
+        }
+        frag_paths.push(frag_temp_path(final_path, i))
+        i += 1
+    }
+
+    let created_temps: Vec<str> = []
+    let out_fd = try {
+        std.sys.Fs.open(assembly_path, std.sys.OpenHow.ReadWriteCreateNew)?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.Exists {
+                fail fragment_error(.Collision, "assembly staging file already exists")
+            }
+            fail fragment_error(.Io, "could not create assembly staging file")
+        },
+    }
+    created_temps.push(assembly_path.clone())
+    let result = try {
+        defer std.sys.Fs.close_quiet(move out_fd)
+        download_fragments_inner(
+            segments,
+            final_path,
+            assembly_path,
+            frag_paths,
+            options,
+            transport,
+            out_fd,
+            mut created_temps,
+        )?
+    } catch {
+        e => {
+            let cleaned = cleanup_temps(created_temps)
+            if cleaned {
+                fail e
+            } else {
+                fail fragment_error(e.kind, "${e.message}; temp cleanup failed")
+            }
+        },
+    }
+    result
+}
+
+priv fn download_fragments_inner(
+    segments: [app.manifest.ManifestSegment],
+    final_path: str,
+    assembly_path: str,
+    frag_paths: Vec<str>,
+    options: FragmentOptions,
+    transport: (TransportOp) -> TransportReply,
+    out_fd: std.os.Fd,
+    mut created_temps: Vec<str>,
+) -> FragmentResult needs { std.sys.Fs } fails { FragmentError } {
+    let pending: Vec<FragmentRequest> = Vec.with_capacity(segments.len())
+    let p: u64 = 0
+    while p < segments.len() {
+        pending.push(FragmentRequest {
+            index: p,
+            sequence: segments[p].sequence,
+            url: segments[p].url.clone(),
+            byte_range: segments[p].byte_range,
+            attempt: 0,
+            max_bytes: options.max_fragment_bytes,
+        })
+        p += 1
+    }
+    let next_pending: u64 = 0
+    let active: Vec<ActiveJob> = []
+    let key_cache: Vec<CachedKey> = []
+    let completed_count: u64 = 0
+    let total_raw_bytes: u64 = 0
+    let peak_in_flight: u64 = 0
+    let retries_used: u64 = 0
+    let empty_polls: u64 = 0
+    let max_empty_polls: u64 = 10000
+
+    while completed_count < segments.len() {
+        if transport_cancelled(transport) {
+            fail fragment_error(.Cancelled, "download cancelled")
+        }
+        while active.len() < options.max_concurrency && next_pending < pending.len() {
+            if transport_cancelled(transport) {
+                fail fragment_error(.Cancelled, "download cancelled")
+            }
+            let req = FragmentRequest {
+                index: pending[next_pending].index,
+                sequence: pending[next_pending].sequence,
+                url: pending[next_pending].url.clone(),
+                byte_range: pending[next_pending].byte_range,
+                attempt: pending[next_pending].attempt,
+                max_bytes: pending[next_pending].max_bytes,
+            }
+            next_pending += 1
+            let req_index = req.index
+            let req_seq = req.sequence
+            let req_url = req.url.clone()
+            let req_range = req.byte_range
+            let req_attempt = req.attempt
+            let handle = transport_start(transport, move req)?
+            active.push(ActiveJob {
+                handle,
+                index: req_index,
+                sequence: req_seq,
+                url: req_url,
+                byte_range: req_range,
+                attempt: req_attempt,
+            })
+            if active.len() > peak_in_flight {
+                peak_in_flight = active.len()
+            }
+        }
+        if active.is_empty() {
+            fail fragment_error(.HttpFailed, "fragment scheduler stalled with pending work")
+        }
+        match transport_poll(transport)? {
+            .Pending => {
+                empty_polls += 1
+                if empty_polls > max_empty_polls {
+                    fail fragment_error(.HttpFailed, "fragment poll exceeded limit without progress")
+                }
+            },
+            .Cancelled => fail fragment_error(.Cancelled, "download cancelled"),
+            .Ready { handle, outcome } => {
+                empty_polls = 0
+                let pos = match find_active_job(active, handle) {
+                    .Some(idx) => idx,
+                    .None => fail fragment_error(.HttpFailed, "transport completed unknown fragment handle ${handle}"),
+                }
+                let job = remove_active_job(mut active, pos)
+                match outcome {
+                    .Cancelled => fail fragment_error(.Cancelled, "download cancelled"),
+                    .FatalError { message } => fail fragment_error(.HttpFailed, "fragment ${job.index} failed: ${message}"),
+                    .TransientError { message } => {
+                        if job.attempt < options.max_retries {
+                            let delay = retry_delay_ms(options, job.attempt, .None)
+                            transport_sleep(transport, delay)
+                            retries_used += 1
+                            pending.push(FragmentRequest {
+                                index: job.index,
+                                sequence: job.sequence,
+                                url: job.url,
+                                byte_range: job.byte_range,
+                                attempt: job.attempt + 1,
+                                max_bytes: options.max_fragment_bytes,
+                            })
+                        } else {
+                            fail fragment_error(.RetryExhausted, "fragment ${job.index} exhausted retries: ${message}")
+                        }
+                    },
+                    .Ok { status, body, retry_after_ms } => {
+                        if is_retryable_status(status) {
+                            if job.attempt < options.max_retries {
+                                let delay = retry_delay_ms(options, job.attempt, retry_after_ms)
+                                transport_sleep(transport, delay)
+                                retries_used += 1
+                                pending.push(FragmentRequest {
+                                    index: job.index,
+                                    sequence: job.sequence,
+                                    url: job.url,
+                                    byte_range: job.byte_range,
+                                    attempt: job.attempt + 1,
+                                    max_bytes: options.max_fragment_bytes,
+                                })
+                            } else {
+                                fail fragment_error(.RetryExhausted, "fragment ${job.index} exhausted retries after HTTP ${status}")
+                            }
+                        } else if status < 200 || status >= 300 {
+                            fail fragment_error(.HttpFailed, "fragment ${job.index} failed with HTTP status ${status}")
+                        } else {
+                            if body.len() > options.max_fragment_bytes {
+                                fail fragment_error(.FragmentTooLarge, "fragment ${job.index} exceeds max_fragment_bytes")
+                            }
+                            if body.len() > options.max_total_bytes - total_raw_bytes {
+                                fail fragment_error(.TotalTooLarge, "fragments exceed max_total_bytes")
+                            }
+                            total_raw_bytes += body.len()
+                            let final_bytes = match segments[job.index].key {
+                                .Some(seg_key) => {
+                                    if seg_key.method == .Aes128 {
+                                        let (key_bytes, key_retries) = resolve_segment_key(seg_key, options, mut key_cache, transport)?
+                                        retries_used += key_retries
+                                        let iv = match seg_key.iv {
+                                            .Some(iv_raw) => parse_iv_hex(iv_raw)?,
+                                            .None => {
+                                                if segments[job.index].is_init {
+                                                    fail fragment_error(.InvalidIv, "AES-128 encrypted initialization section requires an explicit IV")
+                                                }
+                                                sequence_iv(job.sequence)
+                                            },
+                                        }
+                                        aes128_cbc_decrypt(key_bytes, iv, body)?
+                                    } else {
+                                        body
+                                    }
+                                },
+                                .None => body,
+                            }
+                            let path = frag_paths[job.index].clone()
+                            created_temps.push(path.clone())
+                            try {
+                                std.sys.Fs.write(path, final_bytes)?
+                            } catch {
+                                std.sys.IoError { .. } => fail fragment_error(.Io, "could not write temporary fragment ${job.index}"),
+                            }
+                            completed_count += 1
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    if transport_cancelled(transport) {
+        fail fragment_error(.Cancelled, "download cancelled before assembly")
+    }
+    let hasher = std.hash.Blake3.new()
+    let total_written: u64 = 0
+    let idx: u64 = 0
+    while idx < segments.len() {
+        if transport_cancelled(transport) {
+            fail fragment_error(.Cancelled, "download cancelled during assembly")
+        }
+        let path = frag_paths[idx].clone()
+        let data = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { .. } => fail fragment_error(.Io, "could not read temporary fragment ${idx}"),
+        }
+        if data.len() > options.max_total_bytes - total_written {
+            fail fragment_error(.TotalTooLarge, "assembled output exceeds max_total_bytes")
+        }
+        total_written += data.len()
+        try {
+            std.sys.Fs.write_all(out_fd, data)?
+        } catch {
+            std.sys.IoError { .. } => fail fragment_error(.Io, "could not stream fragment ${idx} into assembly file"),
+        }
+        hasher.update(data)
+        idx += 1
+    }
+    let digest = hasher.finish()
+    let digest_vec: Vec<u8> = Vec.with_capacity(32)
+    let d: u64 = 0
+    while d < 32 {
+        digest_vec.push(digest[d])
+        d += 1
+    }
+    let hex_digest = encode_hex(digest_vec)
+    if transport_cancelled(transport) {
+        fail fragment_error(.Cancelled, "download cancelled before rename")
+    }
+    try {
+        std.sys.Fs.rename(assembly_path, final_path)?
+    } catch {
+        std.sys.IoError { .. } => fail fragment_error(.Io, "could not finalize assembled output file"),
+    }
+    if !cleanup_temps(created_temps) {
+        fail fragment_error(.Io, "download finalized but temporary fragment cleanup failed")
+    }
+    FragmentResult {
+        final_path: final_path.clone(),
+        fragment_count: segments.len(),
+        bytes_written: total_written,
+        peak_in_flight,
+        retries_used,
+        temp_cleaned: true,
+        blake3_hex: hex_digest,
+    }
+}
