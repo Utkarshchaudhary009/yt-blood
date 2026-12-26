@@ -1,0 +1,563 @@
+namespace app.ffmpeg
+
+@derive(Copy, Eq, Show)
+pub enum FfmpegErrorKind {
+    MissingTool
+    InvalidBinary
+    InvalidArg
+    ArgumentInjection
+    NonZeroExit
+    Timeout
+    Cancelled
+    OutputTooLarge
+    TooManyArgs
+    ProcessFailed
+}
+
+@derive(Eq, Show)
+pub struct FfmpegError {
+    pub kind: FfmpegErrorKind
+    pub exit_code: Option<u32> = .None
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToolKind {
+    Ffmpeg
+    Ffprobe
+}
+
+@derive(Eq, Show)
+pub struct FfmpegCapabilities {
+    pub tool: ToolKind
+    pub path: str
+    pub version_raw: str
+    pub major: Option<u64> = .None
+    pub minor: Option<u64> = .None
+    pub patch: Option<u64> = .None
+    pub has_libx264: bool = false
+    pub has_libopus: bool = false
+    pub has_libmp3lame: bool = false
+    pub has_aac: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct EncoderCapabilities {
+    pub has_libx264: bool = false
+    pub has_libopus: bool = false
+    pub has_libmp3lame: bool = false
+    pub has_aac: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ProcessRequest {
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: Option<str> = .None
+    pub timeout_ms: u64
+    pub max_output_bytes: u64
+}
+
+@derive(Eq, Show)
+pub enum ProcessOutcome {
+    Exited { status: u32, stdout: str, stderr: str }
+    OutputExceeded { stream: str }
+    TimedOut
+    Cancelled
+    NotFound
+    SpawnFailed { message: str }
+}
+
+@derive(Eq, Show)
+pub enum ProcessOp {
+    Run { req: ProcessRequest }
+    Cancelled
+}
+
+@derive(Eq, Show)
+pub struct RunnerOptions {
+    pub ffmpeg_path: Option<str> = .None
+    pub ffprobe_path: Option<str> = .None
+    pub timeout_ms: u64 = DEFAULT_FFMPEG_TIMEOUT_MS
+    pub max_output_bytes: u64 = DEFAULT_MAX_OUTPUT_BYTES
+    pub max_args: u64 = DEFAULT_MAX_ARGS
+}
+
+pub const DEFAULT_FFMPEG_TIMEOUT_MS: u64 = 300000
+pub const MAX_FFMPEG_TIMEOUT_MS: u64 = 3600000
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 1048576
+pub const DEFAULT_MAX_ARGS: u64 = 512
+pub const MAX_ARG_BYTES: u64 = 4096
+pub const PROBE_TIMEOUT_MS: u64 = 10000
+pub const PROBE_MAX_OUTPUT_BYTES: u64 = 65536
+pub const MAX_STDERR_SNIPPET_BYTES: u64 = 512
+
+pub fn default_options() -> RunnerOptions {
+    RunnerOptions {
+        ffmpeg_path: .None,
+        ffprobe_path: .None,
+        timeout_ms: DEFAULT_FFMPEG_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        max_args: DEFAULT_MAX_ARGS,
+    }
+}
+
+priv fn ffmpeg_error(kind: FfmpegErrorKind, exit_code: Option<u32>, message: str) -> FfmpegError {
+    FfmpegError { kind, exit_code, message: message.clone() }
+}
+
+priv fn tool_default_name(tool: ToolKind) -> str {
+    match tool {
+        .Ffmpeg => "ffmpeg",
+        .Ffprobe => "ffprobe",
+    }
+}
+
+priv fn tool_label(tool: ToolKind) -> str {
+    tool_default_name(tool)
+}
+
+priv fn ascii_lower(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_flag_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == ':'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn has_any_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_protocol_prefix(lower_path: str) -> bool {
+    let i: u64 = 0
+    while i < lower_path.len() {
+        let b = lower_path.byte(i)
+        if b == ':' {
+            return true
+        }
+        if b == '/' || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn validate_program_path(program: str) -> str fails { FfmpegError } {
+    if program.is_empty() || program.trim().is_empty() {
+        fail ffmpeg_error(.InvalidBinary, .None, "executable path is empty")
+    }
+    if program.len() > MAX_ARG_BYTES {
+        fail ffmpeg_error(.InvalidBinary, .None, "executable path exceeds ${MAX_ARG_BYTES} bytes")
+    }
+    if has_any_control(program) {
+        fail ffmpeg_error(.InvalidBinary, .None, "executable path contains control characters")
+    }
+    if program.starts_with("-") {
+        fail ffmpeg_error(.ArgumentInjection, .None, "executable path must not start with '-'")
+    }
+    program.clone()
+}
+
+pub fn validate_arg(arg: str) -> str fails { FfmpegError } {
+    if arg.len() > MAX_ARG_BYTES {
+        fail ffmpeg_error(.InvalidArg, .None, "argument exceeds ${MAX_ARG_BYTES} bytes")
+    }
+    if has_any_control(arg) {
+        fail ffmpeg_error(.InvalidArg, .None, "argument contains control characters")
+    }
+    arg.clone()
+}
+
+pub fn validate_flag(flag: str) -> str fails { FfmpegError } {
+    if flag.len() < 2 || !flag.starts_with("-") {
+        fail ffmpeg_error(.InvalidArg, .None, "ffmpeg flag must start with '-'")
+    }
+    if flag.len() > MAX_ARG_BYTES {
+        fail ffmpeg_error(.InvalidArg, .None, "ffmpeg flag exceeds ${MAX_ARG_BYTES} bytes")
+    }
+    let i: u64 = 0
+    while i < flag.len() {
+        if !is_flag_char(flag.byte(i)) {
+            fail ffmpeg_error(.ArgumentInjection, .None, "ffmpeg flag contains disallowed characters")
+        }
+        i += 1
+    }
+    flag.clone()
+}
+
+pub fn validate_file_path(path: str, label: str) -> str fails { FfmpegError } {
+    if path.is_empty() || path.trim().is_empty() {
+        fail ffmpeg_error(.InvalidArg, .None, "${label} path is empty")
+    }
+    if path.len() > MAX_ARG_BYTES {
+        fail ffmpeg_error(.InvalidArg, .None, "${label} path exceeds ${MAX_ARG_BYTES} bytes")
+    }
+    if has_any_control(path) {
+        fail ffmpeg_error(.ArgumentInjection, .None, "${label} path contains control characters")
+    }
+    if path.starts_with("-") {
+        fail ffmpeg_error(.ArgumentInjection, .None, "refusing ${label} path starting with '-' to prevent ffmpeg option injection")
+    }
+    let lower = ascii_lower(path)
+    if has_protocol_prefix(lower) {
+        fail ffmpeg_error(.ArgumentInjection, .None, "refusing ${label} path with ffmpeg protocol prefix")
+    }
+    path.clone()
+}
+
+pub fn argv_new() -> Vec<str> {
+    []
+}
+
+priv fn ensure_arg_budget(args: [str], adding: u64, max_args: u64) fails { FfmpegError } {
+    if args.len() + adding > max_args {
+        fail ffmpeg_error(.TooManyArgs, .None, "ffmpeg argument count exceeds limit ${max_args}")
+    }
+}
+
+pub fn argv_flag(mut args: Vec<str>, flag: str) fails { FfmpegError } {
+    ensure_arg_budget(args, 1, DEFAULT_MAX_ARGS)?
+    args.push(validate_flag(flag)?)
+}
+
+pub fn argv_kv(mut args: Vec<str>, flag: str, value: str) fails { FfmpegError } {
+    ensure_arg_budget(args, 2, DEFAULT_MAX_ARGS)?
+    let safe_flag = validate_flag(flag)?
+    let safe_val = validate_arg(value)?
+    args.push(safe_flag)
+    args.push(safe_val)
+}
+
+pub fn argv_input(mut args: Vec<str>, path: str) fails { FfmpegError } {
+    ensure_arg_budget(args, 2, DEFAULT_MAX_ARGS)?
+    let safe_path = validate_file_path(path, "input")?
+    args.push("-i")
+    args.push(safe_path)
+}
+
+pub fn argv_output(mut args: Vec<str>, path: str) fails { FfmpegError } {
+    ensure_arg_budget(args, 1, DEFAULT_MAX_ARGS)?
+    let safe_path = validate_file_path(path, "output")?
+    args.push(safe_path)
+}
+
+priv fn redact_snippet(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let redacted = app.errors.redact(trimmed)
+    if redacted.len() > MAX_STDERR_SNIPPET_BYTES {
+        let cut = redacted.floor_char_boundary(MAX_STDERR_SNIPPET_BYTES)
+        "${redacted[..cut]}..."
+    } else {
+        redacted
+    }
+}
+
+priv fn parse_leading_u64(text: str) -> (Option<u64>, u64) {
+    let i: u64 = 0
+    while i < text.len() && is_digit(text.byte(i)) {
+        i += 1
+    }
+    if i == 0 {
+        return (.None, 0)
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(text[..i])?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    (parsed, i)
+}
+
+priv fn parse_semver(token: str) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let clean = if token.starts_with("n") && token.len() > 1 && is_digit(token.byte(1)) {
+        token[1..token.len()].clone()
+    } else {
+        token.clone()
+    }
+    let (maj, off1) = parse_leading_u64(clean)
+    if maj is .None {
+        return (.None, .None, .None)
+    }
+    if off1 >= clean.len() || clean.byte(off1) != '.' {
+        return (maj, .None, .None)
+    }
+    let rest1 = clean[off1 + 1..clean.len()].clone()
+    let (min, off2) = parse_leading_u64(rest1)
+    if min is .None {
+        return (maj, .None, .None)
+    }
+    if off2 >= rest1.len() || rest1.byte(off2) != '.' {
+        return (maj, min, .None)
+    }
+    let rest2 = rest1[off2 + 1..rest1.len()].clone()
+    let (pat, _) = parse_leading_u64(rest2)
+    (maj, min, pat)
+}
+
+pub fn parse_tool_version(output: str, tool: ToolKind, path: str) -> FfmpegCapabilities fails { FfmpegError } {
+    let prefix = "${tool_label(tool)} version "
+    let version_raw = ""
+    for raw_line in output.lines() {
+        let line = raw_line.trim()
+        if line.starts_with(prefix) {
+            let after = line[prefix.len()..line.len()].trim()
+            let parts = after.split(" ")
+            if !parts.is_empty() && !parts[0].is_empty() {
+                version_raw = parts[0].clone()
+                break
+            }
+        }
+    }
+    if version_raw.is_empty() {
+        fail ffmpeg_error(.ProcessFailed, .None, "could not parse ${tool_label(tool)} version from output")
+    }
+    let (major, minor, patch) = parse_semver(version_raw)
+    let has_libx264 = output.contains("--enable-libx264")
+    let has_libopus = output.contains("--enable-libopus")
+    let has_libmp3lame = output.contains("--enable-libmp3lame")
+    let has_aac = output.contains("--enable-libfdk-aac") || output.contains("--enable-aac")
+    FfmpegCapabilities {
+        tool,
+        path: path.clone(),
+        version_raw,
+        major,
+        minor,
+        patch,
+        has_libx264,
+        has_libopus,
+        has_libmp3lame,
+        has_aac,
+    }
+}
+
+pub fn parse_encoder_list(output: str) -> EncoderCapabilities {
+    let has_libx264 = false
+    let has_libopus = false
+    let has_libmp3lame = false
+    let has_aac = false
+    for raw_line in output.lines() {
+        let words = std.text.split_whitespace(raw_line)
+        if words.len() >= 2 {
+            let name = words[1]
+            if name == "libx264" {
+                has_libx264 = true
+            } else if name == "libopus" {
+                has_libopus = true
+            } else if name == "libmp3lame" {
+                has_libmp3lame = true
+            } else if name == "aac" {
+                has_aac = true
+            }
+        }
+    }
+    EncoderCapabilities { has_libx264, has_libopus, has_libmp3lame, has_aac }
+}
+
+priv fn resolve_tool_path(tool: ToolKind, options: RunnerOptions) -> str fails { FfmpegError } {
+    let raw = match tool {
+        .Ffmpeg => match options.ffmpeg_path {
+            .Some(p) => p,
+            .None => tool_default_name(.Ffmpeg),
+        },
+        .Ffprobe => match options.ffprobe_path {
+            .Some(p) => p,
+            .None => tool_default_name(.Ffprobe),
+        },
+    }
+    validate_program_path(raw)?
+}
+
+priv fn validate_runner_options(options: RunnerOptions) fails { FfmpegError } {
+    if options.timeout_ms == 0 || options.timeout_ms > MAX_FFMPEG_TIMEOUT_MS {
+        fail ffmpeg_error(.InvalidArg, .None, "timeout_ms must be between 1 and ${MAX_FFMPEG_TIMEOUT_MS}")
+    }
+    if options.max_output_bytes == 0 {
+        fail ffmpeg_error(.InvalidArg, .None, "max_output_bytes must be greater than zero")
+    }
+    if options.max_args == 0 || options.max_args > DEFAULT_MAX_ARGS {
+        fail ffmpeg_error(.InvalidArg, .None, "max_args must be between 1 and ${DEFAULT_MAX_ARGS}")
+    }
+}
+
+priv fn is_cancelled(runner: (ProcessOp) -> ProcessOutcome) -> bool {
+    match runner(.Cancelled) {
+        .Cancelled => true,
+        _ => false,
+    }
+}
+
+priv fn execute_process(
+    tool: ToolKind,
+    move req: ProcessRequest,
+    runner: (ProcessOp) -> ProcessOutcome,
+) -> ProcessOutcome fails { FfmpegError } {
+    if is_cancelled(runner) {
+        fail ffmpeg_error(.Cancelled, .None, "${tool_label(tool)} invocation cancelled")
+    }
+    let max_bytes = req.max_output_bytes
+    let timeout_ms = req.timeout_ms
+    let outcome = runner(.Run { req: move req })
+    match outcome {
+        .NotFound => fail ffmpeg_error(
+            .MissingTool,
+            .None,
+            "${tool_label(tool)} executable not found; install ffmpeg or pass an explicit binary path",
+        ),
+        .TimedOut => fail ffmpeg_error(
+            .Timeout,
+            .None,
+            "${tool_label(tool)} timed out after ${timeout_ms} ms",
+        ),
+        .Cancelled => fail ffmpeg_error(.Cancelled, .None, "${tool_label(tool)} invocation cancelled"),
+        .OutputExceeded { stream } => fail ffmpeg_error(
+            .OutputTooLarge,
+            .None,
+            "${tool_label(tool)} ${stream} exceeded ${max_bytes} byte limit",
+        ),
+        .SpawnFailed { message } => fail ffmpeg_error(
+            .ProcessFailed,
+            .None,
+            "failed to spawn ${tool_label(tool)}: ${redact_snippet(message)}",
+        ),
+        .Exited { status, stdout, stderr } => {
+            if stdout.len() > max_bytes || stderr.len() > max_bytes || stdout.len() > max_bytes - stderr.len() {
+                fail ffmpeg_error(
+                    .OutputTooLarge,
+                    .Some(status),
+                    "${tool_label(tool)} output exceeded ${max_bytes} byte limit",
+                )
+            }
+            if status != 0 {
+                let detail = redact_snippet(stderr)
+                let msg = if detail.is_empty() {
+                    "${tool_label(tool)} exited with status ${status}"
+                } else {
+                    "${tool_label(tool)} exited with status ${status}: ${detail}"
+                }
+                fail ffmpeg_error(.NonZeroExit, .Some(status), msg)
+            }
+            .Exited { status, stdout, stderr }
+        },
+    }
+}
+
+pub fn probe_tool(
+    tool: ToolKind,
+    options: RunnerOptions,
+    runner: (ProcessOp) -> ProcessOutcome,
+) -> FfmpegCapabilities fails { FfmpegError } {
+    validate_runner_options(options)?
+    let path = resolve_tool_path(tool, options)?
+    let args: Vec<str> = ["-hide_banner", "-version"]
+    let req = ProcessRequest {
+        program: path.clone(),
+        args,
+        cwd: .None,
+        timeout_ms: PROBE_TIMEOUT_MS,
+        max_output_bytes: PROBE_MAX_OUTPUT_BYTES,
+    }
+    let outcome = execute_process(tool, move req, runner)?
+    let capabilities = match outcome {
+        .Exited { stdout, stderr, .. } => {
+            let combined = "${stdout}\n${stderr}"
+            parse_tool_version(combined, tool, path)?
+        },
+        _ => fail ffmpeg_error(.ProcessFailed, .None, "unexpected outcome probing ${tool_label(tool)}"),
+    }
+    if tool != .Ffmpeg {
+        return capabilities
+    }
+    let encoder_args: Vec<str> = ["-hide_banner", "-encoders"]
+    let encoder_req = ProcessRequest {
+        program: path,
+        args: encoder_args,
+        cwd: .None,
+        timeout_ms: PROBE_TIMEOUT_MS,
+        max_output_bytes: PROBE_MAX_OUTPUT_BYTES,
+    }
+    let encoder_outcome = execute_process(tool, move encoder_req, runner)?
+    let encoder_output = match encoder_outcome {
+        .Exited { stdout, stderr, .. } => "${stdout}\n${stderr}",
+        _ => fail ffmpeg_error(.ProcessFailed, .None, "unexpected outcome probing ${tool_label(tool)} encoders"),
+    }
+    let encoders = parse_encoder_list(encoder_output)
+    capabilities.has_libx264 = encoders.has_libx264
+    capabilities.has_libopus = encoders.has_libopus
+    capabilities.has_libmp3lame = encoders.has_libmp3lame
+    capabilities.has_aac = encoders.has_aac
+    capabilities
+}
+
+pub fn run_tool(
+    tool: ToolKind,
+    args: [str],
+    cwd: Option<str>,
+    options: RunnerOptions,
+    runner: (ProcessOp) -> ProcessOutcome,
+) -> ProcessOutcome fails { FfmpegError } {
+    validate_runner_options(options)?
+    let path = resolve_tool_path(tool, options)?
+    let safe_cwd: Option<str> = match cwd {
+        .Some(dir) => .Some(validate_file_path(dir, "working directory")?),
+        .None => .None,
+    }
+    let prepend_nostdin = tool == .Ffmpeg && (args.is_empty() || args[0] != "-nostdin")
+    let total_args = if prepend_nostdin { args.len() + 1 } else { args.len() }
+    if total_args > options.max_args {
+        fail ffmpeg_error(.TooManyArgs, .None, "ffmpeg argument count exceeds limit ${options.max_args}")
+    }
+    let final_args: Vec<str> = Vec.with_capacity(total_args)
+    if prepend_nostdin {
+        final_args.push("-nostdin")
+    }
+    for a in args {
+        final_args.push(validate_arg(a)?)
+    }
+    let req = ProcessRequest {
+        program: path,
+        args: final_args,
+        cwd: safe_cwd,
+        timeout_ms: options.timeout_ms,
+        max_output_bytes: options.max_output_bytes,
+    }
+    execute_process(tool, move req, runner)?
+}
+
+pub fn run_ffmpeg(
+    args: [str],
+    cwd: Option<str>,
+    options: RunnerOptions,
+    runner: (ProcessOp) -> ProcessOutcome,
+) -> ProcessOutcome fails { FfmpegError } {
+    run_tool(.Ffmpeg, args, cwd, options, runner)?
+}
