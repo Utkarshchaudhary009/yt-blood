@@ -84,7 +84,7 @@ priv fn challenge_percent_decode(text: str) -> str fails { ChallengeError } {
                 .None => fail challenge_error(.InvalidCipher, "malformed percent escape"),
             }
         } else {
-            out.push_byte(b)
+            if b == '+' { out.push_byte(' ') } else { out.push_byte(b) }
             i = i + 1
         }
     }
@@ -142,21 +142,21 @@ priv fn challenge_split_pairs(query: str) -> Vec<QueryPair> {
 }
 
 priv fn challenge_query_bounds(url: str) -> (u64, u64) {
-    let q = match challenge_find_byte(url, '?', 0) {
-        .Some(pos) => pos,
-        .None => return (url.len(), url.len()),
-    }
-    let fragment = challenge_find_byte(url, '#', q + 1)
-    let end = match fragment {
+    let base_end = match challenge_find_byte(url, '#', 0) {
         .Some(pos) => pos,
         .None => url.len(),
     }
-    (q, end)
+    let base = url[..base_end].clone()
+    let q = match challenge_find_byte(base, '?', 0) {
+        .Some(pos) => pos,
+        .None => base_end,
+    }
+    (q, base_end)
 }
 
 priv fn challenge_query_param(url: str, name: str) -> Option<str> {
     let (q, end) = challenge_query_bounds(url)
-    if q >= url.len() { return Option<str>.None }
+    if q >= end { return Option<str>.None }
     let query = url[q + 1..end].clone()
     let pairs = challenge_split_pairs(query)
     let i: u64 = 0
@@ -171,9 +171,10 @@ priv fn challenge_query_param(url: str, name: str) -> Option<str> {
 
 priv fn challenge_replace_query(url: str, name: str, value: str) -> str {
     let (q, end) = challenge_query_bounds(url)
-    let prefix = if q >= url.len() { url.clone() } else { url[..q].clone() }
+    let has_query = q < end
+    let prefix = if has_query { url[..q].clone() } else { url[..end].clone() }
     let suffix = if end < url.len() { url[end..].clone() } else { "" }
-    let existing = if q < url.len() { url[q + 1..end].clone() } else { "" }
+    let existing = if has_query { url[q + 1..end].clone() } else { "" }
     let pairs = challenge_split_pairs(existing)
     let parts: Vec<str> = []
     let found = false
@@ -193,9 +194,29 @@ priv fn challenge_replace_query(url: str, name: str, value: str) -> str {
     "${prefix}?${std.text.join(parts, "&")}${suffix}"
 }
 
-priv fn challenge_is_http_url(url: str) -> bool {
-    let lower = std.text.trim(url)
-    lower.starts_with("http://") || lower.starts_with("https://")
+priv fn challenge_normalize_http_url(raw: str) -> Option<str> {
+    let trimmed = std.text.trim(raw)
+    let lower = std.text.ascii_lower_str(trimmed)
+    let scheme_len: u64 = if lower.starts_with("https://") {
+        8
+    } else if lower.starts_with("http://") {
+        7
+    } else {
+        return Option<str>.None
+    }
+    let scheme = lower[..scheme_len].clone()
+    let rest = trimmed[scheme_len..].clone()
+    Option<str>.Some("${scheme}${rest}")
+}
+
+priv fn challenge_is_query_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        if !challenge_is_unreserved(name.byte(i)) { return false }
+        i = i + 1
+    }
+    true
 }
 
 pub fn parse_cipher(cipher: str) -> CipherData fails { ChallengeError } {
@@ -225,12 +246,13 @@ pub fn parse_cipher(cipher: str) -> CipherData fails { ChallengeError } {
         }
         i = i + 1
     }
-    let url = match url_raw {
+    let decoded_url = match url_raw {
         .Some(raw) => challenge_percent_decode(raw)?,
         .None => fail challenge_error(.InvalidCipher, "signature cipher is missing url"),
     }
-    if !challenge_is_http_url(url) {
-        fail challenge_error(.InvalidCipher, "signature cipher URL is not http(s)")
+    let url = match challenge_normalize_http_url(decoded_url) {
+        .Some(value) => value,
+        .None => fail challenge_error(.InvalidCipher, "signature cipher URL is not http(s)"),
     }
     if url.len() > MAX_CHALLENGE_URL_BYTES {
         fail challenge_error(.TooLarge, "deciphered URL exceeds ${MAX_CHALLENGE_URL_BYTES} bytes")
@@ -246,10 +268,14 @@ pub fn parse_cipher(cipher: str) -> CipherData fails { ChallengeError } {
         },
         .None => Option<str>.None,
     }
-    let sp = match sp_raw {
+    let sp_decoded = match sp_raw {
         .Some(raw) => challenge_percent_decode(raw)?,
         .None => "signature",
     }
+    if !sp_decoded.is_empty() && !challenge_is_query_name(sp_decoded) {
+        fail challenge_error(.InvalidCipher, "signature parameter name is invalid")
+    }
+    let sp = if sp_decoded.is_empty() { "signature" } else { sp_decoded }
     let n: Option<str> = match challenge_query_param(url, "n") {
         .Some(raw) => {
             let decoded = challenge_percent_decode(raw)?
@@ -264,7 +290,7 @@ pub fn parse_cipher(cipher: str) -> CipherData fails { ChallengeError } {
     CipherData {
         url,
         s,
-        sp: if sp.is_empty() { "signature" } else { sp },
+        sp: sp,
         n,
     }
 }
@@ -283,8 +309,36 @@ priv fn challenge_map_js_error(kind: app.js.JsErrorKind) -> ChallengeError {
     }
 }
 
-pub fn solve_function(
-    source: str,
+pub fn url_has_n(url: str) -> bool {
+    match challenge_query_param(url, "n") {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn prepare(source: str, limits: app.js.JsLimits) -> app.js.JsProgram fails { ChallengeError } {
+    try {
+        app.js.prepare_program(source, limits)?
+    } catch {
+        app.js.JsError { kind, .. } => fail challenge_map_js_error(kind),
+    }
+}
+
+priv fn challenge_call_program(
+    program: app.js.JsProgram,
+    name: str,
+    args: Vec<app.js.JsValue>,
+    limits: app.js.JsLimits,
+) -> app.js.JsValue fails { ChallengeError } {
+    try {
+        app.js.call_program(program, name, args, limits)?
+    } catch {
+        app.js.JsError { kind, .. } => fail challenge_map_js_error(kind),
+    }
+}
+
+pub fn solve_prepared(
+    program: app.js.JsProgram,
     name: str,
     input: str,
     limits: app.js.JsLimits,
@@ -297,11 +351,7 @@ pub fn solve_function(
     }
     let args: Vec<app.js.JsValue> = []
     args.push(app.js.JsValue.Str { value: input.clone() })
-    let result: app.js.JsValue = try {
-        app.js.evaluate_function(source, name, args, limits)?
-    } catch {
-        app.js.JsError { kind, .. } => fail challenge_map_js_error(kind),
-    }
+    let result = challenge_call_program(program, name, args, limits)?
     match result {
         .Str { value } => {
             if value.len() > MAX_CHALLENGE_OUTPUT_BYTES {
@@ -313,8 +363,24 @@ pub fn solve_function(
     }
 }
 
-pub fn transform_n(
+pub fn solve_function(
     source: str,
+    name: str,
+    input: str,
+    limits: app.js.JsLimits,
+) -> str fails { ChallengeError } {
+    if name.is_empty() {
+        fail challenge_error(.ScriptError, "challenge function name is empty")
+    }
+    if input.len() > MAX_CHALLENGE_OUTPUT_BYTES {
+        fail challenge_error(.TooLarge, "challenge input exceeds ${MAX_CHALLENGE_OUTPUT_BYTES} bytes")
+    }
+    let program = prepare(source, limits)?
+    solve_prepared(program, name, input, limits)?
+}
+
+pub fn transform_n_prepared(
+    program: app.js.JsProgram,
     n_name: str,
     url: str,
     limits: app.js.JsLimits,
@@ -327,7 +393,7 @@ pub fn transform_n(
         .None => return url.clone(),
     }
     let decoded = challenge_percent_decode(raw)?
-    let transformed = solve_function(source, n_name, decoded, limits)?
+    let transformed = solve_prepared(program, n_name, decoded, limits)?
     let encoded = challenge_percent_encode(transformed)
     let updated = challenge_replace_query(url, "n", encoded)
     if updated.len() > MAX_CHALLENGE_URL_BYTES {
@@ -336,8 +402,25 @@ pub fn transform_n(
     updated
 }
 
-pub fn decipher_cipher(
+pub fn transform_n(
     source: str,
+    n_name: str,
+    url: str,
+    limits: app.js.JsLimits,
+) -> str fails { ChallengeError } {
+    if url.len() > MAX_CHALLENGE_URL_BYTES {
+        fail challenge_error(.TooLarge, "challenge URL exceeds ${MAX_CHALLENGE_URL_BYTES} bytes")
+    }
+    match challenge_query_param(url, "n") {
+        .None => return url.clone(),
+        .Some(_) => {},
+    }
+    let program = prepare(source, limits)?
+    transform_n_prepared(program, n_name, url, limits)?
+}
+
+pub fn decipher_cipher_prepared(
+    program: app.js.JsProgram,
     functions: ChallengeFunctions,
     cipher: str,
     limits: app.js.JsLimits,
@@ -345,7 +428,7 @@ pub fn decipher_cipher(
     let data = parse_cipher(cipher)?
     let url = match data.s {
         .Some(signature) => {
-            let solved = solve_function(source, functions.sig_name, signature, limits)?
+            let solved = solve_prepared(program, functions.sig_name, signature, limits)?
             let encoded = challenge_percent_encode(solved)
             let with_signature = challenge_replace_query(data.url, data.sp, encoded)
             if with_signature.len() > MAX_CHALLENGE_URL_BYTES {
@@ -356,7 +439,17 @@ pub fn decipher_cipher(
         .None => data.url.clone(),
     }
     match data.n {
-        .Some(_) => transform_n(source, functions.n_name, url, limits)?,
+        .Some(_) => transform_n_prepared(program, functions.n_name, url, limits)?,
         .None => url,
     }
+}
+
+pub fn decipher_cipher(
+    source: str,
+    functions: ChallengeFunctions,
+    cipher: str,
+    limits: app.js.JsLimits,
+) -> str fails { ChallengeError } {
+    let program = prepare(source, limits)?
+    decipher_cipher_prepared(program, functions, cipher, limits)?
 }

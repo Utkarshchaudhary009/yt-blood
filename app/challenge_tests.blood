@@ -181,3 +181,101 @@ test "youtube fixture bridge deciphers player formats and maps bounded failures"
         }
     }
 }
+
+test "challenge decodes form fields normalizes URLs and validates parameters" {
+    let normalized = app.challenge.parse_cipher(
+        "s=a+b&sp=my-sig&url=%20HTTPS%3A%2F%2FMedia.Example.Test%2Fvp%3Fitag%3D18%20",
+    )?
+    assert normalized.url == "https://Media.Example.Test/vp?itag=18"
+    assert normalized.s == .Some("a b")
+    assert normalized.sp == "my-sig"
+    let plus_n = app.challenge.parse_cipher(
+        "url=https%3A%2F%2Fmedia.example.test%2Fvp%3Fitag%3D18%26n%3Da+b",
+    )?
+    assert plus_n.n == .Some("a b")
+    let encoded_plus = app.challenge.parse_cipher(
+        "url=https%3A%2F%2Fmedia.example.test%2Fvp%3Fitag%3D18%26n%3Da%252Bb",
+    )?
+    assert encoded_plus.n == .Some("a+b")
+
+    let invalid_amp: Option<app.challenge.ChallengeError> = try {
+        let _ = app.challenge.parse_cipher(
+            "sp=bad%26sp&url=https%3A%2F%2Fmedia.example.test%2Fvp%3Fitag%3D18",
+        )?
+        Option<app.challenge.ChallengeError>.None
+    } catch {
+        e => .Some(e)
+    }
+    match invalid_amp {
+        .Some(error) => assert error.kind == .InvalidCipher,
+        .None => assert false,
+    }
+    let invalid_eq: Option<app.challenge.ChallengeError> = try {
+        let _ = app.challenge.parse_cipher(
+            "sp=bad%3Deq&url=https%3A%2F%2Fmedia.example.test%2Fvp%3Fitag%3D18",
+        )?
+        Option<app.challenge.ChallengeError>.None
+    } catch {
+        e => .Some(e)
+    }
+    match invalid_eq {
+        .Some(error) => assert error.kind == .InvalidCipher,
+        .None => assert false,
+    }
+}
+
+test "challenge preserves URL fragments across query transformations" {
+    provide { std.sys.Host } {
+        let source = challenge_test_fixture("tests/fixtures/youtube/challenge_player.js")?
+        let limits = app.js.default_limits()
+        let direct = app.challenge.transform_n(
+            source,
+            "n",
+            "https://media.example.test/videoplayback?itag=251&n=a%2Db-c#frag",
+            limits,
+        )?
+        assert direct == "https://media.example.test/videoplayback?itag=251&n=%3Ab-AB%3Ac#frag"
+        let fragment_only = app.challenge.transform_n(
+            source,
+            "n",
+            "https://media.example.test/videoplayback#frag?n=a%2Db-c",
+            limits,
+        )?
+        assert fragment_only == "https://media.example.test/videoplayback#frag?n=a%2Db-c"
+        let cipher = "s=abcdef&sp=sig&url=https%3A%2F%2Fmedia.example.test%2Fvideoplayback%3Fitag%3D22%23frag%3Fn%3Da%252Db-c"
+        let deciphered = app.challenge.decipher_cipher(
+            source,
+            app.challenge.ChallengeFunctions { sig_name: "sig", n_name: "n" },
+            cipher,
+            limits,
+        )?
+        assert deciphered == "https://media.example.test/videoplayback?itag=22&sig=ZdcbaX#frag?n=a%2Db-c"
+    }
+}
+
+test "challenge prepared programs and youtube deciphering are reusable and idempotent" {
+    provide { std.sys.Host } {
+        let source = challenge_test_fixture("tests/fixtures/youtube/challenge_player.js")?
+        let body = challenge_test_fixture("tests/fixtures/youtube/challenge_player.json")?
+        let limits = app.js.default_limits()
+        let functions = app.challenge.ChallengeFunctions { sig_name: "sig", n_name: "n" }
+        let program = app.challenge.prepare(source, limits)?
+        assert app.challenge.solve_prepared(program, "sig", "abcdef", limits)? == "ZdcbaX"
+        assert app.challenge.transform_n_prepared(
+            program,
+            "n",
+            "https://media.example.test/videoplayback?itag=251&n=a%2Db-c",
+            limits,
+        )? == "https://media.example.test/videoplayback?itag=251&n=%3Ab-AB%3Ac"
+        let cipher = "s=abcdef&sp=sig&url=https%3A%2F%2Fmedia.example.test%2Fvideoplayback%3Fitag%3D22%26n%3Da%252Db-c"
+        assert app.challenge.decipher_cipher_prepared(program, functions, cipher, limits)?
+            == "https://media.example.test/videoplayback?itag=22&n=%3Ab-AB%3Ac&sig=ZdcbaX"
+
+        let video = app.youtube.parse_player_response(body)?
+        let deciphered = app.youtube.decipher_video(video, source, functions, limits)?
+        let again = app.youtube.decipher_video(deciphered, "function broken( {", functions, limits)?
+        assert again == deciphered
+        assert app.youtube.decipher_format(deciphered.formats[1], "function broken( {", functions, limits)?
+            == deciphered.formats[1]
+    }
+}

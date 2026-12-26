@@ -264,3 +264,42 @@ test "js evaluate_function invokes named and last function values" {
         .None => assert false,
     }
 }
+
+priv fn js_test_repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out = "${out}${ch}"
+        i = i + 1
+    }
+    out
+}
+
+test "js native edge cases match JS semantics" {
+    assert number_value(evaluate("parseInt('z', 36)", default_limits())?) == 35.0
+    assert number_value(evaluate("parseInt('Z', 36)", default_limits())?) == 35.0
+    assert number_value(evaluate("parseInt('10', 36)", default_limits())?) == 36.0
+    assert number_value(evaluate("parseInt('xyz', 36)", default_limits())?) == 44027.0
+    assert error_kind("decodeURIComponent('%FF')", default_limits()) == "TypeError"
+    assert error_kind("encodeURIComponent('a b')", JsLimits { max_string_bytes: 4 }) == "TooComplex"
+    assert bool_value(evaluate("String.fromCharCode(-65535) == String.fromCharCode(1)", default_limits())?)
+    assert bool_value(evaluate("String.fromCharCode(-1) == String.fromCharCode(65535)", default_limits())?)
+    assert bool_value(evaluate("String.fromCharCode(65536) == String.fromCharCode(0)", default_limits())?)
+    assert string_value(evaluate("'a1b1c'.split(1).join('-')", default_limits())?) == "a-b-c"
+    assert number_value(evaluate("'a-b'.split(undefined).length", default_limits())?) == 1.0
+    assert error_kind("'a-b-c'.split('-')", JsLimits { max_array_items: 2 }) == "TooComplex"
+    assert string_value(evaluate("var a = [1, 2, 3]; a.splice(); a.join('')", default_limits())?) == "123"
+    assert string_value(evaluate("var a = [1, 2, 3]; a.splice(1); a.join('')", default_limits())?) == "1"
+    assert string_value(evaluate("var a = [1, 2, 3]; a.splice(1, undefined); a.join('')", default_limits())?) == "123"
+    assert number_value(evaluate("[1, 2, 1].indexOf(1, 1)", default_limits())?) == 2.0
+    assert number_value(evaluate("[1, 2, 1].indexOf(1, -1)", default_limits())?) == 2.0
+    assert number_value(evaluate("[1, 2, 1].indexOf(1, -10)", default_limits())?) == 0.0
+}
+
+test "js native searches honor interpreter step budget" {
+    let haystack = js_test_repeat_char("a", 512)
+    let needle = "${js_test_repeat_char("a", 31)}b"
+    let limits = JsLimits { max_steps: 1000 }
+    assert number_value(evaluate("var s = '${haystack}'; s.length", limits)?) == 512.0
+    assert error_kind("var s = '${haystack}'; s.indexOf('${needle}')", limits) == "Timeout"
+}

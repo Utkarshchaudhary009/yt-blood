@@ -1351,10 +1351,10 @@ struct NativeResult {
     receiver_update: Option<JsValue>
 }
 
-fn native_hex_value(b: u8) -> u64 {
+fn native_digit_value(b: u8) -> u64 {
     if b >= '0' && b <= '9' { return (b - '0').to_u64() }
-    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
-    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_u64() + 10 }
     99
 }
 
@@ -1396,8 +1396,8 @@ fn native_decode_uri_component(text: str, step: u64) -> str fails { JsError } {
             if i + 2 >= text.len() {
                 fail runtime_error(.TypeError, "malformed URI escape", step)
             }
-            let hi = native_hex_value(text.byte(i + 1))
-            let lo = native_hex_value(text.byte(i + 2))
+            let hi = native_digit_value(text.byte(i + 1))
+            let lo = native_digit_value(text.byte(i + 2))
             if hi > 15 || lo > 15 {
                 fail runtime_error(.TypeError, "malformed URI escape", step)
             }
@@ -1408,27 +1408,33 @@ fn native_decode_uri_component(text: str, step: u64) -> str fails { JsError } {
             i = i + 1
         }
     }
-    out.to_str() ?? ""
+    out.to_str() ?? fail runtime_error(.TypeError, "invalid UTF-8 in URI component", step)
 }
 
-fn native_encode_uri_component(text: str) -> str {
+fn native_encode_uri_component(text: str, max_bytes: u64, step: u64) -> str fails { JsError } {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < text.len() {
         let b = text.byte(i)
         if native_is_unreserved(b) {
+            if out.len() + 1 > max_bytes {
+                fail runtime_error(.TooComplex, "string exceeds ${max_bytes} bytes", step)
+            }
             out.push_byte(b)
         } else {
+            if out.len() + 3 > max_bytes {
+                fail runtime_error(.TooComplex, "string exceeds ${max_bytes} bytes", step)
+            }
             out.push_byte('%')
             out.push_byte(native_hex_byte(b >> 4))
             out.push_byte(native_hex_byte(b & 15))
         }
         i = i + 1
     }
-    out.to_str() ?? ""
+    out.to_str() ?? fail runtime_error(.TypeError, "encoded URI is not valid UTF-8", step)
 }
 
-fn native_find_bytes(haystack: str, needle: str, start: u64) -> i64 {
+fn native_find_bytes(haystack: str, needle: str, start: u64, mut state: ExecState) -> i64 fails { JsError } {
     if needle.is_empty() { return start.to_i64() }
     if needle.len() > haystack.len() { return -1 }
     let last = haystack.len() - needle.len()
@@ -1437,6 +1443,7 @@ fn native_find_bytes(haystack: str, needle: str, start: u64) -> i64 {
         let j: u64 = 0
         let matched = true
         while j < needle.len() {
+            tick(mut state)?
             if haystack.byte(i + j) != needle.byte(j) {
                 matched = false
                 break
@@ -1498,7 +1505,7 @@ fn native_parse_int(args: Vec<JsValue>, limits: JsLimits, step: u64) -> JsValue 
     let value: f64 = 0.0
     let digits: u64 = 0
     while i < text.len() {
-        let v = native_hex_value(text.byte(i))
+        let v = native_digit_value(text.byte(i))
         if v >= actual_radix { break }
         value = value * actual_radix.to_f64() + v.to_f64()
         digits = digits + 1
@@ -1508,33 +1515,39 @@ fn native_parse_int(args: Vec<JsValue>, limits: JsLimits, step: u64) -> JsValue 
     JsValue.Number { value: sign * value }
 }
 
-fn native_string_split(text: str, args: Vec<JsValue>, limits: JsLimits, step: u64) -> Vec<JsValue> {
+fn native_string_split(text: str, args: Vec<JsValue>, mut state: ExecState) -> Vec<JsValue> fails { JsError } {
     let out: Vec<JsValue> = []
     let separator: Option<str> = if args.len() == 0 || args[0] == JsValue.Undefined {
         Option<str>.None
     } else {
-        match args[0].clone() {
-            .Str { value } => Option<str>.Some(value),
-            _ => Option<str>.None,
-        }
+        Option<str>.Some(to_string_checked(args[0].clone(), state.limits, state.steps)?)
     }
     match separator {
         .None => out.push(JsValue.Str { value: text.clone() }),
         .Some(sep) => {
             if sep.is_empty() {
                 let i: u64 = 0
-                while i < text.len() && out.len() < limits.max_array_items {
+                while i < text.len() {
+                    if out.len() >= state.limits.max_array_items {
+                        fail runtime_error(.TooComplex, "array exceeds ${state.limits.max_array_items} items", state.steps)
+                    }
                     out.push(JsValue.Str { value: text[i..i + 1].clone() })
                     i = i + 1
                 }
             } else {
                 let start: u64 = 0
                 let i: u64 = 0
-                while i <= text.len() && out.len() < limits.max_array_items {
-                    let found = native_find_bytes(text, sep, i)
+                while true {
+                    let found = native_find_bytes(text, sep, i, mut state)?
                     if found < 0 {
+                        if out.len() >= state.limits.max_array_items {
+                            fail runtime_error(.TooComplex, "array exceeds ${state.limits.max_array_items} items", state.steps)
+                        }
                         out.push(JsValue.Str { value: text[start..].clone() })
                         break
+                    }
+                    if out.len() >= state.limits.max_array_items {
+                        fail runtime_error(.TooComplex, "array exceeds ${state.limits.max_array_items} items", state.steps)
                     }
                     let at = found.to_u64()
                     out.push(JsValue.Str { value: text[start..at].clone() })
@@ -1582,18 +1595,20 @@ fn native_require_array(receiver: Vec<JsValue>, step: u64) -> Vec<JsValue> fails
     }
 }
 
-fn call_native(function: NativeFunction, receiver: Vec<JsValue>, args: Vec<JsValue>, limits: JsLimits, step: u64) -> NativeResult fails { JsError } {
+fn call_native(function: NativeFunction, receiver: Vec<JsValue>, args: Vec<JsValue>, mut state: ExecState) -> NativeResult fails { JsError } {
+    let limits = state.limits
+    let step = state.steps
     match function {
         .StringFromCharCode => {
             let out = std.bytes.Bytes.new()
             let i: u64 = 0
             while i < args.len() {
                 let raw = to_number(args[i].clone())
-                let code: u64 = if std.f64.is_nan(raw) || raw <= 0.0 {
+                let code: u64 = if std.f64.is_nan(raw) || !(std.f64.is_finite(raw)) {
                     0
                 } else {
-                    let truncated = raw.to_i64()
-                    if truncated < 0 { 0 } else { truncated.to_u64() % 65536 }
+                    let truncated = raw.to_i64() % 65536
+                    if truncated < 0 { (truncated + 65536).to_u64() } else { truncated.to_u64() }
                 }
                 if out.len() + 4 > limits.max_string_bytes {
                     fail runtime_error(.TooComplex, "string exceeds ${limits.max_string_bytes} bytes", step)
@@ -1611,11 +1626,13 @@ fn call_native(function: NativeFunction, receiver: Vec<JsValue>, args: Vec<JsVal
         },
         .EncodeUriComponent => {
             let text = if args.len() > 0 { to_string_checked(args[0].clone(), limits, step)? } else { "undefined" }
-            NativeResult { value: JsValue.Str { value: native_encode_uri_component(text) }, receiver_update: Option<JsValue>.None }
+            let encoded = native_encode_uri_component(text, limits.max_string_bytes, step)?
+            NativeResult { value: JsValue.Str { value: encoded }, receiver_update: Option<JsValue>.None }
         },
         .StringSplit => {
             let text = native_require_string(receiver, step)?
-            NativeResult { value: JsValue.Array { items: native_string_split(text, args, limits, step) }, receiver_update: Option<JsValue>.None }
+            let items = native_string_split(text, args, mut state)?
+            NativeResult { value: JsValue.Array { items: items }, receiver_update: Option<JsValue>.None }
         },
         .StringSlice => {
             let text = native_require_string(receiver, step)?
@@ -1671,7 +1688,7 @@ fn call_native(function: NativeFunction, receiver: Vec<JsValue>, args: Vec<JsVal
                 let raw = to_number(args[1].clone())
                 if std.f64.is_nan(raw) || raw <= 0.0 { 0 } else { raw.to_i64().to_u64() }
             } else { 0 }
-            let found = native_find_bytes(text, needle, start)
+            let found = native_find_bytes(text, needle, start, mut state)?
             NativeResult { value: JsValue.Number { value: found.to_f64() }, receiver_update: Option<JsValue>.None }
         },
         .ArrayJoin => {
@@ -1707,10 +1724,12 @@ fn call_native(function: NativeFunction, receiver: Vec<JsValue>, args: Vec<JsVal
             let items = native_require_array(receiver, step)?
             let len = items.len()
             let start = if args.len() > 0 { native_slice_index(args[0].clone(), len, 0) } else { 0 }
-            let delete_count: u64 = if args.len() < 2 {
+            let delete_count: u64 = if args.len() == 0 {
+                0
+            } else if args.len() == 1 {
                 len - start
             } else if args[1] == JsValue.Undefined {
-                len - start
+                0
             } else {
                 let raw = to_number(args[1].clone())
                 if std.f64.is_nan(raw) || raw <= 0.0 { 0 } else {
@@ -1823,7 +1842,7 @@ fn call_native(function: NativeFunction, receiver: Vec<JsValue>, args: Vec<JsVal
             let items = native_require_array(receiver, step)?
             let needle = if args.len() > 0 { args[0].clone() } else { JsValue.Undefined }
             let found: i64 = -1
-            let i: u64 = 0
+            let i: u64 = if args.len() > 1 { native_slice_index(args[1].clone(), items.len(), 0) } else { 0 }
             while i < items.len() {
                 if strict_equal(items[i], needle) {
                     found = i.to_i64()
@@ -2225,7 +2244,7 @@ fn invoke_callable(
                 .Some(value) => [value.clone()],
                 .None => [],
             }
-            let result = call_native(function, receivers, evaluated, state.limits, state.steps)?
+            let result = call_native(function, receivers, evaluated, mut state)?
             (result.value, result.receiver_update)
         }
         _ => fail runtime_error(.TypeError, "value is not callable", state.steps),
@@ -2465,27 +2484,41 @@ pub fn evaluate(source: str, limits: JsLimits) -> JsValue fails { JsError } {
     }
 }
 
-pub fn evaluate_function(source: str, name: str, args: Vec<JsValue>, limits: JsLimits) -> JsValue fails { JsError } {
+pub struct JsProgram {
+    priv env: Env
+    priv last_value: JsValue
+}
+
+pub fn prepare_program(source: str, limits: JsLimits) -> JsProgram fails { JsError } {
     let program = parse(source, limits)?
     let env = make_env()
     let state = ExecState { limits: limits, steps: 0, call_depth: 0, last_value: JsValue.Undefined }
     let flow = exec_statements(program, mut env, mut state)?
     match flow {
-        .Normal => {},
+        .Normal => JsProgram { env: env, last_value: state.last_value.clone() },
         .Return { .. } => fail runtime_error(.RuntimeError, "return outside function", state.steps),
         .Break => fail runtime_error(.RuntimeError, "break outside loop", state.steps),
         .Continue => fail runtime_error(.RuntimeError, "continue outside loop", state.steps),
     }
+}
+
+pub fn call_program(program: JsProgram, name: str, args: Vec<JsValue>, limits: JsLimits) -> JsValue fails { JsError } {
+    let state = ExecState { limits: limits, steps: 0, call_depth: 0, last_value: program.last_value.clone() }
     let target: JsValue = if name.is_empty() {
-        state.last_value.clone()
+        program.last_value.clone()
     } else {
-        match env_get(env, name) {
+        match env_get(program.env, name) {
             .Some(value) => value,
             .None => fail runtime_error(.UnknownIdentifier, "undefined variable '${name}'", state.steps),
         }
     }
-    match target.clone() {
-        .Function { params, body } => call_function(params, body, args, env, mut state)?,
+    match target {
+        .Function { params, body } => call_function(params, body, args, program.env, mut state)?,
         _ => fail runtime_error(.TypeError, "value is not callable", state.steps),
     }
+}
+
+pub fn evaluate_function(source: str, name: str, args: Vec<JsValue>, limits: JsLimits) -> JsValue fails { JsError } {
+    let program = prepare_program(source, limits)?
+    call_program(program, name, args, limits)?
 }
