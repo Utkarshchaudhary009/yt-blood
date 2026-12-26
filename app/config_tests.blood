@@ -167,6 +167,28 @@ test "P16 environment keys map through and hide invalid values" {
     assert !err.message.contains("SECRET_ENV")
 }
 
+test "P22 extractor args map from config and environment" {
+    let text = "extractor-args = youtube:player_client=web\nextractor-args = authfixture:consent=accept;region=us\n"
+    let args = app.config.parse_text(text)?
+    assert args.len() == 2
+    assert args[0] == "--extractor-args=youtube:player_client=web"
+    assert args[1] == "--extractor-args=authfixture:consent=accept;region=us"
+    let opts = app.options.parse(args)?
+    assert opts.extractor_args.len() == 2
+    let map = env([("YT_BLOOD_EXTRACTOR_ARGS", "youtube:player_client=web")])
+    let from_env = app.options.parse(app.config.env_args(map)?)?
+    assert from_env.extractor_args.len() == 1
+    assert from_env.extractor_args[0] == "youtube:player_client=web"
+    let hidden = env([("YT_BLOOD_EXTRACTOR_ARGS", "")])
+    let err = try {
+        let _ = app.config.env_args(hidden)?
+        app.config.ConfigError { message: "expected failure" }
+    } catch {
+        e => e
+    }
+    assert err.message.contains("YT_BLOOD_EXTRACTOR_ARGS")
+}
+
 test "file below env below CLI precedence is deterministic" {
     let file_text = "output = file-out\nformat = file-format\nretries = 7\nheader = X-File: 1\nquiet = true\n"
     let map = env([

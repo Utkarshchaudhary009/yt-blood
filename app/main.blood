@@ -111,6 +111,7 @@ priv fn capabilities_report() -> CapabilityReport {
             "--timeout",
             "--max-redirects",
             "--max-filesize",
+            "--extractor-args",
             "--config-location",
             "--ignore-config",
             "--check-certificates",
@@ -212,6 +213,7 @@ Global options:
       --timeout SECONDS      Connect/read timeout in seconds (default 30)
       --max-redirects N      Redirect limit (default 10)
       --max-filesize BYTES   Reject responses larger than BYTES
+      --extractor-args SPEC  Extractor arguments as IE:key=value[;...]; repeatable
 
 Streams:
   stdout          Single result document, or one JSON error envelope with --json
@@ -234,8 +236,8 @@ Configuration:
         --ignore-config skips file loading. A missing default file is ignored.
   Format: one key = value per line; blank lines and # comments are ignored.
         Keys: output, format, print (repeatable), download-archive, header
-        (repeatable), cookies, proxy, retries, timeout, max-redirects,
-        max-filesize, progress, check-certificates, geo-bypass,
+        (repeatable), extractor-args (repeatable), cookies, proxy, retries,
+        timeout, max-redirects, max-filesize, progress, check-certificates, geo-bypass,
         geo-bypass-country, geo-bypass-ip-block, force-ip, json, dump-json,
         simulate, quiet, verbose. Booleans accept true/false.
   Env:   YT_BLOOD_<KEY> (for example YT_BLOOD_RETRIES or YT_BLOOD_HEADER)
@@ -450,6 +452,11 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
                 return usage_error("transcript requires at least one URL or ID", opts.json)
             }
             try {
+                let _ = app.extractors.parse_extractor_args(opts.extractor_args)?
+            } catch {
+                e => return usage_error(e.message, opts.json),
+            }
+            try {
                 let _ = app.targets.normalize_all(opts.targets)?
             } catch {
                 e => return usage_error(app.targets.error_message(e), opts.json),
@@ -459,6 +466,11 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
         .Download => {
             if opts.targets.is_empty() {
                 return usage_error("no URL provided", opts.json)
+            }
+            try {
+                let _ = app.extractors.parse_extractor_args(opts.extractor_args)?
+            } catch {
+                e => return usage_error(e.message, opts.json),
             }
             try {
                 let _ = app.targets.normalize_all(opts.targets)?

@@ -92,6 +92,10 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("--header=${value}")
         return
     }
+    if key == "extractor-args" {
+        out.push("--extractor-args=${value}")
+        return
+    }
     if key == "cookies" {
         out.push("--cookies=${value}")
         return
@@ -204,6 +208,7 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     push_env_string(env, "YT_BLOOD_OUTPUT", "--output", mut out)?
     push_env_string(env, "YT_BLOOD_FORMAT", "--format", mut out)?
     push_env_string(env, "YT_BLOOD_HEADER", "--header", mut out)?
+    push_env_string(env, "YT_BLOOD_EXTRACTOR_ARGS", "--extractor-args", mut out)?
     push_env_string(env, "YT_BLOOD_COOKIES", "--cookies", mut out)?
     push_env_string(env, "YT_BLOOD_PROXY", "--proxy", mut out)?
     push_env_string(env, "YT_BLOOD_GEO_BYPASS_COUNTRY", "--geo-bypass-country", mut out)?

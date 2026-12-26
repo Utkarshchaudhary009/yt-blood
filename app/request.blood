@@ -360,6 +360,28 @@ priv fn parse_url(url: str) -> Option<ParsedUrl> {
     .Some(ParsedUrl { https, host: ascii_lower(host), path })
 }
 
+priv fn cookie_path_matches(cookie_path: str, request_path: str) -> bool {
+    if cookie_path.is_empty() {
+        return false
+    }
+    if request_path == cookie_path {
+        return true
+    }
+    if cookie_path == "/" {
+        return request_path.starts_with("/")
+    }
+    if !request_path.starts_with(cookie_path) {
+        return false
+    }
+    if request_path.len() <= cookie_path.len() {
+        return false
+    }
+    if cookie_path.byte(cookie_path.len() - 1) == '/' {
+        return true
+    }
+    request_path.byte(cookie_path.len()) == '/'
+}
+
 priv fn cookie_header(jar: CookieJar, url: str, now_secs: u64) -> Option<str> {
     let parsed = match parse_url(url) {
         .Some(value) => value,
@@ -370,7 +392,7 @@ priv fn cookie_header(jar: CookieJar, url: str, now_secs: u64) -> Option<str> {
         let domain = cookie.domain
         let host_ok = parsed.host == domain
             || (cookie.include_subdomains && parsed.host.ends_with(".${domain}"))
-        let path_ok = parsed.path.starts_with(cookie.path)
+        let path_ok = cookie_path_matches(cookie.path, parsed.path)
         let secure_ok = !cookie.secure || parsed.https
         let expiry_ok = cookie.expires == 0 || cookie.expires > now_secs
         if host_ok && path_ok && secure_ok && expiry_ok {
@@ -714,7 +736,7 @@ priv fn validate_ip_block(raw: str) -> str fails { RequestError } {
     value
 }
 
-priv fn resolve_options(
+pub fn resolve_options(
     options: app.options.Options,
     cookie_text: Option<str>,
     netrc_text: Option<str>,
@@ -754,12 +776,23 @@ priv fn resolve_options(
     }
 }
 
-priv fn request_headers(
+priv fn validate_headers(headers: Vec<(str, str)>) -> () fails { RequestError } {
+    for (name, value) in headers {
+        if !valid_header_name(name) {
+            fail request_error(.InvalidHeader, "request header name is invalid")
+        }
+        if has_control(value) {
+            fail request_error(.InvalidHeader, "request header contains a forbidden control character")
+        }
+    }
+}
+
+pub fn request_headers(
     options: RequestOptions,
     url: str,
     per_request: Vec<(str, str)>,
     now_secs: u64,
-) -> Vec<(str, str)> {
+) -> Vec<(str, str)> fails { RequestError } {
     let merged = merge_headers(default_headers(), options.headers)
     let merged = merge_headers(merged, per_request)
     let merged = if find_header(merged, "cookie").is_none() {
@@ -774,7 +807,7 @@ priv fn request_headers(
     } else {
         merged
     }
-    if find_header(merged, "authorization").is_none() {
+    let merged = if find_header(merged, "authorization").is_none() {
         match netrc_authorization(options.netrc, url) {
             .Some(value) => {
                 let extra: Vec<(str, str)> = []
@@ -786,4 +819,6 @@ priv fn request_headers(
     } else {
         merged
     }
+    validate_headers(merged)?
+    merged
 }

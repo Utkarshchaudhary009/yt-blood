@@ -68,6 +68,12 @@ test "cookie header matches domain path secure and expiry" {
     assert (expired ?? "") == "sid=abc; tok=secret"
     let none = cookie_header(jar, "https://example.org/", 50)
     assert none.is_none()
+    let prefix = cookie_header(jar, "https://example.com/private2/page", 50)
+    assert (prefix ?? "") == "sid=abc"
+    let exact = cookie_header(jar, "https://example.com/private", 50)
+    assert (exact ?? "") == "sid=abc; tok=secret"
+    let root = cookie_header(jar, "https://example.com/", 50)
+    assert (root ?? "") == "sid=abc"
 }
 
 test "netrc parses entries quotes and builds basic authorization" {
@@ -308,7 +314,7 @@ test "resolve options builds explicit request settings and request headers" {
     assert resolved.tls.mode == .Verify
     let per_request: Vec<(str, str)> = []
     per_request.push(("X-Request", "1"))
-    let headers = request_headers(resolved, "https://example.com/path", per_request, 10)
+    let headers = request_headers(resolved, "https://example.com/path", per_request, 10)?
     let seen_option = false
     let seen_cookie = false
     let seen_auth = false
@@ -325,7 +331,7 @@ test "resolve options builds explicit request settings and request headers" {
     let overrides: Vec<(str, str)> = []
     overrides.push(("Cookie", "manual=1"))
     overrides.push(("Authorization", "Bearer explicit"))
-    let explicit = request_headers(resolved, "https://example.com/path", overrides, 10)
+    let explicit = request_headers(resolved, "https://example.com/path", overrides, 10)?
     let explicit_cookie = ""
     let explicit_auth = ""
     for (name, value) in explicit {
@@ -337,4 +343,49 @@ test "resolve options builds explicit request settings and request headers" {
     }
     assert explicit_cookie == "manual=1"
     assert explicit_auth == "Bearer explicit"
+}
+
+test "request headers reject injected control characters" {
+    let resolved = resolve_options(app.options.parse([])?, .None, .None)?
+    let bad_name: Vec<(str, str)> = []
+    bad_name.push(("X-Bad\r\nInjected", "value"))
+    let name_err: RequestError = try {
+        let _ = request_headers(resolved, "https://example.com/", bad_name, 10)?
+        RequestError { kind: .InvalidCookie, message: "expected failure" }
+    } catch {
+        e => e
+    }
+    assert name_err.kind == .InvalidHeader
+    assert !name_err.message.contains("Injected")
+
+    let bad_value: Vec<(str, str)> = []
+    bad_value.push(("X-Test", "value\r\nInjected: yes"))
+    let value_err: RequestError = try {
+        let _ = request_headers(resolved, "https://example.com/", bad_value, 10)?
+        RequestError { kind: .InvalidCookie, message: "expected failure" }
+    } catch {
+        e => e
+    }
+    assert value_err.kind == .InvalidHeader
+    assert !value_err.message.contains("Injected")
+
+    let bad_option = RequestOptions {
+        headers: bad_value.clone(),
+        cookies: CookieJar { cookies: [] },
+        netrc: Netrc { entries: [] },
+        proxy: .None,
+        geo_bypass: false,
+        geo_country: .None,
+        geo_ip_block: .None,
+        force_ip: .Any,
+        tls: TlsOptions { mode: .Verify },
+    }
+    let option_err: RequestError = try {
+        let _ = request_headers(bad_option, "https://example.com/", [], 10)?
+        RequestError { kind: .InvalidCookie, message: "expected failure" }
+    } catch {
+        e => e
+    }
+    assert option_err.kind == .InvalidHeader
+    assert !option_err.message.contains("Injected")
 }
