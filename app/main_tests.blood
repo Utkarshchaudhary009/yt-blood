@@ -167,6 +167,11 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.global_flags.contains("--dump-json")
         assert report.global_flags.contains("--no-dump-json")
         assert report.global_flags.contains("--extractor-args")
+        assert report.global_flags.contains("--lang")
+        assert report.global_flags.contains("--prefer-auto")
+        assert report.global_flags.contains("--no-prefer-auto")
+        assert report.global_flags.contains("--translate")
+        assert report.global_flags.contains("--transcript-format")
         assert !report.features.download
         assert !report.features.transcript
 
@@ -216,9 +221,17 @@ test "transcript help is specific to the transcript mode" {
         assert out.contains("yt-blood transcript - fetch captions and transcripts")
         assert out.contains("Usage:")
         assert out.contains("yt-blood transcript [OPTIONS] URL_OR_ID...")
-        assert out.contains("--json, --no-json      Emit deterministic JSON on stdout (not available until the transcript pipeline is implemented)")
+        assert out.contains("--lang LIST")
+        assert out.contains("--prefer-auto")
+        assert out.contains("--no-prefer-auto")
+        assert out.contains("--translate LANG")
+        assert out.contains("--transcript-format FMT")
+        assert out.contains("--json, --no-json      Emit deterministic JSON envelope (transcript format defaults to json)")
+        assert out.contains("Smart defaults:")
+        assert out.contains("Streams and exit codes:")
         assert out.contains("YT_BLOOD_* environment overrides")
-        assert out.contains("P23-P26")
+        assert out.contains("P23")
+        assert out.contains("P26")
     }
 }
 
@@ -247,7 +260,7 @@ test "unimplemented pipelines fail clearly with runtime exit" {
         let tcode = run(["transcript", "dQw4w9WgXcQ"])
         assert tcode == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript pipeline is not implemented yet (planned P23-P26); see README parity gaps")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet (P23-P26 library complete); see README parity gaps")
     }
 }
 
@@ -393,7 +406,7 @@ test "typed options flow into mode routing" {
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--no-progress", "--header", "X-Test: 1", "transcript", "dQw4w9WgXcQ"])
         assert code == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript pipeline is not implemented yet")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
     }
 }
 
@@ -604,5 +617,61 @@ test "missing explicit config and invalid config fail as redacted config errors"
         assert env_out.contains("\"code\":\"config_error\"")
         assert env_out.contains("YT_BLOOD_RETRIES")
         assert !env_out.contains("SECRET_ENV")
+    }
+}
+
+test "transcript CLI options validate format, json conflicts, languages, translation, and config layering" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = config_workspace("yt-blood-transcript-cli")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = ws.path().clone()
+        std.sys.Env.Test.set("HOME", root)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_fmt = run(["transcript", "--transcript-format", "SECRET_FMT", "dQw4w9WgXcQ"])
+        assert bad_fmt == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let bad_fmt_err = std.sys.Stdio.Capture.stderr_text()?
+        assert bad_fmt_err.contains("invalid transcript format")
+        assert !bad_fmt_err.contains("SECRET_FMT")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let conflict = run(["transcript", "--json", "--transcript-format", "srt", "dQw4w9WgXcQ"])
+        assert conflict == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let conflict_out = std.sys.Stdio.Capture.stdout_text()?
+        assert conflict_out.contains("\"code\":\"usage_error\"")
+        assert conflict_out.contains("cannot disagree")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_lang = run(["transcript", "--lang", "en,BAD!", "dQw4w9WgXcQ"])
+        assert bad_lang == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_tr = run(["transcript", "--translate", "SECRET!", "dQw4w9WgXcQ"])
+        assert bad_tr == EXIT_USAGE
+        let bad_tr_err = std.sys.Stdio.Capture.stderr_text()?
+        assert bad_tr_err.contains("invalid translation language")
+        assert !bad_tr_err.contains("SECRET")
+
+        let cfg = std.path.join(root, "tr.conf")
+        write_config(root, "tr.conf", "lang = en,fr\nprefer-auto = true\ntranslate = de\ntranscript-format = vtt\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ok = run(["--config-location", cfg, "--no-prefer-auto", "--transcript-format", "srt", "transcript", "dQw4w9WgXcQ"])
+        assert ok == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+
+        std.sys.Env.Test.set("YT_BLOOD_TRANSCRIPT_FORMAT", "bad")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let env_bad = run(["transcript", "dQw4w9WgXcQ"])
+        assert env_bad == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid transcript format")
     }
 }

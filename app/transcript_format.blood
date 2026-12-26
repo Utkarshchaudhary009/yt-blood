@@ -1,0 +1,305 @@
+namespace app.transcript
+
+@derive(Copy, Eq, Show)
+pub enum TranscriptOutputFormat {
+    Text
+    Timestamps
+    Json
+    Srt
+    Vtt
+}
+
+@derive(Eq, Show)
+pub struct TranscriptFormatError {
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct TranscriptJsonSegment {
+    pub start_ms: u64
+    pub duration_ms: u64
+    pub end_ms: u64
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct TranscriptJsonData {
+    pub language_code: str
+    pub translation_language: Option<str>
+    pub format: str
+    pub segments: Vec<TranscriptJsonSegment>
+}
+
+priv fn format_error(message: str) -> TranscriptFormatError {
+    TranscriptFormatError { message: message.clone() }
+}
+
+pub fn output_format_name(format: TranscriptOutputFormat) -> str {
+    match format {
+        .Text => "text",
+        .Timestamps => "timestamps",
+        .Json => "json",
+        .Srt => "srt",
+        .Vtt => "vtt",
+    }
+}
+
+pub fn default_output_format(json: bool) -> TranscriptOutputFormat {
+    if json {
+        .Json
+    } else {
+        .Text
+    }
+}
+
+pub fn parse_output_format(raw: str) -> TranscriptOutputFormat fails { TranscriptFormatError } {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        fail format_error("invalid transcript format; expected text, timestamps, json, srt, or vtt")
+    }
+    let lowered = fold_language_code(trimmed)
+    if lowered == "text" || lowered == "txt" || lowered == "plain" {
+        return .Text
+    }
+    if lowered == "timestamps" || lowered == "timestamp" || lowered == "ts" {
+        return .Timestamps
+    }
+    if lowered == "json" {
+        return .Json
+    }
+    if lowered == "srt" {
+        return .Srt
+    }
+    if lowered == "vtt" || lowered == "webvtt" {
+        return .Vtt
+    }
+    fail format_error("invalid transcript format; expected text, timestamps, json, srt, or vtt")
+}
+
+pub fn resolve_output_format(
+    explicit: Option<str>,
+    json: bool,
+) -> TranscriptOutputFormat fails { TranscriptFormatError } {
+    match explicit {
+        .Some(raw) => {
+            let parsed = parse_output_format(raw)?
+            if json && parsed != .Json {
+                fail format_error("options --json and --transcript-format cannot disagree; use --no-json or --transcript-format json")
+            }
+            parsed
+        },
+        .None => default_output_format(json),
+    }
+}
+
+pub fn validate_translation_language(raw: str) -> str fails { TranscriptFormatError } {
+    try {
+        normalize_language_code(raw)?
+    } catch {
+        _ => fail format_error("invalid translation language code"),
+    }
+}
+
+priv fn pad2(value: u64) -> str {
+    if value < 10 {
+        "0${value}"
+    } else {
+        "${value}"
+    }
+}
+
+priv fn pad3(value: u64) -> str {
+    if value < 10 {
+        "00${value}"
+    } else if value < 100 {
+        "0${value}"
+    } else {
+        "${value}"
+    }
+}
+
+priv fn saturating_end_ms(start_ms: u64, duration_ms: u64) -> u64 {
+    if duration_ms > u64.MAX - start_ms {
+        u64.MAX
+    } else {
+        start_ms + duration_ms
+    }
+}
+
+pub fn format_timestamp_ms(ms: u64, decimal_sep: str) -> str {
+    let total_seconds = ms / 1000
+    let millis = ms % 1000
+    let hours = total_seconds / 3600
+    let minutes = (total_seconds % 3600) / 60
+    let seconds = total_seconds % 60
+    "${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}${decimal_sep}${pad3(millis)}"
+}
+
+priv fn escape_vtt_text(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn cue_lines_text(raw: str, escape_vtt: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let line_start: u64 = 0
+    let emitted = false
+    let i: u64 = 0
+    while i <= raw.len() {
+        let at_end = i == raw.len()
+        let is_nl = !at_end && (raw.byte(i) == '\n' || raw.byte(i) == '\r')
+        if at_end || is_nl {
+            let line = raw[line_start..i].clone()
+            let content = line.trim().clone()
+            if !content.is_empty() {
+                if emitted {
+                    out.push_byte('\n')
+                }
+                if escape_vtt {
+                    out.push_str(escape_vtt_text(content))
+                } else {
+                    out.push_str(content)
+                }
+                emitted = true
+            }
+            if !at_end && raw.byte(i) == '\r' && i + 1 < raw.len() && raw.byte(i + 1) == '\n' {
+                i += 1
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn format_text_lines(segments: Vec<TranscriptSegment>) -> str {
+    if segments.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(segments.len() * 32)
+    let i: u64 = 0
+    while i < segments.len() {
+        out.push_str(cue_lines_text(segments[i].text, false))
+        out.push_byte('\n')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn format_timestamp_lines(segments: Vec<TranscriptSegment>) -> str {
+    if segments.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(segments.len() * 48)
+    let i: u64 = 0
+    while i < segments.len() {
+        let seg = segments[i].clone()
+        out.push_byte('[')
+        out.push_str(format_timestamp_ms(seg.start_ms, "."))
+        out.push_str("] ")
+        out.push_str(cue_lines_text(seg.text, false))
+        out.push_byte('\n')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn format_json_document(doc: TranscriptDocument) -> str {
+    let items: Vec<TranscriptJsonSegment> = Vec.with_capacity(doc.segments.len())
+    let i: u64 = 0
+    while i < doc.segments.len() {
+        let seg = doc.segments[i].clone()
+        let end = saturating_end_ms(seg.start_ms, seg.duration_ms)
+        items.push(TranscriptJsonSegment {
+            start_ms: seg.start_ms,
+            duration_ms: seg.duration_ms,
+            end_ms: end,
+            text: seg.text,
+        })
+        i += 1
+    }
+    let data = TranscriptJsonData {
+        language_code: doc.language_code.clone(),
+        translation_language: doc.translation_language.clone(),
+        format: "json",
+        segments: items,
+    }
+    let envelope = app.output.ResultEnvelope {
+        schema_version: app.output.SCHEMA_VERSION,
+        ok: true,
+        command: "transcript",
+        empty: doc.segments.is_empty(),
+        data,
+    }
+    "${std.json.encode(envelope)}\n"
+}
+
+priv fn format_srt(segments: Vec<TranscriptSegment>) -> str {
+    if segments.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(segments.len() * 64)
+    let i: u64 = 0
+    while i < segments.len() {
+        let seg = segments[i].clone()
+        let end = saturating_end_ms(seg.start_ms, seg.duration_ms)
+        if i > 0 {
+            out.push_byte('\n')
+        }
+        out.push_str("${i + 1}\n")
+        out.push_str(format_timestamp_ms(seg.start_ms, ","))
+        out.push_str(" --> ")
+        out.push_str(format_timestamp_ms(end, ","))
+        out.push_byte('\n')
+        out.push_str(cue_lines_text(seg.text, false))
+        out.push_byte('\n')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn format_vtt(segments: Vec<TranscriptSegment>) -> str {
+    if segments.is_empty() {
+        return "WEBVTT\n"
+    }
+    let out = std.bytes.Bytes.with_capacity(segments.len() * 64 + 8)
+    out.push_str("WEBVTT\n")
+    let i: u64 = 0
+    while i < segments.len() {
+        let seg = segments[i].clone()
+        let end = saturating_end_ms(seg.start_ms, seg.duration_ms)
+        out.push_byte('\n')
+        out.push_str(format_timestamp_ms(seg.start_ms, "."))
+        out.push_str(" --> ")
+        out.push_str(format_timestamp_ms(end, "."))
+        out.push_byte('\n')
+        out.push_str(cue_lines_text(seg.text, true))
+        out.push_byte('\n')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_transcript(doc: TranscriptDocument, format: TranscriptOutputFormat) -> str {
+    match format {
+        .Text => format_text_lines(doc.segments),
+        .Timestamps => format_timestamp_lines(doc.segments),
+        .Json => format_json_document(doc),
+        .Srt => format_srt(doc.segments),
+        .Vtt => format_vtt(doc.segments),
+    }
+}

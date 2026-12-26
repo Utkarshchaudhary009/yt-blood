@@ -1,0 +1,161 @@
+namespace app.transcript_tests
+
+priv fn golden_document() -> app.transcript.TranscriptDocument {
+    app.transcript.TranscriptDocument {
+        language_code: "en",
+        translation_language: .Some("de"),
+        segments: [
+            app.transcript.TranscriptSegment {
+                start_ms: 0,
+                duration_ms: 1005,
+                text: "Hello & welcome",
+            },
+            app.transcript.TranscriptSegment {
+                start_ms: 1005,
+                duration_ms: 0,
+                text: "A <tag> --> \"café\" 'ok' 😀",
+            },
+            app.transcript.TranscriptSegment {
+                start_ms: 59999,
+                duration_ms: 2501,
+                text: "Line one\r\n\r\nLine two",
+            },
+            app.transcript.TranscriptSegment {
+                start_ms: 3661234,
+                duration_ms: 500,
+                text: "Long cue",
+            },
+        ],
+    }
+}
+
+priv fn empty_document() -> app.transcript.TranscriptDocument {
+    app.transcript.TranscriptDocument {
+        language_code: "en",
+        translation_language: .None,
+        segments: [],
+    }
+}
+
+priv fn format_parse_error(raw: str) -> Option<str> {
+    try {
+        let _ = app.transcript.parse_output_format(raw)?
+        Option<str>.None
+    } catch {
+        e => .Some(e.message),
+    }
+}
+
+priv fn resolve_format_error(explicit: Option<str>, json: bool) -> Option<str> {
+    try {
+        let _ = app.transcript.resolve_output_format(explicit, json)?
+        Option<str>.None
+    } catch {
+        e => .Some(e.message),
+    }
+}
+
+priv fn translate_error(raw: str) -> Option<str> {
+    try {
+        let _ = app.transcript.validate_translation_language(raw)?
+        Option<str>.None
+    } catch {
+        e => .Some(e.message),
+    }
+}
+
+test "golden files match text, timestamps, json, srt, and vtt formatters" {
+    provide { std.sys.Host } {
+        let doc = golden_document()
+        let txt_golden = std.sys.Fs.read_text("tests/fixtures/transcripts/golden.txt")?
+        let ts_golden = std.sys.Fs.read_text("tests/fixtures/transcripts/golden.timestamps")?
+        let json_golden = std.sys.Fs.read_text("tests/fixtures/transcripts/golden.json")?
+        let srt_golden = std.sys.Fs.read_text("tests/fixtures/transcripts/golden.srt")?
+        let vtt_golden = std.sys.Fs.read_text("tests/fixtures/transcripts/golden.vtt")?
+
+        let txt = app.transcript.format_transcript(doc, .Text)
+        let ts = app.transcript.format_transcript(doc, .Timestamps)
+        let json = app.transcript.format_transcript(doc, .Json)
+        let srt = app.transcript.format_transcript(doc, .Srt)
+        let vtt = app.transcript.format_transcript(doc, .Vtt)
+
+        assert txt == txt_golden
+        assert ts == ts_golden
+        assert json == json_golden
+        assert srt == srt_golden
+        assert vtt == vtt_golden
+
+        // Formatting is deterministic across repeated calls.
+        assert app.transcript.format_transcript(doc, .Json) == json_golden
+        assert app.transcript.format_transcript(doc, .Vtt) == vtt_golden
+    }
+}
+
+test "empty transcripts render clean deterministic output in every format" {
+    let doc = empty_document()
+    assert app.transcript.format_transcript(doc, .Text) == ""
+    assert app.transcript.format_transcript(doc, .Timestamps) == ""
+    assert app.transcript.format_transcript(doc, .Srt) == ""
+    assert app.transcript.format_transcript(doc, .Vtt) == "WEBVTT\n"
+    let json = app.transcript.format_transcript(doc, .Json)
+    assert json == "{\"schema_version\":1,\"ok\":true,\"command\":\"transcript\",\"empty\":true,\"data\":{\"language_code\":\"en\",\"translation_language\":null,\"format\":\"json\",\"segments\":[]}}\n"
+}
+
+test "timestamp formatting preserves millisecond precision and handles 100+ hours and overflow" {
+    assert app.transcript.format_timestamp_ms(0, ".") == "00:00:00.000"
+    assert app.transcript.format_timestamp_ms(5, ",") == "00:00:00,005"
+    assert app.transcript.format_timestamp_ms(42, ".") == "00:00:00.042"
+    assert app.transcript.format_timestamp_ms(999, ",") == "00:00:00,999"
+    assert app.transcript.format_timestamp_ms(60000, ".") == "00:01:00.000"
+    assert app.transcript.format_timestamp_ms(360000000, ",") == "100:00:00,000"
+
+    let overflow_doc = app.transcript.TranscriptDocument {
+        language_code: "en",
+        translation_language: .None,
+        segments: [
+            app.transcript.TranscriptSegment {
+                start_ms: u64.MAX - 10,
+                duration_ms: 50,
+                text: "cap",
+            },
+        ],
+    }
+    let json = app.transcript.format_transcript(overflow_doc, .Json)
+    assert json.contains("\"end_ms\":${u64.MAX}")
+}
+
+test "transcript output format parsing, smart defaults, and conflict checks" {
+    assert app.transcript.parse_output_format("TEXT")? == .Text
+    assert app.transcript.parse_output_format(" txt ")? == .Text
+    assert app.transcript.parse_output_format("plain")? == .Text
+    assert app.transcript.parse_output_format("timestamps")? == .Timestamps
+    assert app.transcript.parse_output_format("ts")? == .Timestamps
+    assert app.transcript.parse_output_format("JSON")? == .Json
+    assert app.transcript.parse_output_format("srt")? == .Srt
+    assert app.transcript.parse_output_format("vtt")? == .Vtt
+    assert app.transcript.parse_output_format("WebVTT")? == .Vtt
+
+    assert app.transcript.output_format_name(.Text) == "text"
+    assert app.transcript.output_format_name(.Timestamps) == "timestamps"
+    assert app.transcript.output_format_name(.Json) == "json"
+    assert app.transcript.output_format_name(.Srt) == "srt"
+    assert app.transcript.output_format_name(.Vtt) == "vtt"
+
+    assert app.transcript.default_output_format(false) == .Text
+    assert app.transcript.default_output_format(true) == .Json
+    assert app.transcript.resolve_output_format(.None, false)? == .Text
+    assert app.transcript.resolve_output_format(.None, true)? == .Json
+    assert app.transcript.resolve_output_format(.Some("srt"), false)? == .Srt
+    assert app.transcript.resolve_output_format(.Some("json"), true)? == .Json
+
+    let bad = format_parse_error("SECRET_FMT")
+    assert bad is .Some(msg) && msg.contains("invalid transcript format") && !msg.contains("SECRET_FMT")
+    let empty = format_parse_error("   ")
+    assert empty is .Some(msg) && msg.contains("invalid transcript format")
+    let conflict = resolve_format_error(.Some("srt"), true)
+    assert conflict is .Some(msg) && msg.contains("cannot disagree")
+
+    assert app.transcript.validate_translation_language(" DE_DE ")? == "de-de"
+    let bad_lang = translate_error("SECRET!")
+    assert bad_lang is .Some(msg) && msg.contains("invalid translation language") && !msg.contains("SECRET")
+}
