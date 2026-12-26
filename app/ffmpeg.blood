@@ -41,6 +41,14 @@ pub struct FfmpegCapabilities {
     pub has_aac: bool = false
 }
 
+@derive(Copy, Eq, Show)
+pub struct EncoderCapabilities {
+    pub has_libx264: bool = false
+    pub has_libopus: bool = false
+    pub has_libmp3lame: bool = false
+    pub has_aac: bool = false
+}
+
 @derive(Eq, Show)
 pub struct ProcessRequest {
     pub program: str
@@ -133,18 +141,6 @@ priv fn is_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
-priv fn has_disallowed_control(text: str) -> bool {
-    let i: u64 = 0
-    while i < text.len() {
-        let b = text.byte(i)
-        if b == 0 || b == '\r' || b == '\n' {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
 priv fn has_any_control(text: str) -> bool {
     let i: u64 = 0
     while i < text.len() {
@@ -158,23 +154,18 @@ priv fn has_any_control(text: str) -> bool {
 }
 
 priv fn has_protocol_prefix(lower_path: str) -> bool {
-    lower_path.contains("://")
-        || lower_path.starts_with("concat:")
-        || lower_path.starts_with("pipe:")
-        || lower_path.starts_with("crypto:")
-        || lower_path.starts_with("subfile:")
-        || lower_path.starts_with("file:")
-        || lower_path.starts_with("http:")
-        || lower_path.starts_with("https:")
-        || lower_path.starts_with("rtmp:")
-        || lower_path.starts_with("rtsp:")
-        || lower_path.starts_with("tcp:")
-        || lower_path.starts_with("udp:")
-        || lower_path.starts_with("data:")
-        || lower_path.starts_with("fd:")
-        || lower_path.starts_with("async:")
-        || lower_path.starts_with("cache:")
-        || lower_path.starts_with("concatf:")
+    let i: u64 = 0
+    while i < lower_path.len() {
+        let b = lower_path.byte(i)
+        if b == ':' {
+            return true
+        }
+        if b == '/' || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    false
 }
 
 pub fn validate_program_path(program: str) -> str fails { FfmpegError } {
@@ -197,8 +188,8 @@ pub fn validate_arg(arg: str) -> str fails { FfmpegError } {
     if arg.len() > MAX_ARG_BYTES {
         fail ffmpeg_error(.InvalidArg, .None, "argument exceeds ${MAX_ARG_BYTES} bytes")
     }
-    if has_disallowed_control(arg) {
-        fail ffmpeg_error(.InvalidArg, .None, "argument contains NUL, CR, or LF control characters")
+    if has_any_control(arg) {
+        fail ffmpeg_error(.InvalidArg, .None, "argument contains control characters")
     }
     arg.clone()
 }
@@ -354,10 +345,7 @@ pub fn parse_tool_version(output: str, tool: ToolKind, path: str) -> FfmpegCapab
     let has_libx264 = output.contains("--enable-libx264")
     let has_libopus = output.contains("--enable-libopus")
     let has_libmp3lame = output.contains("--enable-libmp3lame")
-    let has_aac = output.contains("--enable-libfdk-aac") || output.contains("--enable-aac") || match major {
-        .Some(m) => m >= 3,
-        .None => false,
-    }
+    let has_aac = output.contains("--enable-libfdk-aac") || output.contains("--enable-aac")
     FfmpegCapabilities {
         tool,
         path: path.clone(),
@@ -370,6 +358,29 @@ pub fn parse_tool_version(output: str, tool: ToolKind, path: str) -> FfmpegCapab
         has_libmp3lame,
         has_aac,
     }
+}
+
+pub fn parse_encoder_list(output: str) -> EncoderCapabilities {
+    let has_libx264 = false
+    let has_libopus = false
+    let has_libmp3lame = false
+    let has_aac = false
+    for raw_line in output.lines() {
+        let words = std.text.split_whitespace(raw_line)
+        if words.len() >= 2 {
+            let name = words[1]
+            if name == "libx264" {
+                has_libx264 = true
+            } else if name == "libopus" {
+                has_libopus = true
+            } else if name == "libmp3lame" {
+                has_libmp3lame = true
+            } else if name == "aac" {
+                has_aac = true
+            }
+        }
+    }
+    EncoderCapabilities { has_libx264, has_libopus, has_libmp3lame, has_aac }
 }
 
 priv fn resolve_tool_path(tool: ToolKind, options: RunnerOptions) -> str fails { FfmpegError } {
@@ -476,13 +487,35 @@ pub fn probe_tool(
         max_output_bytes: PROBE_MAX_OUTPUT_BYTES,
     }
     let outcome = execute_process(tool, move req, runner)?
-    match outcome {
+    let capabilities = match outcome {
         .Exited { stdout, stderr, .. } => {
-            let combined = if stdout.trim().is_empty() { stderr } else { stdout }
+            let combined = "${stdout}\n${stderr}"
             parse_tool_version(combined, tool, path)?
         },
         _ => fail ffmpeg_error(.ProcessFailed, .None, "unexpected outcome probing ${tool_label(tool)}"),
     }
+    if tool != .Ffmpeg {
+        return capabilities
+    }
+    let encoder_args: Vec<str> = ["-hide_banner", "-encoders"]
+    let encoder_req = ProcessRequest {
+        program: path,
+        args: encoder_args,
+        cwd: .None,
+        timeout_ms: PROBE_TIMEOUT_MS,
+        max_output_bytes: PROBE_MAX_OUTPUT_BYTES,
+    }
+    let encoder_outcome = execute_process(tool, move encoder_req, runner)?
+    let encoder_output = match encoder_outcome {
+        .Exited { stdout, stderr, .. } => "${stdout}\n${stderr}",
+        _ => fail ffmpeg_error(.ProcessFailed, .None, "unexpected outcome probing ${tool_label(tool)} encoders"),
+    }
+    let encoders = parse_encoder_list(encoder_output)
+    capabilities.has_libx264 = encoders.has_libx264
+    capabilities.has_libopus = encoders.has_libopus
+    capabilities.has_libmp3lame = encoders.has_libmp3lame
+    capabilities.has_aac = encoders.has_aac
+    capabilities
 }
 
 pub fn run_tool(

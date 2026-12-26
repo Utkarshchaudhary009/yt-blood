@@ -4,10 +4,16 @@ test "probe_tool parses ffmpeg version fixture and codec capabilities" {
     let fixture = provide { std.sys.Host } {
         std.sys.Fs.read_text("tests/fixtures/ffmpeg/version_6_1.txt")?
     }
+    let encoder_fixture = provide { std.sys.Host } {
+        std.sys.Fs.read_text("tests/fixtures/ffmpeg/encoders_6_1.txt")?
+    }
     let seen_program = ""
-    let seen_args: Vec<str> = []
+    let seen_version_args: Vec<str> = []
+    let seen_encoder_args: Vec<str> = []
     let seen_timeout: u64 = 0
     let seen_cap: u64 = 0
+    let version_calls: u64 = 0
+    let encoder_calls: u64 = 0
 
     let caps = probe_tool(
         .Ffmpeg,
@@ -16,16 +22,26 @@ test "probe_tool parses ffmpeg version fixture and codec capabilities" {
             .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
             .Run { req } => {
                 seen_program = req.program.clone()
-                seen_args = req.args.clone()
                 seen_timeout = req.timeout_ms
                 seen_cap = req.max_output_bytes
-                .Exited { status: 0, stdout: fixture.clone(), stderr: "" }
+                if req.args.len() > 1 && req.args[1] == "-encoders" {
+                    seen_encoder_args = req.args.clone()
+                    encoder_calls = encoder_calls + 1
+                    .Exited { status: 0, stdout: encoder_fixture.clone(), stderr: "" }
+                } else {
+                    seen_version_args = req.args.clone()
+                    version_calls = version_calls + 1
+                    .Exited { status: 0, stdout: fixture.clone(), stderr: "" }
+                }
             },
         } },
     )?
 
     assert seen_program == "ffmpeg"
-    assert seen_args == ["-hide_banner", "-version"]
+    assert seen_version_args == ["-hide_banner", "-version"]
+    assert seen_encoder_args == ["-hide_banner", "-encoders"]
+    assert version_calls == 1
+    assert encoder_calls == 1
     assert seen_timeout == PROBE_TIMEOUT_MS
     assert seen_cap == PROBE_MAX_OUTPUT_BYTES
     assert caps.version_raw == "6.1.1-3ubuntu5"
@@ -44,6 +60,95 @@ test "probe_tool parses ffmpeg version fixture and codec capabilities" {
     assert git_caps.version_raw == "N-115000-gabcdef0123"
     assert git_caps.major is .None
     assert !git_caps.has_aac
+}
+
+test "probe_tool derives codec capabilities from encoder listing and combines stdout/stderr" {
+    let version_text = "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers\n"
+    let encoders_without_aac = " ------\n V....D libx264              libx264 H.264\n"
+    let encoders_with_aac = " ------\n A....D aac                  AAC (Advanced Audio Coding)\n A....D libopus              libopus Opus\n"
+
+    // Version major alone must not advertise AAC when the encoder is absent.
+    let no_aac = probe_tool(
+        .Ffmpeg,
+        default_options(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { req } => {
+                if req.args.len() > 1 && req.args[1] == "-encoders" {
+                    .Exited { status: 0, stdout: encoders_without_aac.clone(), stderr: "" }
+                } else {
+                    .Exited { status: 0, stdout: version_text.clone(), stderr: "" }
+                }
+            },
+        } },
+    )?
+    assert no_aac.has_libx264
+    assert !no_aac.has_aac
+
+    // Git snapshot version with an AAC encoder available reports AAC.
+    let git_version = "ffmpeg version N-115000-gabcdef0123 Copyright (c) 2000-2024 the FFmpeg developers\n"
+    let git_caps = probe_tool(
+        .Ffmpeg,
+        default_options(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { req } => {
+                if req.args.len() > 1 && req.args[1] == "-encoders" {
+                    .Exited { status: 0, stdout: encoders_with_aac.clone(), stderr: "" }
+                } else {
+                    .Exited { status: 0, stdout: git_version.clone(), stderr: "" }
+                }
+            },
+        } },
+    )?
+    assert git_caps.version_raw == "N-115000-gabcdef0123"
+    assert git_caps.major is .None
+    assert git_caps.has_aac
+    assert git_caps.has_libopus
+    assert !git_caps.has_libx264
+
+    // A stdout warning must not hide the version emitted on stderr.
+    let warning_caps = probe_tool(
+        .Ffmpeg,
+        default_options(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { req } => {
+                if req.args.len() > 1 && req.args[1] == "-encoders" {
+                    .Exited { status: 0, stdout: encoders_with_aac.clone(), stderr: "" }
+                } else {
+                    .Exited {
+                        status: 0,
+                        stdout: "warning: config drift\n",
+                        stderr: version_text.clone(),
+                    }
+                }
+            },
+        } },
+    )?
+    assert warning_caps.version_raw == "6.1.1-3ubuntu5"
+    assert warning_caps.has_aac
+
+    // ffprobe only probes its version stream, not encoder listings.
+    let ffprobe_runs: u64 = 0
+    let ffprobe_caps = probe_tool(
+        .Ffprobe,
+        default_options(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => {
+                ffprobe_runs = ffprobe_runs + 1
+                .Exited {
+                    status: 0,
+                    stdout: "ffprobe version 6.1.1-3ubuntu5\n",
+                    stderr: "",
+                }
+            },
+        } },
+    )?
+    assert ffprobe_runs == 1
+    assert ffprobe_caps.tool == .Ffprobe
+    assert ffprobe_caps.version_raw == "6.1.1-3ubuntu5"
 }
 
 test "run_ffmpeg executes shell-free argv with -nostdin and rejects missing/nonzero/timeout/cancel/oversize" {
@@ -178,6 +283,44 @@ test "argv builders reject option injection, protocol prefixes, control chars, a
         false
     } catch { e => e.kind == .ArgumentInjection }
     assert proto_file
+
+    let proto_md5 = try {
+        argv_output(mut args, "md5:somefile")?
+        false
+    } catch { e => e.kind == .ArgumentInjection }
+    assert proto_md5
+
+    let proto_tee = try {
+        argv_output(mut args, "tee:out.ts")?
+        false
+    } catch { e => e.kind == .ArgumentInjection }
+    assert proto_tee
+
+    let proto_ftp = try {
+        argv_input(mut args, "ftp:foo")?
+        false
+    } catch { e => e.kind == .ArgumentInjection }
+    assert proto_ftp
+
+    let proto_unix = try {
+        argv_input(mut args, "unix:/tmp/socket")?
+        false
+    } catch { e => e.kind == .ArgumentInjection }
+    assert proto_unix
+
+    // Generic key/value args may contain colons (for metadata), but still reject controls.
+    argv_kv(mut args, "-metadata", "title=a:b")?
+    let tab_arg = try {
+        argv_kv(mut args, "-metadata", "title=bad\tline")?
+        false
+    } catch { e => e.kind == .InvalidArg }
+    assert tab_arg
+
+    let esc_arg = try {
+        argv_kv(mut args, "-metadata", "title=bad\x1b[31mline")?
+        false
+    } catch { e => e.kind == .InvalidArg }
+    assert esc_arg
 
     // Bad executable path
     let bad_bin_opts = default_options()
