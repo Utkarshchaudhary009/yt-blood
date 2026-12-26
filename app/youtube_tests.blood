@@ -207,3 +207,35 @@ test "manifest-only player response exposes manifest URLs" {
     assert video.formats.is_empty()
     assert video.hls_manifest_url == .Some("https://media.example.test/live.m3u8")
 }
+
+priv fn player_error_for(body: str) -> Option<app.youtube.YoutubeError> {
+    try {
+        let _ = app.youtube.parse_player_response(body)?
+        Option<app.youtube.YoutubeError>.None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "inline playability payloads classify age, region, login, and live errors" {
+    let age_payload = "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm your age\"}}"
+    match player_error_for(age_payload) {
+        .Some(value) => assert value.kind == .AgeRestricted,
+        .None => assert false,
+    }
+    let region_payload = "{\"playabilityStatus\":{\"status\":\"UNPLAYABLE\",\"reason\":\"The uploader has not made this video available in your country\"}}"
+    match player_error_for(region_payload) {
+        .Some(value) => assert value.kind == .RegionBlocked,
+        .None => assert false,
+    }
+    let login_payload = "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm you're not a bot\"}}"
+    match player_error_for(login_payload) {
+        .Some(value) => assert value.kind == .LoginRequired,
+        .None => assert false,
+    }
+    let live_payload = "{\"playabilityStatus\":{\"status\":\"LIVE_STREAM_OFFLINE\",\"reason\":\"This live stream has not started\"}}"
+    match player_error_for(live_payload) {
+        .Some(value) => assert value.kind == .LiveNotStarted,
+        .None => assert false,
+    }
+}
