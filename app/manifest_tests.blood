@@ -1,0 +1,197 @@
+namespace app.manifest_tests
+
+priv fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn parse_error_kind(body: str, base_url: str) -> Option<app.manifest.ManifestErrorKind> {
+    try {
+        let _ = app.manifest.parse_manifest(body, base_url)?
+        Option<app.manifest.ManifestErrorKind>.None
+    } catch {
+        e => .Some(e.kind),
+    }
+}
+
+priv fn hls_error_kind(body: str, base_url: str) -> Option<app.manifest.ManifestErrorKind> {
+    try {
+        let _ = app.manifest.parse_hls(body, base_url)?
+        Option<app.manifest.ManifestErrorKind>.None
+    } catch {
+        e => .Some(e.kind),
+    }
+}
+
+priv fn dash_error_kind(body: str, base_url: str) -> Option<app.manifest.ManifestErrorKind> {
+    try {
+        let _ = app.manifest.parse_dash(body, base_url)?
+        Option<app.manifest.ManifestErrorKind>.None
+    } catch {
+        e => .Some(e.kind),
+    }
+}
+
+priv fn resolve_error_kind(base_url: str, raw_ref: str) -> Option<app.manifest.ManifestErrorKind> {
+    try {
+        let _ = app.manifest.resolve_url(base_url, raw_ref)?
+        Option<app.manifest.ManifestErrorKind>.None
+    } catch {
+        e => .Some(e.kind),
+    }
+}
+
+test "resolve_url handles relative, root, protocol-relative, dot-segment, and unsafe URLs" {
+    let base = "HTTPS://cdn.example.test/streams/v1/master.m3u8?token=fixture#frag"
+    assert app.manifest.resolve_url(base, "seg0.ts")? == "https://cdn.example.test/streams/v1/seg0.ts"
+    assert app.manifest.resolve_url(base, "./sub/seg1.ts?sig=ok")? == "https://cdn.example.test/streams/v1/sub/seg1.ts?sig=ok"
+    assert app.manifest.resolve_url(base, "../audio/init.mp4")? == "https://cdn.example.test/streams/audio/init.mp4"
+    assert app.manifest.resolve_url(base, "../../../../escape.ts")? == "https://cdn.example.test/escape.ts"
+    assert app.manifest.resolve_url(base, "/abs/path.m4s")? == "https://cdn.example.test/abs/path.m4s"
+    assert app.manifest.resolve_url(base, "//other.example.test/x.m4s")? == "https://other.example.test/x.m4s"
+    assert app.manifest.resolve_url(base, "HTTP://alt.example.test/a.m4s")? == "http://alt.example.test/a.m4s"
+    assert app.manifest.resolve_url(base, "?part=2")? == "https://cdn.example.test/streams/v1/master.m3u8?part=2"
+    assert resolve_error_kind(base, "file:///etc/passwd") == .Some(.InvalidUrl)
+    assert resolve_error_kind(base, "ftp://cdn.example.test/x") == .Some(.InvalidUrl)
+    assert resolve_error_kind(base, "javascript:alert(1)") == .Some(.InvalidUrl)
+    assert resolve_error_kind(base, "https:///nohost") == .Some(.InvalidUrl)
+    assert resolve_error_kind("https://user@/bad", "a.ts") == .Some(.InvalidUrl)
+    assert resolve_error_kind(base, "   ") == .Some(.InvalidUrl)
+}
+
+test "HLS master playlist fixture parses variants, audio media, and relative URLs deterministically" {
+    provide { std.sys.Host } {
+        let body = read_fixture("tests/fixtures/manifests/hls_master.m3u8")?
+        let base = "https://cdn.example.test/app/hls/master.m3u8"
+        let plan = app.manifest.parse_manifest(body, base)?
+        assert plan == app.manifest.parse_hls(body, base)?
+        assert plan.kind == .HlsMaster
+        assert !plan.is_live
+        assert plan.variants.len() == 4
+
+        assert plan.variants[0].is_audio_only
+        assert plan.variants[0].url == "https://cdn.example.test/app/hls/audio/en.m3u8"
+        assert plan.variants[0].codecs == .Some("mp4a.40.2")
+
+        assert plan.variants[1].bandwidth == .Some(2500000)
+        assert plan.variants[1].width == .Some(1280)
+        assert plan.variants[1].height == .Some(720)
+        assert plan.variants[1].frame_rate == .Some("30.000")
+        assert plan.variants[1].url == "https://cdn.example.test/app/hls/video/720p/index.m3u8"
+        assert !plan.variants[1].is_audio_only
+
+        assert plan.variants[2].url == "https://cdn2.example.test/live/1080p.m3u8"
+        assert plan.variants[2].width == .Some(1920)
+        assert plan.variants[2].height == .Some(1080)
+
+        assert plan.variants[3].is_audio_only
+        assert plan.variants[3].url == "https://cdn.example.test/app/shared/audio_only.m3u8"
+    }
+}
+
+test "HLS media playlist fixture parses init map, byte ranges, AES-128 key, and key reset" {
+    provide { std.sys.Host } {
+        let body = read_fixture("tests/fixtures/manifests/hls_media.m3u8")?
+        let base = "https://cdn.example.test/app/hls/index.m3u8"
+        let plan = app.manifest.parse_manifest(body, base)?
+        assert plan.kind == .HlsMedia
+        assert !plan.is_live
+        assert plan.target_duration_ms == .Some(6000)
+        assert plan.segments.len() == 4
+
+        let init = plan.segments[0].clone()
+        assert init.is_init
+        assert init.url == "https://cdn.example.test/app/hls/init.mp4"
+        assert init.byte_range == .Some(app.manifest.ByteRange { start: 0, end: 719 })
+        assert init.key is .None
+
+        let s0 = plan.segments[1].clone()
+        assert !s0.is_init
+        assert s0.sequence == 10
+        assert s0.duration_ms == .Some(5500)
+        assert s0.byte_range == .Some(app.manifest.ByteRange { start: 720, end: 1719 })
+        assert s0.key == .Some(app.manifest.SegmentKey {
+            method: .Aes128,
+            uri: .Some("https://cdn.example.test/app/hls/keys/key1.bin"),
+            iv: .Some("0x0000000000000000000000000000000a"),
+        })
+
+        let s1 = plan.segments[2].clone()
+        assert s1.sequence == 11
+        assert s1.duration_ms == .Some(4250)
+        assert s1.byte_range == .Some(app.manifest.ByteRange { start: 1720, end: 3719 })
+        assert s1.key is .Some(_)
+
+        let s2 = plan.segments[3].clone()
+        assert s2.sequence == 12
+        assert s2.url == "https://cdn.example.test/app/hls/tail.mp4?sig=fixture"
+        assert s2.key is .None
+        assert s2.byte_range is .None
+    }
+}
+
+test "DASH MPD fixture parses BaseURL stacking, SegmentTemplate timeline, and SegmentList ranges" {
+    provide { std.sys.Host } {
+        let body = read_fixture("tests/fixtures/manifests/dash_vod.mpd")?
+        let base = "https://cdn.example.test/dash/manifest.mpd"
+        let plan = app.manifest.parse_manifest(body, base)?
+        assert plan == app.manifest.parse_dash(body, base)?
+        assert plan.kind == .DashMpd
+        assert !plan.is_live
+        assert plan.variants.len() == 2
+
+        let v = plan.variants[0].clone()
+        assert v.id == "v720"
+        assert v.bandwidth == .Some(2500000)
+        assert v.width == .Some(1280)
+        assert v.height == .Some(720)
+        assert v.codecs == .Some("avc1.64001f")
+        assert !v.is_audio_only
+        assert v.segments.len() == 4
+        assert v.segments[0].is_init
+        assert v.segments[0].url == "https://cdn.example.test/dash/media/v720/init.mp4"
+        assert v.segments[1].url == "https://cdn.example.test/dash/media/v720/seg-001-0.m4s"
+        assert v.segments[1].duration_ms == .Some(2000)
+        assert v.segments[2].url == "https://cdn.example.test/dash/media/v720/seg-002-2000.m4s"
+        assert v.segments[3].url == "https://cdn.example.test/dash/media/v720/seg-003-4000.m4s"
+        assert v.segments[3].duration_ms == .Some(1500)
+
+        let a = plan.variants[1].clone()
+        assert a.id == "a128"
+        assert a.is_audio_only
+        assert a.mime_type == .Some("audio/mp4")
+        assert a.segments.len() == 3
+        assert a.segments[0].is_init
+        assert a.segments[0].url == "https://cdn.example.test/dash/media/audio/init.mp4"
+        assert a.segments[0].byte_range == .Some(app.manifest.ByteRange { start: 0, end: 639 })
+        assert a.segments[1].byte_range == .Some(app.manifest.ByteRange { start: 640, end: 1639 })
+        assert a.segments[2].byte_range == .Some(app.manifest.ByteRange { start: 1640, end: 2639 })
+    }
+}
+
+test "DRM, unsupported encryption, malformed manifests, and bounds fail clearly" {
+    provide { std.sys.Host } {
+        let base = "https://cdn.example.test/m/"
+        let hls_drm = read_fixture("tests/fixtures/manifests/hls_drm.m3u8")?
+        let dash_drm = read_fixture("tests/fixtures/manifests/dash_drm.mpd")?
+        assert hls_error_kind(hls_drm, base) == .Some(.DrmProtected)
+        assert dash_error_kind(dash_drm, base) == .Some(.DrmProtected)
+    }
+    let base = "https://cdn.example.test/m/index"
+    assert parse_error_kind("   ", base) == .Some(.EmptyManifest)
+    assert parse_error_kind("not a manifest", base) == .Some(.InvalidFormat)
+    assert hls_error_kind("#EXT-X-TARGETDURATION:5\nseg.ts", base) == .Some(.InvalidFormat)
+    assert hls_error_kind("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\n", base) == .Some(.MalformedManifest)
+    assert hls_error_kind("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\na.m3u8\n#EXTINF:5,\nb.ts", base) == .Some(.MalformedManifest)
+    assert hls_error_kind("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k.bin\"\n#EXTINF:5,\nb.ts", base) == .Some(.UnsupportedEncryption)
+    assert hls_error_kind("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\",IV=0x1234\n#EXTINF:5,\nb.ts", base) == .Some(.UnsupportedEncryption)
+    assert hls_error_kind("#EXTM3U\n#EXT-X-BYTERANGE:100\n#EXTINF:5,\nb.ts", base) == .Some(.InvalidByteRange)
+    assert hls_error_kind("#EXTM3U\n#EXT-X-BYTERANGE:0@0\n#EXTINF:5,\nb.ts", base) == .Some(.InvalidByteRange)
+    assert hls_error_kind("#EXTM3U\n#EXTINF:5,\n", base) == .Some(.MalformedManifest)
+    assert dash_error_kind("<notmpd/>", base) == .Some(.InvalidFormat)
+    assert dash_error_kind("<MPD><Period></MPD>", base) == .Some(.MalformedManifest)
+    assert dash_error_kind("<MPD><Period><AdaptationSet><Representation id=\"r\"><SegmentList><SegmentURL media=\"a.mp4\" mediaRange=\"10-5\"/></SegmentList></Representation></AdaptationSet></Period></MPD>", base) == .Some(.InvalidByteRange)
+    assert dash_error_kind("<MPD><Period><AdaptationSet><Representation id=\"r\"><SegmentTemplate media=\"$$Number$$.m4s\"><SegmentTimeline><S d=\"1000\" r=\"-1\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>", base) == .Some(.MalformedManifest)
+    assert dash_error_kind("<MPD><Period><AdaptationSet><Representation id=\"r\"><SegmentTemplate media=\"$$Unknown$$.m4s\"><SegmentTimeline><S d=\"1000\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>", base) == .Some(.MalformedManifest)
+    let huge = "x".repeat(app.manifest.MAX_MANIFEST_BYTES + 1)
+    assert parse_error_kind(huge, base) == .Some(.ManifestTooLarge)
+}

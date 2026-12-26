@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<MPD type="static">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>
+      <Representation id="v1" bandwidth="1000000">
+        <BaseURL>encrypted.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
