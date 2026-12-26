@@ -1,0 +1,1220 @@
+namespace app.transcript
+
+@derive(Copy, Eq, Show)
+pub enum TranscriptFetchErrorKind {
+    InvalidTrack
+    InvalidTranslation
+    InvalidUrl
+    UnsupportedFormat
+    InvalidPayload
+    InvalidTiming
+    TooManySegments
+    Timeout
+    Network
+    Cancelled
+    RedirectLimit
+    ResponseTooLarge
+    HttpStatus
+}
+
+@derive(Eq, Show)
+pub struct TranscriptFetchError {
+    pub kind: TranscriptFetchErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct TranscriptSegment {
+    pub start_ms: u64
+    pub duration_ms: u64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct TranscriptDocument {
+    pub language_code: str
+    pub translation_language: Option<str> = .None
+    pub segments: Vec<TranscriptSegment> = []
+}
+
+@derive(Eq, Show)
+pub struct TranscriptFetchOptions {
+    pub translation_language: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct TranscriptRequest {
+    pub url: str
+    pub format: TranscriptFormat
+    pub translation_language: Option<str> = .None
+}
+
+pub const MAX_TRANSCRIPT_BODY_BYTES: u64 = 8 * 1024 * 1024
+pub const MAX_TRANSCRIPT_SEGMENTS: u64 = 100000
+pub const MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES: u64 = 16384
+pub const MAX_TRANSCRIPT_TIME_MS: u64 = 360000000000
+pub const MAX_TRANSCRIPT_URL_BYTES: u64 = 4096
+pub const DEFAULT_TIMEDTEXT_DURATION_MS: u64 = 5000
+priv const MAX_OVERLAP_WINDOW: u64 = 64
+priv const MAX_XML_ATTR_BYTES: u64 = 4096
+priv const MAX_ENTITY_BYTES: u64 = 16
+
+priv struct XmlOpenTag {
+    name: str
+    attrs: Vec<(str, str)>
+    self_closing: bool
+    next: u64
+}
+
+priv struct OrderedSegment {
+    order: u64
+    segment: TranscriptSegment
+}
+
+priv fn fetch_error(kind: TranscriptFetchErrorKind, message: str) -> TranscriptFetchError {
+    TranscriptFetchError { kind: kind, message: message.clone() }
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11 || b == 12
+}
+
+priv fn from_http_error(err: app.http.HttpError) -> TranscriptFetchError {
+    match err.kind {
+        .InvalidRequest => fetch_error(.InvalidUrl, err.message),
+        .Timeout => fetch_error(.Timeout, err.message),
+        .Network => fetch_error(.Network, err.message),
+        .Cancelled => fetch_error(.Cancelled, err.message),
+        .RedirectLimit => fetch_error(.RedirectLimit, err.message),
+        .ResponseTooLarge => fetch_error(.ResponseTooLarge, err.message),
+        .HttpStatus => fetch_error(.HttpStatus, err.message),
+    }
+}
+
+priv fn normalize_text(raw: str, max_bytes: u64, label: str) -> str fails { TranscriptFetchError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let started = false
+    let pending_space = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if is_space_byte(b) {
+            if started {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            out.push_byte(b)
+            started = true
+        }
+        i += 1
+        if out.len() > max_bytes {
+            fail fetch_error(.InvalidPayload, "${label} exceeds ${max_bytes} bytes")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn timed_out_of_range(start_ms: u64, duration_ms: u64) -> bool {
+    if start_ms > MAX_TRANSCRIPT_TIME_MS || duration_ms > MAX_TRANSCRIPT_TIME_MS {
+        return true
+    }
+    duration_ms > MAX_TRANSCRIPT_TIME_MS - start_ms
+}
+
+priv fn push_segment(
+    mut segments: Vec<TranscriptSegment>,
+    start_ms: u64,
+    duration_ms: u64,
+    raw_text: str,
+) fails { TranscriptFetchError } {
+    let text = normalize_text(raw_text, MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES, "transcript segment text")?
+    if text.is_empty() {
+        return
+    }
+    if timed_out_of_range(start_ms, duration_ms) {
+        fail fetch_error(.InvalidTiming, "transcript segment timing exceeds supported range")
+    }
+    if segments.len() >= MAX_TRANSCRIPT_SEGMENTS {
+        fail fetch_error(.TooManySegments, "transcript exceeds ${MAX_TRANSCRIPT_SEGMENTS} segments")
+    }
+    segments.push(TranscriptSegment {
+        start_ms: start_ms,
+        duration_ms: duration_ms,
+        text: text,
+    })
+}
+
+priv fn segments_overlap(left: TranscriptSegment, right: TranscriptSegment) -> bool {
+    if left.duration_ms == 0 || right.duration_ms == 0 {
+        return left.start_ms == right.start_ms
+    }
+    let left_end = left.start_ms + left.duration_ms
+    let right_end = right.start_ms + right.duration_ms
+    left.start_ms < right_end && right.start_ms < left_end
+}
+
+priv fn trim_leading_spaces(raw: str) -> str {
+    let start: u64 = 0
+    while start < raw.len() && raw.byte(start) == ' ' {
+        start += 1
+    }
+    raw[start..raw.len()].clone()
+}
+
+priv fn combine_segments(raw: Vec<TranscriptSegment>) -> Vec<TranscriptSegment> {
+    let ordered: Vec<OrderedSegment> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        ordered.push(OrderedSegment { order: i, segment: raw[i].clone() })
+        i += 1
+    }
+    ordered.sort_by(|a: OrderedSegment, b: OrderedSegment| -> std.Ordering {
+        if a.segment.start_ms < b.segment.start_ms {
+            return .Less
+        }
+        if a.segment.start_ms > b.segment.start_ms {
+            return .Greater
+        }
+        if a.order < b.order {
+            return .Less
+        }
+        if a.order > b.order {
+            return .Greater
+        }
+        .Equal
+    })
+    let kept: Vec<TranscriptSegment> = Vec.with_capacity(ordered.len())
+    for item in ordered {
+        let current = item.segment.clone()
+        let start_ms = current.start_ms
+        let duration_ms = current.duration_ms
+        let text = current.text.clone()
+        let dropped = false
+        let checked: u64 = 0
+        let position = kept.len()
+        while position > 0 && checked < MAX_OVERLAP_WINDOW {
+            position -= 1
+            checked += 1
+            let previous = kept[position].clone()
+            let candidate = TranscriptSegment {
+                start_ms: start_ms,
+                duration_ms: duration_ms,
+                text: text.clone(),
+            }
+            if !segments_overlap(previous, candidate) {
+                continue
+            }
+            if text == previous.text {
+                dropped = true
+                break
+            }
+            if previous.text.len() < text.len() && text.starts_with(previous.text) {
+                let boundary = previous.text.len()
+                if boundary < text.len() && text.byte(boundary) == ' ' {
+                    let remainder = trim_leading_spaces(text[boundary..text.len()].clone())
+                    if remainder.is_empty() {
+                        dropped = true
+                        break
+                    }
+                    text = remainder
+                }
+            }
+        }
+        if dropped {
+            continue
+        }
+        kept.push(TranscriptSegment {
+            start_ms: start_ms,
+            duration_ms: duration_ms,
+            text: text,
+        })
+    }
+    kept
+}
+
+priv fn format_query_value(format: TranscriptFormat) -> Option<str> {
+    match format {
+        .Json3 => .Some("json3"),
+        .Xml => .Some("xml"),
+        .Srv1 => .Some("srv1"),
+        .Srv2 => .Some("srv2"),
+        .Srv3 => .Some("srv3"),
+        .Ttml => .None,
+        .Vtt => .None,
+        .Unknown => .None,
+    }
+}
+
+priv fn format_supported(format: TranscriptFormat) -> bool {
+    match format {
+        .Json3 => true,
+        .Xml => true,
+        .Srv1 => true,
+        .Srv2 => true,
+        .Srv3 => true,
+        .Ttml => false,
+        .Vtt => false,
+        .Unknown => false,
+    }
+}
+
+priv fn normalize_language_code(raw: str) -> str fails { TranscriptFetchError } {
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        fail fetch_error(.InvalidTranslation, "translation language is empty")
+    }
+    if text.len() > MAX_TRANSCRIPT_LANGUAGE_BYTES {
+        fail fetch_error(.InvalidTranslation, "translation language is too long")
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let valid = is_alpha_byte(b) || is_digit_byte(b) || b == '-' || b == '_'
+        if !valid {
+            fail fetch_error(.InvalidTranslation, "translation language contains invalid characters")
+        }
+        let lowered = ascii_lower_byte(b)
+        if lowered == '_' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(lowered)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn translation_available(source: TranscriptSource, target: str) -> bool {
+    let i: u64 = 0
+    while i < source.translation_languages.len() {
+        if fold_language_code(source.translation_languages[i].code.clone()) == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn query_key_matches(part: str, key: str) -> bool {
+    let end = part.find("=") ?? part.len()
+    if end != key.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < end {
+        if ascii_lower_byte(part.byte(i)) != key.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn set_query_param(url: str, key: str, value: str) -> str fails { TranscriptFetchError } {
+    let hash_at = url.find("#") ?? url.len()
+    let before_hash = url[..hash_at].clone()
+    let fragment = if hash_at < url.len() { url[hash_at..url.len()].clone() } else { "" }
+    let question = before_hash.find("?") ?? before_hash.len()
+    let base = before_hash[..question].clone()
+    let query = if question < before_hash.len() {
+        before_hash[question + 1..before_hash.len()].clone()
+    } else {
+        ""
+    }
+    let parts: Vec<str> = []
+    let found = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= query.len() {
+        if i == query.len() || query.byte(i) == '&' {
+            let part = query[start..i].clone()
+            if !part.is_empty() {
+                if query_key_matches(part, key) {
+                    if !found {
+                        parts.push("${key}=${value}")
+                        found = true
+                    }
+                } else {
+                    parts.push(part)
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if !found {
+        parts.push("${key}=${value}")
+    }
+    let joined = ""
+    let j: u64 = 0
+    while j < parts.len() {
+        if j > 0 {
+            joined = "${joined}&"
+        }
+        joined = "${joined}${parts[j]}"
+        j += 1
+    }
+    let rebuilt = "${base}?${joined}${fragment}"
+    if rebuilt.len() > MAX_TRANSCRIPT_URL_BYTES {
+        fail fetch_error(.InvalidUrl, "transcript request URL is too long")
+    }
+    rebuilt
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    is_alpha_byte(b) || is_digit_byte(b) || b == '-' || b == '.' || b == '_' || b == '~' || b == '%'
+}
+
+priv fn validate_http_authority(url: str, scheme_len: u64) -> () fails { TranscriptFetchError } {
+    let authority_end = url.len()
+    let j = scheme_len
+    while j < url.len() {
+        let b = url.byte(j)
+        if b == '/' || b == '?' || b == '#' {
+            authority_end = j
+            break
+        }
+        j += 1
+    }
+    if authority_end <= scheme_len {
+        fail fetch_error(.InvalidUrl, "transcript track URL must include a host")
+    }
+    let host_start = scheme_len
+    let k = scheme_len
+    while k < authority_end {
+        if url.byte(k) == '@' {
+            host_start = k + 1
+        }
+        k += 1
+    }
+    if host_start >= authority_end {
+        fail fetch_error(.InvalidUrl, "transcript track URL must include a host")
+    }
+    if url.byte(host_start) == '[' {
+        let close = authority_end
+        let m = host_start + 1
+        while m < authority_end {
+            if url.byte(m) == ']' {
+                close = m
+                break
+            }
+            m += 1
+        }
+        if close == authority_end || close <= host_start + 1 {
+            fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+        }
+        let n = host_start + 1
+        let has_alnum = false
+        while n < close {
+            let b = url.byte(n)
+            if is_alpha_byte(b) || is_digit_byte(b) {
+                has_alnum = true
+            } else if b != ':' && b != '.' && b != '%' && b != '-' && b != '_' {
+                fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+            }
+            n += 1
+        }
+        if !has_alnum {
+            fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+        }
+        if close + 1 < authority_end {
+            if url.byte(close + 1) != ':' || close + 2 >= authority_end {
+                fail fetch_error(.InvalidUrl, "transcript track URL port is malformed")
+            }
+            let p = close + 2
+            while p < authority_end {
+                if !is_digit_byte(url.byte(p)) {
+                    fail fetch_error(.InvalidUrl, "transcript track URL port is malformed")
+                }
+                p += 1
+            }
+        }
+        return
+    }
+    let host_end = authority_end
+    let has_port = false
+    let p = host_start
+    while p < authority_end {
+        if url.byte(p) == ':' {
+            if has_port {
+                fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+            }
+            host_end = p
+            has_port = true
+        }
+        p += 1
+    }
+    if host_end <= host_start {
+        fail fetch_error(.InvalidUrl, "transcript track URL must include a host")
+    }
+    let h = host_start
+    let has_alnum = false
+    while h < host_end {
+        let b = url.byte(h)
+        if !is_host_char(b) {
+            fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+        }
+        if is_alpha_byte(b) || is_digit_byte(b) {
+            has_alnum = true
+        }
+        h += 1
+    }
+    if !has_alnum {
+        fail fetch_error(.InvalidUrl, "transcript track URL host is malformed")
+    }
+    if has_port {
+        if host_end + 1 >= authority_end {
+            fail fetch_error(.InvalidUrl, "transcript track URL port is malformed")
+        }
+        let q = host_end + 1
+        while q < authority_end {
+            if !is_digit_byte(url.byte(q)) {
+                fail fetch_error(.InvalidUrl, "transcript track URL port is malformed")
+            }
+            q += 1
+        }
+    }
+}
+
+priv fn normalize_http_url(raw: str) -> str fails { TranscriptFetchError } {
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        fail fetch_error(.InvalidTrack, "transcript track has no URL")
+    }
+    if text.len() > MAX_TRANSCRIPT_URL_BYTES {
+        fail fetch_error(.InvalidUrl, "transcript track URL is too long")
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b == 127 {
+            fail fetch_error(.InvalidUrl, "transcript track URL contains whitespace or control bytes")
+        }
+        i += 1
+    }
+    if starts_with_ci(text, "https://") {
+        validate_http_authority(text, 8)?
+        return "https://${text[8..text.len()]}"
+    }
+    if starts_with_ci(text, "http://") {
+        validate_http_authority(text, 7)?
+        return "http://${text[7..text.len()]}"
+    }
+    fail fetch_error(.InvalidUrl, "transcript track URL must use http or https")
+}
+
+pub fn transcript_request(
+    source: TranscriptSource,
+    track: TranscriptTrack,
+    options: TranscriptFetchOptions,
+) -> TranscriptRequest fails { TranscriptFetchError } {
+    if !track.available {
+        fail fetch_error(.InvalidTrack, "transcript track is not available")
+    }
+    let raw_url = match track.url {
+        .Some(value) => value.clone(),
+        .None => fail fetch_error(.InvalidTrack, "transcript track has no URL"),
+    }
+    if !format_supported(track.format) {
+        fail fetch_error(.UnsupportedFormat, "transcript payload format is not supported")
+    }
+    let fmt = format_query_value(track.format) ?? "srv1"
+    let url = set_query_param(normalize_http_url(raw_url)?, "fmt", fmt)?
+    let translation: Option<str> = match options.translation_language {
+        .Some(raw_target) => {
+            let target = normalize_language_code(raw_target)?
+            if !track.is_translatable {
+                fail fetch_error(.InvalidTranslation, "transcript track does not support translation")
+            }
+            if !translation_available(source, target) {
+                fail fetch_error(.InvalidTranslation, "translation language is not available for this transcript")
+            }
+            url = set_query_param(url, "tlang", target)?
+            .Some(target)
+        },
+        .None => .None,
+    }
+    TranscriptRequest {
+        url: url,
+        format: track.format,
+        translation_language: translation,
+    }
+}
+
+priv fn find_entity_end(text: str, from: u64) -> Option<u64> {
+    let limit = if from + MAX_ENTITY_BYTES < text.len() { from + MAX_ENTITY_BYTES } else { text.len() }
+    let i = from
+    while i < limit {
+        let b = text.byte(i)
+        if b == ';' {
+            return .Some(i)
+        }
+        if b == '&' || b == '<' || is_space_byte(b) {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn hex_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u64() + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u64() + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_numeric_entity(body: str) -> u32 fails { TranscriptFetchError } {
+    let len = body.len()
+    if len < 2 || body.byte(0) != '#' {
+        fail fetch_error(.InvalidPayload, "malformed numeric XML entity")
+    }
+    let hex = body.byte(1) == 'x' || body.byte(1) == 'X'
+    let start = if hex { 2 } else { 1 }
+    if start >= len {
+        fail fetch_error(.InvalidPayload, "malformed numeric XML entity")
+    }
+    let value: u64 = 0
+    let i = start
+    while i < len {
+        let b = body.byte(i)
+        let digit: Option<u64> = if hex {
+            hex_value(b)
+        } else if is_digit_byte(b) {
+            Option<u64>.Some((b - '0').to_u64())
+        } else {
+            Option<u64>.None
+        }
+        let d = match digit {
+            .Some(value) => value,
+            .None => fail fetch_error(.InvalidPayload, "malformed numeric XML entity"),
+        }
+        if value > 1114111 {
+            fail fetch_error(.InvalidPayload, "numeric XML entity is out of range")
+        }
+        value = value * (if hex { 16 } else { 10 }) + d
+        if value > 1114111 {
+            fail fetch_error(.InvalidPayload, "numeric XML entity is out of range")
+        }
+        i += 1
+    }
+    if value == 0 || (value >= 0xD800 && value <= 0xDFFF) {
+        fail fetch_error(.InvalidPayload, "numeric XML entity is not a valid character")
+    }
+    value.to_u32()
+}
+
+priv fn xml_entities(text: str) -> str fails { TranscriptFetchError } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b != '&' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let semi = match find_entity_end(text, i + 1) {
+            .Some(value) => value,
+            .None => fail fetch_error(.InvalidPayload, "malformed XML entity"),
+        }
+        let body = text[i + 1..semi]
+        if !body.is_empty() && body.byte(0) == '#' {
+            let scalar = parse_numeric_entity(body)?
+            let _ = out.push_scalar(scalar)
+            i = semi + 1
+            continue
+        }
+        if body == "amp" {
+            out.push_byte('&')
+        } else if body == "lt" {
+            out.push_byte('<')
+        } else if body == "gt" {
+            out.push_byte('>')
+        } else if body == "quot" {
+            out.push_byte('"')
+        } else if body == "apos" {
+            out.push_byte('\'')
+        } else if body == "nbsp" {
+            out.push_byte(' ')
+        } else {
+            fail fetch_error(.InvalidPayload, "unknown XML entity")
+        }
+        i = semi + 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_xml_name_start(b: u8) -> bool {
+    is_alpha_byte(b) || b == '_' || b == ':'
+}
+
+priv fn is_xml_name_char(b: u8) -> bool {
+    is_alpha_byte(b) || is_digit_byte(b) || b == '_' || b == ':' || b == '-' || b == '.'
+}
+
+priv fn skip_xml_ws(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_space_byte(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn find_xml_from(text: str, needle: str, from: u64) -> Option<u64> {
+    if from >= text.len() {
+        return .None
+    }
+    let relative = text[from..].find(needle) ?? (text.len() - from)
+    if relative >= text.len() - from {
+        .None
+    } else {
+        .Some(from + relative)
+    }
+}
+
+priv fn parse_xml_name(text: str, from: u64) -> (str, u64) fails { TranscriptFetchError } {
+    if from >= text.len() || !is_xml_name_start(text.byte(from)) {
+        fail fetch_error(.InvalidPayload, "malformed XML tag name")
+    }
+    let i = from + 1
+    while i < text.len() && is_xml_name_char(text.byte(i)) {
+        i += 1
+    }
+    (text[from..i].clone(), i)
+}
+
+priv fn attr_value(attrs: Vec<(str, str)>, name: str) -> Option<str> {
+    for (key, value) in attrs {
+        if key == name {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_attr(attrs: Vec<(str, str)>, name: str) -> bool {
+    attr_value(attrs, name).is_some()
+}
+
+priv fn parse_xml_open_tag(text: str, from: u64) -> XmlOpenTag fails { TranscriptFetchError } {
+    let (name, name_end) = parse_xml_name(text, from)?
+    let attrs: Vec<(str, str)> = []
+    let i = name_end
+    while true {
+        i = skip_xml_ws(text, i)
+        if i >= text.len() {
+            fail fetch_error(.InvalidPayload, "unterminated XML opening tag")
+        }
+        let b = text.byte(i)
+        if b == '>' {
+            return XmlOpenTag { name: name, attrs: attrs, self_closing: false, next: i + 1 }
+        }
+        if b == '/' {
+            if i + 1 >= text.len() || text.byte(i + 1) != '>' {
+                fail fetch_error(.InvalidPayload, "malformed XML self-closing tag")
+            }
+            return XmlOpenTag { name: name, attrs: attrs, self_closing: true, next: i + 2 }
+        }
+        let (attr_name, attr_end) = parse_xml_name(text, i)?
+        i = skip_xml_ws(text, attr_end)
+        if i >= text.len() || text.byte(i) != '=' {
+            fail fetch_error(.InvalidPayload, "malformed XML attribute")
+        }
+        i = skip_xml_ws(text, i + 1)
+        if i >= text.len() {
+            fail fetch_error(.InvalidPayload, "unterminated XML attribute")
+        }
+        let quote = text.byte(i)
+        if quote != '"' && quote != '\'' {
+            fail fetch_error(.InvalidPayload, "XML attribute value must be quoted")
+        }
+        i += 1
+        let value_start = i
+        while i < text.len() && text.byte(i) != quote {
+            if text.byte(i) == '<' {
+                fail fetch_error(.InvalidPayload, "XML attribute value contains an unescaped <")
+            }
+            i += 1
+        }
+        if i >= text.len() {
+            fail fetch_error(.InvalidPayload, "unterminated XML attribute value")
+        }
+        let raw_value = text[value_start..i].clone()
+        if raw_value.len() > MAX_XML_ATTR_BYTES {
+            fail fetch_error(.InvalidPayload, "XML attribute value is too long")
+        }
+        let value = xml_entities(raw_value)?
+        if has_attr(attrs, attr_name) {
+            fail fetch_error(.InvalidPayload, "duplicate XML attribute")
+        }
+        attrs.push((attr_name, value))
+        i += 1
+    }
+    fail fetch_error(.InvalidPayload, "malformed XML tag")
+}
+
+priv fn parse_xml_close_tag(text: str, from: u64) -> (str, u64) fails { TranscriptFetchError } {
+    let (name, end) = parse_xml_name(text, from)?
+    let i = skip_xml_ws(text, end)
+    if i >= text.len() || text.byte(i) != '>' {
+        fail fetch_error(.InvalidPayload, "malformed XML closing tag")
+    }
+    (name, i + 1)
+}
+
+priv fn parse_ms_digits(raw: str, label: str) -> u64 fails { TranscriptFetchError } {
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        fail fetch_error(.InvalidTiming, "${label} is empty")
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !is_digit_byte(b) {
+            fail fetch_error(.InvalidTiming, "${label} must be a non-negative integer")
+        }
+        let d = (b - '0').to_u64()
+        if value > (MAX_TRANSCRIPT_TIME_MS - d) / 10 {
+            fail fetch_error(.InvalidTiming, "${label} exceeds supported range")
+        }
+        value = value * 10 + d
+        i += 1
+    }
+    value
+}
+
+priv fn parse_seconds_ms(raw: str, label: str) -> u64 fails { TranscriptFetchError } {
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        fail fetch_error(.InvalidTiming, "${label} is empty")
+    }
+    let dot = text.find(".") ?? text.len()
+    let whole_text = text[..dot].clone()
+    if whole_text.is_empty() {
+        fail fetch_error(.InvalidTiming, "${label} must be a non-negative decimal number")
+    }
+    let whole = parse_ms_digits(whole_text, label)?
+    let max_whole = MAX_TRANSCRIPT_TIME_MS / 1000
+    if whole > max_whole {
+        fail fetch_error(.InvalidTiming, "${label} exceeds supported range")
+    }
+    let value = whole * 1000
+    let fractional = dot < text.len()
+    if fractional {
+        let frac = text[dot + 1..text.len()].clone()
+        if frac.is_empty() {
+            fail fetch_error(.InvalidTiming, "${label} must have fractional digits after the decimal point")
+        }
+        let digits: Vec<u8> = []
+        let i: u64 = 0
+        while i < frac.len() {
+            let b = frac.byte(i)
+            if !is_digit_byte(b) {
+                fail fetch_error(.InvalidTiming, "${label} must be a non-negative decimal number")
+            }
+            if i < 4 {
+                digits.push(b - '0')
+            }
+            i += 1
+        }
+        let frac_ms: u64 = 0
+        let d0 = if digits.len() > 0 { digits[0].to_u64() } else { 0 }
+        let d1 = if digits.len() > 1 { digits[1].to_u64() } else { 0 }
+        let d2 = if digits.len() > 2 { digits[2].to_u64() } else { 0 }
+        frac_ms = d0 * 100 + d1 * 10 + d2
+        if digits.len() > 3 && digits[3] >= 5 {
+            frac_ms += 1
+        }
+        if frac_ms > MAX_TRANSCRIPT_TIME_MS - value {
+            fail fetch_error(.InvalidTiming, "${label} exceeds supported range")
+        }
+        value += frac_ms
+    }
+    value
+}
+
+priv fn transcript_timing(
+    root_name: str,
+    tag_name: str,
+    attrs: Vec<(str, str)>,
+) -> (u64, u64) fails { TranscriptFetchError } {
+    if root_name == "transcript" && tag_name == "text" {
+        let start_raw = match attr_value(attrs, "start") {
+            .Some(value) => value,
+            .None => fail fetch_error(.InvalidTiming, "transcript text element is missing start"),
+        }
+        let duration_raw = match attr_value(attrs, "dur") {
+            .Some(value) => value,
+            .None => fail fetch_error(.InvalidTiming, "transcript text element is missing dur"),
+        }
+        return (parse_seconds_ms(start_raw, "transcript start")?, parse_seconds_ms(duration_raw, "transcript dur")?)
+    }
+    let start_raw = match attr_value(attrs, "t") {
+        .Some(value) => value,
+        .None => fail fetch_error(.InvalidTiming, "timedtext element is missing t"),
+    }
+    let start = parse_ms_digits(start_raw, "timedtext t")?
+    let duration = match attr_value(attrs, "d") {
+        .Some(value) => parse_ms_digits(value, "timedtext d")?,
+        .None => DEFAULT_TIMEDTEXT_DURATION_MS,
+    }
+    (start, duration)
+}
+
+priv fn finalize_xml_capture(
+    root_name: str,
+    tag_name: str,
+    attrs: Vec<(str, str)>,
+    raw_text: str,
+    mut segments: Vec<TranscriptSegment>,
+) fails { TranscriptFetchError } {
+    let (start, duration) = transcript_timing(root_name, tag_name, attrs)?
+    push_segment(mut segments, start, duration, raw_text)?
+}
+
+priv fn is_target_capture(root_name: str, tag_name: str) -> bool {
+    if root_name == "transcript" {
+        tag_name == "text"
+    } else {
+        tag_name == "p" || tag_name == "text"
+    }
+}
+
+priv fn is_capture_parent(root_name: str, stack: Vec<str>) -> bool {
+    if root_name == "transcript" {
+        return stack.len() == 1
+    }
+    stack.len() == 1 || (stack.len() == 2 && stack[1] == "body")
+}
+
+priv fn parse_xml_transcript(
+    body: str,
+    format: TranscriptFormat,
+) -> Vec<TranscriptSegment> fails { TranscriptFetchError } {
+    let expected_root = match format {
+        .Srv3 => "timedtext",
+        .Srv2 => "timedtext",
+        _ => "transcript",
+    }
+    let segments: Vec<TranscriptSegment> = []
+    let stack: Vec<str> = []
+    let root_name = ""
+    let seen_root = false
+    let root_closed = false
+    let capture_level: Option<u64> = .None
+    let capture_name = ""
+    let capture_attrs: Vec<(str, str)> = []
+    let capture_text = ""
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b != '<' {
+            let end = find_xml_from(body, "<", i) ?? body.len()
+            let raw = body[i..end].clone()
+            if capture_level is .Some(_) {
+                let decoded = xml_entities(raw)?
+                if decoded.len() > MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES - capture_text.len() {
+                    fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+                }
+                capture_text = "${capture_text}${decoded}"
+            } else {
+                if normalize_text(raw, MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES, "transcript text")?.len() > 0 {
+                    fail fetch_error(.InvalidPayload, "unexpected text outside transcript elements")
+                }
+            }
+            i = end
+            continue
+        }
+        if i + 1 >= body.len() {
+            fail fetch_error(.InvalidPayload, "truncated XML transcript")
+        }
+        let next = body.byte(i + 1)
+        if next == '?' {
+            let close = find_xml_from(body, "?>", i + 2) ?? body.len()
+            if close + 1 >= body.len() {
+                fail fetch_error(.InvalidPayload, "unterminated XML processing instruction")
+            }
+            i = close + 2
+            continue
+        }
+        if next == '!' {
+            if i + 3 < body.len() && body.byte(i + 2) == '-' && body.byte(i + 3) == '-' {
+                let close = find_xml_from(body, "-->", i + 4) ?? body.len()
+                if close + 2 >= body.len() {
+                    fail fetch_error(.InvalidPayload, "unterminated XML comment")
+                }
+                i = close + 3
+                continue
+            }
+            if i + 8 < body.len() && body[i + 2..i + 9] == "[CDATA[" {
+                let close = find_xml_from(body, "]]>", i + 9) ?? body.len()
+                if close + 2 >= body.len() {
+                    fail fetch_error(.InvalidPayload, "unterminated XML CDATA section")
+                }
+                if capture_level is .Some(_) {
+                    let raw = body[i + 9..close].clone()
+                    if raw.len() > MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES - capture_text.len() {
+                        fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+                    }
+                    capture_text = "${capture_text}${raw}"
+                }
+                i = close + 3
+                continue
+            }
+            fail fetch_error(.InvalidPayload, "unsupported XML declaration")
+        }
+        if next == '/' {
+            if stack.is_empty() {
+                fail fetch_error(.InvalidPayload, "unexpected XML closing tag")
+            }
+            let (close_name, after) = parse_xml_close_tag(body, i + 2)?
+            let open_name = stack[stack.len() - 1].clone()
+            if open_name != close_name {
+                fail fetch_error(.InvalidPayload, "mismatched XML closing tag")
+            }
+            let level = stack.len()
+            match capture_level {
+                .Some(captured_level) => {
+                    if captured_level == level {
+                        let attrs = capture_attrs.clone()
+                        finalize_xml_capture(root_name, capture_name, attrs, capture_text, mut segments)?
+                        capture_level = .None
+                        capture_name = ""
+                        capture_attrs = []
+                        capture_text = ""
+                    }
+                },
+                .None => {},
+            }
+            stack = stack.slice(0, stack.len() - 1)
+            if stack.is_empty() {
+                root_closed = true
+            }
+            i = after
+            continue
+        }
+        if stack.is_empty() && root_closed {
+            fail fetch_error(.InvalidPayload, "unexpected content after XML transcript root")
+        }
+        let tag = parse_xml_open_tag(body, i + 1)?
+        let tag_name = tag.name.clone()
+        let attrs = tag.attrs.clone()
+        if stack.is_empty() {
+            if seen_root {
+                fail fetch_error(.InvalidPayload, "XML transcript must have one root element")
+            }
+            if tag_name != expected_root {
+                fail fetch_error(.InvalidPayload, "unexpected XML transcript root element")
+            }
+            root_name = tag_name.clone()
+            seen_root = true
+            if tag.self_closing {
+                root_closed = true
+            } else {
+                stack.push(tag_name.clone())
+            }
+            i = tag.next
+            continue
+        }
+        if capture_level is .None && is_capture_parent(root_name, stack) && is_target_capture(root_name, tag_name) {
+            if tag.self_closing {
+                let empty = ""
+                finalize_xml_capture(root_name, tag_name, attrs, empty, mut segments)?
+            } else {
+                capture_level = .Some(stack.len() + 1)
+                capture_name = tag_name.clone()
+                capture_attrs = attrs
+                capture_text = ""
+            }
+        }
+        if !tag.self_closing {
+            stack.push(tag_name.clone())
+        }
+        i = tag.next
+    }
+    if !seen_root {
+        fail fetch_error(.InvalidPayload, "XML transcript has no root element")
+    }
+    if !stack.is_empty() || !root_closed {
+        fail fetch_error(.InvalidPayload, "unterminated XML transcript")
+    }
+    if capture_level is .Some(_) {
+        fail fetch_error(.InvalidPayload, "unterminated transcript segment")
+    }
+    segments
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_required_str(node: std.json.Value, key: str, label: str) -> str fails { TranscriptFetchError } {
+    match json_field(node, key) {
+        .Some(.Str { value }) => value.clone(),
+        .Some(_) => fail fetch_error(.InvalidPayload, "${label} must be a string"),
+        .None => fail fetch_error(.InvalidPayload, "${label} is missing"),
+    }
+}
+
+priv fn json_integer(node: std.json.Value, key: str, label: str) -> u64 fails { TranscriptFetchError } {
+    let number = match json_field(node, key) {
+        .Some(.Number { value }) => value,
+        .Some(_) => fail fetch_error(.InvalidPayload, "${label} must be an integer"),
+        .None => fail fetch_error(.InvalidPayload, "${label} is missing"),
+    }
+    return parse_ms_digits(number.text, label)?
+}
+
+priv fn parse_json3(body: str) -> Vec<TranscriptSegment> fails { TranscriptFetchError } {
+    let value = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => fail fetch_error(.InvalidPayload, "invalid JSON3 transcript payload"),
+    }
+    if !value.is_object() {
+        fail fetch_error(.InvalidPayload, "JSON3 transcript payload must be an object")
+    }
+    let events = match json_field(value, "events") {
+        .Some(.List { items }) => items,
+        .Some(_) => fail fetch_error(.InvalidPayload, "JSON3 events must be a list"),
+        .None => fail fetch_error(.InvalidPayload, "JSON3 transcript payload has no events"),
+    }
+    let segments: Vec<TranscriptSegment> = []
+    let event_index: u64 = 0
+    while event_index < events.len() {
+        let event = events[event_index].clone()
+        if !event.is_object() {
+            fail fetch_error(.InvalidPayload, "JSON3 event must be an object")
+        }
+        let segs = match json_field(event, "segs") {
+            .Some(.List { items }) => items,
+            .Some(_) => fail fetch_error(.InvalidPayload, "JSON3 segs must be a list"),
+            .None => {
+                event_index += 1
+                continue
+            },
+        }
+        let out = std.bytes.Bytes.with_capacity(128)
+        let total: u64 = 0
+        let seg_index: u64 = 0
+        while seg_index < segs.len() {
+            let seg = segs[seg_index].clone()
+            if !seg.is_object() {
+                fail fetch_error(.InvalidPayload, "JSON3 segment must be an object")
+            }
+            let part = json_required_str(seg, "utf8", "JSON3 segment utf8")?
+            if part.len() > MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES || total > MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES - part.len() {
+                fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+            }
+            out.push_str(part)
+            total += part.len()
+            seg_index += 1
+        }
+        let raw_text = out.to_str() ?? ""
+        let normalized = normalize_text(raw_text, MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES, "transcript segment text")?
+        let start = json_integer(event, "tStartMs", "JSON3 event tStartMs")?
+        let duration = match json_field(event, "dDurationMs") {
+            .Some(value) => match value {
+                .Number { value } => parse_ms_digits(value.text, "JSON3 event dDurationMs")?,
+                _ => fail fetch_error(.InvalidPayload, "JSON3 event dDurationMs must be an integer"),
+            },
+            .None => match json_field(event, "dDurMs") {
+                .Some(.Number { value }) => parse_ms_digits(value.text, "JSON3 event dDurMs")?,
+                .Some(_) => fail fetch_error(.InvalidPayload, "JSON3 event dDurMs must be an integer"),
+                .None => 0,
+            },
+        }
+        if normalized.is_empty() {
+            event_index += 1
+            continue
+        }
+        push_segment(mut segments, start, duration, normalized)?
+        event_index += 1
+    }
+    segments
+}
+
+pub fn parse_transcript_payload(
+    body: str,
+    format: TranscriptFormat,
+) -> Vec<TranscriptSegment> fails { TranscriptFetchError } {
+    if body.len() > MAX_TRANSCRIPT_BODY_BYTES {
+        fail fetch_error(.ResponseTooLarge, "transcript payload exceeds ${MAX_TRANSCRIPT_BODY_BYTES} bytes")
+    }
+    let raw = match format {
+        .Json3 => parse_json3(body)?,
+        .Xml => parse_xml_transcript(body, format)?,
+        .Srv1 => parse_xml_transcript(body, format)?,
+        .Srv2 => parse_xml_transcript(body, format)?,
+        .Srv3 => parse_xml_transcript(body, format)?,
+        .Ttml => fail fetch_error(.UnsupportedFormat, "TTML transcript payloads are not supported yet"),
+        .Vtt => fail fetch_error(.UnsupportedFormat, "WebVTT transcript payloads are not supported yet"),
+        .Unknown => fail fetch_error(.UnsupportedFormat, "transcript payload format is unknown"),
+    }
+    combine_segments(raw)
+}
+
+pub fn fetch_transcript(
+    source: TranscriptSource,
+    selection: TranscriptSelection,
+    options: TranscriptFetchOptions,
+    fetch: app.http.Request -> std.Result<app.http.Response, app.http.HttpError>,
+) -> TranscriptDocument fails { TranscriptFetchError } {
+    let track = selection.track.clone()
+    let request = transcript_request(source, track, options)?
+    let response = try {
+        fetch(app.http.Request {
+            url: request.url.clone(),
+            method: "GET",
+            headers: [],
+            range: .None,
+            timeout_ms: 30000,
+        })?
+    } catch {
+        e => fail from_http_error(e),
+    }
+    if response.status < 200 || response.status >= 300 {
+        fail fetch_error(.HttpStatus, "HTTP status ${response.status}")
+    }
+    if response.body.len() > MAX_TRANSCRIPT_BODY_BYTES {
+        fail fetch_error(.ResponseTooLarge, "transcript payload exceeds ${MAX_TRANSCRIPT_BODY_BYTES} bytes")
+    }
+    let segments = parse_transcript_payload(response.body, request.format)?
+    TranscriptDocument {
+        language_code: track.language_code.clone(),
+        translation_language: request.translation_language.clone(),
+        segments: segments,
+    }
+}
