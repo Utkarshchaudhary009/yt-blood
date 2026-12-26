@@ -1550,6 +1550,7 @@ pub fn parse_player_response(text: str) -> YoutubeVideo fails { YoutubeError } {
         append_formats(field(root, "formats"), mut formats)?
         append_formats(field(root, "adaptiveFormats"), mut formats)?
     }
+    let transcript = parse_transcript_source(root)?
     if formats.is_empty() && hls_manifest_url is .None && dash_manifest_url is .None {
         fail youtube_error(.NoFormats, "player response has no formats")
     }
@@ -1557,7 +1558,6 @@ pub fn parse_player_response(text: str) -> YoutubeVideo fails { YoutubeError } {
         .Some(value) => value,
         .None => false,
     }
-    let transcript = parse_transcript_source(root)?
     YoutubeVideo {
         id,
         title,

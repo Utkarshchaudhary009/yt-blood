@@ -74,7 +74,10 @@ priv fn parse_translation_languages(
                         fail youtube_error(.InvalidPayload, "caption translation language must be an object")
                     }
                     let code = required_language_code(field(item, "languageCode"), "caption translation language code")?
-                    let name = text_content(field(item, "languageName"))
+                    let name = caption_text_field(
+                        field(item, "languageName"),
+                        "caption translation language name",
+                    )?
                     check_optional_len(
                         name,
                         app.transcript.MAX_TRANSCRIPT_LANGUAGE_NAME_BYTES,
@@ -94,15 +97,76 @@ priv fn parse_translation_languages(
     languages
 }
 
+priv fn caption_text_shape(value: std.json.Value) -> bool {
+    match value {
+        .Str { .. } => true,
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                if !caption_text_shape(items[i].clone()) {
+                    return false
+                }
+                i += 1
+            }
+            true
+        },
+        .Object { .. } => {
+            match field(value, "simpleText") {
+                .Some(inner) => return caption_text_shape(inner),
+                .None => {},
+            }
+            match field(value, "content") {
+                .Some(inner) => return caption_text_shape(inner),
+                .None => {},
+            }
+            match field(value, "text") {
+                .Some(inner) => return caption_text_shape(inner),
+                .None => {},
+            }
+            match field(value, "runs") {
+                .Some(.List { items }) => {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        if !caption_text_shape(items[i].clone()) {
+                            return false
+                        }
+                        i += 1
+                    }
+                    return true
+                },
+                .Some(_) => return false,
+                .None => {},
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn caption_text_field(
+    value: Option<std.json.Value>,
+    label: str,
+) -> Option<str> fails { YoutubeError } {
+    match value {
+        .Some(inner) => {
+            if !caption_text_shape(inner) {
+                fail youtube_error(.InvalidPayload, "${label} must be text")
+            }
+            text_value(inner)
+        },
+        .None => Option<str>.None,
+    }
+}
+
 priv fn parse_caption_track(
     track: std.json.Value,
 ) -> app.transcript.TranscriptTrack fails { YoutubeError } {
     let language_code = required_language_code(field(track, "languageCode"), "caption track language code")?
-    let language_name = text_content(field(track, "name"))
+    let language_name = caption_text_field(field(track, "name"), "caption track name")?
     check_optional_len(
         language_name,
         app.transcript.MAX_TRANSCRIPT_LANGUAGE_NAME_BYTES,
-        "caption track language name",
+        "caption track name",
     )?
     let track_id: Option<str> = match field(track, "vssId") {
         .Some(.Str { value }) => non_empty(value),
@@ -115,15 +179,19 @@ priv fn parse_caption_track(
             if value.is_empty() {
                 Option<str>.None
             } else {
-                validate_caption_url(value)?
-                Option<str>.Some(value.clone())
+                Option<str>.Some(normalize_caption_url(value)?)
             }
         },
         .Some(_) => fail youtube_error(.InvalidPayload, "caption track baseUrl must be a string"),
         .None => Option<str>.None,
     }
+    let explicit_format: Option<str> = match field(track, "fmt") {
+        .Some(.Str { value }) => non_empty(value),
+        .Some(_) => fail youtube_error(.InvalidPayload, "caption track fmt must be a string"),
+        .None => Option<str>.None,
+    }
     let kind = parse_caption_kind(field(track, "kind"), base_url)?
-    let format = caption_format(base_url)
+    let format = caption_format(explicit_format, base_url)
     let is_translatable = match field(track, "isTranslatable") {
         .Some(.Bool { value }) => value,
         .Some(_) => fail youtube_error(.InvalidPayload, "caption track isTranslatable must be a boolean"),
@@ -167,9 +235,44 @@ priv fn required_language_code(
     code
 }
 
+priv fn ci_equal_at(text: str, at: u64, lower_needle: str) -> bool {
+    if at + lower_needle.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lower_needle.len() {
+        if ascii_lower_byte(text.byte(at + i)) != lower_needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn http_scheme_length(url: str) -> u64 {
+    if ci_equal_at(url, 0, "https://") {
+        8
+    } else if ci_equal_at(url, 0, "http://") {
+        7
+    } else {
+        0
+    }
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    is_alpha_byte(b) || is_digit_byte(b) || b == '-' || b == '.' || b == '_' || b == '~' || b == '%'
+}
+
+priv fn normalize_caption_url(url: str) -> str fails { YoutubeError } {
+    validate_caption_url(url)?
+    let scheme_len = http_scheme_length(url)
+    "${ascii_lower(url[..scheme_len])}${url[scheme_len..]}"
+}
+
 priv fn validate_caption_url(url: str) -> () fails { YoutubeError } {
     check_len(url, MAX_URL_BYTES, "caption track URL")?
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    let scheme_len = http_scheme_length(url)
+    if scheme_len == 0 {
         fail youtube_error(.InvalidPayload, "caption track URL must be an absolute HTTP(S) URL")
     }
     let i: u64 = 0
@@ -179,6 +282,114 @@ priv fn validate_caption_url(url: str) -> () fails { YoutubeError } {
             fail youtube_error(.InvalidPayload, "caption track URL contains invalid characters")
         }
         i += 1
+    }
+    let authority_end = url.len()
+    let j = scheme_len
+    while j < url.len() {
+        let b = url.byte(j)
+        if b == '/' || b == '?' || b == '#' {
+            authority_end = j
+            break
+        }
+        j += 1
+    }
+    if authority_end <= scheme_len {
+        fail youtube_error(.InvalidPayload, "caption track URL must include a host")
+    }
+    let host_start = scheme_len
+    let k = scheme_len
+    while k < authority_end {
+        if url.byte(k) == '@' {
+            host_start = k + 1
+        }
+        k += 1
+    }
+    if host_start >= authority_end {
+        fail youtube_error(.InvalidPayload, "caption track URL must include a host")
+    }
+    if url.byte(host_start) == '[' {
+        let close = authority_end
+        let m = host_start + 1
+        while m < authority_end {
+            if url.byte(m) == ']' {
+                close = m
+                break
+            }
+            m += 1
+        }
+        if close == authority_end || close <= host_start + 1 {
+            fail youtube_error(.InvalidPayload, "caption track URL host is malformed")
+        }
+        let n = host_start + 1
+        let has_alnum = false
+        while n < close {
+            let b = url.byte(n)
+            if is_alpha_byte(b) || is_digit_byte(b) {
+                has_alnum = true
+            } else if b != ':' && b != '.' && b != '%' && b != '-' && b != '_' {
+                fail youtube_error(.InvalidPayload, "caption track URL host is malformed")
+            }
+            n += 1
+        }
+        if !has_alnum {
+            fail youtube_error(.InvalidPayload, "caption track URL host is malformed")
+        }
+        if close + 1 < authority_end {
+            if url.byte(close + 1) != ':' || close + 2 >= authority_end {
+                fail youtube_error(.InvalidPayload, "caption track URL port is malformed")
+            }
+            let p = close + 2
+            while p < authority_end {
+                if !is_digit_byte(url.byte(p)) {
+                    fail youtube_error(.InvalidPayload, "caption track URL port is malformed")
+                }
+                p += 1
+            }
+        }
+        return
+    }
+    let host_end = authority_end
+    let has_port = false
+    let p = host_start
+    while p < authority_end {
+        if url.byte(p) == ':' {
+            if has_port {
+                fail youtube_error(.InvalidPayload, "caption track URL host is malformed")
+            }
+            host_end = p
+            has_port = true
+        }
+        p += 1
+    }
+    if host_end <= host_start {
+        fail youtube_error(.InvalidPayload, "caption track URL must include a host")
+    }
+    let h = host_start
+    let has_alnum = false
+    while h < host_end {
+        let b = url.byte(h)
+        if !is_host_char(b) {
+            fail youtube_error(.InvalidPayload, "caption track URL host is malformed")
+        }
+        if is_alpha_byte(b) || is_digit_byte(b) {
+            has_alnum = true
+        }
+        h += 1
+    }
+    if !has_alnum {
+        fail youtube_error(.InvalidPayload, "caption track URL host is malformed")
+    }
+    if has_port {
+        if host_end + 1 >= authority_end {
+            fail youtube_error(.InvalidPayload, "caption track URL port is malformed")
+        }
+        let q = host_end + 1
+        while q < authority_end {
+            if !is_digit_byte(url.byte(q)) {
+                fail youtube_error(.InvalidPayload, "caption track URL port is malformed")
+            }
+            q += 1
+        }
     }
 }
 
@@ -202,42 +413,52 @@ priv fn parse_caption_kind(
     }
     match kind_value {
         .Some(value) => {
-            if ascii_lower(trim_owned(value)) == "asr" {
+            let kind = ascii_lower(trim_owned(value))
+            if kind == "asr" {
                 app.transcript.TranscriptKind.Auto
-            } else {
+            } else if kind == "manual" {
                 app.transcript.TranscriptKind.Manual
+            } else {
+                app.transcript.TranscriptKind.Unknown
             }
         },
         .None => app.transcript.TranscriptKind.Manual,
     }
 }
 
-priv fn caption_format(base_url: Option<str>) -> app.transcript.TranscriptFormat {
-    let raw = match base_url {
-        .Some(url) => query_param(url, "fmt"),
-        .None => Option<str>.None,
+priv fn parse_caption_format_token(raw: str) -> app.transcript.TranscriptFormat {
+    let fmt = ascii_lower(trim_owned(raw))
+    if fmt == "json3" {
+        app.transcript.TranscriptFormat.Json3
+    } else if fmt == "srv1" {
+        app.transcript.TranscriptFormat.Srv1
+    } else if fmt == "srv2" {
+        app.transcript.TranscriptFormat.Srv2
+    } else if fmt == "srv3" {
+        app.transcript.TranscriptFormat.Srv3
+    } else if fmt == "ttml" {
+        app.transcript.TranscriptFormat.Ttml
+    } else if fmt == "vtt" {
+        app.transcript.TranscriptFormat.Vtt
+    } else if fmt == "xml" {
+        app.transcript.TranscriptFormat.Xml
+    } else {
+        app.transcript.TranscriptFormat.Unknown
     }
-    match raw {
-        .Some(value) => {
-            let fmt = ascii_lower(trim_owned(value))
-            if fmt == "json3" {
-                app.transcript.TranscriptFormat.Json3
-            } else if fmt == "srv1" {
-                app.transcript.TranscriptFormat.Srv1
-            } else if fmt == "srv2" {
-                app.transcript.TranscriptFormat.Srv2
-            } else if fmt == "srv3" {
-                app.transcript.TranscriptFormat.Srv3
-            } else if fmt == "ttml" {
-                app.transcript.TranscriptFormat.Ttml
-            } else if fmt == "vtt" {
-                app.transcript.TranscriptFormat.Vtt
-            } else if fmt == "xml" {
-                app.transcript.TranscriptFormat.Xml
-            } else {
-                app.transcript.TranscriptFormat.Unknown
-            }
+}
+
+priv fn caption_format(
+    explicit: Option<str>,
+    base_url: Option<str>,
+) -> app.transcript.TranscriptFormat {
+    match explicit {
+        .Some(value) => parse_caption_format_token(value),
+        .None => match base_url {
+            .Some(url) => match query_param(url, "fmt") {
+                .Some(value) => parse_caption_format_token(value),
+                .None => app.transcript.TranscriptFormat.Srv1,
+            },
+            .None => app.transcript.TranscriptFormat.Unknown,
         },
-        .None => app.transcript.TranscriptFormat.Xml,
     }
 }

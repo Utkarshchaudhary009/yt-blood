@@ -4,6 +4,7 @@ namespace app.transcript
 pub enum TranscriptKind {
     Manual
     Auto
+    Unknown
 }
 
 @derive(Copy, Eq, Show)
@@ -37,7 +38,7 @@ pub struct TranscriptTrack {
     pub language_code: str
     pub language_name: Option<str> = .None
     pub kind: TranscriptKind = .Manual
-    pub format: TranscriptFormat = .Xml
+    pub format: TranscriptFormat = .Unknown
     pub available: bool = false
     pub is_translatable: bool = false
 }

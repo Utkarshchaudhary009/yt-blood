@@ -183,7 +183,7 @@ test "player_captions fixture maps manual, auto, unavailable tracks and translat
         assert unavailable.language_code == "fr"
         assert unavailable.language_name == .Some("French (unavailable)")
         assert unavailable.kind == app.transcript.TranscriptKind.Manual
-        assert unavailable.format == app.transcript.TranscriptFormat.Xml
+        assert unavailable.format == app.transcript.TranscriptFormat.Unknown
         assert !unavailable.available
         assert !unavailable.is_translatable
 
@@ -296,6 +296,19 @@ priv fn player_with_captions(captions: str) -> str {
     "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"Caption Metadata\"},\"streamingData\":{\"hlsManifestUrl\":\"https://media.example.test/live.m3u8\"},\"captions\":${captions}}"
 }
 
+priv fn caption_array(entry: str, count: u64) -> str {
+    let out: str = "["
+    let i: u64 = 0
+    while i < count {
+        if i > 0 {
+            out = "${out},"
+        }
+        out = "${out}${entry}"
+        i += 1
+    }
+    "${out}]"
+}
+
 test "inline malformed caption metadata returns invalid payload" {
     let cases: Vec<str> = [
         "\"not-an-object\"",
@@ -309,8 +322,21 @@ test "inline malformed caption metadata returns invalid payload" {
         "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://captions.example.test/t?v=x\",\"languageCode\":\"en\",\"isTranslatable\":\"yes\"}]}}",
         "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"file:///tmp/captions.xml\",\"languageCode\":\"en\"}]}}",
         "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[],\"translationLanguages\":[{\"languageName\":{\"simpleText\":\"German\"}}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://\",\"languageCode\":\"en\"}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"http://\",\"languageCode\":\"en\"}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https:///path\",\"languageCode\":\"en\"}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://?x=1\",\"languageCode\":\"en\"}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://:443/path\",\"languageCode\":\"en\"}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://host:abc/path\",\"languageCode\":\"en\"}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://[::1\",\"languageCode\":\"en\"}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://bad!host/path\",\"languageCode\":\"en\"}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://captions.example.test/t?v=x\",\"languageCode\":\"en\",\"name\":5}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://captions.example.test/t?v=x\",\"languageCode\":\"en\",\"name\":{}}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://captions.example.test/t?v=x\",\"languageCode\":\"en\",\"name\":{\"runs\":\"bad\"}}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[],\"translationLanguages\":[{\"languageCode\":\"de\",\"languageName\":5}]}}",
+        "{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://captions.example.test/t?v=x\",\"languageCode\":\"en\",\"fmt\":5}]}}",
     ]
-    assert cases.len() == 11
+    assert cases.len() == 24
     let i: u64 = 0
     while i < cases.len() {
         match player_error_for(player_with_captions(cases[i].clone())) {
@@ -324,47 +350,62 @@ test "inline malformed caption metadata returns invalid payload" {
     }
 }
 
-test "caption kind and format fall back to timedtext query metadata" {
-    let body = player_with_captions("{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://captions.example.test/t?v=x&fmt=vtt&kind=asr\",\"languageCode\":\"en\"},{\"baseUrl\":\"https://captions.example.test/t?v=x&fmt=weird\",\"languageCode\":\"en\"}]}}")
+test "malformed caption metadata fails before no-formats check" {
+    let body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"noformats\",\"title\":\"No Formats\"},\"captions\":{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"languageCode\":\"en\",\"name\":5}]}}}"
+    match player_error_for(body) {
+        .Some(value) => {
+            assert value.kind == .InvalidPayload
+            assert value.message.contains("caption")
+        },
+        .None => assert false,
+    }
+}
+
+test "caption URLs accept case-insensitive schemes and normalize them" {
+    let body = player_with_captions("{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"HTTPS://Captions.Example.Test/api/timedtext?v=x&fmt=json3\",\"languageCode\":\"en\"},{\"baseUrl\":\"Http://captions.example.test/t?v=x&fmt=vtt\",\"languageCode\":\"fr\"}]}}")
+    let video = app.youtube.parse_player_response(body)?
+    let source = video.transcript
+    assert source.tracks[0].url == .Some("https://Captions.Example.Test/api/timedtext?v=x&fmt=json3")
+    assert source.tracks[0].format == app.transcript.TranscriptFormat.Json3
+    assert source.tracks[1].url == .Some("http://captions.example.test/t?v=x&fmt=vtt")
+    assert source.tracks[1].format == app.transcript.TranscriptFormat.Vtt
+}
+
+test "caption kind and format prefer explicit metadata and fall back to timedtext query metadata" {
+    let body = player_with_captions("{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://captions.example.test/t?v=x&fmt=vtt&kind=asr\",\"languageCode\":\"en\"},{\"baseUrl\":\"https://captions.example.test/t?v=x&fmt=weird\",\"languageCode\":\"en\"},{\"baseUrl\":\"https://captions.example.test/t?v=x&fmt=vtt&kind=asr\",\"kind\":\"manual\",\"fmt\":\"json3\",\"languageCode\":\"fr\"},{\"baseUrl\":\"https://captions.example.test/t?v=x\",\"languageCode\":\"de\"},{\"baseUrl\":\"https://captions.example.test/t?v=x&kind=forced\",\"languageCode\":\"it\"}]}}")
     let video = app.youtube.parse_player_response(body)?
     let source = video.transcript
     assert source.availability == app.transcript.TranscriptAvailability.Available
-    assert source.tracks.len() == 2
+    assert source.tracks.len() == 5
     assert source.tracks[0].kind == app.transcript.TranscriptKind.Auto
     assert source.tracks[0].format == app.transcript.TranscriptFormat.Vtt
     assert source.tracks[1].kind == app.transcript.TranscriptKind.Manual
     assert source.tracks[1].format == app.transcript.TranscriptFormat.Unknown
+    assert source.tracks[2].kind == app.transcript.TranscriptKind.Manual
+    assert source.tracks[2].format == app.transcript.TranscriptFormat.Json3
+    assert source.tracks[3].kind == app.transcript.TranscriptKind.Manual
+    assert source.tracks[3].format == app.transcript.TranscriptFormat.Srv1
+    assert source.tracks[4].kind == app.transcript.TranscriptKind.Unknown
+    assert source.tracks[4].format == app.transcript.TranscriptFormat.Srv1
 }
 
-test "caption metadata bounds reject too many tracks and translation languages" {
-    let tracks: str = "["
-    let i: u64 = 0
-    while i < 257 {
-        if i > 0 {
-            tracks = "${tracks},"
-        }
-        tracks = "${tracks}{\"languageCode\":\"en\"}"
-        i += 1
-    }
-    tracks = "${tracks}]"
-    match player_error_for(player_with_captions("{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":${tracks}}}")) {
+test "caption metadata bounds accept exact limits and reject overflow" {
+    let tracks_ok = caption_array("{\"languageCode\":\"en\"}", 256)
+    let video = app.youtube.parse_player_response(player_with_captions("{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":${tracks_ok}}}"))?
+    assert video.transcript.tracks.len() == 256
+    let languages_ok = caption_array("{\"languageCode\":\"en\"}", 256)
+    let languages_video = app.youtube.parse_player_response(player_with_captions("{\"playerCaptionsTracklistRenderer\":{\"translationLanguages\":${languages_ok}}}"))?
+    assert languages_video.transcript.translation_languages.len() == 256
+    let tracks_over = caption_array("{\"languageCode\":\"en\"}", 257)
+    match player_error_for(player_with_captions("{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":${tracks_over}}}")) {
         .Some(value) => {
             assert value.kind == .TooManyEntries
             assert value.message.contains("caption track count")
         },
         .None => assert false,
     }
-    let languages: str = "["
-    i = 0
-    while i < 257 {
-        if i > 0 {
-            languages = "${languages},"
-        }
-        languages = "${languages}{\"languageCode\":\"en\"}"
-        i += 1
-    }
-    languages = "${languages}]"
-    match player_error_for(player_with_captions("{\"playerCaptionsTracklistRenderer\":{\"translationLanguages\":${languages}}}")) {
+    let languages_over = caption_array("{\"languageCode\":\"en\"}", 257)
+    match player_error_for(player_with_captions("{\"playerCaptionsTracklistRenderer\":{\"translationLanguages\":${languages_over}}}")) {
         .Some(value) => {
             assert value.kind == .TooManyEntries
             assert value.message.contains("translation language count")
