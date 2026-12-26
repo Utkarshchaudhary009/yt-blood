@@ -24,6 +24,13 @@
                       },
                       "lengthText": { "simpleText": "3:45" },
                       "viewCountText": { "simpleText": "1,234 views" },
+                      "detailedMetadataSnippets": [
+                        {
+                          "snippetText": {
+                            "runs": [{ "text": "Fixture video description" }]
+                          }
+                        }
+                      ],
                       "thumbnail": {
                         "thumbnails": [
                           {

@@ -255,6 +255,14 @@ priv fn feed_notice_text(v: std.json.Value) -> Option<str> {
         .Some(value) => return .Some(value),
         .None => {},
     }
+    match text_content(field(v, "message")) {
+        .Some(value) => return .Some(value),
+        .None => {},
+    }
+    match text_content(field(v, "feedback")) {
+        .Some(value) => return .Some(value),
+        .None => {},
+    }
     text_content(field(v, "title"))
 }
 
@@ -279,50 +287,70 @@ priv fn feed_apply_notice(
     (next_notice, next_rate)
 }
 
+priv fn feed_is_alert_key(key: str) -> bool {
+    if key == "alertRenderer" {
+        return true
+    }
+    if key == "alertWithButtonRenderer" {
+        return true
+    }
+    if key == "errorRenderer" {
+        return true
+    }
+    if key == "showActionFeedbackCommand" {
+        return true
+    }
+    if key == "feedbackRenderer" {
+        return true
+    }
+    key == "messageRenderer"
+}
+
+priv fn feed_scan_alerts_node(
+    v: std.json.Value,
+    depth: u64,
+    notice: Option<str>,
+    rate_limited: bool,
+) -> (Option<str>, bool) {
+    let next_notice = notice.clone()
+    let next_rate = rate_limited
+    if depth > MAX_WALK_DEPTH {
+        return (next_notice, next_rate)
+    }
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                let node = values[i].clone()
+                if feed_is_alert_key(key) {
+                    let scan = feed_apply_notice(next_notice, next_rate, node)
+                    next_notice = scan.0
+                    next_rate = scan.1
+                } else {
+                    let scan = feed_scan_alerts_node(node, depth + 1, next_notice, next_rate)
+                    next_notice = scan.0
+                    next_rate = scan.1
+                }
+                i += 1
+            }
+        },
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let scan = feed_scan_alerts_node(items[i].clone(), depth + 1, next_notice, next_rate)
+                next_notice = scan.0
+                next_rate = scan.1
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    (next_notice, next_rate)
+}
+
 priv fn feed_scan_alerts(root: std.json.Value) -> (Option<str>, bool) {
-    let notice: Option<str> = .None
-    let rate_limited = false
-    match field(root, "alerts") {
-        .Some(.List { items }) => {
-            let i: u64 = 0
-            while i < items.len() {
-                let item = items[i].clone()
-                let renderer = match field(item, "alertRenderer") {
-                    .Some(value) => Option<std.json.Value>.Some(value),
-                    .None => field(item, "alertWithButtonRenderer"),
-                }
-                match renderer {
-                    .Some(node) => {
-                        let scan = feed_apply_notice(notice, rate_limited, node)
-                        notice = scan.0
-                        rate_limited = scan.1
-                    },
-                    .None => {},
-                }
-                i += 1
-            }
-        },
-        _ => {},
-    }
-    match field2(root, "errorScreen", "errors") {
-        .Some(.List { items }) => {
-            let i: u64 = 0
-            while i < items.len() {
-                let item = items[i].clone()
-                match field(item, "errorRenderer") {
-                    .Some(node) => {
-                        let scan = feed_apply_notice(notice, rate_limited, node)
-                        notice = scan.0
-                        rate_limited = scan.1
-                    },
-                    .None => {},
-                }
-                i += 1
-            }
-        },
-        _ => {},
-    }
-    (notice, rate_limited)
+    feed_scan_alerts_node(root, 0, Option<str>.None, false)
 }
 
 priv fn feed_find_empty_notice(v: std.json.Value, depth: u64) -> Option<str> {
@@ -408,18 +436,22 @@ priv fn feed_find_continuation(v: std.json.Value, depth: u64) -> Option<str> fai
             while i < keys.len() {
                 let key = keys[i].clone()
                 if key == "continuationItemRenderer" {
-                    match feed_continuation_token(values[i].clone())? {
-                        .Some(token) => {
-                            found = Option<str>.Some(token)
-                        },
-                        .None => {},
+                    if found is .None {
+                        match feed_continuation_token(values[i].clone())? {
+                            .Some(token) => {
+                                found = Option<str>.Some(token)
+                            },
+                            .None => {},
+                        }
                     }
                 } else if key != "continuationCommand" {
-                    match feed_find_continuation(values[i].clone(), depth + 1)? {
-                        .Some(token) => {
-                            found = Option<str>.Some(token)
-                        },
-                        .None => {},
+                    if found is .None {
+                        match feed_find_continuation(values[i].clone(), depth + 1)? {
+                            .Some(token) => {
+                                found = Option<str>.Some(token)
+                            },
+                            .None => {},
+                        }
                     }
                 }
                 i += 1
@@ -430,11 +462,13 @@ priv fn feed_find_continuation(v: std.json.Value, depth: u64) -> Option<str> fai
             let found: Option<str> = .None
             let i: u64 = 0
             while i < items.len() {
-                match feed_find_continuation(items[i].clone(), depth + 1)? {
-                    .Some(token) => {
-                        found = Option<str>.Some(token)
-                    },
-                    .None => {},
+                if found is .None {
+                    match feed_find_continuation(items[i].clone(), depth + 1)? {
+                        .Some(token) => {
+                            found = Option<str>.Some(token)
+                        },
+                        .None => {},
+                    }
                 }
                 i += 1
             }
@@ -569,6 +603,38 @@ priv fn feed_video_upcoming_start(v: std.json.Value) -> Option<u64> {
     json_u64_opt(field2(v, "upcomingEventData", "startTime"))
 }
 
+priv fn feed_byline_channel_id(v: std.json.Value) -> Option<str> {
+    match feed_text_browse_id(field(v, "ownerText")) {
+        .Some(value) => Option<str>.Some(value),
+        .None => match feed_text_browse_id(field(v, "shortBylineText")) {
+            .Some(value) => Option<str>.Some(value),
+            .None => feed_text_browse_id(field(v, "longBylineText")),
+        },
+    }
+}
+
+priv fn feed_video_description(v: std.json.Value) -> Option<str> {
+    match text_content(field(v, "descriptionSnippet")) {
+        .Some(value) => return .Some(value),
+        .None => {},
+    }
+    match field(v, "detailedMetadataSnippets") {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                let snippet = items[i].clone()
+                match text_content(field(snippet, "snippetText")) {
+                    .Some(value) => return .Some(value),
+                    .None => {},
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    text_content(field(v, "description"))
+}
+
 priv fn feed_parse_video_renderer(v: std.json.Value) -> Option<YoutubeFeedEntry> fails { YoutubeError } {
     let id = match json_str_opt(field(v, "videoId")) {
         .Some(value) => value,
@@ -594,14 +660,10 @@ priv fn feed_parse_video_renderer(v: std.json.Value) -> Option<YoutubeFeedEntry>
         },
     }
     check_optional_len(uploader, MAX_UPLOADER_BYTES, "feed entry uploader")?
-    let channel_id: Option<str> = match feed_text_browse_id(field(v, "ownerText")) {
-        .Some(value) => Option<str>.Some(value),
-        .None => match feed_text_browse_id(field(v, "shortBylineText")) {
-            .Some(value) => Option<str>.Some(value),
-            .None => feed_text_browse_id(field(v, "longBylineText")),
-        },
-    }
+    let channel_id = feed_byline_channel_id(v)
     check_optional_len(channel_id, MAX_ID_BYTES, "feed entry channel id")?
+    let description = feed_video_description(v)
+    check_optional_len(description, MAX_DESCRIPTION_BYTES, "feed entry description")?
     let duration: Option<u64> = match text_content(field(v, "lengthText")) {
         .Some(value) => parse_duration_text(value),
         .None => Option<u64>.None,
@@ -631,7 +693,7 @@ priv fn feed_parse_video_renderer(v: std.json.Value) -> Option<YoutubeFeedEntry>
         kind,
         uploader,
         channel_id,
-        description: Option<str>.None,
+        description,
         duration,
         view_count,
         subscriber_count: Option<u64>.None,
@@ -771,20 +833,111 @@ priv fn feed_parse_classic_video(v: std.json.Value) -> Option<YoutubeFeedEntry> 
         .Some(value) => value,
         .None => return .None,
     }
+    let channel_id = feed_byline_channel_id(v)
+    check_optional_len(channel_id, MAX_ID_BYTES, "feed entry channel id")?
+    let description = feed_video_description(v)
+    check_optional_len(description, MAX_DESCRIPTION_BYTES, "feed entry description")?
+    let thumbnails = feed_parse_entry_thumbnails(v)?
     Option<YoutubeFeedEntry>.Some(YoutubeFeedEntry {
         id: entry.id,
         title: entry.title,
         kind: FeedEntryKind.Video,
         uploader: entry.uploader,
-        channel_id: Option<str>.None,
-        description: Option<str>.None,
+        channel_id,
+        description,
         duration: entry.duration,
         view_count: entry.view_count,
         subscriber_count: Option<u64>.None,
         video_count: Option<u64>.None,
         scheduled_start: Option<u64>.None,
-        thumbnails: [],
+        thumbnails,
     })
+}
+
+priv fn feed_lockup_thumbnails(v: std.json.Value) -> Vec<YoutubeThumbnail> fails { YoutubeError } {
+    let out: Vec<YoutubeThumbnail> = []
+    let primary: Vec<YoutubeThumbnail> = match field3(v, "contentImage", "thumbnailViewModel", "image") {
+        .Some(image) => parse_thumbnails(field(image, "sources"))?,
+        .None => [],
+    }
+    out = append_unique_thumbnails(out, primary)
+    let fallback = feed_parse_entry_thumbnails(v)?
+    append_unique_thumbnails(out, fallback)
+}
+
+priv fn feed_lockup_markers(
+    v: std.json.Value,
+    depth: u64,
+    is_live: bool,
+    is_scheduled: bool,
+    scheduled_start: Option<u64>,
+) -> (bool, bool, Option<u64>) {
+    let next_live = is_live
+    let next_scheduled = is_scheduled
+    let next_start = scheduled_start
+    if depth > MAX_WALK_DEPTH {
+        return (next_live, next_scheduled, next_start)
+    }
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                let node = values[i].clone()
+                if key == "metadataBadgeRenderer"
+                    || key == "thumbnailOverlayTimeStatusRenderer"
+                    || key == "thumbnailBadgeViewModel"
+                {
+                    let style = match json_str_opt(field(node, "style")) {
+                        .Some(value) => ascii_lower(value),
+                        .None => "",
+                    }
+                    let badge_style = match json_str_opt(field(node, "badgeStyle")) {
+                        .Some(value) => ascii_lower(value),
+                        .None => "",
+                    }
+                    let text = match text_content(field(node, "text")) {
+                        .Some(value) => ascii_lower(value),
+                        .None => "",
+                    }
+                    if style.contains("live") || badge_style.contains("live") || text == "live" || text.contains("live now") {
+                        next_live = true
+                    }
+                    if style.contains("upcoming") || badge_style.contains("upcoming") || text == "upcoming" || text.contains("upcoming") || text.contains("scheduled") {
+                        next_scheduled = true
+                    }
+                } else if key == "upcomingEventData" {
+                    match json_u64_opt(field(node, "startTime")) {
+                        .Some(start) => {
+                            next_scheduled = true
+                            if next_start is .None {
+                                next_start = Option<u64>.Some(start)
+                            }
+                        },
+                        .None => {},
+                    }
+                } else {
+                    let scan = feed_lockup_markers(node, depth + 1, next_live, next_scheduled, next_start)
+                    next_live = scan.0
+                    next_scheduled = scan.1
+                    next_start = scan.2
+                }
+                i += 1
+            }
+        },
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let scan = feed_lockup_markers(items[i].clone(), depth + 1, next_live, next_scheduled, next_start)
+                next_live = scan.0
+                next_scheduled = scan.1
+                next_start = scan.2
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    (next_live, next_scheduled, next_start)
 }
 
 priv fn feed_parse_lockup(v: std.json.Value) -> Option<YoutubeFeedEntry> fails { YoutubeError } {
@@ -794,6 +947,15 @@ priv fn feed_parse_lockup(v: std.json.Value) -> Option<YoutubeFeedEntry> fails {
         .None => std.json.Value.Null,
     }
     let rows = field3(metadata, "metadata", "contentMetadataViewModel", "metadataRows")
+    let uploader_pair = match rows.clone() {
+        .Some(value) => scan_lockup_uploader(value),
+        .None => (Option<str>.None, Option<str>.None),
+    }
+    let uploader = uploader_pair.0
+    let channel_id = uploader_pair.1
+    check_optional_len(uploader, MAX_UPLOADER_BYTES, "feed entry uploader")?
+    check_optional_len(channel_id, MAX_ID_BYTES, "feed entry channel id")?
+    let thumbnails = feed_lockup_thumbnails(v)?
     if content_type == "LOCKUP_CONTENT_TYPE_PLAYLIST" {
         let id = match json_str_opt(field(v, "contentId")) {
             .Some(value) => value,
@@ -808,12 +970,6 @@ priv fn feed_parse_lockup(v: std.json.Value) -> Option<YoutubeFeedEntry> fails {
             .None => id.clone(),
         }
         check_len(title, MAX_TITLE_BYTES, "feed entry title")?
-        let uploader_pair = match rows.clone() {
-            .Some(value) => scan_lockup_uploader(value),
-            .None => (Option<str>.None, Option<str>.None),
-        }
-        let uploader = uploader_pair.0
-        check_optional_len(uploader, MAX_UPLOADER_BYTES, "feed entry uploader")?
         let view_count: Option<u64> = match rows {
             .Some(value) => scan_lockup_views(value),
             .None => Option<u64>.None,
@@ -823,33 +979,43 @@ priv fn feed_parse_lockup(v: std.json.Value) -> Option<YoutubeFeedEntry> fails {
             title,
             kind: FeedEntryKind.Playlist,
             uploader,
-            channel_id: Option<str>.None,
+            channel_id,
             description: Option<str>.None,
             duration: Option<u64>.None,
             view_count,
             subscriber_count: Option<u64>.None,
             video_count: Option<u64>.None,
             scheduled_start: Option<u64>.None,
-            thumbnails: [],
+            thumbnails,
         })
     }
     let entry = match parse_lockup_entry(v)? {
         .Some(value) => value,
         .None => return .None,
     }
+    let markers = feed_lockup_markers(v, 0, false, false, Option<u64>.None)
+    let scheduled_start = markers.2
+    let is_scheduled = markers.1 || scheduled_start is .Some(_)
+    let kind: FeedEntryKind = if markers.0 {
+        FeedEntryKind.Live
+    } else if is_scheduled {
+        FeedEntryKind.Scheduled
+    } else {
+        FeedEntryKind.Video
+    }
     Option<YoutubeFeedEntry>.Some(YoutubeFeedEntry {
         id: entry.id,
         title: entry.title,
-        kind: FeedEntryKind.Video,
+        kind,
         uploader: entry.uploader,
-        channel_id: Option<str>.None,
+        channel_id,
         description: Option<str>.None,
         duration: entry.duration,
         view_count: entry.view_count,
         subscriber_count: Option<u64>.None,
         video_count: Option<u64>.None,
-        scheduled_start: Option<u64>.None,
-        thumbnails: [],
+        scheduled_start,
+        thumbnails,
     })
 }
 

@@ -1,0 +1,249 @@
+{
+  "contents": [
+    {
+      "lockupViewModel": {
+        "contentId": "locklive1",
+        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+        "contentImage": {
+          "thumbnailViewModel": {
+            "image": {
+              "sources": [
+                {
+                  "url": "https://i.ytimg.example.test/locklive1.jpg",
+                  "width": 360,
+                  "height": 202
+                }
+              ]
+            },
+            "overlays": [
+              {
+                "thumbnailOverlayBadgeViewModel": {
+                  "thumbnailBadges": [
+                    {
+                      "thumbnailBadgeViewModel": {
+                        "text": "LIVE",
+                        "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE_NOW"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "metadata": {
+          "lockupMetadataViewModel": {
+            "title": {
+              "content": "Lockup Live"
+            },
+            "metadata": {
+              "contentMetadataViewModel": {
+                "metadataRows": [
+                  {
+                    "metadataParts": [
+                      {
+                        "text": {
+                          "content": "Lockup Channel",
+                          "commandRuns": [
+                            {
+                              "onTap": {
+                                "innertubeCommand": {
+                                  "browseEndpoint": {
+                                    "browseId": "UClockchan"
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "lockupViewModel": {
+        "contentId": "locksoon1",
+        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+        "contentImage": {
+          "thumbnailViewModel": {
+            "image": {
+              "sources": [
+                {
+                  "url": "https://i.ytimg.example.test/locksoon1.jpg",
+                  "width": 360,
+                  "height": 202
+                }
+              ]
+            },
+            "overlays": [
+              {
+                "thumbnailOverlayTimeStatusRenderer": {
+                  "style": "UPCOMING",
+                  "text": {
+                    "simpleText": "UPCOMING"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "upcomingEventData": {
+          "startTime": "1800000000"
+        },
+        "metadata": {
+          "lockupMetadataViewModel": {
+            "title": {
+              "content": "Lockup Scheduled"
+            },
+            "metadata": {
+              "contentMetadataViewModel": {
+                "metadataRows": [
+                  {
+                    "metadataParts": [
+                      {
+                        "text": {
+                          "content": "Lockup Channel",
+                          "commandRuns": [
+                            {
+                              "onTap": {
+                                "innertubeCommand": {
+                                  "browseEndpoint": {
+                                    "browseId": "UClockchan"
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "lockupViewModel": {
+        "contentId": "PLlockup01",
+        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+        "contentImage": {
+          "thumbnailViewModel": {
+            "image": {
+              "sources": [
+                {
+                  "url": "https://i.ytimg.example.test/PLlockup01.jpg",
+                  "width": 360,
+                  "height": 202
+                }
+              ]
+            }
+          }
+        },
+        "metadata": {
+          "lockupMetadataViewModel": {
+            "title": {
+              "content": "Lockup Playlist"
+            },
+            "metadata": {
+              "contentMetadataViewModel": {
+                "metadataRows": [
+                  {
+                    "metadataParts": [
+                      {
+                        "text": {
+                          "content": "Playlist Channel",
+                          "commandRuns": [
+                            {
+                              "onTap": {
+                                "innertubeCommand": {
+                                  "browseEndpoint": {
+                                    "browseId": "UClockplaylist"
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "metadataParts": [
+                      {
+                        "text": {
+                          "content": "12 videos"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "playlistVideoRenderer": {
+        "videoId": "classicvid1",
+        "title": {
+          "simpleText": "Classic Video"
+        },
+        "shortBylineText": {
+          "runs": [
+            {
+              "text": "Classic Channel",
+              "navigationEndpoint": {
+                "browseEndpoint": {
+                  "browseId": "UCclassic"
+                }
+              }
+            }
+          ]
+        },
+        "lengthText": {
+          "simpleText": "4:05"
+        },
+        "viewCountText": {
+          "simpleText": "77 views"
+        },
+        "thumbnail": {
+          "thumbnails": [
+            {
+              "url": "https://i.ytimg.example.test/classicvid1.jpg",
+              "width": 360,
+              "height": 202
+            }
+          ]
+        }
+      }
+    },
+    {
+      "continuationItemRenderer": {
+        "continuationEndpoint": {
+          "continuationCommand": {
+            "token": "FIRST_TOKEN"
+          }
+        }
+      }
+    },
+    {
+      "continuationItemRenderer": {
+        "continuationEndpoint": {
+          "continuationCommand": {
+            "token": "SECOND_TOKEN"
+          }
+        }
+      }
+    }
+  ]
+}

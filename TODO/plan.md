@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: P00-P20 are complete; P21-P39 are pending.
+Status: P00-P21 are complete; P22-P39 are pending.
 
 Every phase is one PR off up-to-date `main`, budgeted at 1 hour or less, and ticks its
 checkbox in the same PR. If a phase exceeds that budget, split it and update this file

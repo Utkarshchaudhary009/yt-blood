@@ -70,6 +70,7 @@ test "search response maps video, live, scheduled, channel, and playlist entries
         assert normal.channel_id == .Some("UCsearchchan")
         assert normal.duration == .Some(225)
         assert normal.view_count == .Some(1234)
+        assert normal.description == .Some("Fixture video description")
         assert normal.scheduled_start == .None
         assert normal.thumbnails.len() == 1
 
@@ -198,6 +199,15 @@ test "empty and rate-limited feed states are classified" {
         assert rate_pager.empty == false
         assert rate_pager.notice == .Some("Too many requests. Try again later.")
         assert app.youtube.feed_pager_has_next(rate_pager) == false
+
+        let nested_body = "{\"onResponseReceivedActions\":[{\"showActionFeedbackCommand\":{\"message\":{\"simpleText\":\"Too many requests. Try again later.\"}}}],\"contents\":[]}"
+        let nested_page = app.youtube.parse_continuation_response(nested_body)?
+        assert nested_page.rate_limited
+        assert nested_page.empty == false
+        assert nested_page.notice == .Some("Too many requests. Try again later.")
+        let nested_pager = app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions {})?
+        app.youtube.feed_pager_accept(mut nested_pager, nested_page)?
+        assert nested_pager.stop_reason == .Some(.RateLimited)
     }
 }
 
@@ -312,4 +322,47 @@ test "feed entries map overlay-only statuses and microformat channel fallback" {
     assert channel.thumbnails[0].url == "https://i.ytimg.example.test/micro.jpg"
     assert channel.page.empty
     assert channel.page.notice == .None
+}
+
+test "alternate renderers preserve metadata and choose first continuation" {
+    provide { std.sys.Host } {
+        let body = feed_test_fixture("tests/fixtures/youtube/feed_alternate.json")?
+        let page = app.youtube.parse_feed_response(body)?
+        assert page.continuation == .Some("FIRST_TOKEN")
+        assert page.entries.len() == 4
+
+        let live = page.entries[0]
+        assert live.id == "locklive1"
+        assert live.kind == .Live
+        assert live.title == "Lockup Live"
+        assert live.uploader == .Some("Lockup Channel")
+        assert live.channel_id == .Some("UClockchan")
+        assert live.thumbnails.len() == 1
+        assert live.thumbnails[0].url == "https://i.ytimg.example.test/locklive1.jpg"
+
+        let scheduled = page.entries[1]
+        assert scheduled.id == "locksoon1"
+        assert scheduled.kind == .Scheduled
+        assert scheduled.scheduled_start == .Some(1800000000)
+        assert scheduled.channel_id == .Some("UClockchan")
+        assert scheduled.thumbnails.len() == 1
+
+        let playlist = page.entries[2]
+        assert playlist.id == "PLlockup01"
+        assert playlist.kind == .Playlist
+        assert playlist.uploader == .Some("Playlist Channel")
+        assert playlist.channel_id == .Some("UClockplaylist")
+        assert playlist.thumbnails.len() == 1
+        assert playlist.thumbnails[0].url == "https://i.ytimg.example.test/PLlockup01.jpg"
+
+        let classic = page.entries[3]
+        assert classic.id == "classicvid1"
+        assert classic.kind == .Video
+        assert classic.uploader == .Some("Classic Channel")
+        assert classic.channel_id == .Some("UCclassic")
+        assert classic.duration == .Some(245)
+        assert classic.view_count == .Some(77)
+        assert classic.thumbnails.len() == 1
+        assert classic.thumbnails[0].url == "https://i.ytimg.example.test/classicvid1.jpg"
+    }
 }
