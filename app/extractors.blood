@@ -435,8 +435,6 @@ priv fn default_auth_cookie_names() -> Vec<str> {
     names.push("token")
     names.push("access_token")
     names.push("refresh_token")
-    names.push("login")
-    names.push("logged_in")
     names.push("sapisid")
     names.push("apisid")
     names.push("hsid")

@@ -1099,7 +1099,9 @@ test "consent controls override existing cookies and reject remains explicit" {
     assert accepted[0].1.contains("SOCS=CAI")
     assert !accepted[0].1.contains("CONSENT=NO")
 
-    let rejected = with_consent_cookies(headers, .Reject)
+    let accepted_headers: Vec<(str, str)> = []
+    accepted_headers.push(("Cookie", "sid=abc; CONSENT=YES+cb; theme=dark; SOCS=CAI"))
+    let rejected = with_consent_cookies(accepted_headers, .Reject)
     assert rejected.len() == 1
     assert rejected[0].1.contains("sid=abc")
     assert rejected[0].1.contains("theme=dark")
@@ -1122,6 +1124,8 @@ test "authentication ignores preference cookies and honors declared credential n
     let pref = extraction_options(
         app.options.parse([])?,
         .Some("fixture.example	FALSE	/	TRUE	0	theme	dark
+fixture.example	FALSE	/	TRUE	0	logged_in	false
+fixture.example	FALSE	/	TRUE	0	login	false
 "),
         .None,
     )?
