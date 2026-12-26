@@ -1424,7 +1424,27 @@ priv fn finalize_dash_representation(
     let final_segs = if rep_has_template {
         build_template_segments(rep_template, rep_base, rep_id, rep_bw)?
     } else if !rep_segments.is_empty() {
-        rep_segments.clone()
+        let segs = rep_segments.clone()
+        let has_media = false
+        let si: u64 = 0
+        while si < segs.len() {
+            if !segs[si].is_init {
+                has_media = true
+                break
+            }
+            si += 1
+        }
+        if !has_media {
+            segs.push(ManifestSegment {
+                sequence: 1,
+                url: rep_base.clone(),
+                duration_ms: .None,
+                byte_range: .None,
+                key: .None,
+                is_init: false,
+            })
+        }
+        segs
     } else {
         let single: Vec<ManifestSegment> = []
         single.push(ManifestSegment {
