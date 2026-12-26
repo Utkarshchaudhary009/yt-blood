@@ -198,3 +198,12 @@ test "playlist classic renderer fixture parses entry" {
         assert entry.view_count == .Some(1200000)
     }
 }
+
+
+test "manifest-only player response exposes manifest URLs" {
+    let body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"live123\",\"title\":\"Live\"},\"streamingData\":{\"hlsManifestUrl\":\"https://media.example.test/live.m3u8\"}}"
+    let video = app.youtube.parse_player_response(body)?
+    assert video.id == "live123"
+    assert video.formats.is_empty()
+    assert video.hls_manifest_url == .Some("https://media.example.test/live.m3u8")
+}
