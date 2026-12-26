@@ -1,0 +1,35 @@
+{
+  "onResponseReceivedActions": [
+    {
+      "appendContinuationItemsAction": {
+        "continuationItems": [
+          {
+            "videoRenderer": {
+              "videoId": "pagevid2",
+              "title": { "simpleText": "Page One B Duplicate" },
+              "ownerText": { "simpleText": "Feed Channel" },
+              "lengthText": { "simpleText": "2:00" },
+              "viewCountText": { "simpleText": "200 views" }
+            }
+          },
+          {
+            "videoRenderer": {
+              "videoId": "pagevid3",
+              "title": { "simpleText": "Page Two C" },
+              "ownerText": { "simpleText": "Feed Channel" },
+              "lengthText": { "simpleText": "3:00" },
+              "viewCountText": { "simpleText": "300 views" }
+            }
+          },
+          {
+            "continuationItemRenderer": {
+              "continuationEndpoint": {
+                "continuationCommand": { "token": "CONT_PAGE_3" }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

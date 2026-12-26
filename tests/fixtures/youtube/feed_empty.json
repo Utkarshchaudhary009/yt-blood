@@ -1,0 +1,26 @@
+{
+  "estimatedResults": "0",
+  "contents": {
+    "twoColumnSearchResultsRenderer": {
+      "primaryContents": {
+        "sectionListRenderer": {
+          "contents": [
+            {
+              "itemSectionRenderer": {
+                "contents": [
+                  {
+                    "messageRenderer": {
+                      "text": {
+                        "runs": [{ "text": "No results found" }]
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

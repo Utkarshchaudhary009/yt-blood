@@ -1,0 +1,114 @@
+{
+  "metadata": {
+    "channelMetadataRenderer": {
+      "title": "Fixture Channel",
+      "description": "Channel fixture description",
+      "externalId": "UCchannel001",
+      "vanityChannelUrl": "https://www.youtube.com/@fixturechannel",
+      "avatar": {
+        "thumbnails": [
+          {
+            "url": "https://i.ytimg.example.test/avatar.jpg",
+            "width": 88,
+            "height": 88
+          }
+        ]
+      }
+    }
+  },
+  "header": {
+    "pageHeaderRenderer": {
+      "content": {
+        "pageHeaderViewModel": {
+          "title": {
+            "dynamicTextViewModel": {
+              "text": { "content": "Fixture Channel" }
+            }
+          },
+          "description": {
+            "descriptionPreviewViewModel": {
+              "description": { "content": "Channel fixture description" }
+            }
+          },
+          "image": {
+            "sources": [
+              {
+                "url": "https://i.ytimg.example.test/banner.jpg",
+                "width": 1280,
+                "height": 720
+              }
+            ]
+          },
+          "metadata": {
+            "contentMetadataViewModel": {
+              "metadataRows": [
+                {
+                  "metadataParts": [
+                    { "text": { "content": "1.2M subscribers" } },
+                    { "text": { "content": "345 videos" } }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "microformat": {
+    "microformatDataRenderer": {
+      "urlCanonical": "https://www.youtube.com/channel/UCchannel001"
+    }
+  },
+  "contents": {
+    "twoColumnBrowseResultsRenderer": {
+      "tabs": [
+        {
+          "tabRenderer": {
+            "title": "Videos",
+            "selected": true,
+            "content": {
+              "richGridRenderer": {
+                "contents": [
+                  {
+                    "richItemRenderer": {
+                      "content": {
+                        "videoRenderer": {
+                          "videoId": "chanvid001",
+                          "title": { "simpleText": "Channel Video One" },
+                          "ownerText": { "simpleText": "Fixture Channel" },
+                          "lengthText": { "simpleText": "5:10" },
+                          "viewCountText": { "simpleText": "5,000 views" }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "richItemRenderer": {
+                      "content": {
+                        "gridVideoRenderer": {
+                          "videoId": "chanvid002",
+                          "title": { "simpleText": "Channel Video Two" },
+                          "shortBylineText": { "simpleText": "Fixture Channel" },
+                          "lengthText": { "simpleText": "6:20" },
+                          "viewCountText": { "simpleText": "6,000 views" }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "continuationItemRenderer": {
+                      "continuationEndpoint": {
+                        "continuationCommand": { "token": "CHANNEL_PAGE_2" }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

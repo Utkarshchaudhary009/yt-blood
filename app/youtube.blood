@@ -83,6 +83,7 @@ pub enum YoutubeErrorKind {
     MissingVideoDetails
     NoFormats
     MissingPlaylist
+    MissingChannel
     Unavailable
     AgeRestricted
     RegionBlocked

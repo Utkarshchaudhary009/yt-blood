@@ -1,0 +1,159 @@
+{
+  "estimatedResults": "42",
+  "contents": {
+    "twoColumnSearchResultsRenderer": {
+      "primaryContents": {
+        "sectionListRenderer": {
+          "contents": [
+            {
+              "itemSectionRenderer": {
+                "contents": [
+                  {
+                    "videoRenderer": {
+                      "videoId": "vidnormal1",
+                      "title": { "runs": [{ "text": "Fixture Video One" }] },
+                      "ownerText": {
+                        "runs": [
+                          {
+                            "text": "Fixture Channel",
+                            "navigationEndpoint": {
+                              "browseEndpoint": { "browseId": "UCsearchchan" }
+                            }
+                          }
+                        ]
+                      },
+                      "lengthText": { "simpleText": "3:45" },
+                      "viewCountText": { "simpleText": "1,234 views" },
+                      "thumbnail": {
+                        "thumbnails": [
+                          {
+                            "url": "https://i.ytimg.example.test/vidnormal1.jpg",
+                            "width": 360,
+                            "height": 202
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "videoRenderer": {
+                      "videoId": "vidlive001",
+                      "title": { "runs": [{ "text": "Fixture Live Stream" }] },
+                      "ownerText": {
+                        "runs": [
+                          {
+                            "text": "Live Channel",
+                            "navigationEndpoint": {
+                              "browseEndpoint": { "browseId": "UClivechan" }
+                            }
+                          }
+                        ]
+                      },
+                      "viewCountText": { "simpleText": "2,000 watching" },
+                      "badges": [
+                        {
+                          "metadataBadgeRenderer": {
+                            "style": "BADGE_STYLE_TYPE_LIVE_NOW",
+                            "label": "LIVE"
+                          }
+                        }
+                      ],
+                      "thumbnail": {
+                        "thumbnails": [
+                          {
+                            "url": "https://i.ytimg.example.test/vidlive001.jpg",
+                            "width": 360,
+                            "height": 202
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "videoRenderer": {
+                      "videoId": "vidsched01",
+                      "title": { "runs": [{ "text": "Fixture Scheduled Premiere" }] },
+                      "ownerText": {
+                        "runs": [
+                          {
+                            "text": "Premiere Channel",
+                            "navigationEndpoint": {
+                              "browseEndpoint": { "browseId": "UCschedchan" }
+                            }
+                          }
+                        ]
+                      },
+                      "upcomingEventData": { "startTime": "1700000000" },
+                      "thumbnailOverlays": [
+                        {
+                          "thumbnailOverlayTimeStatusRenderer": {
+                            "style": "UPCOMING",
+                            "text": { "simpleText": "UPCOMING" }
+                          }
+                        }
+                      ],
+                      "thumbnail": {
+                        "thumbnails": [
+                          {
+                            "url": "https://i.ytimg.example.test/vidsched01.jpg",
+                            "width": 360,
+                            "height": 202
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "channelRenderer": {
+                      "channelId": "UCchannel001",
+                      "title": { "simpleText": "Fixture Channel" },
+                      "subscriberCountText": { "simpleText": "1.2M subscribers" },
+                      "videoCountText": { "simpleText": "345 videos" },
+                      "descriptionSnippet": {
+                        "runs": [{ "text": "Channel fixture description" }]
+                      },
+                      "thumbnail": {
+                        "thumbnails": [
+                          {
+                            "url": "https://i.ytimg.example.test/avatar.jpg",
+                            "width": 88,
+                            "height": 88
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "playlistRenderer": {
+                      "playlistId": "PLsearch001",
+                      "title": { "simpleText": "Fixture Playlist" },
+                      "videoCount": "12",
+                      "shortBylineText": {
+                        "runs": [{ "text": "Playlist Author" }]
+                      },
+                      "viewCountText": { "simpleText": "9,999 views" },
+                      "thumbnails": [
+                        {
+                          "url": "https://i.ytimg.example.test/playlist.jpg",
+                          "width": 360,
+                          "height": 202
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "continuationItemRenderer": {
+                      "continuationEndpoint": {
+                        "continuationCommand": { "token": "SEARCH_PAGE_2" }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

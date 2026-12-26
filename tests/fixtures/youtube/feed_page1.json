@@ -1,0 +1,51 @@
+{
+  "contents": {
+    "twoColumnBrowseResultsRenderer": {
+      "tabs": [
+        {
+          "tabRenderer": {
+            "title": "Home",
+            "selected": true,
+            "content": {
+              "sectionListRenderer": {
+                "contents": [
+                  {
+                    "itemSectionRenderer": {
+                      "contents": [
+                        {
+                          "videoRenderer": {
+                            "videoId": "pagevid1",
+                            "title": { "simpleText": "Page One A" },
+                            "ownerText": { "simpleText": "Feed Channel" },
+                            "lengthText": { "simpleText": "1:00" },
+                            "viewCountText": { "simpleText": "100 views" }
+                          }
+                        },
+                        {
+                          "videoRenderer": {
+                            "videoId": "pagevid2",
+                            "title": { "simpleText": "Page One B" },
+                            "ownerText": { "simpleText": "Feed Channel" },
+                            "lengthText": { "simpleText": "2:00" },
+                            "viewCountText": { "simpleText": "200 views" }
+                          }
+                        },
+                        {
+                          "continuationItemRenderer": {
+                            "continuationEndpoint": {
+                              "continuationCommand": { "token": "CONT_PAGE_2" }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

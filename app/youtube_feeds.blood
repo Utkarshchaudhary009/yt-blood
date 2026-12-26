@@ -1,0 +1,1311 @@
+namespace app.youtube
+
+@derive(Copy, Eq, Show)
+pub enum FeedEntryKind {
+    Video
+    Channel
+    Playlist
+    Live
+    Scheduled
+}
+
+@derive(Eq, Show)
+pub struct YoutubeFeedEntry {
+    pub id: str
+    pub title: str
+    pub kind: FeedEntryKind
+    pub uploader: Option<str> = .None
+    pub channel_id: Option<str> = .None
+    pub description: Option<str> = .None
+    pub duration: Option<u64> = .None
+    pub view_count: Option<u64> = .None
+    pub subscriber_count: Option<u64> = .None
+    pub video_count: Option<u64> = .None
+    pub scheduled_start: Option<u64> = .None
+    pub thumbnails: Vec<YoutubeThumbnail> = []
+}
+
+@derive(Eq, Show)
+pub struct YoutubeFeedPage {
+    pub entries: Vec<YoutubeFeedEntry> = []
+    pub continuation: Option<str> = .None
+    pub estimated_results: Option<u64> = .None
+    pub rate_limited: bool = false
+    pub empty: bool = false
+    pub notice: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct YoutubeChannelPage {
+    pub id: str
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub handle: Option<str> = .None
+    pub subscriber_count: Option<u64> = .None
+    pub video_count: Option<u64> = .None
+    pub thumbnails: Vec<YoutubeThumbnail> = []
+    pub page: YoutubeFeedPage
+}
+
+@derive(Copy, Eq, Show)
+pub struct FeedPaginationOptions {
+    pub max_pages: u64 = 20
+    pub max_entries: u64 = 5000
+    pub max_continuation_bytes: u64 = 8192
+}
+
+@derive(Copy, Eq, Show)
+pub enum FeedStopReason {
+    Complete
+    Empty
+    MaxPages
+    MaxEntries
+    ContinuationLoop
+    ContinuationTooLarge
+    RateLimited
+}
+
+@derive(Eq, Show)
+pub struct FeedPager {
+    pub entries: Vec<YoutubeFeedEntry> = []
+    pub page_count: u64 = 0
+    pub stop_reason: Option<FeedStopReason> = .None
+    pub rate_limited: bool = false
+    pub empty: bool = false
+    pub notice: Option<str> = .None
+    priv pending: Option<str> = .None
+    priv seen_continuations: std.Set<str> = std.Set.new()
+    priv seen_keys: std.Set<str> = std.Set.new()
+    priv options: FeedPaginationOptions
+}
+
+pub const MAX_FEED_BYTES: u64 = 8 * 1024 * 1024
+pub const MAX_FEED_ENTRIES: u64 = 5000
+pub const MAX_FEED_PAGES: u64 = 100
+pub const MAX_FEED_CONTINUATION_BYTES: u64 = 8192
+
+priv fn feed_entry_kind_tag(kind: FeedEntryKind) -> str {
+    match kind {
+        .Video => "v",
+        .Live => "v",
+        .Scheduled => "v",
+        .Channel => "c",
+        .Playlist => "p",
+    }
+}
+
+priv fn feed_entry_key(entry: YoutubeFeedEntry) -> str {
+    "${feed_entry_kind_tag(entry.kind)}:${entry.id}"
+}
+
+pub fn feed_pager_new(options: FeedPaginationOptions) -> FeedPager fails { YoutubeError } {
+    if options.max_pages == 0 {
+        fail youtube_error(.InvalidPayload, "feed pagination max_pages must be positive")
+    }
+    if options.max_pages > MAX_FEED_PAGES {
+        fail youtube_error(.TooManyEntries, "feed pagination max_pages exceeds ${MAX_FEED_PAGES}")
+    }
+    if options.max_entries == 0 {
+        fail youtube_error(.InvalidPayload, "feed pagination max_entries must be positive")
+    }
+    if options.max_entries > MAX_FEED_ENTRIES {
+        fail youtube_error(.TooManyEntries, "feed pagination max_entries exceeds ${MAX_FEED_ENTRIES}")
+    }
+    if options.max_continuation_bytes == 0 {
+        fail youtube_error(.InvalidPayload, "feed pagination max_continuation_bytes must be positive")
+    }
+    if options.max_continuation_bytes > MAX_FEED_CONTINUATION_BYTES {
+        fail youtube_error(.PayloadTooLarge, "feed pagination max_continuation_bytes exceeds ${MAX_FEED_CONTINUATION_BYTES}")
+    }
+    FeedPager {
+        entries: [],
+        page_count: 0,
+        stop_reason: Option<FeedStopReason>.None,
+        rate_limited: false,
+        empty: false,
+        notice: Option<str>.None,
+        pending: Option<str>.None,
+        seen_continuations: std.Set.new(),
+        seen_keys: std.Set.new(),
+        options,
+    }
+}
+
+pub fn feed_pager_accept(mut pager: FeedPager, page: YoutubeFeedPage) -> () fails { YoutubeError } {
+    if pager.stop_reason is .Some(_) {
+        fail youtube_error(.InvalidPayload, "feed pagination has already stopped")
+    }
+    pager.page_count += 1
+    match page.notice.clone() {
+        .Some(text) => {
+            if pager.notice is .None {
+                pager.notice = .Some(text)
+            }
+        },
+        .None => {},
+    }
+    let entry_limit = false
+    let i: u64 = 0
+    while i < page.entries.len() {
+        let entry = page.entries[i].clone()
+        let key = feed_entry_key(entry)
+        if !pager.seen_keys.contains_str(key) {
+            if pager.entries.len() >= pager.options.max_entries {
+                entry_limit = true
+                break
+            }
+            pager.seen_keys.insert(key)
+            pager.entries.push(entry)
+        }
+        i += 1
+    }
+    if entry_limit {
+        pager.pending = Option<str>.None
+        pager.stop_reason = Option<FeedStopReason>.Some(FeedStopReason.MaxEntries)
+        return
+    }
+    if page.rate_limited {
+        pager.rate_limited = true
+        pager.empty = false
+        pager.pending = Option<str>.None
+        pager.stop_reason = Option<FeedStopReason>.Some(FeedStopReason.RateLimited)
+        return
+    }
+    let continuation = match page.continuation.clone() {
+        .Some(token) => token,
+        .None => {
+            pager.pending = Option<str>.None
+            if pager.entries.is_empty() {
+                pager.empty = true
+                pager.stop_reason = Option<FeedStopReason>.Some(FeedStopReason.Empty)
+            } else {
+                pager.stop_reason = Option<FeedStopReason>.Some(FeedStopReason.Complete)
+            }
+            return
+        },
+    }
+    if continuation.len() > pager.options.max_continuation_bytes {
+        pager.pending = Option<str>.None
+        pager.stop_reason = Option<FeedStopReason>.Some(FeedStopReason.ContinuationTooLarge)
+        return
+    }
+    if pager.seen_continuations.contains_str(continuation) {
+        pager.pending = Option<str>.None
+        pager.stop_reason = Option<FeedStopReason>.Some(FeedStopReason.ContinuationLoop)
+        return
+    }
+    if pager.page_count >= pager.options.max_pages {
+        pager.pending = Option<str>.None
+        pager.stop_reason = Option<FeedStopReason>.Some(FeedStopReason.MaxPages)
+        return
+    }
+    pager.seen_continuations.insert(continuation.clone())
+    pager.pending = Option<str>.Some(continuation)
+}
+
+pub fn feed_pager_has_next(pager: FeedPager) -> bool {
+    pager.pending is .Some(_)
+}
+
+pub fn feed_pager_next_token(pager: FeedPager) -> Option<str> {
+    match pager.pending.clone() {
+        .Some(token) => Option<str>.Some(token),
+        .None => Option<str>.None,
+    }
+}
+
+pub fn feed_pager_page(pager: FeedPager) -> YoutubeFeedPage {
+    YoutubeFeedPage {
+        entries: pager.entries.clone(),
+        continuation: pager.pending.clone(),
+        estimated_results: Option<u64>.None,
+        rate_limited: pager.rate_limited,
+        empty: pager.empty,
+        notice: pager.notice.clone(),
+    }
+}
+
+priv fn feed_is_rate_text(text: str) -> bool {
+    let lower = ascii_lower(text)
+    if lower.contains("rate limit") {
+        return true
+    }
+    if lower.contains("rate-limit") {
+        return true
+    }
+    if lower.contains("too many requests") {
+        return true
+    }
+    if lower.contains("quota") {
+        return true
+    }
+    lower.contains("429")
+}
+
+priv fn feed_notice_text(v: std.json.Value) -> Option<str> {
+    match text_content(field(v, "text")) {
+        .Some(value) => return .Some(value),
+        .None => {},
+    }
+    match text_content(field(v, "description")) {
+        .Some(value) => return .Some(value),
+        .None => {},
+    }
+    match text_content(field(v, "content")) {
+        .Some(value) => return .Some(value),
+        .None => {},
+    }
+    text_content(field(v, "title"))
+}
+
+priv fn feed_apply_notice(
+    notice: Option<str>,
+    rate_limited: bool,
+    node: std.json.Value,
+) -> (Option<str>, bool) {
+    let next_notice = notice.clone()
+    let next_rate = rate_limited
+    match feed_notice_text(node) {
+        .Some(text) => {
+            if next_notice is .None {
+                next_notice = Option<str>.Some(clip_utf8(text, MAX_REASON_BYTES))
+            }
+            if feed_is_rate_text(text) {
+                next_rate = true
+            }
+        },
+        .None => {},
+    }
+    (next_notice, next_rate)
+}
+
+priv fn feed_scan_alerts(root: std.json.Value) -> (Option<str>, bool) {
+    let notice: Option<str> = .None
+    let rate_limited = false
+    match field(root, "alerts") {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                let item = items[i].clone()
+                let renderer = match field(item, "alertRenderer") {
+                    .Some(value) => Option<std.json.Value>.Some(value),
+                    .None => field(item, "alertWithButtonRenderer"),
+                }
+                match renderer {
+                    .Some(node) => {
+                        let scan = feed_apply_notice(notice, rate_limited, node)
+                        notice = scan.0
+                        rate_limited = scan.1
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    match field2(root, "errorScreen", "errors") {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                let item = items[i].clone()
+                match field(item, "errorRenderer") {
+                    .Some(node) => {
+                        let scan = feed_apply_notice(notice, rate_limited, node)
+                        notice = scan.0
+                        rate_limited = scan.1
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    (notice, rate_limited)
+}
+
+priv fn feed_find_empty_notice(v: std.json.Value, depth: u64) -> Option<str> {
+    if depth > MAX_WALK_DEPTH {
+        return .None
+    }
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                if key == "messageRenderer"
+                    || key == "backgroundPromoRenderer"
+                    || key == "emptyStateRenderer"
+                    || key == "emptyStateViewModel"
+                    || key == "errorRenderer"
+                {
+                    match feed_notice_text(values[i].clone()) {
+                        .Some(text) => return .Some(clip_utf8(text, MAX_REASON_BYTES)),
+                        .None => {},
+                    }
+                }
+                if key != "continuationItemRenderer" {
+                    match feed_find_empty_notice(values[i].clone(), depth + 1) {
+                        .Some(text) => return .Some(text),
+                        .None => {},
+                    }
+                }
+                i += 1
+            }
+            Option<str>.None
+        },
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                match feed_find_empty_notice(items[i].clone(), depth + 1) {
+                    .Some(text) => return .Some(text),
+                    .None => {},
+                }
+                i += 1
+            }
+            Option<str>.None
+        },
+        _ => Option<str>.None,
+    }
+}
+
+priv fn feed_continuation_token(node: std.json.Value) -> Option<str> fails { YoutubeError } {
+    let token_opt = match field3(node, "continuationEndpoint", "continuationCommand", "token") {
+        .Some(value) => json_str_opt(Option<std.json.Value>.Some(value)),
+        .None => match field2(node, "button", "buttonRenderer") {
+            .Some(button) => match field3(button, "command", "continuationCommand", "token") {
+                .Some(value) => json_str_opt(Option<std.json.Value>.Some(value)),
+                .None => match field3(button, "navigationEndpoint", "continuationCommand", "token") {
+                    .Some(value) => json_str_opt(Option<std.json.Value>.Some(value)),
+                    .None => Option<str>.None,
+                },
+            },
+            .None => Option<str>.None,
+        },
+    }
+    let token = match token_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if token.is_empty() {
+        return .None
+    }
+    if token.len() > MAX_FEED_CONTINUATION_BYTES {
+        fail youtube_error(.PayloadTooLarge, "continuation token exceeds ${MAX_FEED_CONTINUATION_BYTES} bytes")
+    }
+    Option<str>.Some(token)
+}
+
+priv fn feed_find_continuation(v: std.json.Value, depth: u64) -> Option<str> fails { YoutubeError } {
+    if depth > MAX_WALK_DEPTH {
+        return .None
+    }
+    match v {
+        .Object { keys, values } => {
+            let found: Option<str> = .None
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                if key == "continuationItemRenderer" {
+                    match feed_continuation_token(values[i].clone())? {
+                        .Some(token) => {
+                            found = Option<str>.Some(token)
+                        },
+                        .None => {},
+                    }
+                } else if key != "continuationCommand" {
+                    match feed_find_continuation(values[i].clone(), depth + 1)? {
+                        .Some(token) => {
+                            found = Option<str>.Some(token)
+                        },
+                        .None => {},
+                    }
+                }
+                i += 1
+            }
+            found
+        },
+        .List { items } => {
+            let found: Option<str> = .None
+            let i: u64 = 0
+            while i < items.len() {
+                match feed_find_continuation(items[i].clone(), depth + 1)? {
+                    .Some(token) => {
+                        found = Option<str>.Some(token)
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+            found
+        },
+        _ => Option<str>.None,
+    }
+}
+
+priv fn feed_text_browse_id(node: Option<std.json.Value>) -> Option<str> {
+    let value = match node {
+        .Some(inner) => inner,
+        .None => return .None,
+    }
+    match field(value, "commandRuns") {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                let run = items[i].clone()
+                match field3(run, "onTap", "innertubeCommand", "browseEndpoint") {
+                    .Some(browse) => {
+                        match json_str_opt(field(browse, "browseId")) {
+                            .Some(id) => {
+                                match non_empty(id) {
+                                    .Some(found) => return .Some(found),
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    match field(value, "runs") {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                let run = items[i].clone()
+                match field3(run, "navigationEndpoint", "browseEndpoint", "browseId") {
+                    .Some(browse) => {
+                        match json_str_opt(Option<std.json.Value>.Some(browse)) {
+                            .Some(id) => {
+                                match non_empty(id) {
+                                    .Some(found) => return .Some(found),
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    Option<str>.None
+}
+
+priv fn feed_parse_entry_thumbnails(v: std.json.Value) -> Vec<YoutubeThumbnail> fails { YoutubeError } {
+    let node = match field2(v, "thumbnail", "thumbnails") {
+        .Some(value) => Option<std.json.Value>.Some(value),
+        .None => field(v, "thumbnails"),
+    }
+    parse_thumbnails(node)?
+}
+
+priv fn feed_video_is_live(v: std.json.Value) -> bool {
+    match field(v, "badges") {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                let item = items[i].clone()
+                match field(item, "metadataBadgeRenderer") {
+                    .Some(badge) => {
+                        let style = json_str_opt(field(badge, "style")).unwrap_or("")
+                        if ascii_lower(style) == "badge_style_type_live_now" {
+                            return true
+                        }
+                        match json_str_opt(field(badge, "label")) {
+                            .Some(label) => {
+                                if ascii_lower(label) == "live" {
+                                    return true
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+priv fn feed_video_overlay_status(v: std.json.Value) -> str {
+    match field(v, "thumbnailOverlays") {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                let item = items[i].clone()
+                match field2(item, "thumbnailOverlayTimeStatusRenderer", "style") {
+                    .Some(.Str { value }) => {
+                        let lower = ascii_lower(value)
+                        if lower == "live" {
+                            return "live"
+                        }
+                        if lower == "upcoming" {
+                            return "upcoming"
+                        }
+                    },
+                    _ => {},
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    ""
+}
+
+priv fn feed_video_upcoming_start(v: std.json.Value) -> Option<u64> {
+    json_u64_opt(field2(v, "upcomingEventData", "startTime"))
+}
+
+priv fn feed_parse_video_renderer(v: std.json.Value) -> Option<YoutubeFeedEntry> fails { YoutubeError } {
+    let id = match json_str_opt(field(v, "videoId")) {
+        .Some(value) => value,
+        .None => match json_str_opt(field2(v, "id", "videoId")) {
+            .Some(value) => value,
+            .None => return .None,
+        },
+    }
+    if id.is_empty() {
+        return .None
+    }
+    check_len(id, MAX_ID_BYTES, "feed entry id")?
+    let title = match text_content(field(v, "title")) {
+        .Some(value) => value,
+        .None => id.clone(),
+    }
+    check_len(title, MAX_TITLE_BYTES, "feed entry title")?
+    let uploader: Option<str> = match text_content(field(v, "ownerText")) {
+        .Some(value) => Option<str>.Some(value),
+        .None => match text_content(field(v, "shortBylineText")) {
+            .Some(value) => Option<str>.Some(value),
+            .None => text_content(field(v, "longBylineText")),
+        },
+    }
+    check_optional_len(uploader, MAX_UPLOADER_BYTES, "feed entry uploader")?
+    let channel_id: Option<str> = match feed_text_browse_id(field(v, "ownerText")) {
+        .Some(value) => Option<str>.Some(value),
+        .None => match feed_text_browse_id(field(v, "shortBylineText")) {
+            .Some(value) => Option<str>.Some(value),
+            .None => feed_text_browse_id(field(v, "longBylineText")),
+        },
+    }
+    check_optional_len(channel_id, MAX_ID_BYTES, "feed entry channel id")?
+    let duration: Option<u64> = match text_content(field(v, "lengthText")) {
+        .Some(value) => parse_duration_text(value),
+        .None => Option<u64>.None,
+    }
+    let view_count: Option<u64> = match text_content(field(v, "viewCountText")) {
+        .Some(value) => parse_count_text(value),
+        .None => match text_content(field(v, "shortViewCountText")) {
+            .Some(value) => parse_count_text(value),
+            .None => Option<u64>.None,
+        },
+    }
+    let thumbnails = feed_parse_entry_thumbnails(v)?
+    let overlay = feed_video_overlay_status(v)
+    let upcoming_start = feed_video_upcoming_start(v)
+    let is_live = feed_video_is_live(v) || overlay == "live"
+    let is_scheduled = upcoming_start is .Some(_) || overlay == "upcoming"
+    let kind: FeedEntryKind = if is_live {
+        FeedEntryKind.Live
+    } else if is_scheduled {
+        FeedEntryKind.Scheduled
+    } else {
+        FeedEntryKind.Video
+    }
+    Option<YoutubeFeedEntry>.Some(YoutubeFeedEntry {
+        id,
+        title,
+        kind,
+        uploader,
+        channel_id,
+        description: Option<str>.None,
+        duration,
+        view_count,
+        subscriber_count: Option<u64>.None,
+        video_count: Option<u64>.None,
+        scheduled_start: upcoming_start,
+        thumbnails,
+    })
+}
+
+priv fn feed_parse_reel_renderer(v: std.json.Value) -> Option<YoutubeFeedEntry> fails { YoutubeError } {
+    let id = match json_str_opt(field(v, "videoId")) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if id.is_empty() {
+        return .None
+    }
+    check_len(id, MAX_ID_BYTES, "feed entry id")?
+    let title = match text_content(field(v, "headline")) {
+        .Some(value) => value,
+        .None => id.clone(),
+    }
+    check_len(title, MAX_TITLE_BYTES, "feed entry title")?
+    let view_count: Option<u64> = match text_content(field(v, "viewCountText")) {
+        .Some(value) => parse_count_text(value),
+        .None => Option<u64>.None,
+    }
+    let thumbnails = feed_parse_entry_thumbnails(v)?
+    Option<YoutubeFeedEntry>.Some(YoutubeFeedEntry {
+        id,
+        title,
+        kind: FeedEntryKind.Video,
+        uploader: Option<str>.None,
+        channel_id: Option<str>.None,
+        description: Option<str>.None,
+        duration: Option<u64>.None,
+        view_count,
+        subscriber_count: Option<u64>.None,
+        video_count: Option<u64>.None,
+        scheduled_start: Option<u64>.None,
+        thumbnails,
+    })
+}
+
+priv fn feed_parse_channel_renderer(v: std.json.Value) -> Option<YoutubeFeedEntry> fails { YoutubeError } {
+    let id = match json_str_opt(field(v, "channelId")) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if id.is_empty() {
+        return .None
+    }
+    check_len(id, MAX_ID_BYTES, "feed channel id")?
+    let title = match text_content(field(v, "title")) {
+        .Some(value) => value,
+        .None => id.clone(),
+    }
+    check_len(title, MAX_TITLE_BYTES, "feed entry title")?
+    let description = text_content(field(v, "descriptionSnippet"))
+    check_optional_len(description, MAX_DESCRIPTION_BYTES, "feed entry description")?
+    let subscriber_count: Option<u64> = match text_content(field(v, "subscriberCountText")) {
+        .Some(value) => parse_count_text(value),
+        .None => Option<u64>.None,
+    }
+    let video_count: Option<u64> = match text_content(field(v, "videoCountText")) {
+        .Some(value) => parse_count_text(value),
+        .None => Option<u64>.None,
+    }
+    let thumbnails = feed_parse_entry_thumbnails(v)?
+    Option<YoutubeFeedEntry>.Some(YoutubeFeedEntry {
+        id: id.clone(),
+        title,
+        kind: FeedEntryKind.Channel,
+        uploader: Option<str>.None,
+        channel_id: Option<str>.Some(id),
+        description,
+        duration: Option<u64>.None,
+        view_count: Option<u64>.None,
+        subscriber_count,
+        video_count,
+        scheduled_start: Option<u64>.None,
+        thumbnails,
+    })
+}
+
+priv fn feed_parse_playlist_renderer(v: std.json.Value) -> Option<YoutubeFeedEntry> fails { YoutubeError } {
+    let id = match json_str_opt(field(v, "playlistId")) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if id.is_empty() {
+        return .None
+    }
+    check_len(id, MAX_ID_BYTES, "feed playlist id")?
+    let title = match text_content(field(v, "title")) {
+        .Some(value) => value,
+        .None => id.clone(),
+    }
+    check_len(title, MAX_TITLE_BYTES, "feed entry title")?
+    let uploader: Option<str> = match text_content(field(v, "shortBylineText")) {
+        .Some(value) => Option<str>.Some(value),
+        .None => text_content(field(v, "ownerText")),
+    }
+    check_optional_len(uploader, MAX_UPLOADER_BYTES, "feed entry uploader")?
+    let description = text_content(field(v, "descriptionSnippet"))
+    check_optional_len(description, MAX_DESCRIPTION_BYTES, "feed entry description")?
+    let video_count: Option<u64> = match json_u64_opt(field(v, "videoCount")) {
+        .Some(value) => Option<u64>.Some(value),
+        .None => match text_content(field(v, "videoCountText")) {
+            .Some(value) => parse_count_text(value),
+            .None => Option<u64>.None,
+        },
+    }
+    let view_count: Option<u64> = match text_content(field(v, "viewCountText")) {
+        .Some(value) => parse_count_text(value),
+        .None => Option<u64>.None,
+    }
+    let thumbnails = parse_thumbnails(field(v, "thumbnails"))?
+    Option<YoutubeFeedEntry>.Some(YoutubeFeedEntry {
+        id,
+        title,
+        kind: FeedEntryKind.Playlist,
+        uploader,
+        channel_id: Option<str>.None,
+        description,
+        duration: Option<u64>.None,
+        view_count,
+        subscriber_count: Option<u64>.None,
+        video_count,
+        scheduled_start: Option<u64>.None,
+        thumbnails,
+    })
+}
+
+priv fn feed_parse_classic_video(v: std.json.Value) -> Option<YoutubeFeedEntry> fails { YoutubeError } {
+    let entry = match parse_classic_entry(v)? {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    Option<YoutubeFeedEntry>.Some(YoutubeFeedEntry {
+        id: entry.id,
+        title: entry.title,
+        kind: FeedEntryKind.Video,
+        uploader: entry.uploader,
+        channel_id: Option<str>.None,
+        description: Option<str>.None,
+        duration: entry.duration,
+        view_count: entry.view_count,
+        subscriber_count: Option<u64>.None,
+        video_count: Option<u64>.None,
+        scheduled_start: Option<u64>.None,
+        thumbnails: [],
+    })
+}
+
+priv fn feed_parse_lockup(v: std.json.Value) -> Option<YoutubeFeedEntry> fails { YoutubeError } {
+    let content_type = json_str_opt(field(v, "contentType")).unwrap_or("")
+    let metadata = match field2(v, "metadata", "lockupMetadataViewModel") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let rows = field3(metadata, "metadata", "contentMetadataViewModel", "metadataRows")
+    if content_type == "LOCKUP_CONTENT_TYPE_PLAYLIST" {
+        let id = match json_str_opt(field(v, "contentId")) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if id.is_empty() {
+            return .None
+        }
+        check_len(id, MAX_ID_BYTES, "feed playlist id")?
+        let title = match text_content(field(metadata, "title")) {
+            .Some(value) => value,
+            .None => id.clone(),
+        }
+        check_len(title, MAX_TITLE_BYTES, "feed entry title")?
+        let uploader_pair = match rows.clone() {
+            .Some(value) => scan_lockup_uploader(value),
+            .None => (Option<str>.None, Option<str>.None),
+        }
+        let uploader = uploader_pair.0
+        check_optional_len(uploader, MAX_UPLOADER_BYTES, "feed entry uploader")?
+        let view_count: Option<u64> = match rows {
+            .Some(value) => scan_lockup_views(value),
+            .None => Option<u64>.None,
+        }
+        return Option<YoutubeFeedEntry>.Some(YoutubeFeedEntry {
+            id,
+            title,
+            kind: FeedEntryKind.Playlist,
+            uploader,
+            channel_id: Option<str>.None,
+            description: Option<str>.None,
+            duration: Option<u64>.None,
+            view_count,
+            subscriber_count: Option<u64>.None,
+            video_count: Option<u64>.None,
+            scheduled_start: Option<u64>.None,
+            thumbnails: [],
+        })
+    }
+    let entry = match parse_lockup_entry(v)? {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    Option<YoutubeFeedEntry>.Some(YoutubeFeedEntry {
+        id: entry.id,
+        title: entry.title,
+        kind: FeedEntryKind.Video,
+        uploader: entry.uploader,
+        channel_id: Option<str>.None,
+        description: Option<str>.None,
+        duration: entry.duration,
+        view_count: entry.view_count,
+        subscriber_count: Option<u64>.None,
+        video_count: Option<u64>.None,
+        scheduled_start: Option<u64>.None,
+        thumbnails: [],
+    })
+}
+
+priv fn feed_is_renderer_key(key: str) -> bool {
+    if key == "videoRenderer" {
+        return true
+    }
+    if key == "gridVideoRenderer" {
+        return true
+    }
+    if key == "reelItemRenderer" {
+        return true
+    }
+    if key == "channelRenderer" {
+        return true
+    }
+    if key == "playlistRenderer" {
+        return true
+    }
+    if key == "playlistVideoRenderer" {
+        return true
+    }
+    key == "lockupViewModel"
+}
+
+priv fn feed_parse_renderer(key: str, node: std.json.Value) -> Option<YoutubeFeedEntry> fails { YoutubeError } {
+    if key == "videoRenderer" || key == "gridVideoRenderer" {
+        return feed_parse_video_renderer(node)?
+    }
+    if key == "reelItemRenderer" {
+        return feed_parse_reel_renderer(node)?
+    }
+    if key == "channelRenderer" {
+        return feed_parse_channel_renderer(node)?
+    }
+    if key == "playlistRenderer" {
+        return feed_parse_playlist_renderer(node)?
+    }
+    if key == "playlistVideoRenderer" {
+        return feed_parse_classic_video(node)?
+    }
+    feed_parse_lockup(node)?
+}
+
+priv fn feed_push_entry(mut entries: Vec<YoutubeFeedEntry>, entry: YoutubeFeedEntry) -> () fails { YoutubeError } {
+    if entries.len() >= MAX_FEED_ENTRIES {
+        fail youtube_error(.TooManyEntries, "feed response exceeds ${MAX_FEED_ENTRIES} entries")
+    }
+    entries.push(entry.clone())
+}
+
+priv fn feed_walk_items(
+    v: std.json.Value,
+    mut entries: Vec<YoutubeFeedEntry>,
+    depth: u64,
+) -> () fails { YoutubeError } {
+    if depth > MAX_WALK_DEPTH {
+        fail youtube_error(.TooManyEntries, "feed traversal exceeds depth ${MAX_WALK_DEPTH}")
+    }
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                let node = values[i].clone()
+                if key == "continuationItemRenderer" {
+                    i += 1
+                    continue
+                }
+                if feed_is_renderer_key(key) {
+                    match feed_parse_renderer(key, node)? {
+                        .Some(entry) => feed_push_entry(mut entries, entry)?,
+                        .None => {},
+                    }
+                } else {
+                    feed_walk_items(node, mut entries, depth + 1)?
+                }
+                i += 1
+            }
+        },
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                feed_walk_items(items[i].clone(), mut entries, depth + 1)?
+                i += 1
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn feed_parse_root(root: std.json.Value) -> YoutubeFeedPage fails { YoutubeError } {
+    let entries: Vec<YoutubeFeedEntry> = []
+    feed_walk_items(root, mut entries, 0)?
+    let continuation = feed_find_continuation(root, 0)?
+    let estimated_results = json_u64_opt(field(root, "estimatedResults"))
+    let scan = feed_scan_alerts(root)
+    let notice: Option<str> = scan.0
+    let rate_limited: bool = scan.1
+    let empty = entries.is_empty() && continuation is .None && !rate_limited
+    let final_notice: Option<str> = match notice {
+        .Some(text) => Option<str>.Some(text),
+        .None => {
+            if empty {
+                feed_find_empty_notice(root, 0)
+            } else {
+                Option<str>.None
+            }
+        },
+    }
+    YoutubeFeedPage {
+        entries,
+        continuation,
+        estimated_results,
+        rate_limited,
+        empty,
+        notice: final_notice,
+    }
+}
+
+priv fn feed_parse_response_root(text: str, label: str) -> std.json.Value fails { YoutubeError } {
+    if text.len() > MAX_FEED_BYTES {
+        fail youtube_error(.PayloadTooLarge, "${label} response exceeds ${MAX_FEED_BYTES} bytes")
+    }
+    parse_json_object(text, label)?
+}
+
+pub fn parse_feed_response(text: str) -> YoutubeFeedPage fails { YoutubeError } {
+    let root = feed_parse_response_root(text, "feed")?
+    feed_parse_root(root)?
+}
+
+pub fn parse_search_response(text: str) -> YoutubeFeedPage fails { YoutubeError } {
+    let root = feed_parse_response_root(text, "search")?
+    feed_parse_root(root)?
+}
+
+pub fn parse_continuation_response(text: str) -> YoutubeFeedPage fails { YoutubeError } {
+    let root = feed_parse_response_root(text, "continuation")?
+    feed_parse_root(root)?
+}
+
+priv fn feed_extract_handle(url: str) -> Option<str> {
+    let at = match find_sub(url, "@") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let end = url.len()
+    let i = at + 1
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' || is_space_byte(b) {
+            return non_empty(trim_owned(url[at..i].clone()))
+        }
+        i += 1
+    }
+    non_empty(trim_owned(url[at..end].clone()))
+}
+
+priv fn feed_channel_id_from_url(url: str) -> Option<str> {
+    let marker = match find_sub(url, "/channel/") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let start = marker + 9
+    if start >= url.len() {
+        return .None
+    }
+    let i = start
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' || is_space_byte(b) {
+            return non_empty(trim_owned(url[start..i].clone()))
+        }
+        i += 1
+    }
+    non_empty(trim_owned(url[start..url.len()].clone()))
+}
+
+priv fn feed_counts_from_rows(rows: Option<std.json.Value>) -> (Option<u64>, Option<u64>) {
+    let subscribers: Option<u64> = .None
+    let videos: Option<u64> = .None
+    let list = match rows {
+        .Some(.List { items }) => items,
+        _ => return (subscribers, videos),
+    }
+    let ri: u64 = 0
+    while ri < list.len() {
+        let row = list[ri].clone()
+        match field(row, "metadataParts") {
+            .Some(.List { items }) => {
+                let pi: u64 = 0
+                while pi < items.len() {
+                    let part = items[pi].clone()
+                    match text_content(field(part, "text")) {
+                        .Some(text) => {
+                            let lower = ascii_lower(text)
+                            if lower.contains("subscriber") {
+                                match parse_count_text(text) {
+                                    .Some(count) => {
+                                        if subscribers is .None {
+                                            subscribers = Option<u64>.Some(count)
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            } else if lower.contains("video") {
+                                match parse_count_text(text) {
+                                    .Some(count) => {
+                                        if videos is .None {
+                                            videos = Option<u64>.Some(count)
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                    pi += 1
+                }
+            },
+            _ => {},
+        }
+        ri += 1
+    }
+    (subscribers, videos)
+}
+
+priv fn feed_channel_counts(root: std.json.Value) -> (Option<u64>, Option<u64>) {
+    let subscribers: Option<u64> = match text_content(field3(root, "header", "c4TabbedHeaderRenderer", "subscriberCountText")) {
+        .Some(value) => parse_count_text(value),
+        .None => Option<u64>.None,
+    }
+    let videos: Option<u64> = match text_content(field3(root, "header", "c4TabbedHeaderRenderer", "videoCountText")) {
+        .Some(value) => parse_count_text(value),
+        .None => Option<u64>.None,
+    }
+    let page_vm = match field3(root, "header", "pageHeaderRenderer", "content") {
+        .Some(content) => match field(content, "pageHeaderViewModel") {
+            .Some(value) => Option<std.json.Value>.Some(value),
+            .None => Option<std.json.Value>.None,
+        },
+        .None => Option<std.json.Value>.None,
+    }
+    let final_subscribers = subscribers
+    let final_videos = videos
+    match page_vm {
+        .Some(vm) => {
+            let rows = match field3(vm, "metadata", "contentMetadataViewModel", "metadataRows") {
+                .Some(value) => Option<std.json.Value>.Some(value),
+                .None => field2(vm, "metadata", "metadataRows"),
+            }
+            let counts = feed_counts_from_rows(rows)
+            if final_subscribers is .None {
+                final_subscribers = counts.0
+            }
+            if final_videos is .None {
+                final_videos = counts.1
+            }
+        },
+        .None => {},
+    }
+    (final_subscribers, final_videos)
+}
+
+priv fn feed_channel_title(root: std.json.Value) -> Option<str> {
+    let cm = match field2(root, "metadata", "channelMetadataRenderer") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    match json_str_opt(field(cm, "title")) {
+        .Some(value) => match non_empty(value) {
+            .Some(found) => return .Some(found),
+            .None => {},
+        },
+        .None => {},
+    }
+    match json_str_opt(field3(root, "header", "c4TabbedHeaderRenderer", "title")) {
+        .Some(value) => match non_empty(value) {
+            .Some(found) => return .Some(found),
+            .None => {},
+        },
+        .None => {},
+    }
+    match field3(root, "header", "pageHeaderRenderer", "content") {
+        .Some(content) => {
+            match field(content, "pageHeaderViewModel") {
+                .Some(vm) => {
+                    match text_content(field2(vm, "title", "dynamicTextViewModel")) {
+                        .Some(value) => match non_empty(value) {
+                            .Some(found) => return .Some(found),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match json_str_opt(field3(root, "microformat", "microformatDataRenderer", "title")) {
+        .Some(value) => non_empty(value),
+        .None => Option<str>.None,
+    }
+}
+
+priv fn feed_channel_description(root: std.json.Value) -> Option<str> {
+    let cm = match field2(root, "metadata", "channelMetadataRenderer") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    match json_str_opt(field(cm, "description")) {
+        .Some(value) => match non_empty(value) {
+            .Some(found) => return .Some(found),
+            .None => {},
+        },
+        .None => {},
+    }
+    match field3(root, "header", "pageHeaderRenderer", "content") {
+        .Some(content) => {
+            match field(content, "pageHeaderViewModel") {
+                .Some(vm) => {
+                    match text_content(field3(vm, "description", "descriptionPreviewViewModel", "description")) {
+                        .Some(value) => match non_empty(value) {
+                            .Some(found) => return .Some(found),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match json_str_opt(field3(root, "microformat", "microformatDataRenderer", "description")) {
+        .Some(value) => non_empty(value),
+        .None => Option<str>.None,
+    }
+}
+
+priv fn feed_channel_handle(root: std.json.Value) -> Option<str> {
+    let cm = match field2(root, "metadata", "channelMetadataRenderer") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let candidates: Vec<Option<str>> = [
+        json_str_opt(field(cm, "vanityChannelUrl")),
+        json_str_opt(field3(root, "header", "c4TabbedHeaderRenderer", "vanityChannelUrl")),
+        json_str_opt(field3(root, "microformat", "microformatDataRenderer", "urlCanonical")),
+    ]
+    let i: u64 = 0
+    while i < candidates.len() {
+        match candidates[i].clone() {
+            .Some(url) => match feed_extract_handle(url) {
+                .Some(handle) => return .Some(handle),
+                .None => {},
+            },
+            .None => {},
+        }
+        i += 1
+    }
+    Option<str>.None
+}
+
+priv fn feed_thumbnail_node(node: Option<std.json.Value>) -> Vec<YoutubeThumbnail> fails { YoutubeError } {
+    match node {
+        .Some(value) => parse_thumbnails(field(value, "thumbnails"))?,
+        .None => parse_thumbnails(Option<std.json.Value>.None)?,
+    }
+}
+
+priv fn feed_channel_thumbnails(root: std.json.Value) -> Vec<YoutubeThumbnail> fails { YoutubeError } {
+    let out: Vec<YoutubeThumbnail> = []
+    let cm = match field2(root, "metadata", "channelMetadataRenderer") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let avatar = feed_thumbnail_node(field(cm, "avatar"))?
+    out = append_unique_thumbnails(out, avatar)
+    let classic = feed_thumbnail_node(field3(root, "header", "c4TabbedHeaderRenderer", "thumbnail"))?
+    out = append_unique_thumbnails(out, classic)
+    let page_image: Vec<YoutubeThumbnail> = match field3(root, "header", "pageHeaderRenderer", "content") {
+        .Some(content) => match field(content, "pageHeaderViewModel") {
+            .Some(vm) => match field(vm, "image") {
+                .Some(image) => parse_thumbnails(field(image, "sources"))?,
+                .None => [],
+            },
+            .None => [],
+        },
+        .None => [],
+    }
+    out = append_unique_thumbnails(out, page_image)
+    let micro = feed_thumbnail_node(field3(root, "microformat", "microformatDataRenderer", "thumbnail"))?
+    out = append_unique_thumbnails(out, micro)
+    out
+}
+
+priv fn feed_channel_id(root: std.json.Value) -> Option<str> {
+    let cm = match field2(root, "metadata", "channelMetadataRenderer") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    match json_str_opt(field(cm, "externalId")) {
+        .Some(value) => match non_empty(value) {
+            .Some(found) => return .Some(found),
+            .None => {},
+        },
+        .None => {},
+    }
+    match json_str_opt(field3(root, "header", "c4TabbedHeaderRenderer", "channelId")) {
+        .Some(value) => match non_empty(value) {
+            .Some(found) => return .Some(found),
+            .None => {},
+        },
+        .None => {},
+    }
+    match json_str_opt(field(cm, "channelUrl")) {
+        .Some(value) => match feed_channel_id_from_url(value) {
+            .Some(found) => return .Some(found),
+            .None => {},
+        },
+        .None => {},
+    }
+    match json_str_opt(field3(root, "microformat", "microformatDataRenderer", "urlCanonical")) {
+        .Some(value) => feed_channel_id_from_url(value),
+        .None => Option<str>.None,
+    }
+}
+
+pub fn parse_channel_response(text: str) -> YoutubeChannelPage fails { YoutubeError } {
+    let root = feed_parse_response_root(text, "channel")?
+    let id = match feed_channel_id(root) {
+        .Some(value) => value,
+        .None => fail youtube_error(.MissingChannel, "channel id not found"),
+    }
+    check_len(id, MAX_ID_BYTES, "channel id")?
+    let title = feed_channel_title(root)
+    check_optional_len(title, MAX_TITLE_BYTES, "channel title")?
+    let description = feed_channel_description(root)
+    check_optional_len(description, MAX_DESCRIPTION_BYTES, "channel description")?
+    let handle = feed_channel_handle(root)
+    check_optional_len(handle, MAX_ID_BYTES, "channel handle")?
+    let counts = feed_channel_counts(root)
+    let thumbnails = feed_channel_thumbnails(root)?
+    let page = feed_parse_root(root)?
+    YoutubeChannelPage {
+        id,
+        title,
+        description,
+        handle,
+        subscriber_count: counts.0,
+        video_count: counts.1,
+        thumbnails,
+        page,
+    }
+}
