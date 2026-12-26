@@ -143,7 +143,7 @@ priv fn extract_auth_fixture(input: ExtractionInput) -> std.Result<ExtractedMedi
             .Some(value) => value,
             .None => default_extraction_options(),
         }
-        require_auth(extraction_authenticated(options, input.url, 10), "Auth Fixture")?
+        require_auth(extraction_authenticated(options, input.url, 10)?, "Auth Fixture")?
         if options.consent != .Accept {
             fail extract_error(.InvalidRequest, "consent was not threaded to extractor")
         }
@@ -1080,12 +1080,68 @@ test "authenticated extraction fixture threads cookies netrc args consent age an
                 if value.contains("CONSENT=YES+cb") && value.contains("SOCS=CAI") {
                     saw_consent = true
                 }
-            } else if name == "Authorization" && value.starts_with("Basic ") {
+            } else if name == "Authorization" && value == "Basic Zml4dHVyZXVzZXI6Zml4dHVyZXBhc3M=" {
                 saw_auth = true
             }
         }
         assert saw_cookie && saw_consent && saw_auth
     }
+}
+
+test "consent controls override existing cookies and reject remains explicit" {
+    let headers: Vec<(str, str)> = []
+    headers.push(("Cookie", "sid=abc; CONSENT=NO; theme=dark; SOCS=CAI"))
+    let accepted = with_consent_cookies(headers, .Accept)
+    assert accepted.len() == 1
+    assert accepted[0].1.contains("sid=abc")
+    assert accepted[0].1.contains("theme=dark")
+    assert accepted[0].1.contains("CONSENT=YES+cb")
+    assert accepted[0].1.contains("SOCS=CAI")
+    assert !accepted[0].1.contains("CONSENT=NO")
+
+    let rejected = with_consent_cookies(headers, .Reject)
+    assert rejected.len() == 1
+    assert rejected[0].1.contains("sid=abc")
+    assert rejected[0].1.contains("theme=dark")
+    assert rejected[0].1.contains("CONSENT=NO")
+    assert rejected[0].1.contains("SOCS=CAE")
+    assert !rejected[0].1.contains("CONSENT=YES+cb")
+
+    let unchanged = with_consent_cookies(headers, .Default)
+    assert unchanged.len() == 1
+    assert unchanged[0].1 == "sid=abc; CONSENT=NO; theme=dark; SOCS=CAI"
+
+    let empty: Vec<(str, str)> = []
+    let added = with_consent_cookies(empty, .Accept)
+    assert added.len() == 1
+    assert added[0].0 == "Cookie"
+    assert added[0].1 == "CONSENT=YES+cb; SOCS=CAI"
+}
+
+test "authentication ignores preference cookies and honors declared credential names" {
+    let pref = extraction_options(
+        app.options.parse([])?,
+        .Some("fixture.example	FALSE	/	TRUE	0	theme	dark
+"),
+        .None,
+    )?
+    assert !extraction_authenticated(pref, "https://fixture.example/watch", 10)?
+    assert extraction_authenticated_with_cookie_names(pref, "https://fixture.example/watch", 10, ["theme"])?
+
+    let session = extraction_options(
+        app.options.parse([])?,
+        .Some("fixture.example	FALSE	/	TRUE	0	SID	session-secret
+"),
+        .None,
+    )?
+    assert extraction_authenticated(session, "https://fixture.example/watch", 10)?
+
+    let auth = extraction_options(
+        app.options.parse(["--header", "Authorization: Bearer secret"])?,
+        .None,
+        .None,
+    )?
+    assert extraction_authenticated(auth, "https://fixture.example/watch", 10)?
 }
 
 test "missing extractor auth returns actionable login required error" {
@@ -1176,6 +1232,12 @@ test "extractor args validate syntax controls and bounds without leaking values"
     let overflow = parse_args_error(too_many)
     assert overflow.kind == .InvalidExtractorArgs
     assert overflow.message.contains("${MAX_EXTRACTOR_ARGS}")
+
+    let overlong_raw = "authfixture:key=${"v".repeat(MAX_EXTRACTOR_ARG_BYTES)}"
+    let overlong = parse_args_error([overlong_raw])
+    assert overlong.kind == .InvalidExtractorArgs
+    assert overlong.message.contains("${MAX_EXTRACTOR_ARG_BYTES}")
+    assert !overlong.message.contains("vvvv")
 
     let invalid_controls = [
         ("authfixture:consent=SECRET_CONSENT", "consent", "SECRET_CONSENT"),
