@@ -73,7 +73,7 @@ and region controls, authenticated fixture extraction, actionable login-required
 errors, YouTube auth/age/region error mapping, and redacted extractor diagnostics.
 P23 adds typed transcript source, language, format, kind, and availability models
 plus bounded YouTube caption-track and timedtext metadata mapping. P24 adds
-transcript input normalization for IDs and URLs, bounded case-insensitive language
+transcript input normalization for IDs and URLs with case-insensitive scheme handling, bounded case-insensitive language
 preference parsing, deterministic manual-first/auto preference with auto fallback,
 and typed missing, empty, disabled, and no-match errors over available, empty,
 disabled, and missing caption sources. Templates, format selection, playlist

@@ -212,21 +212,47 @@ priv fn normalize_selection_languages(languages: Vec<str>) -> Vec<str> fails { T
     out
 }
 
+priv fn starts_with_ci(text: str, lower_prefix: str) -> bool {
+    if text.len() < lower_prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lower_prefix.len() {
+        if ascii_lower_byte(text.byte(i)) != lower_prefix.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn normalize_input_text(raw: str) -> str {
+    let text = raw.trim().clone()
+    if starts_with_ci(text, "https://") {
+        return "https://${text[8..text.len()]}"
+    }
+    if starts_with_ci(text, "http://") {
+        return "http://${text[7..text.len()]}"
+    }
+    text
+}
+
 pub fn parse_input(raw: str) -> TranscriptInput fails { TranscriptSelectionError } {
+    let input_text = normalize_input_text(raw)
     let target = try {
-        app.targets.normalize(raw)?
+        app.targets.normalize(input_text)?
     } catch {
         e => match e {
             app.targets.TargetError.Empty => fail selection_error(.InvalidInput, "transcript input is empty"),
             app.targets.TargetError.MalformedUrl => fail selection_error(.InvalidInput, "transcript input must be a YouTube video ID or URL"),
             app.targets.TargetError.InvalidVideoId => fail selection_error(.InvalidInput, "invalid YouTube video ID"),
             app.targets.TargetError.InvalidPlaylistId => fail selection_error(.UnsupportedTarget, "transcript input must reference a single YouTube video"),
-            app.targets.TargetError.UnsupportedYoutubeUrl => fail selection_error(.InvalidInput, "unsupported YouTube video URL"),
+            app.targets.TargetError.UnsupportedYoutubeUrl => fail selection_error(.UnsupportedTarget, "transcript input must reference a single YouTube video"),
         }
     }
     match target.kind {
         .Video => TranscriptInput {
-            original: target.original.clone(),
+            original: raw.clone(),
             video_id: target.id.clone(),
             canonical_url: target.canonical.clone(),
         },

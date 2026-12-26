@@ -128,6 +128,16 @@ test "transcript input parses video IDs and URLs into canonical inputs" {
             "dQw4w9WgXcQ",
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
         ),
+        (
+            "HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ),
+        (
+            "  HtTpS://youtu.be/dQw4w9WgXcQ?si=abc  ",
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ),
     ]
     for (raw, id, canonical) in cases {
         let input = app.transcript.parse_input(raw)?
@@ -151,6 +161,11 @@ test "transcript input rejects malformed, playlist, and non-YouTube targets" {
             .UnsupportedTarget,
         ),
         ("https://example.com/watch?v=dQw4w9WgXcQ", .UnsupportedTarget),
+        (
+            "https://www.youtube.com/channel/UCsearchchan",
+            .UnsupportedTarget,
+        ),
+        ("https://www.youtube.com/", .UnsupportedTarget),
     ]
     for (raw, kind) in cases {
         match input_error(raw) {
