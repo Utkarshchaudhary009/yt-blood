@@ -1,0 +1,383 @@
+namespace app.transcript_tests
+
+priv fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn parse_error_kind(
+    body: str,
+    format: app.transcript.TranscriptFormat,
+) -> Option<app.transcript.TranscriptFetchErrorKind> {
+    try {
+        let _ = app.transcript.parse_transcript_payload(body, format)?
+        Option<app.transcript.TranscriptFetchErrorKind>.None
+    } catch {
+        e => .Some(e.kind)
+    }
+}
+
+priv fn request_error_kind(
+    source: app.transcript.TranscriptSource,
+    track: app.transcript.TranscriptTrack,
+    options: app.transcript.TranscriptFetchOptions,
+) -> Option<app.transcript.TranscriptFetchErrorKind> {
+    try {
+        let _ = app.transcript.transcript_request(source, track, options)?
+        Option<app.transcript.TranscriptFetchErrorKind>.None
+    } catch {
+        e => .Some(e.kind)
+    }
+}
+
+priv fn fetch_error_kind(
+    source: app.transcript.TranscriptSource,
+    selection: app.transcript.TranscriptSelection,
+    options: app.transcript.TranscriptFetchOptions,
+    fetch: app.http.Request -> std.Result<app.http.Response, app.http.HttpError>,
+) -> Option<app.transcript.TranscriptFetchErrorKind> {
+    try {
+        let _ = app.transcript.fetch_transcript(source, selection, options, fetch)?
+        Option<app.transcript.TranscriptFetchErrorKind>.None
+    } catch {
+        e => .Some(e.kind)
+    }
+}
+
+priv fn fetch_track(
+    url: str,
+    format: app.transcript.TranscriptFormat,
+    translatable: bool,
+) -> app.transcript.TranscriptTrack {
+    app.transcript.TranscriptTrack {
+        id: .Some("fixture-track"),
+        url: .Some(url.clone()),
+        language_code: "en",
+        language_name: .Some("English"),
+        kind: .Manual,
+        format: format,
+        available: true,
+        is_translatable: translatable,
+    }
+}
+
+priv fn fetch_source() -> app.transcript.TranscriptSource {
+    let languages: Vec<app.transcript.TranscriptLanguage> = []
+    languages.push(app.transcript.TranscriptLanguage { code: "de", name: .Some("German") })
+    languages.push(app.transcript.TranscriptLanguage { code: "fr", name: .Some("French") })
+    app.transcript.TranscriptSource {
+        availability: .Available,
+        tracks: [],
+        translation_languages: languages,
+    }
+}
+
+priv fn selection_for(track: app.transcript.TranscriptTrack) -> app.transcript.TranscriptSelection {
+    app.transcript.TranscriptSelection {
+        track: track.clone(),
+        matched_language: "en",
+        preference_index: .None,
+        used_auto_fallback: false,
+    }
+}
+
+priv fn http_config(max_body_bytes: u64) -> app.http.ClientConfig {
+    app.http.ClientConfig {
+        timeout_ms: 1000,
+        max_redirects: 3,
+        max_retries: 2,
+        max_body_bytes: max_body_bytes,
+        backoff_base_ms: 10,
+        backoff_cap_ms: 100,
+        retry_after_cap_ms: 1000,
+    }
+}
+
+priv fn ok_exchange(status: u16, body: str) -> app.http.ExchangeResult {
+    app.http.ExchangeResult.Response { status: status, headers: [], body: body.clone() }
+}
+
+priv fn scripted_fetch(
+    config: app.http.ClientConfig,
+    request: app.http.Request,
+    script: Vec<app.http.ExchangeResult>,
+    mut sent: Vec<app.http.Request>,
+    mut sleeps: Vec<u64>,
+) -> std.Result<app.http.Response, app.http.HttpError> {
+    let index: u64 = 0
+    let result: std.Result<app.http.Response, app.http.HttpError> = .Ok {
+        value: app.http.Response { url: "", status: 0, headers: [], body: "", redirects: 0 },
+    }
+    try {
+        let response = app.http.fetch(
+            config,
+            request,
+            { attempt => {
+                let _ = attempt
+                sent.push(request.clone())
+                let item = script[index].clone()
+                index += 1
+                item
+            } },
+            { ms => sleeps.push(ms) },
+            { => false },
+        )?
+        result = .Ok { value: response }
+    } catch {
+        e => result = .Err { error: e }
+    }
+    result
+}
+
+test "fixture XML and JSON3 payloads parse, order, decode, and deduplicate overlaps" {
+    provide { std.sys.Host } {
+        let xml_body = read_fixture("tests/fixtures/transcripts/srv1_overlap.xml")?
+        let xml = app.transcript.parse_transcript_payload(xml_body, .Srv1)?
+        assert xml.len() == 3
+        assert xml[0].start_ms == 0
+        assert xml[0].duration_ms == 2500
+        assert xml[0].text == "Hello & welcome"
+        assert xml[1].start_ms == 2000
+        assert xml[1].duration_ms == 3000
+        assert xml[1].text == "again"
+        assert xml[2].start_ms == 7000
+        assert xml[2].duration_ms == 250
+        assert xml[2].text == "Line two <tag> \"ok\" 😀"
+
+        let srv3_body = read_fixture("tests/fixtures/transcripts/srv3_overlap.xml")?
+        let srv3 = app.transcript.parse_transcript_payload(srv3_body, .Srv3)?
+        assert srv3.len() == 3
+        assert srv3[0].start_ms == 0
+        assert srv3[0].duration_ms == 2000
+        assert srv3[0].text == "Auto caption"
+        assert srv3[1].start_ms == 1500
+        assert srv3[1].duration_ms == 2500
+        assert srv3[1].text == "continued"
+        assert srv3[2].start_ms == 4000
+        assert srv3[2].duration_ms == app.transcript.DEFAULT_TIMEDTEXT_DURATION_MS
+        assert srv3[2].text == "No duration"
+
+        let json_body = read_fixture("tests/fixtures/transcripts/json3_overlap.json")?
+        let json = app.transcript.parse_transcript_payload(json_body, .Json3)?
+        assert json.len() == 3
+        assert json[0].start_ms == 0
+        assert json[0].duration_ms == 2500
+        assert json[0].text == "Hello world"
+        assert json[1].start_ms == 2000
+        assert json[1].duration_ms == 3000
+        assert json[1].text == "again"
+        assert json[2].start_ms == 6000
+        assert json[2].duration_ms == 500
+        assert json[2].text == "Line break"
+    }
+}
+
+test "empty transcript payloads return no segments" {
+    assert app.transcript.parse_transcript_payload("<transcript></transcript>", .Srv1)?.is_empty()
+    assert app.transcript.parse_transcript_payload("<transcript/>", .Srv1)?.is_empty()
+    assert app.transcript.parse_transcript_payload(
+        "<timedtext format=\"3\"><body><p t=\"0\" d=\"1000\">  \n </p></body></timedtext>",
+        .Srv3,
+    )?.is_empty()
+    assert app.transcript.parse_transcript_payload("{\"events\":[]}", .Json3)?.is_empty()
+    assert app.transcript.parse_transcript_payload(
+        "{\"events\":[{\"tStartMs\":0,\"dDurationMs\":1000,\"segs\":[{\"utf8\":\"\\n\"}]}]}",
+        .Json3,
+    )?.is_empty()
+}
+
+test "malformed XML, JSON, schema, and unsupported formats fail at the boundary" {
+    provide { std.sys.Host } {
+        let malformed_xml = read_fixture("tests/fixtures/transcripts/malformed.xml")?
+        let malformed_json = read_fixture("tests/fixtures/transcripts/malformed.json")?
+        assert parse_error_kind(malformed_xml, .Srv1) == .Some(.InvalidPayload)
+        assert parse_error_kind(malformed_json, .Json3) == .Some(.InvalidPayload)
+    }
+    assert parse_error_kind("<transcript><text start=\"0\" dur=\"1\">oops", .Srv1) == .Some(.InvalidPayload)
+    assert parse_error_kind("<timedtext><body><p t=\"0\">x</p></body></timedtext>", .Srv1) == .Some(.InvalidPayload)
+    assert parse_error_kind("<transcript><text start=\"0\" dur=\"1\">x</text></transcript>", .Srv3) == .Some(.InvalidPayload)
+    assert parse_error_kind("<transcript><text start=\"0\" dur=\"1\">a &bogus; b</text></transcript>", .Srv1) == .Some(.InvalidPayload)
+    assert parse_error_kind("<transcript><text start=\"bad\" dur=\"1\">x</text></transcript>", .Srv1) == .Some(.InvalidTiming)
+    assert parse_error_kind("<transcript><text dur=\"1\">x</text></transcript>", .Srv1) == .Some(.InvalidTiming)
+    assert parse_error_kind("[]", .Json3) == .Some(.InvalidPayload)
+    assert parse_error_kind("{}", .Json3) == .Some(.InvalidPayload)
+    assert parse_error_kind("{\"events\":{}}", .Json3) == .Some(.InvalidPayload)
+    assert parse_error_kind("{\"events\":[{\"tStartMs\":-1,\"dDurationMs\":1,\"segs\":[{\"utf8\":\"x\"}]}]}", .Json3) == .Some(.InvalidTiming)
+    assert parse_error_kind("{\"events\":[{\"tStartMs\":1.5,\"dDurationMs\":1,\"segs\":[{\"utf8\":\"x\"}]}]}", .Json3) == .Some(.InvalidTiming)
+    assert parse_error_kind("{\"events\":[{\"tStartMs\":0,\"segs\":[{\"utf8\":5}]}]}", .Json3) == .Some(.InvalidPayload)
+    assert parse_error_kind("{\"events\":[{\"tStartMs\":0,\"dDurationMs\":1,\"segs\":[{\"text\":\"x\"}]}]}", .Json3) == .Some(.InvalidPayload)
+    assert parse_error_kind("<transcript></transcript>", .Ttml) == .Some(.UnsupportedFormat)
+    assert parse_error_kind("<transcript></transcript>", .Vtt) == .Some(.UnsupportedFormat)
+    assert parse_error_kind("<transcript></transcript>", .Unknown) == .Some(.UnsupportedFormat)
+    let huge = "x".repeat(app.transcript.MAX_TRANSCRIPT_BODY_BYTES + 1)
+    assert parse_error_kind(huge, .Srv1) == .Some(.ResponseTooLarge)
+}
+
+test "transcript requests set format and translation while preserving signed query" {
+    let source = fetch_source()
+    let url = "https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=srv3&signature=fixture#frag"
+    let track = fetch_track(url, .Srv3, true)
+    let plain = app.transcript.transcript_request(source, track, app.transcript.TranscriptFetchOptions {})?
+    assert plain.url == "https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=srv3&signature=fixture#frag"
+    assert plain.translation_language.is_none()
+    assert plain.format == .Srv3
+
+    let translated = app.transcript.transcript_request(
+        source,
+        track,
+        app.transcript.TranscriptFetchOptions { translation_language: .Some("DE") },
+    )?
+    assert translated.url == "https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=srv3&signature=fixture&tlang=de#frag"
+    assert translated.translation_language == .Some("de")
+
+    let stale = fetch_track(
+        "https://captions.example.test/api/timedtext?lang=en&tlang=es&fmt=srv1",
+        .Srv1,
+        true,
+    )
+    let replaced = app.transcript.transcript_request(
+        source,
+        stale,
+        app.transcript.TranscriptFetchOptions { translation_language: .Some("fr") },
+    )?
+    assert replaced.url == "https://captions.example.test/api/timedtext?lang=en&tlang=fr&fmt=srv1"
+    assert !replaced.url.contains("tlang=es")
+}
+
+test "transcript request validation rejects bad tracks, formats, and translations" {
+    let source = fetch_source()
+    let good = fetch_track("https://captions.example.test/api/timedtext?lang=en", .Srv1, true)
+    let unavailable = good.clone()
+    unavailable.available = false
+    assert request_error_kind(source, unavailable, app.transcript.TranscriptFetchOptions {}) == .Some(.InvalidTrack)
+    let missing_url = good.clone()
+    missing_url.url = .None
+    assert request_error_kind(source, missing_url, app.transcript.TranscriptFetchOptions {}) == .Some(.InvalidTrack)
+    let bad_scheme = fetch_track("ftp://user:SECRET@example.test/file", .Srv1, true)
+    let bad_request = try {
+        let _ = app.transcript.transcript_request(source, bad_scheme, app.transcript.TranscriptFetchOptions {})?
+        app.transcript.TranscriptFetchError { kind: .InvalidPayload, message: "" }
+    } catch {
+        e => e
+    }
+    assert bad_request.kind == .InvalidUrl
+    assert !bad_request.message.contains("SECRET")
+    let ttml = fetch_track("https://captions.example.test/api/timedtext?lang=en", .Ttml, true)
+    assert request_error_kind(source, ttml, app.transcript.TranscriptFetchOptions {}) == .Some(.UnsupportedFormat)
+    let untranslatable = fetch_track("https://captions.example.test/api/timedtext?lang=en", .Srv1, false)
+    assert request_error_kind(
+        source,
+        untranslatable,
+        app.transcript.TranscriptFetchOptions { translation_language: .Some("de") },
+    ) == .Some(.InvalidTranslation)
+    assert request_error_kind(
+        source,
+        good,
+        app.transcript.TranscriptFetchOptions { translation_language: .Some("es") },
+    ) == .Some(.InvalidTranslation)
+    assert request_error_kind(
+        source,
+        good,
+        app.transcript.TranscriptFetchOptions { translation_language: .Some("de!") },
+    ) == .Some(.InvalidTranslation)
+}
+
+test "fetch_transcript retries through bounded HTTP, maps errors, and supports translation" {
+    provide { std.sys.Host } {
+        let body = read_fixture("tests/fixtures/transcripts/json3_overlap.json")?
+        let source = fetch_source()
+        let track = fetch_track(
+            "https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=json3&signature=fixture",
+            .Json3,
+            true,
+        )
+        let selection = selection_for(track)
+        let sent: Vec<app.http.Request> = []
+        let sleeps: Vec<u64> = []
+        let document = app.transcript.fetch_transcript(
+            source,
+            selection,
+            app.transcript.TranscriptFetchOptions {},
+            { req => scripted_fetch(
+                http_config(100000),
+                req,
+                [ok_exchange(503, "busy"), ok_exchange(200, body)],
+                mut sent,
+                mut sleeps,
+            ) },
+        )?
+        assert sent.len() == 2
+        assert sleeps.len() == 1
+        assert sleeps[0] == 10
+        assert sent[0].url == "https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=json3&signature=fixture"
+        assert sent[0].method == "GET"
+        assert sent[0].range.is_none()
+        assert sent[0].timeout_ms == 30000
+        assert document.language_code == "en"
+        assert document.translation_language.is_none()
+        assert document.segments.len() == 3
+        assert document.segments[1].text == "again"
+
+        let sent_translate: Vec<app.http.Request> = []
+        let sleeps_translate: Vec<u64> = []
+        let translated = app.transcript.fetch_transcript(
+            source,
+            selection_for(track),
+            app.transcript.TranscriptFetchOptions { translation_language: .Some("de") },
+            { req => scripted_fetch(
+                http_config(100000),
+                req,
+                [ok_exchange(200, body.clone())],
+                mut sent_translate,
+                mut sleeps_translate,
+            ) },
+        )?
+        assert sent_translate.len() == 1
+        assert sent_translate[0].url.contains("tlang=de")
+        assert translated.translation_language == .Some("de")
+        assert translated.segments.len() == 3
+
+        let sent_404: Vec<app.http.Request> = []
+        let sleeps_404: Vec<u64> = []
+        let not_found = fetch_error_kind(
+            source,
+            selection_for(track),
+            app.transcript.TranscriptFetchOptions {},
+            { req => scripted_fetch(
+                http_config(100000),
+                req,
+                [ok_exchange(404, "missing")],
+                mut sent_404,
+                mut sleeps_404,
+            ) },
+        )
+        assert not_found == .Some(.HttpStatus)
+
+        let sent_small: Vec<app.http.Request> = []
+        let sleeps_small: Vec<u64> = []
+        let too_large = fetch_error_kind(
+            source,
+            selection_for(track),
+            app.transcript.TranscriptFetchOptions {},
+            { req => scripted_fetch(
+                http_config(10),
+                req,
+                [ok_exchange(200, body.clone())],
+                mut sent_small,
+                mut sleeps_small,
+            ) },
+        )
+        assert too_large == .Some(.ResponseTooLarge)
+
+        let cancelled = fetch_error_kind(
+            source,
+            selection_for(track),
+            app.transcript.TranscriptFetchOptions {},
+            { req => {
+                let _ = req
+                .Err { error: app.http.HttpError { kind: .Cancelled, status: 0, message: "request cancelled" } }
+            } },
+        )
+        assert cancelled == .Some(.Cancelled)
+    }
+}
+

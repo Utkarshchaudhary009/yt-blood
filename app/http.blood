@@ -331,7 +331,7 @@ priv fn backoff_delay(config: ClientConfig, retry_index: u64) -> u64 {
     }
 }
 
-priv fn fetch(
+pub fn fetch(
     config: ClientConfig,
     request: Request,
     send: Request -> ExchangeResult,
