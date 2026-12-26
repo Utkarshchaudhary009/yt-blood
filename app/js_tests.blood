@@ -26,21 +26,30 @@ priv fn error_kind(source: str, limits: JsLimits) -> str {
 priv fn number_value(input: JsValue) -> f64 {
     match input {
         .Number { value } => value,
-        _ => std.f64.NAN,
+        _ => {
+            assert false
+            std.f64.NAN
+        }
     }
 }
 
 priv fn bool_value(input: JsValue) -> bool {
     match input {
         .Bool { value } => value,
-        _ => false,
+        _ => {
+            assert false
+            false
+        }
     }
 }
 
 priv fn string_value(input: JsValue) -> str {
     match input {
         .Str { value } => value.clone(),
-        _ => "",
+        _ => {
+            assert false
+            ""
+        }
     }
 }
 
@@ -148,6 +157,10 @@ test "js rejects malformed input and invalid runtime operations" {
     assert error_kind("var s = 'abcd';", string_limits) == "TooComplex"
     let runtime_string_limits = JsLimits { max_string_bytes: 32 }
     assert error_kind("var s = 'x'; for (var i = 0; i < 10; i++) { s += s; }", runtime_string_limits) == "TooComplex"
+    let token_limits = JsLimits { max_tokens: 3 }
+    assert error_kind("var x = 1;", token_limits) == "TooComplex"
+    let ast_limits = JsLimits { max_ast_nodes: 1 }
+    assert error_kind("1; 2;", ast_limits) == "TooComplex"
 }
 
 test "js resolves each assignment target only once" {
@@ -171,6 +184,12 @@ test "js rejects unsupported syntax explicitly" {
     assert error_kind("var x = new Foo();", default_limits()) == "UnsupportedSyntax"
     assert error_kind("var x = 1 ?? 2;", default_limits()) == "UnsupportedSyntax"
     assert error_kind("function f() { return typeof 1; }", default_limits()) == "UnsupportedSyntax"
+    assert error_kind("var r = /abc/;", default_limits()) == "UnsupportedSyntax"
+}
+
+test "js return respects line terminators" {
+    assert evaluate("function f() { return\n5; } var y = f(); y", default_limits())? == JsValue.Undefined
+    assert number_value(evaluate("function f() { return 5; } f()", default_limits())?) == 5.0
 }
 
 test "js evaluation is deterministic" {
