@@ -433,7 +433,7 @@ pub fn decipher_cipher_prepared(
     decipher_cipher_data_prepared(program, functions, data, limits)?
 }
 
-pub fn decipher_cipher_data_prepared(
+priv fn decipher_cipher_data_prepared(
     program: app.js.JsProgram,
     functions: ChallengeFunctions,
     data: CipherData,
