@@ -1,0 +1,2273 @@
+namespace app.youtube
+
+@derive(Eq, Show)
+pub struct YoutubeThumbnail {
+    pub url: str
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct YoutubeFormat {
+    pub format_id: str
+    pub itag: Option<u64> = .None
+    pub url: Option<str> = .None
+    pub signature_cipher: Option<str> = .None
+    pub cipher: Option<str> = .None
+    pub mime_type: str
+    pub ext: str
+    pub protocol: str
+    pub vcodec: str
+    pub acodec: str
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub fps: Option<f64> = .None
+    pub tbr: Option<f64> = .None
+    pub abr: Option<f64> = .None
+    pub vbr: Option<f64> = .None
+    pub filesize: Option<u64> = .None
+    pub filesize_approx: Option<u64> = .None
+    pub asr: Option<u64> = .None
+    pub audio_channels: Option<u64> = .None
+    pub format_note: Option<str> = .None
+    pub quality: Option<i64> = .None
+    pub quality_label: Option<str> = .None
+    pub audio_quality: Option<str> = .None
+    pub approx_duration_ms: Option<u64> = .None
+    pub last_modified: Option<u64> = .None
+    pub projection_type: Option<str> = .None
+    pub dynamic_range: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct YoutubeVideo {
+    pub id: str
+    pub title: str
+    pub description: Option<str> = .None
+    pub uploader: Option<str> = .None
+    pub channel_id: Option<str> = .None
+    pub duration: Option<u64> = .None
+    pub view_count: Option<u64> = .None
+    pub like_count: Option<u64> = .None
+    pub upload_date: Option<u64> = .None
+    pub age_limit: Option<u64> = .None
+    pub webpage_url: str
+    pub thumbnail_url: Option<str> = .None
+    pub thumbnails: Vec<YoutubeThumbnail> = []
+    pub formats: Vec<YoutubeFormat> = []
+    pub hls_manifest_url: Option<str> = .None
+    pub dash_manifest_url: Option<str> = .None
+    pub is_live: bool = false
+}
+
+@derive(Eq, Show)
+pub struct YoutubePlaylist {
+    pub id: str
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub uploader: Option<str> = .None
+    pub uploader_id: Option<str> = .None
+    pub view_count: Option<u64> = .None
+    pub thumbnail_url: Option<str> = .None
+    pub thumbnails: Vec<YoutubeThumbnail> = []
+    pub entries: Vec<app.playlist.PlaylistEntry> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum YoutubeErrorKind {
+    InvalidPayload
+    PayloadTooLarge
+    TooManyEntries
+    MissingVideoDetails
+    NoFormats
+    MissingPlaylist
+    Unavailable
+    AgeRestricted
+    RegionBlocked
+    LoginRequired
+    LiveNotStarted
+}
+
+@derive(Eq, Show)
+pub struct YoutubeError {
+    pub kind: YoutubeErrorKind
+    pub message: str
+    pub status: Option<str> = .None
+    pub reason: Option<str> = .None
+}
+
+pub const MAX_PLAYER_BYTES: u64 = 4 * 1024 * 1024
+pub const MAX_PLAYLIST_BYTES: u64 = 8 * 1024 * 1024
+pub const MAX_FORMATS: u64 = 512
+pub const MAX_THUMBNAILS: u64 = 128
+pub const MAX_PLAYLIST_ENTRIES: u64 = 5000
+pub const MAX_WALK_DEPTH: u64 = 64
+pub const MAX_ID_BYTES: u64 = 256
+pub const MAX_URL_BYTES: u64 = 4096
+pub const MAX_CIPHER_BYTES: u64 = 8192
+pub const MAX_MIME_BYTES: u64 = 256
+pub const MAX_TITLE_BYTES: u64 = 4096
+pub const MAX_DESCRIPTION_BYTES: u64 = 16384
+pub const MAX_UPLOADER_BYTES: u64 = 4096
+pub const MAX_REASON_BYTES: u64 = 2048
+pub const MAX_DURATION_SECONDS: u64 = 1000000000000
+pub const MAX_DIMENSION: u64 = 1000000
+
+@derive(Eq, Show)
+priv struct CodecPair {
+    vcodec: str
+    acodec: str
+    dynamic_range: Option<str>
+}
+
+@derive(Copy)
+priv struct CountScan {
+    value: f64
+    next: u64
+}
+
+priv fn youtube_error(kind: YoutubeErrorKind, message: str) -> YoutubeError {
+    YoutubeError { kind, message: message.clone() }
+}
+
+priv fn playability_error(
+    kind: YoutubeErrorKind,
+    message: str,
+    status: Option<str>,
+    reason: Option<str>,
+) -> YoutubeError {
+    YoutubeError {
+        kind,
+        message: message.clone(),
+        status: status.clone(),
+        reason: reason.clone(),
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(ascii_lower_byte(text.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn trim_owned(text: str) -> str {
+    text.trim().clone()
+}
+
+priv fn non_empty(text: str) -> Option<str> {
+    if text.is_empty() {
+        .None
+    } else {
+        .Some(text.clone())
+    }
+}
+
+priv fn clip_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let end = max_bytes
+    while end > 0 && (text.byte(end) & 0xC0) == 0x80 {
+        end -= 1
+    }
+    text[..end].clone()
+}
+
+priv fn push_text_bytes(mut out: std.bytes.Bytes, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+}
+
+priv fn find_sub(text: str, needle: str) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(0)
+    }
+    if needle.len() > text.len() {
+        return .None
+    }
+    let last = text.len() - needle.len()
+    let i: u64 = 0
+    while i <= last {
+        let j: u64 = 0
+        let matched = true
+        while j < needle.len() && matched {
+            if text.byte(i + j) != needle.byte(j) {
+                matched = false
+            }
+            j += 1
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn split_char(text: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == delim {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    let trimmed = trim_owned(text)
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_f64_text(text: str) -> Option<f64> {
+    let trimmed = trim_owned(text)
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_u64_digits(text: str, from: u64, to: u64) -> Option<u64> {
+    if to <= from || to > text.len() {
+        return .None
+    }
+    let value: u64 = 0
+    let i = from
+    while i < to {
+        let b = text.byte(i)
+        if !is_digit_byte(b) {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    .Some(value)
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn field2(v: std.json.Value, a: str, b: str) -> Option<std.json.Value> {
+    match field(v, a) {
+        .Some(x) => field(x, b),
+        .None => .None,
+    }
+}
+
+priv fn field3(v: std.json.Value, a: str, b: str, c: str) -> Option<std.json.Value> {
+    match field2(v, a, b) {
+        .Some(x) => field(x, c),
+        .None => .None,
+    }
+}
+
+priv fn json_str_opt(v: Option<std.json.Value>) -> Option<str> {
+    match v {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn json_u64_opt(v: Option<std.json.Value>) -> Option<u64> {
+    match v {
+        .Some(.Number { value }) => parse_u64_text(value.text),
+        .Some(.Str { value }) => parse_u64_text(value),
+        _ => .None,
+    }
+}
+
+priv fn json_f64_opt(v: Option<std.json.Value>) -> Option<f64> {
+    match v {
+        .Some(.Number { value }) => parse_f64_text(value.text),
+        .Some(.Str { value }) => parse_f64_text(value),
+        _ => .None,
+    }
+}
+
+priv fn json_bool_opt(v: Option<std.json.Value>) -> Option<bool> {
+    match v {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn text_value(v: std.json.Value) -> Option<str> {
+    match field(v, "simpleText") {
+        .Some(x) => return text_value(x),
+        .None => {},
+    }
+    match field(v, "content") {
+        .Some(x) => return text_value(x),
+        .None => {},
+    }
+    match field(v, "text") {
+        .Some(x) => return text_value(x),
+        .None => {},
+    }
+    match field(v, "runs") {
+        .Some(.List { items }) => {
+            let out = std.bytes.Bytes.with_capacity(64)
+            let any = false
+            let i: u64 = 0
+            while i < items.len() {
+                match text_value(items[i].clone()) {
+                    .Some(part) => {
+                        push_text_bytes(mut out, part)
+                        any = true
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+            if any {
+                return non_empty(out.to_str() ?? "")
+            }
+            Option<str>.None
+        },
+        _ => {},
+    }
+    match v {
+        .Str { value } => non_empty(value),
+        .List { items } => {
+            let out = std.bytes.Bytes.with_capacity(64)
+            let any = false
+            let i: u64 = 0
+            while i < items.len() {
+                match text_value(items[i].clone()) {
+                    .Some(part) => {
+                        push_text_bytes(mut out, part)
+                        any = true
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+            if any {
+                non_empty(out.to_str() ?? "")
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn text_content(v: Option<std.json.Value>) -> Option<str> {
+    match v {
+        .Some(value) => text_value(value),
+        .None => .None,
+    }
+}
+
+priv fn parse_json_object(text: str, label: str) -> std.json.Value fails { YoutubeError } {
+    let value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail youtube_error(.InvalidPayload, "invalid ${label} JSON payload"),
+    }
+    if !value.is_object() {
+        fail youtube_error(.InvalidPayload, "${label} JSON payload must be an object")
+    }
+    value
+}
+
+priv fn check_len(text: str, max_bytes: u64, label: str) -> () fails { YoutubeError } {
+    if text.len() > max_bytes {
+        fail youtube_error(.InvalidPayload, "${label} exceeds ${max_bytes} bytes")
+    }
+}
+
+priv fn check_optional_len(value: Option<str>, max_bytes: u64, label: str) -> () fails { YoutubeError } {
+    match value {
+        .Some(text) => check_len(text, max_bytes, label)?,
+        .None => {},
+    }
+}
+
+priv fn is_leap_year(year: u64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        if is_leap_year(year) {
+            29
+        } else {
+            28
+        }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+priv fn valid_date(year: u64, month: u64, day: u64) -> bool {
+    year >= 1000 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= days_in_month(year, month)
+}
+
+priv fn normalize_date(text: str) -> Option<u64> {
+    let trimmed = trim_owned(text)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let year: u64 = 0
+    let month: u64 = 0
+    let day: u64 = 0
+    if trimmed.len() == 8 {
+        let y = parse_u64_digits(trimmed, 0, 4)
+        let m = parse_u64_digits(trimmed, 4, 6)
+        let d = parse_u64_digits(trimmed, 6, 8)
+        match (y, m, d) {
+            (.Some(yv), .Some(mv), .Some(dv)) => {
+                year = yv
+                month = mv
+                day = dv
+            },
+            _ => return .None,
+        }
+    } else if trimmed.len() >= 10 && trimmed.byte(4) == '-' && trimmed.byte(7) == '-' {
+        let y = parse_u64_digits(trimmed, 0, 4)
+        let m = parse_u64_digits(trimmed, 5, 7)
+        let d = parse_u64_digits(trimmed, 8, 10)
+        match (y, m, d) {
+            (.Some(yv), .Some(mv), .Some(dv)) => {
+                year = yv
+                month = mv
+                day = dv
+            },
+            _ => return .None,
+        }
+    } else {
+        return .None
+    }
+    if !valid_date(year, month, day) {
+        return .None
+    }
+    if trimmed.len() >= 16 && (trimmed.byte(10) == 'T' || trimmed.byte(10) == ' ') && trimmed.byte(13) == ':' {
+        let hour = parse_u64_digits(trimmed, 11, 13)
+        let minute = parse_u64_digits(trimmed, 14, 16)
+        let h = match hour {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let mi = match minute {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if h > 23 || mi > 59 {
+            return .None
+        }
+        let offset_minutes: i64 = 0
+        let i: u64 = 16
+        while i < trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == '+' || b == '-' {
+                if i + 5 <= trimmed.len() && trimmed.byte(i + 3) == ':' {
+                    let oh = parse_u64_digits(trimmed, i + 1, i + 3)
+                    let om = parse_u64_digits(trimmed, i + 4, i + 6)
+                    match (oh, om) {
+                        (.Some(ohv), .Some(omv)) => {
+                            if ohv > 14 || omv > 59 {
+                                return .None
+                            }
+                            let magnitude = (ohv * 60 + omv).to_i64()
+                            if b == '+' {
+                                offset_minutes = magnitude
+                            } else {
+                                offset_minutes = -magnitude
+                            }
+                        },
+                        _ => return .None,
+                    }
+                }
+                break
+            }
+            i += 1
+        }
+        let local_minutes = (h * 60 + mi).to_i64()
+        let utc_minutes = local_minutes - offset_minutes
+        let delta: i64 = 0
+        if utc_minutes < 0 {
+            delta = -1
+        } else if utc_minutes >= 1440 {
+            delta = 1
+        }
+        if delta < 0 {
+            if day > 1 {
+                day -= 1
+            } else if month > 1 {
+                month -= 1
+                day = days_in_month(year, month)
+            } else if year > 1000 {
+                year -= 1
+                month = 12
+                day = 31
+            } else {
+                return .None
+            }
+        } else if delta > 0 {
+            if day < days_in_month(year, month) {
+                day += 1
+            } else if month < 12 {
+                month += 1
+                day = 1
+            } else if year < 9999 {
+                year += 1
+                month = 1
+                day = 1
+            } else {
+                return .None
+            }
+        }
+    }
+    if !valid_date(year, month, day) {
+        return .None
+    }
+    .Some(year * 10000 + month * 100 + day)
+}
+
+priv fn scan_decimal(text: str, start: u64) -> Option<CountScan> {
+    let i = start
+    let value: f64 = 0.0
+    let saw_digit = false
+    let in_fraction = false
+    let scale: f64 = 1.0
+    while i < text.len() {
+        let b = text.byte(i)
+        if is_digit_byte(b) {
+            let digit = (b - '0').to_u64().to_f64()
+            saw_digit = true
+            if in_fraction {
+                scale = scale / 10.0
+                value = value + digit * scale
+            } else {
+                value = value * 10.0 + digit
+            }
+            i += 1
+        } else if b == ',' && !in_fraction {
+            i += 1
+        } else if b == '.' && !in_fraction {
+            in_fraction = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    if !saw_digit {
+        return .None
+    }
+    .Some(CountScan { value, next: i })
+}
+
+priv fn parse_count_text(text: str) -> Option<u64> {
+    let trimmed = trim_owned(text)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lower = ascii_lower(trimmed)
+    if lower == "no views" || lower.contains("no view") {
+        return .Some(0)
+    }
+    let start: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if is_digit_byte(trimmed.byte(i)) {
+            start = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        return .None
+    }
+    let scan = match scan_decimal(trimmed, start) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let j = scan.next
+    while j < trimmed.len() && is_space_byte(trimmed.byte(j)) {
+        j += 1
+    }
+    let suffix = ascii_lower(trimmed[j..].clone())
+    let factor: f64 = 1.0
+    if suffix.starts_with("k") {
+        factor = 1000.0
+    } else if suffix.starts_with("m") {
+        factor = 1000000.0
+    } else if suffix.starts_with("b") && !suffix.starts_with("by") {
+        factor = 1000000000.0
+    } else if suffix.starts_with("thousand") {
+        factor = 1000.0
+    } else if suffix.starts_with("million") {
+        factor = 1000000.0
+    } else if suffix.starts_with("billion") {
+        factor = 1000000000.0
+    }
+    let scaled = scan.value * factor
+    if scaled < 0.0 {
+        return .None
+    }
+    .Some(scaled.to_u64())
+}
+
+priv fn parse_duration_text(text: str) -> Option<u64> {
+    let trimmed = trim_owned(text)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parts: Vec<u64> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= trimmed.len() {
+        if i == trimmed.len() || trimmed.byte(i) == ':' {
+            let segment = trim_owned(trimmed[start..i].clone())
+            match parse_u64_text(segment) {
+                .Some(value) => parts.push(value),
+                .None => return .None,
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if parts.is_empty() || parts.len() > 3 {
+        return .None
+    }
+    if parts.len() == 3 {
+        if parts[0] > MAX_DURATION_SECONDS / 3600 {
+            return .None
+        }
+        if parts[1] > 59 || parts[2] > 59 {
+            return .None
+        }
+    } else if parts.len() == 2 {
+        if parts[0] > MAX_DURATION_SECONDS / 60 {
+            return .None
+        }
+        if parts[1] > 59 {
+            return .None
+        }
+    } else if parts[0] > MAX_DURATION_SECONDS {
+        return .None
+    }
+    let seconds: u64 = 0
+    if parts.len() == 1 {
+        seconds = parts[0]
+    } else if parts.len() == 2 {
+        if parts[1] > 59 {
+            return .None
+        }
+        seconds = parts[0] * 60 + parts[1]
+    } else {
+        if parts[1] > 59 || parts[2] > 59 {
+            return .None
+        }
+        seconds = parts[0] * 3600 + parts[1] * 60 + parts[2]
+    }
+    if seconds > MAX_DURATION_SECONDS {
+        return .None
+    }
+    .Some(seconds)
+}
+
+priv fn query_param(url: str, key: str) -> Option<str> {
+    let q = match find_sub(url, "?") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let start = q + 1
+    let end: u64 = url.len()
+    match find_sub(url[start..].clone(), "#") {
+        .Some(found) => end = start + found,
+        .None => {},
+    }
+    let query = url[start..end].clone()
+    for pair in split_char(query, '&') {
+        match find_sub(pair, "=") {
+            .Some(eq) => {
+                if pair[..eq].clone() == key {
+                    return non_empty(pair[eq + 1..].clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+priv fn mime_extension(mime: str) -> str {
+    let lower = ascii_lower(trim_owned(mime))
+    let semi = match find_sub(lower, ";") {
+        .Some(value) => value,
+        .None => lower.len(),
+    }
+    let mt = trim_owned(lower[..semi].clone())
+    if mt == "audio/mp4" {
+        return "m4a"
+    }
+    if mt == "audio/mpeg" {
+        return "mp3"
+    }
+    if mt == "video/ogg" {
+        return "ogv"
+    }
+    if mt == "audio/x-matroska" {
+        return "mka"
+    }
+    if mt == "video/x-matroska" {
+        return "mkv"
+    }
+    if mt == "application/x-mpegurl" || mt == "application/vnd.apple.mpegurl" || mt == "audio/mpegurl" {
+        return "m3u8"
+    }
+    if mt == "application/dash+xml" {
+        return "mpd"
+    }
+    if mt == "video/3gpp" || mt == "audio/3gpp" {
+        return "3gp"
+    }
+    if mt == "video/quicktime" {
+        return "mov"
+    }
+    if mt == "video/x-flv" {
+        return "flv"
+    }
+    if mt == "video/x-msvideo" {
+        return "avi"
+    }
+    if mt == "video/x-ms-wmv" {
+        return "wmv"
+    }
+    if mt == "video/x-m4v" {
+        return "m4v"
+    }
+    if mt == "video/mp2t" {
+        return "ts"
+    }
+    let slash = match find_sub(mt, "/") {
+        .Some(value) => value,
+        .None => return if mt.is_empty() { "bin" } else { mt },
+    }
+    let subtype = mt[slash + 1..].clone()
+    if subtype == "mp4" {
+        return "mp4"
+    }
+    if subtype == "webm" {
+        return "webm"
+    }
+    if subtype == "mpeg" {
+        return "mp3"
+    }
+    if subtype == "x-mpegurl" || subtype == "mpegurl" || subtype == "vnd.apple.mpegurl" {
+        return "m3u8"
+    }
+    if subtype == "ogg" {
+        return "ogg"
+    }
+    if subtype == "matroska" || subtype == "x-matroska" {
+        return "mkv"
+    }
+    if subtype == "3gpp" {
+        return "3gp"
+    }
+    if subtype == "quicktime" {
+        return "mov"
+    }
+    if subtype == "x-flv" {
+        return "flv"
+    }
+    if subtype == "x-msvideo" {
+        return "avi"
+    }
+    if subtype == "x-ms-wmv" {
+        return "wmv"
+    }
+    if subtype == "x-m4v" {
+        return "m4v"
+    }
+    if subtype == "flac" || subtype == "x-flac" {
+        return "flac"
+    }
+    if subtype == "aac" || subtype == "x-aac" {
+        return "aac"
+    }
+    if subtype == "wav" || subtype == "x-wav" {
+        return "wav"
+    }
+    if subtype == "opus" {
+        return "opus"
+    }
+    if subtype == "mp2t" {
+        return "ts"
+    }
+    if subtype == "dash+xml" {
+        return "mpd"
+    }
+    if subtype == "vnd.rn-realmedia" {
+        return "rm"
+    }
+    if subtype == "x-shockwave-flash" {
+        return "swf"
+    }
+    if subtype.is_empty() {
+        "bin"
+    } else {
+        subtype.replace("+", ".")
+    }
+}
+
+priv fn strip_zeros_before_digits(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '0' && i + 1 < text.len() && is_digit_byte(text.byte(i + 1)) {
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_video_codec_root(root: str) -> bool {
+    root == "avc1"
+        || root == "avc2"
+        || root == "avc3"
+        || root == "avc4"
+        || root == "vp9"
+        || root == "vp8"
+        || root == "hev1"
+        || root == "hev2"
+        || root == "h263"
+        || root == "h264"
+        || root == "mp4v"
+        || root == "hvc1"
+        || root == "av1"
+        || root == "theora"
+        || root == "dvh1"
+        || root == "dvhe"
+}
+
+priv fn is_audio_codec_root(root: str) -> bool {
+    root == "flac"
+        || root == "mp4a"
+        || root == "opus"
+        || root == "vorbis"
+        || root == "mp3"
+        || root == "aac"
+        || root == "ac-4"
+        || root == "ac-3"
+        || root == "ec-3"
+        || root == "eac3"
+        || root == "dtsc"
+        || root == "dtse"
+        || root == "dtsh"
+        || root == "dtsl"
+}
+
+priv fn parse_codecs(mime: str) -> CodecPair {
+    let lower = ascii_lower(mime)
+    let marker = match find_sub(lower, "codecs=") {
+        .Some(value) => value + 7,
+        .None => return CodecPair { vcodec: "none", acodec: "none", dynamic_range: .None },
+    }
+    let start = marker
+    while start < mime.len() && is_space_byte(mime.byte(start)) {
+        start += 1
+    }
+    if start >= mime.len() {
+        return CodecPair { vcodec: "none", acodec: "none", dynamic_range: .None }
+    }
+    let quote = mime.byte(start)
+    let end: u64 = mime.len()
+    if quote == '"' || quote == '\'' {
+        start += 1
+        let i = start
+        while i < mime.len() {
+            if mime.byte(i) == quote {
+                end = i
+                break
+            }
+            i += 1
+        }
+    } else {
+        let semi = match find_sub(mime[start..].clone(), ";") {
+            .Some(value) => start + value,
+            .None => mime.len(),
+        }
+        end = semi
+    }
+    let codec_text = trim_owned(mime[start..end].clone())
+    let segments = split_char(codec_text, ',')
+    let vcodec = "none"
+    let acodec = "none"
+    let dynamic_range: Option<str> = .None
+    let has_video = false
+    let has_audio = false
+    let has_subtitle = false
+    let recognized = false
+    let fallback: Vec<str> = []
+    for raw in segments {
+        let segment = trim_owned(raw)
+        if segment.is_empty() {
+            continue
+        }
+        fallback.push(segment.clone())
+        let dot = match find_sub(segment, ".") {
+            .Some(value) => value,
+            .None => segment.len(),
+        }
+        let root_lower = ascii_lower(segment[..dot].clone())
+        let full = if dot < segment.len() {
+            "${root_lower}${segment[dot..].clone()}"
+        } else {
+            root_lower.clone()
+        }
+        let normalized = strip_zeros_before_digits(full)
+        let parts = split_char(normalized, '.')
+        let root = if parts.is_empty() { "" } else { parts[0].clone() }
+        if is_video_codec_root(root) {
+            recognized = true
+            if !has_video {
+                vcodec = full
+                has_video = true
+                if root == "dvh1" || root == "dvhe" {
+                    dynamic_range = .Some("DV")
+                } else if root == "av1" && parts.len() > 3 && parts[3] == "10" {
+                    dynamic_range = .Some("HDR10")
+                } else if root == "vp9" && parts.len() > 1 && parts[1] == "2" {
+                    dynamic_range = .Some("HDR10")
+                }
+            }
+        } else if is_audio_codec_root(root) {
+            recognized = true
+            if !has_audio {
+                acodec = full
+                has_audio = true
+            }
+        } else if root == "stpp" || root == "wvtt" {
+            recognized = true
+            has_subtitle = true
+        }
+    }
+    if has_video || has_audio || has_subtitle || recognized {
+        return CodecPair { vcodec, acodec, dynamic_range }
+    }
+    if fallback.len() == 2 {
+        return CodecPair {
+            vcodec: fallback[0].clone(),
+            acodec: fallback[1].clone(),
+            dynamic_range: .None,
+        }
+    }
+    CodecPair { vcodec: "none", acodec: "none", dynamic_range: .None }
+}
+
+priv fn quality_rank(itag: Option<u64>, quality: Option<str>, audio_quality: Option<str>) -> i64 {
+    let raw = if itag is .Some(17) {
+        "tiny"
+    } else {
+        match quality {
+            .Some(q) => {
+                let lower = ascii_lower(q)
+                if lower == "tiny" {
+                    match audio_quality {
+                        .Some(aq) => ascii_lower(aq),
+                        .None => lower,
+                    }
+                } else {
+                    lower
+                }
+            },
+            .None => match audio_quality {
+                .Some(aq) => ascii_lower(aq),
+                .None => "",
+            },
+        }
+    }
+    if raw == "tiny" { 0 }
+    else if raw == "audio_quality_ultralow" { 1 }
+    else if raw == "audio_quality_low" { 2 }
+    else if raw == "audio_quality_medium" { 3 }
+    else if raw == "audio_quality_high" { 4 }
+    else if raw == "small" { 5 }
+    else if raw == "medium" { 6 }
+    else if raw == "large" { 7 }
+    else if raw == "hd720" { 8 }
+    else if raw == "hd1080" { 9 }
+    else if raw == "hd1440" { 10 }
+    else if raw == "hd2160" { 11 }
+    else if raw == "hd2880" { 12 }
+    else if raw == "highres" { 13 }
+    else { -1 }
+}
+
+priv fn format_note_for(
+    quality_label: Option<str>,
+    quality: Option<str>,
+    audio_quality: Option<str>,
+    itag: Option<u64>,
+) -> Option<str> {
+    match quality_label {
+        .Some(label) => {
+            if !label.is_empty() {
+                return .Some(label.clone())
+            }
+        },
+        .None => {},
+    }
+    let raw = if itag is .Some(17) {
+        "tiny"
+    } else {
+        match quality {
+            .Some(q) => ascii_lower(q),
+            .None => "",
+        }
+    }
+    let effective = if raw == "tiny" || raw.is_empty() {
+        match audio_quality {
+            .Some(aq) => ascii_lower(aq),
+            .None => raw,
+        }
+    } else {
+        raw
+    }
+    if effective.is_empty() {
+        return .None
+    }
+    if effective.starts_with("audio_quality_") {
+        return non_empty(effective[14..].clone())
+    }
+    .Some(effective)
+}
+
+priv fn parse_format(v: std.json.Value) -> Option<YoutubeFormat> fails { YoutubeError } {
+    if !v.is_object() {
+        return .None
+    }
+    let itag = json_u64_opt(field(v, "itag"))
+    let raw_id = json_str_opt(field(v, "formatId"))
+    let format_id = match itag {
+        .Some(value) => "${value}".clone(),
+        .None => match raw_id {
+            .Some(value) => value,
+            .None => return .None,
+        },
+    }
+    check_len(format_id, MAX_ID_BYTES, "format id")?
+    let url = json_str_opt(field(v, "url"))
+    let signature_cipher = json_str_opt(field(v, "signatureCipher"))
+    let cipher = json_str_opt(field(v, "cipher"))
+    check_optional_len(url, MAX_URL_BYTES, "format URL")?
+    check_optional_len(signature_cipher, MAX_CIPHER_BYTES, "format signature cipher")?
+    check_optional_len(cipher, MAX_CIPHER_BYTES, "format cipher")?
+    let mime_type = match json_str_opt(field(v, "mimeType")) {
+        .Some(value) => value,
+        .None => "",
+    }
+    check_len(mime_type, MAX_MIME_BYTES, "format MIME type")?
+    let ext = mime_extension(mime_type)
+    check_len(ext, MAX_ID_BYTES, "format extension")?
+    let codecs = parse_codecs(mime_type)
+    let width = json_u64_opt(field(v, "width"))
+    let height = json_u64_opt(field(v, "height"))
+    match width {
+        .Some(value) => if value > MAX_DIMENSION {
+            fail youtube_error(.InvalidPayload, "format width exceeds ${MAX_DIMENSION}")
+        },
+        .None => {},
+    }
+    match height {
+        .Some(value) => if value > MAX_DIMENSION {
+            fail youtube_error(.InvalidPayload, "format height exceeds ${MAX_DIMENSION}")
+        },
+        .None => {},
+    }
+    let fps_value = json_f64_opt(field(v, "fps"))
+    let fps: Option<f64> = match fps_value {
+        .Some(value) => if value >= 1.0 && value <= 1000.0 { Option<f64>.Some(value) } else { Option<f64>.None },
+        .None => Option<f64>.None,
+    }
+    let bitrate = json_u64_opt(field(v, "bitrate"))
+    let average_bitrate = json_u64_opt(field(v, "averageBitrate"))
+    let effective_bitrate = match average_bitrate {
+        .Some(value) => if value > 0 { Option<u64>.Some(value) } else { bitrate },
+        .None => bitrate,
+    }
+    let tbr: Option<f64> = match effective_bitrate {
+        .Some(value) => Option<f64>.Some(value.to_f64() / 1000.0),
+        .None => Option<f64>.None,
+    }
+    let lower_mime = ascii_lower(mime_type)
+    let video_mime = lower_mime.starts_with("video/")
+    let audio_mime = lower_mime.starts_with("audio/")
+    let has_dimensions = width is .Some(_) || height is .Some(_)
+    let has_video = video_mime || has_dimensions || codecs.vcodec != "none"
+    let has_audio = audio_mime || codecs.acodec != "none"
+    let audio_only = has_audio && !has_video
+    let video_only = has_video && !has_audio
+    let abr: Option<f64> = if audio_only { tbr } else { Option<f64>.None }
+    let vbr: Option<f64> = if video_only { tbr } else { Option<f64>.None }
+    let filesize = json_u64_opt(field(v, "contentLength"))
+    let approx_duration_ms = json_u64_opt(field(v, "approxDurationMs"))
+    let filesize_approx: Option<u64> = match (tbr, approx_duration_ms) {
+        (.Some(rate), .Some(ms)) => {
+            let seconds = ms.to_f64() / 1000.0
+            let bytes = seconds * rate * 125.0
+            if bytes < 0.0 || bytes >= 18446744073709551616.0 {
+                Option<u64>.None
+            } else {
+                Option<u64>.Some(bytes.to_u64())
+            }
+        },
+        _ => Option<u64>.None,
+    }
+    let asr = json_u64_opt(field(v, "audioSampleRate"))
+    let audio_channels = json_u64_opt(field(v, "audioChannels"))
+    let quality = json_str_opt(field(v, "quality"))
+    let quality_label = json_str_opt(field(v, "qualityLabel"))
+    let audio_quality = json_str_opt(field(v, "audioQuality"))
+    let last_modified = json_u64_opt(field(v, "lastModified"))
+    let projection_type = json_str_opt(field(v, "projectionType"))
+    let rank = quality_rank(itag, quality, audio_quality)
+    let format_note = format_note_for(quality_label, quality, audio_quality, itag)
+    check_optional_len(quality_label, MAX_ID_BYTES, "format quality label")?
+    check_optional_len(audio_quality, MAX_ID_BYTES, "format audio quality")?
+    check_optional_len(projection_type, MAX_ID_BYTES, "format projection type")?
+    let protocol = if ext == "m3u8" { "m3u8_native" } else { "https" }
+    .Some(YoutubeFormat {
+        format_id,
+        itag,
+        url,
+        signature_cipher,
+        cipher,
+        mime_type,
+        ext,
+        protocol,
+        vcodec: codecs.vcodec,
+        acodec: codecs.acodec,
+        width,
+        height,
+        fps,
+        tbr,
+        abr,
+        vbr,
+        filesize,
+        filesize_approx,
+        asr,
+        audio_channels,
+        format_note,
+        quality: .Some(rank),
+        quality_label,
+        audio_quality,
+        approx_duration_ms,
+        last_modified,
+        projection_type,
+        dynamic_range: codecs.dynamic_range,
+    })
+}
+
+priv fn append_formats(
+    node: Option<std.json.Value>,
+    mut formats: Vec<YoutubeFormat>,
+) -> () fails { YoutubeError } {
+    let list = match node {
+        .Some(.List { items }) => items,
+        _ => return,
+    }
+    let i: u64 = 0
+    while i < list.len() {
+        if formats.len() >= MAX_FORMATS {
+            fail youtube_error(.TooManyEntries, "player response exceeds ${MAX_FORMATS} formats")
+        }
+        match parse_format(list[i].clone())? {
+            .Some(format) => formats.push(format),
+            .None => {},
+        }
+        i += 1
+    }
+}
+
+priv fn parse_thumbnails(node: Option<std.json.Value>) -> Vec<YoutubeThumbnail> fails { YoutubeError } {
+    let out: Vec<YoutubeThumbnail> = []
+    let list = match node {
+        .Some(.List { items }) => items,
+        _ => return out,
+    }
+    let i: u64 = 0
+    while i < list.len() {
+        let item = list[i].clone()
+        let url = match json_str_opt(field(item, "url")) {
+            .Some(value) => value,
+            .None => {
+                i += 1
+                continue
+            },
+        }
+        if url.is_empty() {
+            i += 1
+            continue
+        }
+        check_len(url, MAX_URL_BYTES, "thumbnail URL")?
+        if out.len() >= MAX_THUMBNAILS {
+            fail youtube_error(.TooManyEntries, "response exceeds ${MAX_THUMBNAILS} thumbnails")
+        }
+        out.push(YoutubeThumbnail {
+            url,
+            width: json_u64_opt(field(item, "width")),
+            height: json_u64_opt(field(item, "height")),
+            id: json_str_opt(field(item, "id")),
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn append_unique_thumbnails(
+    target: Vec<YoutubeThumbnail>,
+    source: Vec<YoutubeThumbnail>,
+) -> Vec<YoutubeThumbnail> {
+    let result: Vec<YoutubeThumbnail> = []
+    let i: u64 = 0
+    while i < target.len() {
+        result.push(target[i].clone())
+        i += 1
+    }
+    let s: u64 = 0
+    while s < source.len() {
+        let thumb = source[s].clone()
+        let exists = false
+        let j: u64 = 0
+        while j < result.len() {
+            if result[j].url == thumb.url {
+                exists = true
+                break
+            }
+            j += 1
+        }
+        if !exists {
+            if result.len() < MAX_THUMBNAILS {
+                result.push(thumb.clone())
+            }
+        }
+        s += 1
+    }
+    result
+}
+
+priv fn contains_any(text: str, needle: str) -> bool {
+    find_sub(text, needle) is .Some(_)
+}
+
+priv fn check_playability(root: std.json.Value) -> () fails { YoutubeError } {
+    let status_opt = json_str_opt(field2(root, "playabilityStatus", "status"))
+    let status = match status_opt {
+        .Some(value) => value,
+        .None => return,
+    }
+    let lower_status = ascii_lower(status)
+    if lower_status == "ok" {
+        return
+    }
+    let raw_reason = json_str_opt(field2(root, "playabilityStatus", "reason"))
+    let error_reason = match field3(root, "playabilityStatus", "errorScreen", "playerErrorMessageRenderer") {
+        .Some(renderer) => text_content(field(renderer, "reason")),
+        .None => Option<str>.None,
+    }
+    let subreason = match field3(root, "playabilityStatus", "errorScreen", "playerErrorMessageRenderer") {
+        .Some(renderer) => text_content(field(renderer, "subreason")),
+        .None => Option<str>.None,
+    }
+    let reason_opt: Option<str> = match raw_reason {
+        .Some(value) => non_empty(value),
+        .None => match error_reason {
+            .Some(value) => non_empty(value),
+            .None => match subreason {
+                .Some(value) => non_empty(value),
+                .None => Option<str>.None,
+            },
+        },
+    }
+    let reason = match reason_opt {
+        .Some(value) => clip_utf8(value, MAX_REASON_BYTES),
+        .None => "",
+    }
+    let reason_lower = ascii_lower(reason)
+    let combined = match subreason {
+        .Some(extra) => "${reason_lower} ${ascii_lower(extra)}"
+        .clone(),
+        .None => reason_lower.clone(),
+    }
+    let age_gate = field2(root, "playabilityStatus", "desktopLegacyAgeGateReason") is .Some(_)
+    let age_marker = age_gate
+        || contains_any(combined, "age")
+        || contains_any(combined, "inappropriate")
+        || contains_any(combined, "confirm your")
+    let region_marker = contains_any(combined, "country")
+        || contains_any(combined, "region")
+        || contains_any(combined, "not available in your")
+        || contains_any(combined, "blocked it in your")
+        || contains_any(combined, "geo")
+    let live_marker = contains_any(combined, "live")
+        && (contains_any(combined, "offline")
+            || contains_any(combined, "not started")
+            || contains_any(combined, "upcoming")
+            || contains_any(combined, "premiere"))
+    let login_marker = contains_any(combined, "sign in")
+        || contains_any(combined, "login")
+        || contains_any(combined, "log in")
+        || contains_any(combined, "bot")
+        || contains_any(combined, "captcha")
+    let status_out: Option<str> = Option<str>.Some(status.clone())
+    let reason_out: Option<str> = if reason.is_empty() { Option<str>.None } else { Option<str>.Some(reason.clone()) }
+    let suffix = if reason.is_empty() { "" } else { ": ${reason}".clone() }
+    if lower_status == "live_stream_offline" {
+        fail playability_error(.LiveNotStarted, "live stream has not started${suffix}", status_out, reason_out)
+    }
+    if lower_status == "age_check_required" || lower_status == "age_verification_required" {
+        fail playability_error(.AgeRestricted, "video is age restricted${suffix}", status_out, reason_out)
+    }
+    if lower_status == "login_required" {
+        if age_marker {
+            fail playability_error(.AgeRestricted, "video is age restricted${suffix}", status_out, reason_out)
+        }
+        fail playability_error(.LoginRequired, "video requires sign-in${suffix}", status_out, reason_out)
+    }
+    if lower_status == "error" || lower_status == "unplayable" {
+        if age_marker {
+            fail playability_error(.AgeRestricted, "video is age restricted${suffix}", status_out, reason_out)
+        }
+        if region_marker {
+            fail playability_error(.RegionBlocked, "video is not available in this region${suffix}", status_out, reason_out)
+        }
+        if live_marker {
+            fail playability_error(.LiveNotStarted, "live stream has not started${suffix}", status_out, reason_out)
+        }
+        if login_marker {
+            fail playability_error(.LoginRequired, "video requires sign-in${suffix}", status_out, reason_out)
+        }
+        fail playability_error(.Unavailable, "video is unavailable${suffix}", status_out, reason_out)
+    }
+    if age_marker {
+        fail playability_error(.AgeRestricted, "video is age restricted${suffix}", status_out, reason_out)
+    }
+    if region_marker {
+        fail playability_error(.RegionBlocked, "video is not available in this region${suffix}", status_out, reason_out)
+    }
+    if live_marker {
+        fail playability_error(.LiveNotStarted, "live stream has not started${suffix}", status_out, reason_out)
+    }
+    if login_marker {
+        fail playability_error(.LoginRequired, "video requires sign-in${suffix}", status_out, reason_out)
+    }
+    fail playability_error(.Unavailable, "video is unavailable: ${status}${suffix}", status_out, reason_out)
+}
+
+pub fn parse_player_response(text: str) -> YoutubeVideo fails { YoutubeError } {
+    if text.len() > MAX_PLAYER_BYTES {
+        fail youtube_error(.PayloadTooLarge, "player response exceeds ${MAX_PLAYER_BYTES} bytes")
+    }
+    let root = parse_json_object(text, "player")?
+    check_playability(root)?
+    let details = match field(root, "videoDetails") {
+        .Some(value) => {
+            if !value.is_object() {
+                fail youtube_error(.MissingVideoDetails, "videoDetails must be an object")
+            }
+            value
+        },
+        .None => fail youtube_error(.MissingVideoDetails, "player response has no videoDetails"),
+    }
+    let micro = match field2(root, "microformat", "playerMicroformatRenderer") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let id = match json_str_opt(field(details, "videoId")) {
+        .Some(value) => value,
+        .None => match json_str_opt(field(micro, "externalVideoId")) {
+            .Some(value) => value,
+            .None => fail youtube_error(.MissingVideoDetails, "video id is missing"),
+        },
+    }
+    if id.is_empty() {
+        fail youtube_error(.MissingVideoDetails, "video id is missing")
+    }
+    check_len(id, MAX_ID_BYTES, "video id")?
+    let title = match json_str_opt(field(details, "title")) {
+        .Some(value) => value,
+        .None => match text_content(field(micro, "title")) {
+            .Some(value) => value,
+            .None => fail youtube_error(.MissingVideoDetails, "video title is missing"),
+        },
+    }
+    if title.is_empty() {
+        fail youtube_error(.MissingVideoDetails, "video title is missing")
+    }
+    check_len(title, MAX_TITLE_BYTES, "video title")?
+    let description: Option<str> = match non_empty(json_str_opt(field(details, "shortDescription")).unwrap_or("")) {
+        .Some(value) => Option<str>.Some(value),
+        .None => match text_content(field(micro, "description")) {
+            .Some(value) => non_empty(value),
+            .None => Option<str>.None,
+        },
+    }
+    check_optional_len(description, MAX_DESCRIPTION_BYTES, "video description")?
+    let uploader: Option<str> = match text_content(field(micro, "ownerChannelName")) {
+        .Some(value) => non_empty(value),
+        .None => match json_str_opt(field(details, "author")) {
+            .Some(value) => non_empty(value),
+            .None => Option<str>.None,
+        },
+    }
+    check_optional_len(uploader, MAX_UPLOADER_BYTES, "video uploader")?
+    let channel_id: Option<str> = match text_content(field(micro, "externalChannelId")) {
+        .Some(value) => non_empty(value),
+        .None => match json_str_opt(field(details, "channelId")) {
+            .Some(value) => non_empty(value),
+            .None => Option<str>.None,
+        },
+    }
+    check_optional_len(channel_id, MAX_ID_BYTES, "channel id")?
+    let duration_value: Option<u64> = match json_u64_opt(field(details, "lengthSeconds")) {
+        .Some(value) => Option<u64>.Some(value),
+        .None => json_u64_opt(field(micro, "lengthSeconds")),
+    }
+    let duration: Option<u64> = match duration_value {
+        .Some(value) => if value > 0 && value <= MAX_DURATION_SECONDS { Option<u64>.Some(value) } else { Option<u64>.None },
+        .None => Option<u64>.None,
+    }
+    let view_count: Option<u64> = match json_u64_opt(field(details, "viewCount")) {
+        .Some(value) => Option<u64>.Some(value),
+        .None => json_u64_opt(field(micro, "viewCount")),
+    }
+    let like_count = json_u64_opt(field(micro, "likeCount"))
+    let upload_date: Option<u64> = match normalize_date(text_content(field(micro, "uploadDate")).unwrap_or("")) {
+        .Some(value) => Option<u64>.Some(value),
+        .None => normalize_date(text_content(field(micro, "publishDate")).unwrap_or("")),
+    }
+    let age_limit: Option<u64> = match json_bool_opt(field(micro, "isFamilySafe")) {
+        .Some(value) => if value { Option<u64>.Some(0) } else { Option<u64>.Some(18) },
+        .None => Option<u64>.None,
+    }
+    let thumbnails: Vec<YoutubeThumbnail> = []
+    let first_thumbs = parse_thumbnails(field2(details, "thumbnail", "thumbnails"))?
+    thumbnails = append_unique_thumbnails(thumbnails, first_thumbs)
+    let second_thumbs = parse_thumbnails(field2(micro, "thumbnail", "thumbnails"))?
+    thumbnails = append_unique_thumbnails(thumbnails, second_thumbs)
+    let thumbnail_url: Option<str> = if thumbnails.is_empty() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(thumbnails[thumbnails.len() - 1].url.clone())
+    }
+    let canonical = text_content(field(micro, "canonicalUrl"))
+    let webpage_url = match canonical {
+        .Some(value) => {
+            if value.is_empty() {
+                "https://www.youtube.com/watch?v=${id}".clone()
+            } else {
+                check_len(value, MAX_URL_BYTES, "webpage URL")?
+                value
+            }
+        },
+        .None => "https://www.youtube.com/watch?v=${id}".clone(),
+    }
+    let hls_manifest_url = json_str_opt(field2(root, "streamingData", "hlsManifestUrl"))
+    let dash_manifest_url = json_str_opt(field2(root, "streamingData", "dashManifestUrl"))
+    check_optional_len(hls_manifest_url, MAX_URL_BYTES, "HLS manifest URL")?
+    check_optional_len(dash_manifest_url, MAX_URL_BYTES, "DASH manifest URL")?
+    let formats: Vec<YoutubeFormat> = []
+    append_formats(field2(root, "streamingData", "formats"), mut formats)?
+    append_formats(field2(root, "streamingData", "adaptiveFormats"), mut formats)?
+    if formats.is_empty() {
+        append_formats(field(root, "formats"), mut formats)?
+        append_formats(field(root, "adaptiveFormats"), mut formats)?
+    }
+    if formats.is_empty() && hls_manifest_url is .None && dash_manifest_url is .None {
+        fail youtube_error(.NoFormats, "player response has no formats")
+    }
+    let is_live = match json_bool_opt(field(details, "isLiveContent")) {
+        .Some(value) => value,
+        .None => false,
+    }
+    YoutubeVideo {
+        id,
+        title,
+        description,
+        uploader,
+        channel_id,
+        duration,
+        view_count,
+        like_count,
+        upload_date,
+        age_limit,
+        webpage_url,
+        thumbnail_url,
+        thumbnails,
+        formats,
+        hls_manifest_url,
+        dash_manifest_url,
+        is_live,
+    }
+}
+
+pub fn format_to_generic(format: YoutubeFormat) -> app.formats.Format {
+    app.formats.Format {
+        format_id: format.format_id.clone(),
+        ext: format.ext.clone(),
+        protocol: format.protocol.clone(),
+        vcodec: format.vcodec.clone(),
+        acodec: format.acodec.clone(),
+        width: format.width,
+        height: format.height,
+        fps: format.fps,
+        tbr: format.tbr,
+        abr: format.abr,
+        vbr: format.vbr,
+        filesize: format.filesize,
+        filesize_approx: format.filesize_approx,
+        asr: format.asr,
+        audio_channels: format.audio_channels,
+        language: .None,
+        format_note: format.format_note.clone(),
+        dynamic_range: format.dynamic_range.clone(),
+        preference: .None,
+        quality: format.quality,
+        source_preference: .None,
+    }
+}
+
+priv fn find_duration_node(v: std.json.Value, depth: u64) -> Option<u64> {
+    if depth > 16 {
+        return .None
+    }
+    match v {
+        .Str { value } => parse_duration_text(value),
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                match find_duration_node(items[i].clone(), depth + 1) {
+                    .Some(value) => return .Some(value),
+                    .None => {},
+                }
+                i += 1
+            }
+            .None
+        },
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == "text" {
+                    match find_duration_node(values[i].clone(), depth + 1) {
+                        .Some(value) => return .Some(value),
+                        .None => {},
+                    }
+                } else {
+                    match find_duration_node(values[i].clone(), depth + 1) {
+                        .Some(value) => return .Some(value),
+                        .None => {},
+                    }
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn compact_count_candidate(text: str) -> bool {
+    let trimmed = trim_owned(text)
+    if trimmed.is_empty() {
+        return false
+    }
+    let lower = ascii_lower(trimmed)
+    if lower.contains("view") {
+        return true
+    }
+    let last = trimmed.byte(trimmed.len() - 1)
+    last == 'K' || last == 'k' || last == 'M' || last == 'm' || last == 'B' || last == 'b'
+}
+
+priv fn scan_lockup_views(rows: std.json.Value) -> Option<u64> {
+    let current: Option<u64> = .None
+    let list = match rows {
+        .List { items } => items,
+        _ => return current,
+    }
+    let ri: u64 = 0
+    while ri < list.len() {
+        let row = list[ri].clone()
+        match field(row, "metadataParts") {
+            .Some(.List { items }) => {
+                let pi: u64 = 0
+                while pi < items.len() {
+                    let part = items[pi].clone()
+                    let label = json_str_opt(field(part, "accessibilityLabel"))
+                    match label {
+                        .Some(value) => {
+                            if value.contains("view") && current is .None {
+                                match parse_count_text(value) {
+                                    .Some(count) => {
+                                        current = .Some(count)
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                    let content = text_content(field(part, "text"))
+                    match content {
+                        .Some(value) => {
+                            if compact_count_candidate(value) {
+                                match parse_count_text(value) {
+                                    .Some(count) => {
+                                        if current is .None {
+                                            current = .Some(count)
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                    pi += 1
+                }
+            },
+            _ => {},
+        }
+        ri += 1
+    }
+    current
+}
+
+priv fn scan_lockup_uploader(rows: std.json.Value) -> (Option<str>, Option<str>) {
+    let uploader: Option<str> = .None
+    let uploader_id: Option<str> = .None
+    let list = match rows {
+        .List { items } => items,
+        _ => return (uploader, uploader_id),
+    }
+    let first_text: Option<str> = .None
+    let ri: u64 = 0
+    while ri < list.len() {
+        let row = list[ri].clone()
+        match field(row, "metadataParts") {
+            .Some(.List { items }) => {
+                let pi: u64 = 0
+                while pi < items.len() {
+                    let part = items[pi].clone()
+                    let text_node = field(part, "text")
+                    let content = text_content(text_node)
+                    if first_text is .None {
+                        first_text = content.clone()
+                    }
+                    let command = match text_node.clone() {
+                        .Some(node) => field(node, "commandRuns"),
+                        .None => Option<std.json.Value>.None,
+                    }
+                    match command {
+                        .Some(.List { items }) => {
+                            let ci: u64 = 0
+                            while ci < items.len() {
+                                let run = items[ci].clone()
+                                let browse = match field3(run, "onTap", "innertubeCommand", "browseEndpoint") {
+                                    .Some(node) => node,
+                                    .None => std.json.Value.Null,
+                                }
+                                let browse_id = json_str_opt(field(browse, "browseId"))
+                                match browse_id {
+                                    .Some(value) => {
+                                        if value.starts_with("UC") {
+                                            if uploader is .None {
+                                                uploader = content.clone()
+                                            }
+                                            if uploader_id is .None {
+                                                uploader_id = non_empty(value)
+                                            }
+                                            return (uploader, uploader_id)
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                ci += 1
+                            }
+                        },
+                        _ => {},
+                    }
+                    pi += 1
+                }
+            },
+            _ => {},
+        }
+        ri += 1
+    }
+    if uploader is .None {
+        uploader = first_text
+    }
+    (uploader, uploader_id)
+}
+
+priv fn parse_lockup_entry(v: std.json.Value) -> Option<app.playlist.PlaylistEntry> fails { YoutubeError } {
+    let id = match json_str_opt(field(v, "contentId")) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if id.is_empty() {
+        return .None
+    }
+    check_len(id, MAX_ID_BYTES, "playlist entry id")?
+    match json_str_opt(field(v, "contentType")) {
+        .Some(value) => {
+            if value != "LOCKUP_CONTENT_TYPE_VIDEO" {
+                return .None
+            }
+        },
+        .None => {},
+    }
+    let metadata = match field2(v, "metadata", "lockupMetadataViewModel") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let title = match text_content(field(metadata, "title")) {
+        .Some(value) => value,
+        .None => id.clone(),
+    }
+    check_len(title, MAX_TITLE_BYTES, "playlist entry title")?
+    let rows = field3(metadata, "metadata", "contentMetadataViewModel", "metadataRows")
+    let uploader_pair = match rows.clone() {
+        .Some(value) => scan_lockup_uploader(value),
+        .None => (Option<str>.None, Option<str>.None),
+    }
+    let uploader = uploader_pair.0
+    let _ = uploader_pair.1
+    check_optional_len(uploader, MAX_UPLOADER_BYTES, "playlist entry uploader")?
+    let view_count: Option<u64> = match rows {
+        .Some(value) => scan_lockup_views(value),
+        .None => Option<u64>.None,
+    }
+    let duration: Option<u64> = match field3(v, "contentImage", "thumbnailViewModel", "overlays") {
+        .Some(value) => find_duration_node(value, 0),
+        .None => Option<u64>.None,
+    }
+    .Some(app.playlist.PlaylistEntry {
+        id,
+        title,
+        upload_date: .None,
+        duration,
+        filesize: .None,
+        view_count,
+        age_limit: .None,
+        uploader,
+    })
+}
+
+priv fn parse_classic_entry(v: std.json.Value) -> Option<app.playlist.PlaylistEntry> fails { YoutubeError } {
+    let id = match json_str_opt(field(v, "videoId")) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if id.is_empty() {
+        return .None
+    }
+    check_len(id, MAX_ID_BYTES, "playlist entry id")?
+    let title = match text_content(field(v, "title")) {
+        .Some(value) => value,
+        .None => id.clone(),
+    }
+    check_len(title, MAX_TITLE_BYTES, "playlist entry title")?
+    let uploader: Option<str> = match text_content(field(v, "shortBylineText")) {
+        .Some(value) => Option<str>.Some(value),
+        .None => match text_content(field(v, "longBylineText")) {
+            .Some(value) => Option<str>.Some(value),
+            .None => text_content(field(v, "ownerText")),
+        },
+    }
+    check_optional_len(uploader, MAX_UPLOADER_BYTES, "playlist entry uploader")?
+    let duration: Option<u64> = match text_content(field(v, "lengthText")) {
+        .Some(value) => parse_duration_text(value),
+        .None => Option<u64>.None,
+    }
+    let view_count: Option<u64> = match text_content(field(v, "viewCountText")) {
+        .Some(value) => parse_count_text(value),
+        .None => Option<u64>.None,
+    }
+    .Some(app.playlist.PlaylistEntry {
+        id,
+        title,
+        upload_date: .None,
+        duration,
+        filesize: .None,
+        view_count,
+        age_limit: .None,
+        uploader,
+    })
+}
+
+priv fn walk_playlist_value(
+    v: std.json.Value,
+    mut entries: Vec<app.playlist.PlaylistEntry>,
+    depth: u64,
+) -> () fails { YoutubeError } {
+    if depth > MAX_WALK_DEPTH {
+        fail youtube_error(.TooManyEntries, "playlist traversal exceeds depth ${MAX_WALK_DEPTH}")
+    }
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                if key == "lockupViewModel" {
+                    match parse_lockup_entry(values[i].clone())? {
+                        .Some(entry) => {
+                            if entries.len() >= MAX_PLAYLIST_ENTRIES {
+                                fail youtube_error(.TooManyEntries, "playlist exceeds ${MAX_PLAYLIST_ENTRIES} entries")
+                            }
+                            entries.push(entry)
+                        },
+                        .None => {},
+                    }
+                } else if key == "playlistVideoRenderer" {
+                    match parse_classic_entry(values[i].clone())? {
+                        .Some(entry) => {
+                            if entries.len() >= MAX_PLAYLIST_ENTRIES {
+                                fail youtube_error(.TooManyEntries, "playlist exceeds ${MAX_PLAYLIST_ENTRIES} entries")
+                            }
+                            entries.push(entry)
+                        },
+                        .None => {},
+                    }
+                } else {
+                    walk_playlist_value(values[i].clone(), mut entries, depth + 1)?
+                }
+                i += 1
+            }
+        },
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                walk_playlist_value(items[i].clone(), mut entries, depth + 1)?
+                i += 1
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn scan_view_count_node(v: std.json.Value, depth: u64) -> Option<u64> {
+    if depth > 16 {
+        return .None
+    }
+    match v {
+        .Str { value } => {
+            if value.contains("view") {
+                parse_count_text(value)
+            } else {
+                .None
+            }
+        },
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                match scan_view_count_node(items[i].clone(), depth + 1) {
+                    .Some(count) => return .Some(count),
+                    .None => {},
+                }
+                i += 1
+            }
+            .None
+        },
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == "accessibilityLabel" || keys[i] == "simpleText" || keys[i] == "content" || keys[i] == "runs" || keys[i] == "text" {
+                    match scan_view_count_node(values[i].clone(), depth + 1) {
+                        .Some(count) => return .Some(count),
+                        .None => {},
+                    }
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn scan_playlist_views(root: std.json.Value) -> Option<u64> {
+    let sidebar = match field(root, "sidebar") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    match field2(sidebar, "playlistSidebarRenderer", "items") {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                let item = items[i].clone()
+                let primary = field(item, "playlistSidebarPrimaryInfoRenderer")
+                match field(primary.clone().unwrap_or(std.json.Value.Null), "stats") {
+                    .Some(stats) => {
+                        match scan_view_count_node(stats, 0) {
+                            .Some(count) => return .Some(count),
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    let header = field(root, "header")
+    let vm = match field3(header.clone().unwrap_or(std.json.Value.Null), "pageHeaderRenderer", "content", "pageHeaderViewModel") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    match field3(vm, "metadata", "contentMetadataViewModel", "metadataRows") {
+        .Some(rows) => scan_view_count_node(rows, 0),
+        .None => .None,
+    }
+}
+
+priv fn parse_playlist_thumbnail_node(node: Option<std.json.Value>) -> Vec<YoutubeThumbnail> fails { YoutubeError } {
+    match node {
+        .Some(value) => parse_thumbnails(field(value, "thumbnails"))?,
+        .None => parse_thumbnails(.None)?,
+    }
+}
+
+priv fn scan_header_uploader(vm: std.json.Value) -> (Option<str>, Option<str>) {
+    let uploader: Option<str> = .None
+    let uploader_id: Option<str> = .None
+    let rows = match field3(vm, "metadata", "contentMetadataViewModel", "metadataRows") {
+        .Some(value) => value,
+        .None => return (uploader, uploader_id),
+    }
+    let list = match rows {
+        .List { items } => items,
+        _ => return (uploader, uploader_id),
+    }
+    let ri: u64 = 0
+    while ri < list.len() {
+        let row = list[ri].clone()
+        match field(row, "metadataParts") {
+            .Some(.List { items }) => {
+                let pi: u64 = 0
+                while pi < items.len() {
+                    let part = items[pi].clone()
+                    let avatar = field3(part, "avatarStack", "avatarStackViewModel", "text")
+                    match avatar {
+                        .Some(text_node) => {
+                            let content = text_content(.Some(text_node.clone()))
+                            match content {
+                                .Some(value) => {
+                                    let cleaned = if value.starts_with("by ") {
+                                        value[3..].clone()
+                                    } else {
+                                        value.clone()
+                                    }
+                                    if uploader is .None {
+                                        uploader = non_empty(cleaned)
+                                    }
+                                },
+                                .None => {},
+                            }
+                            match field(text_node, "commandRuns") {
+                                .Some(.List { items }) => {
+                                    let ci: u64 = 0
+                                    while ci < items.len() {
+                                        let run = items[ci].clone()
+                                        let browse = match field3(run, "onTap", "innertubeCommand", "browseEndpoint") {
+                                            .Some(node) => node,
+                                            .None => std.json.Value.Null,
+                                        }
+                                        match json_str_opt(field(browse, "browseId")) {
+                                            .Some(value) => {
+                                                if value.starts_with("UC") && uploader_id is .None {
+                                                    uploader_id = non_empty(value)
+                                                }
+                                            },
+                                            .None => {},
+                                        }
+                                        ci += 1
+                                    }
+                                },
+                                _ => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                    pi += 1
+                }
+            },
+            _ => {},
+        }
+        ri += 1
+    }
+    (uploader, uploader_id)
+}
+
+pub fn parse_playlist_initial_data(text: str) -> YoutubePlaylist fails { YoutubeError } {
+    if text.len() > MAX_PLAYLIST_BYTES {
+        fail youtube_error(.PayloadTooLarge, "playlist response exceeds ${MAX_PLAYLIST_BYTES} bytes")
+    }
+    let root = parse_json_object(text, "playlist")?
+    let micro = match field2(root, "microformat", "microformatDataRenderer") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let metadata = match field(root, "metadata") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let canonical = json_str_opt(field(micro, "urlCanonical"))
+    let android_link = json_str_opt(field2(metadata, "playlistMetadataRenderer", "androidAppindexingLink"))
+    let ios_link = json_str_opt(field2(metadata, "playlistMetadataRenderer", "iosAppindexingLink"))
+    let id = match query_param(canonical.unwrap_or(""), "list") {
+        .Some(value) => value,
+        .None => match query_param(android_link.unwrap_or(""), "list") {
+            .Some(value) => value,
+            .None => match query_param(ios_link.unwrap_or(""), "list") {
+                .Some(value) => value,
+                .None => fail youtube_error(.MissingPlaylist, "playlist id not found"),
+            },
+        },
+    }
+    check_len(id, MAX_ID_BYTES, "playlist id")?
+    let header = match field(root, "header") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let page_header = match field(header, "pageHeaderRenderer") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let page_vm = match field3(header, "pageHeaderRenderer", "content", "pageHeaderViewModel") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let sidebar = match field(root, "sidebar") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let primary_opt = match field2(sidebar, "playlistSidebarRenderer", "items") {
+        .Some(.List { items }) => {
+            let found: Option<std.json.Value> = .None
+            let i: u64 = 0
+            while i < items.len() {
+                let item = items[i].clone()
+                match field(item, "playlistSidebarPrimaryInfoRenderer") {
+                    .Some(value) => {
+                        if found is .None {
+                            found = .Some(value)
+                        }
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+            found
+        },
+        _ => Option<std.json.Value>.None,
+    }
+    let primary = match primary_opt {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let title: Option<str> = match non_empty(json_str_opt(field2(metadata, "playlistMetadataRenderer", "title")).unwrap_or("")) {
+        .Some(value) => Option<str>.Some(value),
+        .None => match non_empty(json_str_opt(field(page_header, "pageTitle")).unwrap_or("")) {
+            .Some(value) => Option<str>.Some(value),
+            .None => match text_content(field2(page_vm, "title", "dynamicTextViewModel")) {
+                .Some(value) => non_empty(value),
+                .None => match text_content(field(micro, "title")) {
+                    .Some(value) => non_empty(value),
+                    .None => match text_content(field(primary, "title")) {
+                        .Some(value) => non_empty(value),
+                        .None => Option<str>.None,
+                    },
+                },
+            },
+        },
+    }
+    check_optional_len(title, MAX_TITLE_BYTES, "playlist title")?
+    let description: Option<str> = match non_empty(json_str_opt(field2(metadata, "playlistMetadataRenderer", "description")).unwrap_or("")) {
+        .Some(value) => Option<str>.Some(value),
+        .None => match text_content(field3(page_vm, "description", "descriptionPreviewViewModel", "description")) {
+            .Some(value) => non_empty(value),
+            .None => match text_content(field(micro, "description")) {
+                .Some(value) => non_empty(value),
+                .None => match text_content(field(primary, "description")) {
+                    .Some(value) => non_empty(value),
+                    .None => .None,
+                },
+            },
+        },
+    }
+    check_optional_len(description, MAX_DESCRIPTION_BYTES, "playlist description")?
+    let header_owner = scan_header_uploader(page_vm)
+    let uploader = header_owner.0
+    let uploader_id = header_owner.1
+    if uploader is .None {
+        let classic_owner = field3(root, "header", "playlistHeaderRenderer", "ownerText")
+        match text_content(classic_owner) {
+            .Some(value) => {
+                uploader = non_empty(value)
+            },
+            .None => {},
+        }
+        match classic_owner {
+            .Some(.Object { keys, values }) => {
+                let i: u64 = 0
+                while i < keys.len() {
+                    if keys[i] == "runs" {
+                        match values[i].clone() {
+                            .List { items } => {
+                                let ri: u64 = 0
+                                while ri < items.len() {
+                                    let run = items[ri].clone()
+                                    let browse = field3(run, "navigationEndpoint", "browseEndpoint", "browseId")
+                                    match json_str_opt(browse) {
+                                        .Some(value) => {
+                                            if value.starts_with("UC") && uploader_id is .None {
+                                                uploader_id = non_empty(value)
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                    ri += 1
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    i += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    if uploader is .None {
+        let secondary = field2(sidebar, "playlistSidebarSecondaryInfoRenderer", "videoOwner")
+        let owner_renderer = match field(secondary.clone().unwrap_or(std.json.Value.Null), "videoOwnerRenderer") {
+            .Some(value) => value,
+            .None => std.json.Value.Null,
+        }
+        match text_content(field(owner_renderer, "title")) {
+            .Some(value) => {
+                uploader = non_empty(value)
+            },
+            .None => {},
+        }
+        match field3(owner_renderer, "navigationEndpoint", "browseEndpoint", "browseId") {
+            .Some(value) => {
+                match json_str_opt(.Some(value)) {
+                    .Some(browse_id) => {
+                        if browse_id.starts_with("UC") && uploader_id is .None {
+                            uploader_id = non_empty(browse_id)
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    check_optional_len(uploader, MAX_UPLOADER_BYTES, "playlist uploader")?
+    check_optional_len(uploader_id, MAX_ID_BYTES, "playlist uploader id")?
+    let view_count = scan_playlist_views(root)
+    let thumbnails: Vec<YoutubeThumbnail> = []
+    let sidebar_thumbs = parse_playlist_thumbnail_node(field3(
+        primary,
+        "thumbnailRenderer",
+        "playlistVideoThumbnailRenderer",
+        "thumbnail",
+    ))?
+    thumbnails = append_unique_thumbnails(thumbnails, sidebar_thumbs)
+    let micro_thumbs = parse_playlist_thumbnail_node(field(micro, "thumbnail"))?
+    thumbnails = append_unique_thumbnails(thumbnails, micro_thumbs)
+    let thumbnail_url: Option<str> = if thumbnails.is_empty() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(thumbnails[thumbnails.len() - 1].url.clone())
+    }
+    let entries: Vec<app.playlist.PlaylistEntry> = []
+    match field(root, "contents") {
+        .Some(contents) => walk_playlist_value(contents, mut entries, 0)?,
+        .None => {},
+    }
+    YoutubePlaylist {
+        id,
+        title,
+        description,
+        uploader,
+        uploader_id,
+        view_count,
+        thumbnail_url,
+        thumbnails,
+        entries,
+    }
+}

@@ -1,0 +1,241 @@
+namespace app.youtube_tests
+
+priv fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+test "player_video fixture parses metadata, formats, and generic mapping" {
+    provide { std.sys.Host } {
+        let body = read_fixture("tests/fixtures/youtube/player_video.json")?
+        let video = app.youtube.parse_player_response(body)?
+        assert video.id == "dQw4w9WgXcQ"
+        assert video.title == "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)"
+        assert video.uploader == .Some("Rick Astley")
+        assert video.channel_id == .Some("UCuAXFkgsw1L7xaCfnd5JJOw")
+        assert video.duration == .Some(213)
+        assert video.view_count == .Some(1849965109)
+        assert video.webpage_url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        assert video.thumbnail_url == .Some("https://i.ytimg.example.test/dQw4w9WgXcQ/hqdefault.jpg")
+        assert video.thumbnails.len() == 2
+        assert video.formats.len() == 5
+
+        let f18 = video.formats[0]
+        assert f18.itag == .Some(18)
+        assert f18.url == .Some("https://media.example.test/videoplayback?itag=18")
+        assert f18.mime_type == "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\""
+        assert f18.ext == "mp4"
+        assert f18.vcodec == "avc1.42001E"
+        assert f18.acodec == "mp4a.40.2"
+        assert f18.width == .Some(640)
+        assert f18.height == .Some(360)
+        assert f18.fps == .Some(25.0)
+        assert f18.tbr == .Some(444.226)
+        assert f18.abr == .None
+        assert f18.vbr == .None
+        assert f18.filesize == .None
+        assert f18.quality == .Some(6)
+        assert f18.format_note == .Some("360p")
+        assert f18.protocol == "https"
+
+        let f251 = video.formats[3]
+        assert f251.itag == .Some(251)
+        assert f251.ext == "webm"
+        assert f251.acodec == "opus"
+        assert f251.abr == .Some(128.93)
+        assert f251.vbr == .None
+        assert f251.filesize == .Some(3433755)
+        assert f251.filesize_approx == .Some(3433744)
+        assert f251.asr == .Some(48000)
+        assert f251.audio_channels == .Some(2)
+        assert f251.quality == .Some(3)
+
+        let generic = app.youtube.format_to_generic(f251)
+        assert generic.format_id == f251.format_id
+        assert generic.ext == f251.ext
+        assert generic.protocol == f251.protocol
+        assert generic.vcodec == f251.vcodec
+        assert generic.acodec == f251.acodec
+        assert generic.width == f251.width
+        assert generic.height == f251.height
+        assert generic.fps == f251.fps
+        assert generic.tbr == f251.tbr
+        assert generic.abr == f251.abr
+        assert generic.vbr == f251.vbr
+        assert generic.filesize == f251.filesize
+        assert generic.filesize_approx == f251.filesize_approx
+        assert generic.asr == f251.asr
+        assert generic.audio_channels == f251.audio_channels
+        assert generic.format_note == f251.format_note
+        assert generic.dynamic_range == f251.dynamic_range
+        assert generic.quality == f251.quality
+    }
+}
+
+test "player_metadata fixture parses microformat and signature cipher" {
+    provide { std.sys.Host } {
+        let body = read_fixture("tests/fixtures/youtube/player_metadata.json")?
+        let video = app.youtube.parse_player_response(body)?
+        assert video.id == "dQw4w9WgXcQ"
+        assert video.title == "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)"
+        assert video.uploader == .Some("Rick Astley")
+        assert video.channel_id == .Some("UCuAXFkgsw1L7xaCfnd5JJOw")
+        assert video.duration == .Some(213)
+        assert video.view_count == .Some(1849965109)
+        assert video.like_count == .Some(19600233)
+        assert video.upload_date == .Some(20091025)
+        assert video.age_limit == .Some(0)
+        assert video.thumbnail_url == .Some("https://i.ytimg.example.test/dQw4w9WgXcQ/maxresdefault.jpg")
+        assert video.thumbnails.len() == 3
+        assert video.formats.len() == 3
+
+        let f18 = video.formats[0]
+        assert f18.signature_cipher == .Some("s=PLACEHOLDER&sp=sig&url=https%3A%2F%2Fmedia.example.test%2Fvideoplayback%3Fitag%3D18")
+        assert f18.url == .None
+        assert f18.ext == "mp4"
+        assert f18.quality == .Some(6)
+        assert f18.format_note == .Some("360p")
+
+        let f248 = video.formats[1]
+        assert f248.itag == .Some(248)
+        assert f248.url == .None
+        assert f248.signature_cipher == .None
+        assert f248.filesize == .Some(30846580)
+        assert f248.filesize_approx == .Some(30846567)
+        assert f248.tbr == .Some(1158.339)
+        assert f248.vbr == .Some(1158.339)
+        assert f248.quality == .Some(9)
+        assert f248.dynamic_range == .None
+
+        let f251 = video.formats[2]
+        assert f251.itag == .Some(251)
+        assert f251.abr == .Some(128.93)
+        assert f251.quality == .Some(3)
+    }
+}
+
+test "player_unavailable fixture returns unavailable error" {
+    provide { std.sys.Host } {
+        let body = read_fixture("tests/fixtures/youtube/player_unavailable.json")?
+        let err: Option<app.youtube.YoutubeError> = try {
+            let _ = app.youtube.parse_player_response(body)?
+            Option<app.youtube.YoutubeError>.None
+        } catch {
+            e => .Some(e)
+        }
+        match err {
+            .Some(value) => {
+                assert value.kind == .Unavailable
+                assert value.status == .Some("ERROR")
+                assert value.reason == .Some("This video is unavailable")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "player_malformed fixture returns invalid payload" {
+    provide { std.sys.Host } {
+        let body = read_fixture("tests/fixtures/youtube/player_malformed.json")?
+        let err: Option<app.youtube.YoutubeError> = try {
+            let _ = app.youtube.parse_player_response(body)?
+            Option<app.youtube.YoutubeError>.None
+        } catch {
+            e => .Some(e)
+        }
+        match err {
+            .Some(value) => assert value.kind == .InvalidPayload,
+            .None => assert false,
+        }
+    }
+}
+
+test "playlist fixture parses metadata and modern lockup entries" {
+    provide { std.sys.Host } {
+        let body = read_fixture("tests/fixtures/youtube/playlist.json")?
+        let playlist = app.youtube.parse_playlist_initial_data(body)?
+        assert playlist.id == "PLBCF2DAC6FFB574DE"
+        assert playlist.title == .Some("Google Search Stories")
+        assert playlist.description == .Some("Searches can become stories. Some are inspiring, some change the way we see the world, and some just make us laugh. Here are a few of our favorites.")
+        assert playlist.uploader == .Some("Google Search Stories")
+        assert playlist.view_count == .Some(102768)
+        assert playlist.thumbnail_url == .Some("https://i.ytimg.example.test/thumb-micro.jpg")
+        assert playlist.thumbnails.len() == 5
+        assert playlist.entries.len() == 3
+
+        let first = playlist.entries[0]
+        assert first.id == "GvgqDSnpRQM"
+        assert first.title == "Andrew Willis, Skatepark Engineer"
+        assert first.uploader == .Some("Google Search Stories")
+        assert first.view_count == .Some(2600000)
+        assert first.duration == .Some(90)
+
+        let second = playlist.entries[1]
+        assert second.id == "V4DDt30Aat4"
+        assert second.title == "Mark Lesek: A New/Old Prosthetic"
+        assert second.view_count == .Some(3600000)
+        assert second.duration == .Some(159)
+
+        let third = playlist.entries[2]
+        assert third.id == "XDgC4FMftpg"
+        assert third.title == "Mark Kempton: Neighbors In Need"
+        assert third.view_count == .Some(5500000)
+        assert third.duration == .Some(121)
+    }
+}
+
+test "playlist classic renderer fixture parses entry" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/youtube/playlist_classic.json")?
+        let playlist = app.youtube.parse_playlist_initial_data(body)?
+        assert playlist.id == "PLCLASSIC"
+        assert playlist.title == .Some("Classic Playlist")
+        assert playlist.entries.len() == 1
+        let entry = playlist.entries[0]
+        assert entry.id == "classic123"
+        assert entry.title == "Classic Entry"
+        assert entry.uploader == .Some("Classic Uploader")
+        assert entry.duration == .Some(123)
+        assert entry.view_count == .Some(1200000)
+    }
+}
+
+
+test "manifest-only player response exposes manifest URLs" {
+    let body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"live123\",\"title\":\"Live\"},\"streamingData\":{\"hlsManifestUrl\":\"https://media.example.test/live.m3u8\"}}"
+    let video = app.youtube.parse_player_response(body)?
+    assert video.id == "live123"
+    assert video.formats.is_empty()
+    assert video.hls_manifest_url == .Some("https://media.example.test/live.m3u8")
+}
+
+priv fn player_error_for(body: str) -> Option<app.youtube.YoutubeError> {
+    try {
+        let _ = app.youtube.parse_player_response(body)?
+        Option<app.youtube.YoutubeError>.None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "inline playability payloads classify age, region, login, and live errors" {
+    let age_payload = "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm your age\"}}"
+    match player_error_for(age_payload) {
+        .Some(value) => assert value.kind == .AgeRestricted,
+        .None => assert false,
+    }
+    let region_payload = "{\"playabilityStatus\":{\"status\":\"UNPLAYABLE\",\"reason\":\"The uploader has not made this video available in your country\"}}"
+    match player_error_for(region_payload) {
+        .Some(value) => assert value.kind == .RegionBlocked,
+        .None => assert false,
+    }
+    let login_payload = "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm you're not a bot\"}}"
+    match player_error_for(login_payload) {
+        .Some(value) => assert value.kind == .LoginRequired,
+        .None => assert false,
+    }
+    let live_payload = "{\"playabilityStatus\":{\"status\":\"LIVE_STREAM_OFFLINE\",\"reason\":\"This live stream has not started\"}}"
+    match player_error_for(live_payload) {
+        .Some(value) => assert value.kind == .LiveNotStarted,
+        .None => assert false,
+    }
+}

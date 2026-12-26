@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: P00-P17 are complete; P18-P39 are pending.
+Status: P00-P18 are complete; P19-P39 are pending.
 
 Every phase is one PR off up-to-date `main`, budgeted at 1 hour or less, and ticks its
 checkbox in the same PR. If a phase exceeds that budget, split it and update this file
@@ -99,7 +99,7 @@ Add packages only when a phase needs them; do not create empty stubs.
 | [x] P15 Playlist filters, sorting, selection | 1h | P14 | Implement playlist item ranges, match filters, date/age/size filters, sorting, reverse, limits, and empty-result states. | Fixture tests cover each filter, combined filters, invalid values, and empty playlists. Done when selected entries and diagnostics are deterministic. |
 | [x] P16 Info, print, simulate, archive | 1h | P12 P14 | Add typed metadata projection, `--dump-json`, `--print`, `--simulate`, and `--download-archive` with read/write error handling. | Golden tests cover metadata JSON, print templates, simulate with zero file writes, archive skip/write, and malformed archive lines. Done when outputs are stable and archive updates are atomic. |
 | [x] P17 Extractor registry and generic extractor | 1h | P09 | Define extractor interface, URL routing, typed result/error contract, duplicate detection, and a fixture-backed generic HTML extractor. | Tests cover route selection, unknown URL, extraction failure, and generic page fixtures. Done when new extractors plug in without touching the CLI and errors are actionable. |
-| [ ] P18 YouTube metadata, formats, playlists | 1h | P17 | Parse player responses, videos, formats, playlists, availability/age/region errors, and map upstream fields into typed models. | Captured fixture tests cover video, playlist, unavailable video, malformed player payload, and format mapping. Done when fixtures pass and parity gaps are recorded. |
+| [x] P18 YouTube metadata, formats, playlists | 1h | P17 | Parse player responses, videos, formats, playlists, availability/age/region errors, and map upstream fields into typed models. | Captured fixture tests cover video, playlist, unavailable video, malformed player payload, and format mapping. Done when fixtures pass and parity gaps are recorded. |
 | [ ] P19 JavaScript challenge parser and evaluator | 1h | P06 | Build a bounded lexer, parser, AST, and interpreter for challenge snippets with step/timeouts and explicit unsupported syntax errors. | Unit tests cover expressions, calls, strings, arrays, objects, operators, malformed input, infinite-loop timeout, and unsupported syntax. Done when evaluation is deterministic and bounded. |
 | [ ] P20 JS challenge bridge and decipher | 1h | P18 P19 | Add challenge native functions, signature and n-parameter transformation, fixture bridge, and timeout/error mapping into YouTube extraction. | Captured player fixtures compare outputs and bounded failures. Done when required challenge cases reproduce fixture results without external runtimes. |
 | [ ] P21 YouTube channels, feeds, search, live | 1h | P18 | Add pagination, search, channels, feeds, live/scheduled entries, rate/empty states, and continuation limits. | Fixture tests cover multi-page traversal, continuation loop detection, empty results, and live/scheduled mapping. Done when pagination is bounded and duplicate entries are suppressed deterministically. |

@@ -1,0 +1,51 @@
+{
+  "metadata": {
+    "playlistMetadataRenderer": {
+      "title": "Classic Playlist",
+      "androidAppindexingLink": "android-app://com.google.android.youtube/http/www.youtube.com/playlist?list=PLCLASSIC"
+    }
+  },
+  "header": {
+    "playlistHeaderRenderer": {
+      "title": {
+        "runs": [{ "text": "Classic Playlist" }]
+      },
+      "ownerText": {
+        "runs": [{ "text": "Classic Owner", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCclassic" } } }]
+      },
+      "numVideosText": { "runs": [{ "text": "1 video" }] }
+    }
+  },
+  "contents": {
+    "twoColumnBrowseResultsRenderer": {
+      "tabs": [
+        {
+          "tabRenderer": {
+            "selected": true,
+            "content": {
+              "sectionListRenderer": {
+                "contents": [
+                  {
+                    "itemSectionRenderer": {
+                      "contents": [
+                        {
+                          "playlistVideoRenderer": {
+                            "videoId": "classic123",
+                            "title": { "runs": [{ "text": "Classic Entry" }] },
+                            "shortBylineText": { "runs": [{ "text": "Classic Uploader" }] },
+                            "lengthText": { "simpleText": "2:03" },
+                            "viewCountText": { "simpleText": "1.2M views" }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
