@@ -50,6 +50,7 @@ test "resolve_url handles relative, root, protocol-relative, dot-segment, and un
     assert app.manifest.resolve_url(base, "//other.example.test/x.m4s")? == "https://other.example.test/x.m4s"
     assert app.manifest.resolve_url(base, "HTTP://alt.example.test/a.m4s")? == "http://alt.example.test/a.m4s"
     assert app.manifest.resolve_url(base, "?part=2")? == "https://cdn.example.test/streams/v1/master.m3u8?part=2"
+    assert app.manifest.resolve_url(base, "#section")? == "https://cdn.example.test/streams/v1/master.m3u8?token=fixture"
     assert resolve_error_kind(base, "file:///etc/passwd") == .Some(.InvalidUrl)
     assert resolve_error_kind(base, "ftp://cdn.example.test/x") == .Some(.InvalidUrl)
     assert resolve_error_kind(base, "javascript:alert(1)") == .Some(.InvalidUrl)
@@ -187,11 +188,33 @@ test "DRM, unsupported encryption, malformed manifests, and bounds fail clearly"
     assert hls_error_kind("#EXTM3U\n#EXT-X-BYTERANGE:100\n#EXTINF:5,\nb.ts", base) == .Some(.InvalidByteRange)
     assert hls_error_kind("#EXTM3U\n#EXT-X-BYTERANGE:0@0\n#EXTINF:5,\nb.ts", base) == .Some(.InvalidByteRange)
     assert hls_error_kind("#EXTM3U\n#EXTINF:5,\n", base) == .Some(.MalformedManifest)
+    assert hls_error_kind("#EXTM3U\n#EXTINF:5\nseg.ts", base) == .Some(.MalformedManifest)
+    assert hls_error_kind("#EXTM3U\n#EXT-X-TARGETDURATION:5\nseg.ts", base) == .Some(.MalformedManifest)
+    assert hls_error_kind("#EXTM3U\n#EXT-X-BYTERANGE:10@0\n#EXTINF:5,\na.ts\n#EXTINF:5,\nb.ts\n#EXT-X-BYTERANGE:10\n#EXTINF:5,\nb.ts", base) == .Some(.InvalidByteRange)
+    assert hls_error_kind("#EXTM3U\n#EXT-X-BYTERANGE:10@0\n#EXTINF:5,\na.ts\n#EXT-X-BYTERANGE:10\n#EXTINF:5,\nb.ts", base) == .Some(.InvalidByteRange)
+
+    let video_no_res = app.manifest.parse_hls("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS=\"avc1.64001f,mp4a.40.2\"\nv.m3u8", base)?
+    assert !video_no_res.variants[0].is_audio_only
+
+    let aset_list = app.manifest.parse_dash("<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period><AdaptationSet mimeType=\"video/mp4\"><SegmentList><Initialization sourceURL=\"init.mp4\"/><SegmentURL media=\"s1.mp4\"/></SegmentList><Representation id=\"v1\" bandwidth=\"500\"/></AdaptationSet></Period></MPD>", base)?
+    assert aset_list.variants[0].segments.len() == 2
+    assert aset_list.variants[0].segments[0].is_init
+    assert aset_list.variants[0].segments[1].url == "https://cdn.example.test/m/s1.mp4"
+
+    let seg_base = app.manifest.parse_dash("<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period><AdaptationSet mimeType=\"video/mp4\"><Representation id=\"v1\" bandwidth=\"500\"><BaseURL>full.mp4</BaseURL><SegmentBase indexRange=\"0-99\"/></Representation></AdaptationSet></Period></MPD>", base)?
+    assert seg_base.variants[0].index_range == .Some(app.manifest.ByteRange { start: 0, end: 99 })
+    assert seg_base.variants[0].segments.len() == 1
+    assert !seg_base.variants[0].segments[0].is_init
+    assert seg_base.variants[0].segments[0].url == "https://cdn.example.test/m/full.mp4"
+
     assert dash_error_kind("<notmpd/>", base) == .Some(.InvalidFormat)
-    assert dash_error_kind("<MPD><Period></MPD>", base) == .Some(.MalformedManifest)
+    assert dash_error_kind("garbage<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"/>", base) == .Some(.MalformedManifest)
+    assert dash_error_kind("<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period></MPD>", base) == .Some(.MalformedManifest)
     assert dash_error_kind("<MPD><Period><AdaptationSet><Representation id=\"r\"><SegmentList><SegmentURL media=\"a.mp4\" mediaRange=\"10-5\"/></SegmentList></Representation></AdaptationSet></Period></MPD>", base) == .Some(.InvalidByteRange)
-    assert dash_error_kind("<MPD><Period><AdaptationSet><Representation id=\"r\"><SegmentTemplate media=\"$$Number$$.m4s\"><SegmentTimeline><S d=\"1000\" r=\"-1\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>", base) == .Some(.MalformedManifest)
+    assert dash_error_kind("<MPD><Period><AdaptationSet><Representation id=\"r\"><SegmentTemplate media=\"$$Number$$.m4s\"><SegmentTimeline><S d=\"1000\" r=\"-1\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>", base) == .Some(.UnsupportedFeature)
+    assert dash_error_kind("<MPD><Period><AdaptationSet><Representation id=\"r\"><SegmentTemplate media=\"$$Number$$.m4s\"><SegmentTimeline><S d=\"1000\" r=\"-2\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>", base) == .Some(.MalformedManifest)
     assert dash_error_kind("<MPD><Period><AdaptationSet><Representation id=\"r\"><SegmentTemplate media=\"$$Unknown$$.m4s\"><SegmentTimeline><S d=\"1000\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>", base) == .Some(.MalformedManifest)
+    assert dash_error_kind("<MPD><Period><AdaptationSet><Representation id=\"r\"><SegmentTemplate media=\"$$Time$$.m4s\" timescale=\"1\"><SegmentTimeline><S t=\"18446744073709551615\" d=\"10\" r=\"1\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>", base) == .Some(.MalformedManifest)
     let huge = "x".repeat(app.manifest.MAX_MANIFEST_BYTES + 1)
     assert parse_error_kind(huge, base) == .Some(.ManifestTooLarge)
 }
