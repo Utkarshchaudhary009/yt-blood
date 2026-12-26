@@ -954,6 +954,17 @@ fn parse_primary(mut parser: Parser, depth: u64) -> Expr fails { JsError } {
     fail parse_error(.MalformedInput, "unexpected token ${describe_token(token)}", token.position)
 }
 
+@derive(Eq, Show)
+enum Accessor {
+    Property { name: str }
+    Index { key: JsValue }
+}
+
+struct ResolvedTarget {
+    root: str
+    accessors: Vec<Accessor>
+}
+
 struct Env {
     names: Vec<str>
     values: Vec<JsValue>
@@ -1181,11 +1192,16 @@ fn compare_strings(left: str, right: str) -> i64 {
     0
 }
 
-fn apply_binary(op: BinaryOp, left: JsValue, right: JsValue) -> JsValue {
+fn apply_binary(op: BinaryOp, left: JsValue, right: JsValue, limits: JsLimits, step: u64) -> JsValue fails { JsError } {
     match op {
         .Add => {
             if is_string_value(left) || is_string_value(right) {
-                return JsValue.Str { value: "${to_string(left)}${to_string(right)}" }
+                let left_text = to_string(left)
+                let right_text = to_string(right)
+                if left_text.len() + right_text.len() > limits.max_string_bytes {
+                    fail runtime_error(.TooComplex, "string exceeds ${limits.max_string_bytes} bytes", step)
+                }
+                return JsValue.Str { value: "${left_text}${right_text}" }
             }
             JsValue.Number { value: to_number(left) + to_number(right) }
         }
@@ -1358,41 +1374,68 @@ fn set_index_value(base: JsValue, index: JsValue, value: JsValue, limits: JsLimi
     }
 }
 
-fn read_target(target: Expr, mut env: Env, mut state: ExecState) -> JsValue fails { JsError } {
+fn resolve_target(target: Expr, mut env: Env, mut state: ExecState) -> ResolvedTarget fails { JsError } {
     match target {
-        .Identifier { name } => match env_get(env, name) {
-            .Some(value) => value,
-            .None => fail runtime_error(.UnknownIdentifier, "undefined variable '${name}'", state.steps),
-        },
+        .Identifier { name } => ResolvedTarget { root: name.clone(), accessors: [] },
         .Member { object, property } => {
-            let base = eval_expr(object, mut env, mut state)?
-            get_property(base, property)
+            let inner = resolve_target(object, mut env, mut state)?
+            let root = inner.root
+            let accessors = inner.accessors
+            accessors.push(Accessor.Property { name: property.clone() })
+            ResolvedTarget { root: root, accessors: accessors }
         }
         .Index { object, index } => {
-            let base = eval_expr(object, mut env, mut state)?
+            let inner = resolve_target(object, mut env, mut state)?
+            let root = inner.root
+            let accessors = inner.accessors
             let key = eval_expr(index, mut env, mut state)?
-            get_index(base, key)
+            accessors.push(Accessor.Index { key: key })
+            ResolvedTarget { root: root, accessors: accessors }
         }
         _ => fail runtime_error(.RuntimeError, "invalid assignment target", state.steps),
     }
 }
 
-fn assign_target(target: Expr, value: JsValue, mut env: Env, mut state: ExecState) -> () fails { JsError } {
-    match target {
-        .Identifier { name } => env_set(mut env, name, value),
-        .Member { object, property } => {
-            let base = eval_expr(object, mut env, mut state)?
-            let updated = set_property_value(base, property, value, state.limits)?
-            assign_target(object, updated, mut env, mut state)?
-        }
-        .Index { object, index } => {
-            let base = eval_expr(object, mut env, mut state)?
-            let key = eval_expr(index, mut env, mut state)?
-            let updated = set_index_value(base, key, value, state.limits)?
-            assign_target(object, updated, mut env, mut state)?
-        }
-        _ => fail runtime_error(.RuntimeError, "invalid assignment target", state.steps),
+fn base_for_target(target: ResolvedTarget, env: Env, step: u64) -> JsValue fails { JsError } {
+    match env_get(env, target.root) {
+        .Some(value) => value,
+        .None => fail runtime_error(.UnknownIdentifier, "undefined variable '${target.root}'", step),
     }
+}
+
+fn read_path(base: JsValue, accessors: Vec<Accessor>) -> JsValue {
+    let current = base.clone()
+    let i: u64 = 0
+    while i < accessors.len() {
+        let accessor = accessors[i].clone()
+        match accessor {
+            .Property { name } => current = get_property(current, name),
+            .Index { key } => current = get_index(current, key),
+        }
+        i = i + 1
+    }
+    current
+}
+
+fn update_path_at(base: JsValue, accessors: Vec<Accessor>, at: u64, value: JsValue, limits: JsLimits) -> JsValue fails { JsError } {
+    if at >= accessors.len() {
+        return value.clone()
+    }
+    let accessor = accessors[at].clone()
+    let child = match accessor.clone() {
+        .Property { name } => get_property(base, name),
+        .Index { key } => get_index(base, key),
+    }
+    let updated_child = update_path_at(child, accessors, at + 1, value, limits)?
+    match accessor {
+        .Property { name } => set_property_value(base, name, updated_child, limits)?,
+        .Index { key } => set_index_value(base, key, updated_child, limits)?,
+    }
+}
+
+fn write_resolved(mut env: Env, target: ResolvedTarget, base: JsValue, value: JsValue, state: ExecState) -> () fails { JsError } {
+    let updated = update_path_at(base, target.accessors, 0, value, state.limits)?
+    env_set(mut env, target.root, updated)
 }
 
 fn call_function(params: Vec<str>, body: Vec<Stmt>, args: Vec<JsValue>, base_env: Env, mut state: ExecState) -> JsValue fails { JsError } {
@@ -1480,16 +1523,18 @@ fn eval_expr(expr: Expr, mut env: Env, mut state: ExecState) -> JsValue fails { 
             }
         }
         .Update { op, target, prefix } => {
-            let old = to_number(read_target(target, mut env, mut state)?)
+            let resolved = resolve_target(target, mut env, mut state)?
+            let base = base_for_target(resolved, env, state.steps)?
+            let old = to_number(read_path(base, resolved.accessors))
             let new_value = if op == .Increment { old + 1.0 } else { old - 1.0 }
             let boxed = JsValue.Number { value: new_value }
-            assign_target(target, boxed, mut env, mut state)?
+            write_resolved(mut env, resolved, base, boxed, state)?
             if prefix { boxed } else { JsValue.Number { value: old } }
         }
         .Binary { op, left, right } => {
             let left_value = eval_expr(left, mut env, mut state)?
             let right_value = eval_expr(right, mut env, mut state)?
-            apply_binary(op, left_value, right_value)
+            apply_binary(op, left_value, right_value, state.limits, state.steps)?
         }
         .Logical { op, left, right } => {
             let left_value = eval_expr(left, mut env, mut state)?
@@ -1509,21 +1554,22 @@ fn eval_expr(expr: Expr, mut env: Env, mut state: ExecState) -> JsValue fails { 
             }
         }
         .Assign { op, target, value } => {
-            let right_value = value;
+            let resolved = resolve_target(target, mut env, mut state)?
+            let base = base_for_target(resolved, env, state.steps)?
             let final_value: JsValue = JsValue.Undefined
             if op == .Assign {
-                final_value = eval_expr(right_value, mut env, mut state)?
+                final_value = eval_expr(value, mut env, mut state)?
             } else {
-                let current = read_target(target, mut env, mut state)?
-                let evaluated = eval_expr(right_value, mut env, mut state)?
+                let current = read_path(base, resolved.accessors)
+                let evaluated = eval_expr(value, mut env, mut state)?
                 let bin = if op == .AddAssign { BinaryOp.Add }
                     else if op == .SubAssign { BinaryOp.Sub }
                     else if op == .MulAssign { BinaryOp.Mul }
                     else if op == .DivAssign { BinaryOp.Div }
                     else { BinaryOp.Mod }
-                final_value = apply_binary(bin, current, evaluated)
+                final_value = apply_binary(bin, current, evaluated, state.limits, state.steps)?
             }
-            assign_target(target, final_value, mut env, mut state)?
+            write_resolved(mut env, resolved, base, final_value, state)?
             final_value.clone()
         }
         .Member { object, property } => {

@@ -146,6 +146,19 @@ test "js rejects malformed input and invalid runtime operations" {
     assert error_kind("var x = 1;", source_limits) == "TooComplex"
     let string_limits = JsLimits { max_string_bytes: 3 }
     assert error_kind("var s = 'abcd';", string_limits) == "TooComplex"
+    let runtime_string_limits = JsLimits { max_string_bytes: 32 }
+    assert error_kind("var s = 'x'; for (var i = 0; i < 10; i++) { s += s; }", runtime_string_limits) == "TooComplex"
+}
+
+test "js resolves each assignment target only once" {
+    let simple = evaluate("var a = [1, 2]; var i = 0; a[i++] = 9; [a[0], a[1], i]", default_limits())?
+    assert simple == JsValue.Array { items: [JsValue.Number { value: 9.0 }, JsValue.Number { value: 2.0 }, JsValue.Number { value: 1.0 }] }
+    let update = evaluate("var a = [1, 2]; var i = 0; a[i++]++; [a[0], a[1], i]", default_limits())?
+    assert update == JsValue.Array { items: [JsValue.Number { value: 2.0 }, JsValue.Number { value: 2.0 }, JsValue.Number { value: 1.0 }] }
+    let nested = evaluate("var a = [{x: 0}, {x: 0}]; var i = 0; a[i++].x = 5; [a[0].x, a[1].x, i]", default_limits())?
+    assert nested == JsValue.Array { items: [JsValue.Number { value: 5.0 }, JsValue.Number { value: 0.0 }, JsValue.Number { value: 1.0 }] }
+    let compound = evaluate("var a = [{x: 1}]; var i = 0; a[i++].x += 4; [a[0].x, i]", default_limits())?
+    assert compound == JsValue.Array { items: [JsValue.Number { value: 5.0 }, JsValue.Number { value: 1.0 }] }
 }
 
 test "js rejects unsupported syntax explicitly" {
