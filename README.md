@@ -24,8 +24,9 @@ challenge parser and evaluator), P20 (JS challenge bridge and decipher), P21
 cookies, args, consent, age, region, and login-required boundary), P23
 (YouTube subtitle track mapping), P24 (transcript input and track
 selection), P25 (transcript fetch, parsing, and translation), P26
-(transcript formatters, options, and help), and P27 (HLS and DASH manifest
-planning) are implemented. The binary `yt-blood` provides pipeline-oriented
+(transcript formatters, options, and help), P27 (HLS and DASH manifest
+planning), and P28 (fragment download and AES-128-CBC decryption) are
+implemented. The binary `yt-blood` provides pipeline-oriented
 help, version output,
 deterministic `capabilities --json`, top-level download/transcript routing, typed
 parsing for long/short flags, `--flag=value`, repeatable headers, negations, and

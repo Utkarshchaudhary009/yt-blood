@@ -886,7 +886,19 @@ pub fn download_fragments(
     }
 
     let created_temps: Vec<str> = []
+    let out_fd = try {
+        std.sys.Fs.open(assembly_path, std.sys.OpenHow.ReadWriteCreateNew)?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.Exists {
+                fail fragment_error(.Collision, "assembly staging file already exists")
+            }
+            fail fragment_error(.Io, "could not create assembly staging file")
+        },
+    }
+    created_temps.push(assembly_path.clone())
     let result = try {
+        defer std.sys.Fs.close_quiet(move out_fd)
         download_fragments_inner(
             segments,
             final_path,
@@ -894,6 +906,7 @@ pub fn download_fragments(
             frag_paths,
             options,
             transport,
+            out_fd,
             mut created_temps,
         )?
     } catch {
@@ -916,6 +929,7 @@ priv fn download_fragments_inner(
     frag_paths: Vec<str>,
     options: FragmentOptions,
     transport: (TransportOp) -> TransportReply,
+    out_fd: std.os.Fd,
     mut created_temps: Vec<str>,
 ) -> FragmentResult needs { std.sys.Fs } fails { FragmentError } {
     let pending: Vec<FragmentRequest> = Vec.with_capacity(segments.len())
@@ -1082,54 +1096,37 @@ priv fn download_fragments_inner(
     }
     let hasher = std.hash.Blake3.new()
     let total_written: u64 = 0
-    let assembly_exists = try {
-        std.sys.Fs.exists(assembly_path)?
-    } catch {
-        std.sys.IoError { .. } => fail fragment_error(.Io, "could not inspect assembly staging file"),
-    }
-    if assembly_exists {
-        fail fragment_error(.Collision, "assembly staging file already exists")
-    }
-    let out_fd = try {
-        std.sys.Fs.open(assembly_path, std.sys.OpenHow.Truncate)?
-    } catch {
-        std.sys.IoError { .. } => fail fragment_error(.Io, "could not open assembly staging file"),
-    }
-    created_temps.push(assembly_path.clone())
-    let hex_digest = try {
-        defer std.sys.Fs.close_quiet(move out_fd)
-        let idx: u64 = 0
-        while idx < segments.len() {
-            if transport_cancelled(transport) {
-                fail fragment_error(.Cancelled, "download cancelled during assembly")
-            }
-            let path = frag_paths[idx].clone()
-            let data = try {
-                std.sys.Fs.read(path)?
-            } catch {
-                std.sys.IoError { .. } => fail fragment_error(.Io, "could not read temporary fragment ${idx}"),
-            }
-            if data.len() > options.max_total_bytes - total_written {
-                fail fragment_error(.TotalTooLarge, "assembled output exceeds max_total_bytes")
-            }
-            total_written += data.len()
-            try {
-                std.sys.Fs.write_all(out_fd, data)?
-            } catch {
-                std.sys.IoError { .. } => fail fragment_error(.Io, "could not stream fragment ${idx} into assembly file"),
-            }
-            hasher.update(data)
-            idx += 1
+    let idx: u64 = 0
+    while idx < segments.len() {
+        if transport_cancelled(transport) {
+            fail fragment_error(.Cancelled, "download cancelled during assembly")
         }
-        let digest = hasher.finish()
-        let digest_vec: Vec<u8> = Vec.with_capacity(32)
-        let d: u64 = 0
-        while d < 32 {
-            digest_vec.push(digest[d])
-            d += 1
+        let path = frag_paths[idx].clone()
+        let data = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { .. } => fail fragment_error(.Io, "could not read temporary fragment ${idx}"),
         }
-        encode_hex(digest_vec)
-    }?
+        if data.len() > options.max_total_bytes - total_written {
+            fail fragment_error(.TotalTooLarge, "assembled output exceeds max_total_bytes")
+        }
+        total_written += data.len()
+        try {
+            std.sys.Fs.write_all(out_fd, data)?
+        } catch {
+            std.sys.IoError { .. } => fail fragment_error(.Io, "could not stream fragment ${idx} into assembly file"),
+        }
+        hasher.update(data)
+        idx += 1
+    }
+    let digest = hasher.finish()
+    let digest_vec: Vec<u8> = Vec.with_capacity(32)
+    let d: u64 = 0
+    while d < 32 {
+        digest_vec.push(digest[d])
+        d += 1
+    }
+    let hex_digest = encode_hex(digest_vec)
     if transport_cancelled(transport) {
         fail fragment_error(.Cancelled, "download cancelled before rename")
     }

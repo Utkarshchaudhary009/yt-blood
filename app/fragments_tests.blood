@@ -575,5 +575,28 @@ test "byte ranges propagate, key fetches retry, and pre-existing .part files are
         assert !std.sys.Fs.exists("/preserve.ts")?
         // Pre-existing .part file from another run must not be deleted
         assert std.sys.Fs.read_text("/preserve.ts.part")? == "other-run-state"
+
+        // Pre-existing assembly staging file fails .Collision before starting any fragment fetch
+        std.sys.Fs.write("/staged.ts.frag-assembly.part", std.bytes.of_str("busy"))?
+        let starts: u64 = 0
+        let collided = try {
+            let _ = download_fragments(
+                [make_segment(0, "https://cdn.example/s0.ts", .None)],
+                "/staged.ts",
+                default_options(),
+                { op => match op {
+                    .Cancelled => .CancelStatus { cancelled: false },
+                    .Start { .. } => {
+                        starts += 1
+                        .Started { handle: 1 }
+                    },
+                    _ => .Slept,
+                } },
+            )?
+            false
+        } catch { e => e.kind == .Collision }
+        assert collided
+        assert starts == 0
+        assert std.sys.Fs.read_text("/staged.ts.frag-assembly.part")? == "busy"
     }
 }
