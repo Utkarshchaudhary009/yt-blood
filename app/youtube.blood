@@ -692,6 +692,23 @@ priv fn parse_duration_text(text: str) -> Option<u64> {
     if parts.is_empty() || parts.len() > 3 {
         return .None
     }
+    if parts.len() == 3 {
+        if parts[0] > MAX_DURATION_SECONDS / 3600 {
+            return .None
+        }
+        if parts[1] > 59 || parts[2] > 59 {
+            return .None
+        }
+    } else if parts.len() == 2 {
+        if parts[0] > MAX_DURATION_SECONDS / 60 {
+            return .None
+        }
+        if parts[1] > 59 {
+            return .None
+        }
+    } else if parts[0] > MAX_DURATION_SECONDS {
+        return .None
+    }
     let seconds: u64 = 0
     if parts.len() == 1 {
         seconds = parts[0]
@@ -1129,7 +1146,7 @@ priv fn parse_format(v: std.json.Value) -> Option<YoutubeFormat> fails { Youtube
     }
     let fps_value = json_f64_opt(field(v, "fps"))
     let fps: Option<f64> = match fps_value {
-        .Some(value) => if value > 1.0 { Option<f64>.Some(value) } else { Option<f64>.None },
+        .Some(value) => if value >= 1.0 && value <= 1000.0 { Option<f64>.Some(value) } else { Option<f64>.None },
         .None => Option<f64>.None,
     }
     let bitrate = json_u64_opt(field(v, "bitrate"))
@@ -1158,7 +1175,7 @@ priv fn parse_format(v: std.json.Value) -> Option<YoutubeFormat> fails { Youtube
         (.Some(rate), .Some(ms)) => {
             let seconds = ms.to_f64() / 1000.0
             let bytes = seconds * rate * 125.0
-            if bytes < 0.0 {
+            if bytes < 0.0 || bytes > 18446744073709551615.0 {
                 Option<u64>.None
             } else {
                 Option<u64>.Some(bytes.to_u64())
@@ -1649,7 +1666,7 @@ priv fn scan_lockup_views(rows: std.json.Value) -> Option<u64> {
                     let label = json_str_opt(field(part, "accessibilityLabel"))
                     match label {
                         .Some(value) => {
-                            if value.contains("view") {
+                            if value.contains("view") && current is .None {
                                 match parse_count_text(value) {
                                     .Some(count) => {
                                         current = .Some(count)
@@ -1925,7 +1942,7 @@ priv fn scan_view_count_node(v: std.json.Value, depth: u64) -> Option<u64> {
         .Object { keys, values } => {
             let i: u64 = 0
             while i < keys.len() {
-                if keys[i] == "accessibilityLabel" || keys[i] == "simpleText" || keys[i] == "content" || keys[i] == "runs" {
+                if keys[i] == "accessibilityLabel" || keys[i] == "simpleText" || keys[i] == "content" || keys[i] == "runs" || keys[i] == "text" {
                     match scan_view_count_node(values[i].clone(), depth + 1) {
                         .Some(count) => return .Some(count),
                         .None => {},
@@ -2209,7 +2226,7 @@ pub fn parse_playlist_initial_data(text: str) -> YoutubePlaylist fails { Youtube
             .Some(value) => {
                 match json_str_opt(.Some(value)) {
                     .Some(browse_id) => {
-                        if uploader_id is .None {
+                        if browse_id.starts_with("UC") && uploader_id is .None {
                             uploader_id = non_empty(browse_id)
                         }
                     },
