@@ -360,7 +360,7 @@ test "full generic page fixture maps metadata and formats" {
         assert media.formats[0].format_id == "generic-1"
         assert media.formats[0].url == "https://example.com/media/clip.mp4"
         assert media.formats[0].ext == .Some("mp4")
-        assert media.formats[0].protocol == "http"
+        assert media.formats[0].protocol == "https"
         assert media.formats[0].mime_type == .Some("video/mp4")
         assert media.formats[0].width == .Some(1920)
         assert media.formats[0].height == .Some(1080)
@@ -368,6 +368,7 @@ test "full generic page fixture maps metadata and formats" {
         assert media.formats[1].format_id == "generic-2"
         assert media.formats[1].url == "https://example.com/files/clip.webm"
         assert media.formats[1].ext == .Some("webm")
+        assert media.formats[1].protocol == "https"
         assert media.formats[1].mime_type == .Some("video/webm")
         assert media.formats[1].width == .Some(1920)
         assert media.formats[1].height == .Some(1080)
@@ -375,11 +376,13 @@ test "full generic page fixture maps metadata and formats" {
         assert media.formats[2].format_id == "generic-3"
         assert media.formats[2].url == "https://example.com/watch/dup.mp4"
         assert media.formats[2].ext == .Some("mp4")
+        assert media.formats[2].protocol == "https"
         assert media.formats[2].mime_type == .Some("video/mp4")
 
         assert media.formats[3].format_id == "generic-4"
         assert media.formats[3].url == "https://cdn.example/video.m3u8"
         assert media.formats[3].ext == .Some("m3u8")
+        assert media.formats[3].protocol == "m3u8_native"
         assert media.formats[3].mime_type == .Some("application/x-mpegurl")
     }
 }
@@ -403,7 +406,7 @@ test "minimal generic page fixture uses title, poster, and URL fallbacks" {
         assert media.formats[0].format_id == "generic-1"
         assert media.formats[0].url == "https://media.example/path/clip.mp4"
         assert media.formats[0].ext == .Some("mp4")
-        assert media.formats[0].protocol == "http"
+        assert media.formats[0].protocol == "https"
         assert media.formats[0].mime_type == .None
         assert media.formats[0].width == .None
         assert media.formats[0].height == .None
@@ -437,6 +440,12 @@ test "generic page fixture decodes entities once and resolves URLs" {
         assert media.formats[0].mime_type == .Some("video/mp4")
         assert media.formats[0].ext == .Some("mp4")
     }
+}
+
+test "numeric HTML entities outside Unicode range become replacement characters" {
+    assert decode_entities("a&#x110000;b") == "a�b"
+    assert decode_entities("&#99999999;") == "�"
+    assert decode_entities("&#x1F600;") == "😀"
 }
 
 test "generic extractor rejects invalid content types, bodies, and malformed HTML" {

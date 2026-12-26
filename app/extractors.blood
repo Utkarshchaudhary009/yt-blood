@@ -178,11 +178,11 @@ priv fn clone_extractor(extractor: Extractor) -> Extractor {
     }
 }
 
-priv fn empty_registry() -> ExtractorRegistry {
+pub fn empty_registry() -> ExtractorRegistry {
     ExtractorRegistry { extractors: Vec.new() }
 }
 
-priv fn register(mut registry: ExtractorRegistry, extractor: Extractor) -> () fails { ExtractError } {
+pub fn register(mut registry: ExtractorRegistry, extractor: Extractor) -> () fails { ExtractError } {
     validate_extractor(extractor)?
     if registry.extractors.len() >= MAX_EXTRACTORS {
         fail extract_error(.InvalidExtractor, "extractor registry exceeds ${MAX_EXTRACTORS} entries")
@@ -214,7 +214,7 @@ priv fn find_best(registry: ExtractorRegistry, target: app.targets.Target) -> Op
     best
 }
 
-priv fn route(registry: ExtractorRegistry, target: app.targets.Target) -> Extractor fails { ExtractError } {
+pub fn route(registry: ExtractorRegistry, target: app.targets.Target) -> Extractor fails { ExtractError } {
     if find_best(registry, target) is .Some(found) {
         return found
     }
@@ -279,6 +279,16 @@ priv fn ci_equal_at(text: str, at: u64, lower_needle: str) -> bool {
     true
 }
 
+priv fn http_scheme_length(url: str) -> u64 {
+    if ci_equal_at(url, 0, "https://") {
+        8
+    } else if ci_equal_at(url, 0, "http://") {
+        7
+    } else {
+        0
+    }
+}
+
 priv fn find_close_tag(text: str, from: u64, tag_name: str) -> Option<u64> {
     let needle_len = tag_name.len()
     if needle_len == 0 || from + needle_len + 2 > text.len() {
@@ -302,12 +312,8 @@ priv fn find_close_tag(text: str, from: u64, tag_name: str) -> Option<u64> {
 }
 
 priv fn origin_of(url: str) -> str {
-    let start: u64 = 0
-    if url.starts_with("https://") {
-        start = 8
-    } else if url.starts_with("http://") {
-        start = 7
-    } else {
+    let start = http_scheme_length(url)
+    if start == 0 {
         return ""
     }
     let i = start
@@ -318,16 +324,12 @@ priv fn origin_of(url: str) -> str {
         }
         i += 1
     }
-    url[..i].clone()
+    "${ascii_lower(url[..start])}${url[start..i]}"
 }
 
 priv fn path_of(url: str) -> str {
-    let start: u64 = 0
-    if url.starts_with("https://") {
-        start = 8
-    } else if url.starts_with("http://") {
-        start = 7
-    } else {
+    let start = http_scheme_length(url)
+    if start == 0 {
         return ""
     }
     let i = start
@@ -419,8 +421,9 @@ priv fn resolve_url(base_url: str, raw: str) -> str {
     if value.is_empty() {
         return ""
     }
-    if value.starts_with("http://") || value.starts_with("https://") {
-        return value
+    let scheme_len = http_scheme_length(value)
+    if scheme_len > 0 {
+        return "${ascii_lower(value[..scheme_len])}${value[scheme_len..]}"
     }
     let colon = find_byte_from(value, 0, ':')
     let slash = find_byte_from(value, 0, '/')
@@ -460,7 +463,7 @@ priv fn resolve_url(base_url: str, raw: str) -> str {
         return "${base_prefix}${value}"
     }
     if value.starts_with("//") {
-        if base_url.starts_with("https://") {
+        if http_scheme_length(base_url) == 8 {
             return "https:${value}"
         }
         return "http:${value}"
@@ -550,6 +553,7 @@ priv fn parse_numeric_entity(body: str) -> Option<u32> {
     }
     let value: u64 = 0
     let digits: u64 = 0
+    let invalid = false
     let i = start
     while i < len {
         let b = body.byte(i)
@@ -562,9 +566,11 @@ priv fn parse_numeric_entity(body: str) -> Option<u32> {
         }
         match digit {
             .Some(d) => {
-                value = value * (if hex { 16 } else { 10 }) + d
-                if value > 1114111 {
-                    value = 1114111
+                if !invalid {
+                    value = value * (if hex { 16 } else { 10 }) + d
+                    if value > 1114111 {
+                        invalid = true
+                    }
                 }
                 digits += 1
             },
@@ -574,6 +580,9 @@ priv fn parse_numeric_entity(body: str) -> Option<u32> {
     }
     if digits == 0 {
         return .None
+    }
+    if invalid {
+        return .Some(0xFFFD)
     }
     .Some(value.to_u32())
 }
@@ -1033,6 +1042,21 @@ priv fn set_duration_once(target: Option<u64>, raw: Option<str>) -> Option<u64> 
     .None
 }
 
+priv fn format_protocol(url: str, ext: Option<str>) -> str {
+    if ext is .Some(value) {
+        if value == "m3u8" {
+            return "m3u8_native"
+        }
+        if value == "mpd" {
+            return "http_dash_segments"
+        }
+    }
+    if http_scheme_length(url) == 8 {
+        return "https"
+    }
+    "http"
+}
+
 priv fn add_format(
     mut state: MetaState,
     base_url: str,
@@ -1068,11 +1092,12 @@ priv fn add_format(
         .None => path_extension(resolved),
     }
     let format_id = "generic-${state.formats.len() + 1}"
+    let protocol = format_protocol(resolved, ext)
     state.formats.push(ExtractedFormat {
         format_id,
         url: resolved,
         ext,
-        protocol: "http",
+        protocol,
         mime_type: normalized_mime,
         width,
         height,
@@ -1360,7 +1385,7 @@ priv fn validate_url_field(url: str, label: str) -> () fails { ExtractError } {
     if url.len() > MAX_URL_BYTES {
         fail extract_error(.InvalidMetadata, "${label} exceeds ${MAX_URL_BYTES} bytes")
     }
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    if http_scheme_length(url) == 0 {
         fail extract_error(.InvalidMetadata, "${label} must use http or https")
     }
     if has_space_or_control(url) {
@@ -1683,8 +1708,7 @@ priv fn parse_generic(input: ExtractionInput) -> ExtractedMedia fails { ExtractE
 }
 
 priv fn generic_matches(target: app.targets.Target) -> bool {
-    target.kind == .Url
-        && (target.canonical.starts_with("http://") || target.canonical.starts_with("https://"))
+    target.kind == .Url && http_scheme_length(target.canonical) > 0
 }
 
 priv fn generic_extract(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
@@ -1706,17 +1730,17 @@ priv fn generic_extractor() -> Extractor {
     }
 }
 
-priv fn builtin_registry() -> ExtractorRegistry {
+pub fn builtin_registry() -> ExtractorRegistry {
     let extractors: Vec<Extractor> = Vec.new()
     extractors.push(generic_extractor())
     ExtractorRegistry { extractors }
 }
 
-priv fn extract_page(extractor: Extractor, input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
+pub fn extract_page(extractor: Extractor, input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
     if input.url.is_empty() {
         fail extract_error(.InvalidRequest, "extraction URL must not be empty")
     }
-    if !input.url.starts_with("http://") && !input.url.starts_with("https://") {
+    if http_scheme_length(input.url) == 0 {
         fail extract_error(.InvalidRequest, "extraction URL must use http or https")
     }
     if input.url.len() > MAX_URL_BYTES || has_space_or_control(input.url) {
@@ -1754,7 +1778,7 @@ priv fn from_http_error(err: app.http.HttpError) -> ExtractError {
     }
 }
 
-priv fn extract_with(
+pub fn extract_with(
     registry: ExtractorRegistry,
     target: app.targets.Target,
     fetch: app.http.Request -> std.Result<app.http.Response, app.http.HttpError>,
