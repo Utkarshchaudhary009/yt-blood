@@ -131,13 +131,15 @@ test "probe_tool derives codec capabilities from encoder listing and combines st
 
     // ffprobe only probes its version stream, not encoder listings.
     let ffprobe_runs: u64 = 0
+    let ffprobe_args: Vec<str> = []
     let ffprobe_caps = probe_tool(
         .Ffprobe,
         default_options(),
         { op => match op {
             .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
-            .Run { .. } => {
+            .Run { req } => {
                 ffprobe_runs = ffprobe_runs + 1
+                ffprobe_args = req.args.clone()
                 .Exited {
                     status: 0,
                     stdout: "ffprobe version 6.1.1-3ubuntu5\n",
@@ -147,6 +149,7 @@ test "probe_tool derives codec capabilities from encoder listing and combines st
         } },
     )?
     assert ffprobe_runs == 1
+    assert ffprobe_args == ["-hide_banner", "-version"]
     assert ffprobe_caps.tool == .Ffprobe
     assert ffprobe_caps.version_raw == "6.1.1-3ubuntu5"
 }
