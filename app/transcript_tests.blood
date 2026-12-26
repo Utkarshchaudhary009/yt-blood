@@ -1,0 +1,501 @@
+namespace app.transcript_tests
+
+priv fn repeat_text(text: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out = "${out}${text}"
+        i += 1
+    }
+    out
+}
+
+priv fn unique_language_list(count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        if i > 0 {
+            out = "${out},"
+        }
+        out = "${out}l${i}"
+        i += 1
+    }
+    out
+}
+
+priv fn track(
+    id: str,
+    code: str,
+    kind: app.transcript.TranscriptKind,
+    available: bool,
+) -> app.transcript.TranscriptTrack {
+    let url: Option<str> = if available {
+        .Some("https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&id=${id}&lang=${code}")
+    } else {
+        .None
+    }
+    let format: app.transcript.TranscriptFormat = if available {
+        app.transcript.TranscriptFormat.Srv1
+    } else {
+        app.transcript.TranscriptFormat.Unknown
+    }
+    app.transcript.TranscriptTrack {
+        id: .Some(id.clone()),
+        url: url,
+        language_code: code.clone(),
+        language_name: .None,
+        kind: kind,
+        format: format,
+        available: available,
+        is_translatable: false,
+    }
+}
+
+priv fn source(
+    tracks: [app.transcript.TranscriptTrack],
+    availability: app.transcript.TranscriptAvailability,
+) -> app.transcript.TranscriptSource {
+    let out: Vec<app.transcript.TranscriptTrack> = Vec.with_capacity(tracks.len())
+    for track in tracks {
+        out.push(track.clone())
+    }
+    app.transcript.TranscriptSource {
+        availability: availability,
+        tracks: out,
+        translation_languages: [],
+    }
+}
+
+priv fn input_error(raw: str) -> Option<app.transcript.TranscriptSelectionError> {
+    try {
+        let _ = app.transcript.parse_input(raw)?
+        Option<app.transcript.TranscriptSelectionError>.None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn language_error(raw: str) -> Option<app.transcript.TranscriptSelectionError> {
+    try {
+        let _ = app.transcript.parse_language_preferences(raw)?
+        Option<app.transcript.TranscriptSelectionError>.None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn select_error(
+    source: app.transcript.TranscriptSource,
+    options: app.transcript.TranscriptSelectionOptions,
+) -> Option<app.transcript.TranscriptSelectionError> {
+    try {
+        let _ = app.transcript.select_track(source, options)?
+        Option<app.transcript.TranscriptSelectionError>.None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "transcript input parses video IDs and URLs into canonical inputs" {
+    let cases: [(str, str, str)] = [
+        (
+            "dQw4w9WgXcQ",
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ),
+        (
+            "https://youtu.be/dQw4w9WgXcQ?si=abc",
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ),
+        (
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ),
+        (
+            "https://m.youtube.com/shorts/dQw4w9WgXcQ/",
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ),
+        (
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ),
+        (
+            "https://www.youtube.com/live/dQw4w9WgXcQ?feature=share",
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ),
+        (
+            "HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ),
+        (
+            "  HtTpS://youtu.be/dQw4w9WgXcQ?si=abc  ",
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ),
+    ]
+    for (raw, id, canonical) in cases {
+        let input = app.transcript.parse_input(raw)?
+        assert input.original == raw
+        assert input.video_id == id
+        assert input.canonical_url == canonical
+    }
+}
+
+test "transcript input rejects malformed, playlist, and non-YouTube targets" {
+    let cases: [(str, app.transcript.TranscriptSelectionErrorKind)] = [
+        ("", .InvalidInput),
+        ("   ", .InvalidInput),
+        ("not-a-url", .InvalidInput),
+        ("ftp://example.com/watch?v=dQw4w9WgXcQ", .InvalidInput),
+        ("https://www.youtube.com/watch?v=bad", .InvalidInput),
+        ("PLBB231211A4F62143", .UnsupportedTarget),
+        ("https://www.youtube.com/playlist?list=PLBB231211A4F62143", .UnsupportedTarget),
+        (
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLBB231211A4F62143",
+            .UnsupportedTarget,
+        ),
+        ("https://example.com/watch?v=dQw4w9WgXcQ", .UnsupportedTarget),
+        (
+            "https://www.youtube.com/channel/UCsearchchan",
+            .UnsupportedTarget,
+        ),
+        ("https://www.youtube.com/", .UnsupportedTarget),
+    ]
+    for (raw, kind) in cases {
+        match input_error(raw) {
+            .Some(err) => assert err.kind == kind,
+            .None => assert false,
+        }
+    }
+}
+
+test "language preference lists parse, normalize case, and deduplicate" {
+    let cases: [(str, str)] = [
+        ("en", "en"),
+        ("EN-us, Es, pt_BR", "en-us,es,pt-br"),
+        (" en , EN-us , en ", "en,en-us"),
+        ("fr, EN-us, FR", "fr,en-us"),
+        ("zh-Hant, EN_us", "zh-hant,en-us"),
+    ]
+    for (raw, expected) in cases {
+        let parsed = app.transcript.parse_language_preferences(raw)?
+        assert std.text.join(parsed, ",") == expected
+    }
+}
+
+test "language preference lists reject malformed and empty input" {
+    let cases: [str] = [
+        "",
+        "   ",
+        "en,,fr",
+        ",en",
+        "en,",
+        "en us",
+        "en!",
+        "en/Us",
+        "en$$US",
+    ]
+    for raw in cases {
+        match language_error(raw) {
+            .Some(err) => assert err.kind == .InvalidLanguagePreference,
+            .None => assert false,
+        }
+    }
+}
+
+test "language preference bounds accept exact limits and reject overflow" {
+    let max_token = repeat_text("a", 64)
+    let exact = app.transcript.parse_language_preferences(max_token)?
+    assert exact.len() == 1
+    assert exact[0] == max_token
+    match language_error(repeat_text("a", 65)) {
+        .Some(err) => assert err.kind == .InvalidLanguagePreference,
+        .None => assert false,
+    }
+
+    let max_list = unique_language_list(64)
+    let list = app.transcript.parse_language_preferences(max_list)?
+    assert list.len() == 64
+    match language_error(unique_language_list(65)) {
+        .Some(err) => assert err.kind == .InvalidLanguagePreference,
+        .None => assert false,
+    }
+    match language_error(repeat_text("a", 8193)) {
+        .Some(err) => assert err.kind == .InvalidLanguagePreference,
+        .None => assert false,
+    }
+}
+
+test "track selection follows language preference, case folding, manual priority, and source order" {
+    let tracks = [
+        track("m-es", "es", .Manual, true),
+        track("a-en", "en-US", .Auto, true),
+        track("m-en", "en-us", .Manual, true),
+        track("m-en-2", "EN-US", .Manual, true),
+    ]
+    let first = app.transcript.select_track(
+        source(tracks, .Available),
+        app.transcript.TranscriptSelectionOptions { languages: ["EN_us"] },
+    )?
+    assert first.track.id == .Some("m-en")
+    assert first.matched_language == "en-us"
+    assert first.preference_index == .Some(0)
+    assert !first.used_auto_fallback
+
+    let languages = app.transcript.parse_language_preferences("es, en")?
+    let language_first = app.transcript.select_track(
+        source(tracks, .Available),
+        app.transcript.TranscriptSelectionOptions { languages: languages },
+    )?
+    assert language_first.track.id == .Some("m-es")
+    assert language_first.preference_index == .Some(0)
+
+    let reversed = app.transcript.select_track(
+        source(tracks, .Available),
+        app.transcript.TranscriptSelectionOptions { languages: ["en-us", "es"] },
+    )?
+    assert reversed.track.id == .Some("m-en")
+    assert reversed.preference_index == .Some(0)
+
+    let default_choice = app.transcript.select_track(
+        source(tracks, .Available),
+        app.transcript.TranscriptSelectionOptions {},
+    )?
+    assert default_choice.track.id == .Some("m-es")
+    assert default_choice.preference_index == .None
+    assert !default_choice.used_auto_fallback
+
+    let tied = app.transcript.select_track(
+        source(
+            [
+                track("first", "fr", .Manual, true),
+                track("second", "FR", .Manual, true),
+            ],
+            .Available,
+        ),
+        app.transcript.TranscriptSelectionOptions { languages: ["fr"] },
+    )?
+    assert tied.track.id == .Some("first")
+}
+
+test "track selection prefers auto when requested and falls back to auto without manual" {
+    let both = source(
+        [
+            track("m-en", "en", .Manual, true),
+            track("a-en", "en", .Auto, true),
+        ],
+        .Available,
+    )
+    let manual_default = app.transcript.select_track(
+        both,
+        app.transcript.TranscriptSelectionOptions { languages: ["en"] },
+    )?
+    assert manual_default.track.id == .Some("m-en")
+    assert !manual_default.used_auto_fallback
+
+    let auto_preferred = app.transcript.select_track(
+        source(
+            [
+                track("m-en", "en", .Manual, true),
+                track("a-en", "en", .Auto, true),
+            ],
+            .Available,
+        ),
+        app.transcript.TranscriptSelectionOptions {
+            languages: ["en"],
+            prefer_auto: true,
+        },
+    )?
+    assert auto_preferred.track.id == .Some("a-en")
+    assert !auto_preferred.used_auto_fallback
+
+    let auto_only = source([track("a-en", "en", .Auto, true)], .Available)
+    let fallback = app.transcript.select_track(
+        auto_only,
+        app.transcript.TranscriptSelectionOptions { languages: ["en"] },
+    )?
+    assert fallback.track.id == .Some("a-en")
+    assert fallback.preference_index == .Some(0)
+    assert fallback.used_auto_fallback
+
+    let fallback_default = app.transcript.select_track(
+        source([track("a-en", "en", .Auto, true)], .Available),
+        app.transcript.TranscriptSelectionOptions {},
+    )?
+    assert fallback_default.track.id == .Some("a-en")
+    assert fallback_default.preference_index == .None
+    assert fallback_default.used_auto_fallback
+
+    let unavailable_manual = app.transcript.select_track(
+        source(
+            [
+                track("m-en", "en", .Manual, false),
+                track("a-en", "en", .Auto, true),
+            ],
+            .Available,
+        ),
+        app.transcript.TranscriptSelectionOptions { languages: ["en"] },
+    )?
+    assert unavailable_manual.track.id == .Some("a-en")
+    assert unavailable_manual.used_auto_fallback
+
+    let auto_default = app.transcript.select_track(
+        source(
+            [
+                track("m-en", "en", .Manual, true),
+                track("a-en", "en", .Auto, true),
+            ],
+            .Available,
+        ),
+        app.transcript.TranscriptSelectionOptions { prefer_auto: true },
+    )?
+    assert auto_default.track.id == .Some("a-en")
+    assert auto_default.preference_index == .None
+    assert !auto_default.used_auto_fallback
+
+    let unknown_ranked = app.transcript.select_track(
+        source(
+            [
+                track("a-en", "en", .Auto, true),
+                track("u-en", "en", .Unknown, true),
+            ],
+            .Available,
+        ),
+        app.transcript.TranscriptSelectionOptions { languages: ["en"] },
+    )?
+    assert unknown_ranked.track.id == .Some("u-en")
+    assert !unknown_ranked.used_auto_fallback
+}
+
+test "track selection uses language order before auto fallback" {
+    let selected = app.transcript.select_track(
+        source(
+            [
+                track("m-es", "es", .Manual, true),
+                track("a-en", "en", .Auto, true),
+            ],
+            .Available,
+        ),
+        app.transcript.TranscriptSelectionOptions { languages: ["en", "es"] },
+    )?
+    assert selected.track.id == .Some("a-en")
+    assert selected.preference_index == .Some(0)
+    assert selected.used_auto_fallback
+}
+
+test "track selection returns missing, empty, disabled, and no-match errors" {
+    let missing = select_error(
+        source([], .Missing),
+        app.transcript.TranscriptSelectionOptions {},
+    )
+    match missing {
+        .Some(err) => assert err.kind == .MissingCaptions,
+        .None => assert false,
+    }
+
+    let empty = select_error(
+        source([track("u", "en", .Manual, false)], .Empty),
+        app.transcript.TranscriptSelectionOptions {},
+    )
+    match empty {
+        .Some(err) => assert err.kind == .EmptyCaptions,
+        .None => assert false,
+    }
+
+    let empty_stale = select_error(
+        source([track("u", "en", .Manual, false)], .Missing),
+        app.transcript.TranscriptSelectionOptions {},
+    )
+    match empty_stale {
+        .Some(err) => assert err.kind == .EmptyCaptions,
+        .None => assert false,
+    }
+
+    let disabled = select_error(
+        source([track("m-en", "en", .Manual, true)], .Disabled),
+        app.transcript.TranscriptSelectionOptions {},
+    )
+    match disabled {
+        .Some(err) => assert err.kind == .DisabledCaptions,
+        .None => assert false,
+    }
+
+    let no_match = select_error(
+        source([track("m-en", "en", .Manual, true)], .Available),
+        app.transcript.TranscriptSelectionOptions { languages: ["fr"] },
+    )
+    match no_match {
+        .Some(err) => assert err.kind == .NoMatchingTrack,
+        .None => assert false,
+    }
+}
+
+test "track selection rejects invalid language options" {
+    let cases: [Vec<str>] = [
+        [""],
+        ["en us"],
+        ["en!"],
+    ]
+    for languages in cases {
+        match select_error(
+            source([track("m-en", "en", .Manual, true)], .Available),
+            app.transcript.TranscriptSelectionOptions { languages: languages.clone() },
+        ) {
+            .Some(err) => assert err.kind == .InvalidLanguagePreference,
+            .None => assert false,
+        }
+    }
+    let too_many: Vec<str> = []
+    let i: u64 = 0
+    while i <= app.transcript.MAX_TRANSCRIPT_LANGUAGE_PREFERENCES {
+        too_many.push("l${i}")
+        i += 1
+    }
+    match select_error(
+        source([track("m-en", "en", .Manual, true)], .Available),
+        app.transcript.TranscriptSelectionOptions { languages: too_many },
+    ) {
+        .Some(err) => assert err.kind == .InvalidLanguagePreference,
+        .None => assert false,
+    }
+}
+
+test "YouTube caption metadata maps missing, empty, and disabled availability" {
+    let missing_body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"No Captions\"},\"streamingData\":{\"hlsManifestUrl\":\"https://media.example.test/live.m3u8\"}}"
+    let missing_video = app.youtube.parse_player_response(missing_body)?
+    assert missing_video.transcript.availability == .Missing
+    match select_error(missing_video.transcript, app.transcript.TranscriptSelectionOptions {}) {
+        .Some(err) => assert err.kind == .MissingCaptions,
+        .None => assert false,
+    }
+
+    let disabled_body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"Disabled Captions\"},\"streamingData\":{\"hlsManifestUrl\":\"https://media.example.test/live.m3u8\"},\"captions\":{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[]}}}"
+    let disabled_video = app.youtube.parse_player_response(disabled_body)?
+    assert disabled_video.transcript.availability == .Disabled
+    match select_error(disabled_video.transcript, app.transcript.TranscriptSelectionOptions {}) {
+        .Some(err) => assert err.kind == .DisabledCaptions,
+        .None => assert false,
+    }
+
+    let no_list_body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"No Track List\"},\"streamingData\":{\"hlsManifestUrl\":\"https://media.example.test/live.m3u8\"},\"captions\":{\"playerCaptionsTracklistRenderer\":{}}}"
+    let no_list_video = app.youtube.parse_player_response(no_list_body)?
+    assert no_list_video.transcript.availability == .Disabled
+    match select_error(no_list_video.transcript, app.transcript.TranscriptSelectionOptions {}) {
+        .Some(err) => assert err.kind == .DisabledCaptions,
+        .None => assert false,
+    }
+
+    let empty_body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"Empty Captions\"},\"streamingData\":{\"hlsManifestUrl\":\"https://media.example.test/live.m3u8\"},\"captions\":{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"\",\"languageCode\":\"en\"}]}}}"
+    let empty_video = app.youtube.parse_player_response(empty_body)?
+    assert empty_video.transcript.availability == .Empty
+    match select_error(empty_video.transcript, app.transcript.TranscriptSelectionOptions {}) {
+        .Some(err) => assert err.kind == .EmptyCaptions,
+        .None => assert false,
+    }
+}
