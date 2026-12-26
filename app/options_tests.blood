@@ -27,6 +27,7 @@ test "defaults are typed and complete" {
     assert !opts.dump_json && !opts.simulate
     assert opts.download_archive.is_none()
     assert opts.print_templates.is_empty()
+    assert opts.extractor_args.is_empty()
     assert opts.targets.is_empty()
 }
 
@@ -115,6 +116,18 @@ test "repeatable headers accumulate in order" {
     assert opts.headers[0] == "X-One: 1"
     assert opts.headers[1] == "X-Two: 2"
     assert opts.headers[2] == "X-One: 3"
+}
+
+test "repeatable extractor args accumulate in order" {
+    let opts = app.options.parse([
+        "--extractor-args", "youtube:player_client=web",
+        "--extractor-args=authfixture:consent=accept;region=us",
+    ])?
+    assert opts.extractor_args.len() == 2
+    assert opts.extractor_args[0] == "youtube:player_client=web"
+    assert opts.extractor_args[1] == "authfixture:consent=accept;region=us"
+    let missing = expect_error(["--extractor-args"])
+    assert missing.kind == .MissingValue
 }
 
 test "quiet and verbose negations clear each other" {
