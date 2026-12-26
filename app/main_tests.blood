@@ -660,11 +660,18 @@ test "transcript CLI options validate format, json conflicts, languages, transla
         assert !bad_tr_err.contains("SECRET")
 
         let cfg = std.path.join(root, "tr.conf")
-        write_config(root, "tr.conf", "lang = en,fr\nprefer-auto = true\ntranslate = de\ntranscript-format = vtt\n")?
+        write_config(root, "tr.conf", "lang = en,fr\nprefer-auto = true\ntranslate = de\ntranscript-format = bad\n")?
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        let ok = run(["--config-location", cfg, "--no-prefer-auto", "--transcript-format", "srt", "transcript", "dQw4w9WgXcQ"])
-        assert ok == EXIT_RUNTIME
+        let file_bad = run(["--config-location", cfg.clone(), "transcript", "dQw4w9WgXcQ"])
+        assert file_bad == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid transcript format")
+
+        std.sys.Env.Test.set("YT_BLOOD_TRANSCRIPT_FORMAT", "vtt")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let env_overrides_file = run(["--config-location", cfg.clone(), "transcript", "dQw4w9WgXcQ"])
+        assert env_overrides_file == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
 
         std.sys.Env.Test.set("YT_BLOOD_TRANSCRIPT_FORMAT", "bad")
@@ -673,5 +680,24 @@ test "transcript CLI options validate format, json conflicts, languages, transla
         let env_bad = run(["transcript", "dQw4w9WgXcQ"])
         assert env_bad == EXIT_USAGE
         assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid transcript format")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cli_overrides_env = run(["--config-location", cfg.clone(), "--no-prefer-auto", "--transcript-format", "srt", "transcript", "dQw4w9WgXcQ"])
+        assert cli_overrides_env == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+
+        let env_snap = std.sys.Env.snapshot()
+        let merged = app.config.merged_argv(
+            .Some("lang = en,fr\nprefer-auto = true\ntranslate = de\ntranscript-format = bad\n"),
+            env_snap,
+            ["--no-prefer-auto", "--transcript-format", "srt", "transcript", "dQw4w9WgXcQ"],
+            .Default,
+        )?
+        let resolved = app.options.parse(merged)?
+        assert !resolved.prefer_auto
+        assert resolved.transcript_languages == .Some("en,fr")
+        assert resolved.translate == .Some("de")
+        assert resolved.transcript_format == .Some("srt")
     }
 }

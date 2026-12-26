@@ -122,6 +122,19 @@ test "timestamp formatting preserves millisecond precision and handles 100+ hour
     }
     let json = app.transcript.format_transcript(overflow_doc, .Json)
     assert json.contains("\"end_ms\":${u64.MAX}")
+
+    let max_start_doc = app.transcript.TranscriptDocument {
+        language_code: "en",
+        translation_language: .None,
+        segments: [
+            app.transcript.TranscriptSegment {
+                start_ms: u64.MAX,
+                duration_ms: 0,
+                text: "unreachable",
+            },
+        ],
+    }
+    assert app.transcript.format_transcript(max_start_doc, .Vtt) == "WEBVTT\n"
 }
 
 test "transcript output format parsing, smart defaults, and conflict checks" {

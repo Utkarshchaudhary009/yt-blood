@@ -281,14 +281,17 @@ priv fn format_vtt(segments: Vec<TranscriptSegment>) -> str {
     let i: u64 = 0
     while i < segments.len() {
         let seg = segments[i].clone()
-        let end = saturating_end_ms(seg.start_ms, seg.duration_ms)
-        out.push_byte('\n')
-        out.push_str(format_timestamp_ms(seg.start_ms, "."))
-        out.push_str(" --> ")
-        out.push_str(format_timestamp_ms(end, "."))
-        out.push_byte('\n')
-        out.push_str(cue_lines_text(seg.text, true))
-        out.push_byte('\n')
+        let duration = if seg.duration_ms == 0 { 1 } else { seg.duration_ms }
+        let end = saturating_end_ms(seg.start_ms, duration)
+        if end > seg.start_ms {
+            out.push_byte('\n')
+            out.push_str(format_timestamp_ms(seg.start_ms, "."))
+            out.push_str(" --> ")
+            out.push_str(format_timestamp_ms(end, "."))
+            out.push_byte('\n')
+            out.push_str(cue_lines_text(seg.text, true))
+            out.push_byte('\n')
+        }
         i += 1
     }
     out.to_str() ?? ""
