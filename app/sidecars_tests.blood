@@ -1,0 +1,649 @@
+namespace app.sidecars
+
+priv fn sample_info() -> app.info.MediaInfo {
+    app.info.MediaInfo {
+        id: "abc123",
+        extractor: "Youtube",
+        title: .Some("My Video"),
+        uploader: .Some("Channel"),
+        upload_date: .Some("20261227"),
+        duration: .Some(90),
+        view_count: .Some(10),
+        filesize: .Some(2048),
+        ext: .Some("mp4"),
+        webpage_url: .Some("https://www.youtube.com/watch?v=abc123"),
+        playlist_id: .None,
+        playlist_title: .None,
+        playlist_index: .None,
+        playlist_count: .None,
+    }
+}
+
+priv fn sample_chapters() -> Vec<Chapter> {
+    let chapters: Vec<Chapter> = []
+    chapters.push(Chapter { start_ms: 0, end_ms: 1000, title: "Intro" })
+    chapters
+}
+
+test "sidecar names match fixture table and missing thumbnail is typed" {
+    provide { std.sys.Host } {
+        let table = std.sys.Fs.read_text("tests/fixtures/sidecars/sidecar_names.tsv")?
+        let config = SidecarConfig {
+            output_root: "/out",
+            max_path_bytes: app.template.DEFAULT_MAX_PATH_BYTES,
+        }
+        let checked: u64 = 0
+        for line in table.split("\n") {
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            let columns = line.split("\t")
+            assert columns.len() == 4
+            let base_output = columns[0].clone()
+            let kind = columns[1].clone()
+            let input = columns[2].clone()
+            let expected = columns[3].clone()
+            let sidecar: Sidecar = if kind == "thumbnail" {
+                plan_thumbnail(config, base_output, .Some(input))?
+            } else if kind == "subtitle" {
+                let parts = input.split("|")
+                assert parts.len() == 2
+                let format = app.transcript.parse_output_format(parts[1])?
+                let doc = app.transcript.TranscriptDocument {
+                    language_code: parts[0].clone(),
+                    translation_language: .None,
+                    segments: [],
+                }
+                plan_subtitle(config, base_output, doc, format)?
+            } else if kind == "description" {
+                plan_description(config, base_output, .Some(input))?
+            } else if kind == "info" {
+                plan_info_json(config, base_output, sample_info())?
+            } else {
+                assert kind == "chapters"
+                plan_chapters(config, base_output, sample_chapters())?
+            }
+            assert sidecar.relative == expected
+            checked += 1
+        }
+        assert checked == 5
+        let missing_kind = try {
+            let _ = plan_thumbnail(config, "Video.mp4", .None)?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert missing_kind == .MissingMetadata
+    }
+}
+
+test "sidecar planning rejects missing metadata and unsafe paths" {
+    provide { std.sys.MemFs } {
+        let config = SidecarConfig {
+            output_root: "/out",
+            max_path_bytes: app.template.DEFAULT_MAX_PATH_BYTES,
+        }
+        let no_thumb = try {
+            let _ = plan_thumbnail(config, "Video.mp4", .None)?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert no_thumb == .MissingMetadata
+        let no_desc = try {
+            let _ = plan_description(config, "Video.mp4", .None)?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert no_desc == .MissingMetadata
+        let no_chapters = try {
+            let _ = plan_chapters(config, "Video.mp4", [])?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert no_chapters == .MissingMetadata
+        let traversal = try {
+            let _ = plan_description(config, "../escape.mp4", .Some("text"))?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert traversal == .UnsafePath
+        let outside_abs = try {
+            let _ = plan_description(config, "/etc/outside.mp4", .Some("text"))?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert outside_abs == .UnsafePath
+        let root_itself = try {
+            let _ = app.template.validate_output_path("/out", "/out", app.template.DEFAULT_MAX_PATH_BYTES)?
+            app.template.TemplateErrorKind.UnsafePath
+        } catch {
+            e => e.kind
+        }
+        assert root_itself == .UnsafePath
+        let bad_language = try {
+            let _ = plan_subtitle(
+                config,
+                "Video.mp4",
+                app.transcript.TranscriptDocument { language_code: "../en", translation_language: .None, segments: [] },
+                .Vtt,
+            )?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert bad_language == .InvalidMetadata
+        let bad_scheme = try {
+            let _ = plan_thumbnail(config, "Video.mp4", .Some("ftp://example.test/thumb.jpg"))?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert bad_scheme == .InvalidMetadata
+        let missing_ext = try {
+            let _ = plan_thumbnail(config, "Video.mp4", .Some("https://i.ytimg.example.test/vi/id/thumb"))?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert missing_ext == .InvalidMetadata
+        let bad_info = try {
+            let _ = plan_info_json(
+                config,
+                "Video.mp4",
+                app.info.MediaInfo { id: "", extractor: "Youtube" },
+            )?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert bad_info == .InvalidMetadata
+    }
+}
+
+test "sidecar writers write atomically and leave no temp files" {
+    provide { std.sys.MemFs } {
+        let config = SidecarConfig {
+            output_root: "/",
+            max_path_bytes: app.template.DEFAULT_MAX_PATH_BYTES,
+        }
+        let thumb = plan_thumbnail(
+            config,
+            "Video.mp4",
+            .Some("https://i.ytimg.example.test/vi/id/maxres.jpg"),
+        )?
+        let thumb_payload = std.bytes.of_str("thumb-bytes")
+        let thumb_write = write_thumbnail_sidecar(thumb, thumb_payload.view_of())?
+        assert thumb_write.kind == .Thumbnail
+        assert thumb_write.path == "/Video.jpg"
+        assert thumb_write.bytes_written == 11
+        assert std.sys.Fs.read_text("/Video.jpg")? == "thumb-bytes"
+        assert !std.sys.Fs.exists("/Video.jpg.tmp")?
+
+        let segments: Vec<app.transcript.TranscriptSegment> = []
+        segments.push(app.transcript.TranscriptSegment { start_ms: 0, duration_ms: 1000, text: "Hello" })
+        let doc = app.transcript.TranscriptDocument {
+            language_code: "en",
+            translation_language: .None,
+            segments,
+        }
+        let subtitle = plan_subtitle(config, "Video.mp4", doc, .Srt)?
+        let subtitle_write = write_subtitle_sidecar(subtitle)?
+        assert subtitle_write.kind == .Subtitle
+        assert subtitle_write.path == "/Video.en.srt"
+        let srt = std.sys.Fs.read_text("/Video.en.srt")?
+        assert srt.contains("Hello")
+        assert !std.sys.Fs.exists("/Video.en.srt.tmp")?
+
+        let description = plan_description(config, "Video.mp4", .Some("Line one\nLine two"))?
+        let desc_write = write_description_sidecar(description)?
+        assert desc_write.kind == .Description
+        assert desc_write.bytes_written == 17
+        assert std.sys.Fs.read_text("/Video.description")? == "Line one\nLine two"
+        assert !std.sys.Fs.exists("/Video.description.tmp")?
+
+        let info = plan_info_json(config, "Video.mp4", sample_info())?
+        let info_write = write_info_json_sidecar(info)?
+        assert info_write.kind == .InfoJson
+        let info_text = std.sys.Fs.read_text("/Video.info.json")?
+        assert info_text.starts_with("{\"id\":\"abc123\"")
+        assert info_text.ends_with("\n")
+        assert !std.sys.Fs.exists("/Video.info.json.tmp")?
+
+        let chapters = sample_chapters()
+        let chapter_sidecar = plan_chapters(config, "Video.mp4", chapters)?
+        let chapter_write = write_chapters_sidecar(chapter_sidecar)?
+        assert chapter_write.kind == .Chapters
+        assert chapter_write.path == "/Video.chapters"
+        let expected = render_metadata_file([], chapters)?
+        assert std.sys.Fs.read_text("/Video.chapters")? == expected
+        assert !std.sys.Fs.exists("/Video.chapters.tmp")?
+    }
+}
+
+test "metadata merge follows fixture order and rejects invalid fields" {
+    provide { std.sys.Host } {
+        let base_text = std.sys.Fs.read_text("tests/fixtures/sidecars/metadata_fields.tsv")?
+        let override_text = std.sys.Fs.read_text("tests/fixtures/sidecars/metadata_overrides.tsv")?
+        let base = parse_metadata_fields(base_text)?
+        let overrides = parse_metadata_fields(override_text)?
+        assert base.len() == 3
+        assert overrides.len() == 2
+        let merged = merge_metadata(base, overrides)?
+        assert merged.len() == 4
+        assert merged[0].key == "title" && merged[0].value == "My Video"
+        assert merged[1].key == "artist" && merged[1].value == "New Channel"
+        assert merged[2].key == "comment" && merged[2].value == "a=b;c#d\\e"
+        assert merged[3].key == "album" && merged[3].value == "Playlist"
+        let rendered = render_metadata_file(merged, [])?
+        assert rendered.starts_with(";FFMETADATA1\ntitle=My Video\nartist=New Channel\n")
+        assert rendered.contains("comment=a\\=b\\;c\\#d\\\\e\n")
+        assert rendered.ends_with("album=Playlist\n")
+
+        let no_tab = try {
+            let _ = parse_metadata_fields("badtoken")?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert no_tab == .InvalidMetadata
+        let duplicate = try {
+            let _ = parse_metadata_fields("title\tOne\ntitle\tTwo")?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert duplicate == .InvalidMetadata
+        let bad_key = try {
+            let _ = parse_metadata_fields("bad key\tvalue")?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert bad_key == .InvalidMetadata
+        let empty_render = try {
+            let _ = render_metadata_file([], [])?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert empty_render == .MissingMetadata
+        let long_value = "x".repeat(MAX_METADATA_VALUE_BYTES + 1)
+        let too_long = try {
+            let _ = merge_metadata([MetadataField { key: "title", value: long_value }], [])?
+            SidecarErrorKind.InvalidMetadata
+        } catch {
+            e => e.kind
+        }
+        assert too_long == .InvalidMetadata
+    }
+}
+
+test "chapter fixture parses, validates, renders, and rejects bad chapters" {
+    provide { std.sys.Host } {
+        let table = std.sys.Fs.read_text("tests/fixtures/sidecars/chapters.tsv")?
+        let chapters = parse_chapters(table)?
+        assert chapters.len() == 3
+        assert chapters[0].start_ms == 0 && chapters[0].end_ms == 15000 && chapters[0].title == "Intro"
+        assert chapters[1].start_ms == 15000 && chapters[1].end_ms == 60000
+        assert chapters[1].title == "Main = Part; #1"
+        assert chapters[2].start_ms == 60000 && chapters[2].end_ms == 90000
+        assert chapters[2].title == "Outro \\ end"
+        let golden = std.sys.Fs.read_text("tests/fixtures/sidecars/chapters.ffmetadata")?
+        assert render_metadata_file([], chapters)? == golden
+        let blocks = render_chapters_metadata(chapters)?
+        assert !blocks.starts_with(";FFMETADATA1")
+        assert blocks.starts_with("[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\n")
+
+        let empty_kind = try {
+            let _ = parse_chapters("")?
+            SidecarErrorKind.InvalidChapter
+        } catch {
+            e => e.kind
+        }
+        assert empty_kind == .MissingMetadata
+        let bad_columns = try {
+            let _ = parse_chapters("0\t1000")?
+            SidecarErrorKind.InvalidChapter
+        } catch {
+            e => e.kind
+        }
+        assert bad_columns == .InvalidChapter
+        let overlap = try {
+            let _ = parse_chapters("0\t1000\tOne\n500\t1500\tTwo")?
+            SidecarErrorKind.InvalidChapter
+        } catch {
+            e => e.kind
+        }
+        assert overlap == .InvalidChapter
+        let reversed = try {
+            let _ = parse_chapters("1000\t1000\tSame")?
+            SidecarErrorKind.InvalidChapter
+        } catch {
+            e => e.kind
+        }
+        assert reversed == .InvalidChapter
+        let blank_title = try {
+            let _ = parse_chapters("0\t1000\t  ")?
+            SidecarErrorKind.InvalidChapter
+        } catch {
+            e => e.kind
+        }
+        assert blank_title == .InvalidChapter
+        let negative = try {
+            let _ = parse_chapters("-1\t1000\tNeg")?
+            SidecarErrorKind.InvalidChapter
+        } catch {
+            e => e.kind
+        }
+        assert negative == .InvalidChapter
+    }
+}
+
+test "section fixtures parse ranges and produce traversal-safe paths" {
+    provide { std.sys.Host } {
+        let table = std.sys.Fs.read_text("tests/fixtures/sidecars/sections.tsv")?
+        let checked: u64 = 0
+        for line in table.split("\n") {
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            let columns = line.split("\t")
+            assert columns.len() == 4
+            if columns[1] == "error" {
+                let kind = try {
+                    let _ = parse_section(columns[0].clone())?
+                    SidecarErrorKind.InvalidSection
+                } catch {
+                    e => e.kind
+                }
+                assert kind == .InvalidSection
+            } else {
+                let range = parse_section(columns[0].clone())?
+                let expected_start = std.num.parse_u64(columns[1])?
+                assert range.start_ms == expected_start
+                if columns[2] == "none" {
+                    assert range.end_ms.is_none()
+                } else {
+                    let expected_end = std.num.parse_u64(columns[2])?
+                    assert range.end_ms == .Some(expected_end)
+                }
+            }
+            checked += 1
+        }
+        assert checked == 9
+
+        let config = SidecarConfig {
+            output_root: "/out",
+            max_path_bytes: app.template.DEFAULT_MAX_PATH_BYTES,
+        }
+        let path_table = std.sys.Fs.read_text("tests/fixtures/sidecars/section_paths.tsv")?
+        let checked_paths: u64 = 0
+        for line in path_table.split("\n") {
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            let columns = line.split("\t")
+            assert columns.len() == 4
+            let title = if columns[2] == "-" { "" } else { columns[2].clone() }
+            let plan = plan_section(
+                config,
+                SectionRequest {
+                    input_path: "/in/Video.mp4",
+                    base_output: columns[0].clone(),
+                    range: columns[1].clone(),
+                    title_suffix: title,
+                },
+            )?
+            assert plan.relative_path == columns[3]
+            assert plan.output_path == "/out/${columns[3]}"
+            checked_paths += 1
+        }
+        assert checked_paths == 4
+
+        let intro = plan_section(
+            config,
+            SectionRequest {
+                input_path: "/in/Video.mp4",
+                base_output: "dir/My Video.mp4",
+                range: "*10-20",
+                title_suffix: "Intro",
+            },
+        )?
+        assert intro.output_path == "/out/dir/My Video [10000-20000] Intro.mp4"
+        assert intro.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            "10.000",
+            "-i",
+            "/in/Video.mp4",
+            "-t",
+            "10.000",
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "/out/dir/My Video [10000-20000] Intro.mp4",
+        ]
+        let open = plan_section(
+            config,
+            SectionRequest {
+                input_path: "/in/Video.mp4",
+                base_output: "dir/My Video.mp4",
+                range: "*0-inf",
+                title_suffix: "",
+            },
+        )?
+        assert open.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            "0.000",
+            "-i",
+            "/in/Video.mp4",
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "/out/dir/My Video [0-inf].mp4",
+        ]
+        let traversal = try {
+            let _ = plan_section(
+                config,
+                SectionRequest {
+                    input_path: "/in/Video.mp4",
+                    base_output: "../escape.mp4",
+                    range: "*0-10",
+                    title_suffix: "",
+                },
+            )?
+            SidecarErrorKind.InvalidSection
+        } catch {
+            e => e.kind
+        }
+        assert traversal == .UnsafePath
+        let protocol_input = try {
+            let _ = plan_section(
+                config,
+                SectionRequest {
+                    input_path: "https://media.example.test/video.mp4",
+                    base_output: "Video.mp4",
+                    range: "*0-10",
+                    title_suffix: "",
+                },
+            )?
+            SidecarErrorKind.InvalidSection
+        } catch {
+            e => e.kind
+        }
+        assert protocol_input == .InvalidPath
+        let same_path = try {
+            let _ = plan_section(
+                config,
+                SectionRequest {
+                    input_path: "/out/dir/My Video [10000-20000] Intro.mp4",
+                    base_output: "dir/My Video.mp4",
+                    range: "*10-20",
+                    title_suffix: "Intro",
+                },
+            )?
+            SidecarErrorKind.InvalidSection
+        } catch {
+            e => e.kind
+        }
+        assert same_path == .InvalidPath
+    }
+}
+
+test "metadata embedding plans chapters via ffmetadata or tags via flags" {
+    provide { std.sys.Host } {
+        let base_text = std.sys.Fs.read_text("tests/fixtures/sidecars/metadata_fields.tsv")?
+        let fields = parse_metadata_fields(base_text)?
+        let chapters = parse_chapters(std.sys.Fs.read_text("tests/fixtures/sidecars/chapters.tsv")?)?
+        let with_chapters = plan_metadata_embedding(
+            "/in/video.mp4",
+            "/out/final.mp4",
+            "/out/final.meta",
+            fields,
+            chapters,
+        )?
+        assert with_chapters.metadata_file_path == .Some("/out/final.meta")
+        assert with_chapters.metadata_file_content == .Some(render_metadata_file(fields, chapters)?)
+        assert with_chapters.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "/in/video.mp4",
+            "-i",
+            "/out/final.meta",
+            "-map",
+            "0",
+            "-map_metadata",
+            "1",
+            "-map_chapters",
+            "1",
+            "-c",
+            "copy",
+            "/out/final.mp4",
+        ]
+        let tag_fields: Vec<MetadataField> = []
+        tag_fields.push(MetadataField { key: "title", value: "My Video" })
+        tag_fields.push(MetadataField { key: "artist", value: "Channel" })
+        let tags_only = plan_metadata_embedding(
+            "/in/video.mp4",
+            "/out/final.mp4",
+            "",
+            tag_fields,
+            [],
+        )?
+        assert tags_only.metadata_file_path.is_none()
+        assert tags_only.metadata_file_content.is_none()
+        assert tags_only.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "/in/video.mp4",
+            "-map",
+            "0",
+            "-map_metadata",
+            "0",
+            "-metadata",
+            "title=My Video",
+            "-metadata",
+            "artist=Channel",
+            "-c",
+            "copy",
+            "/out/final.mp4",
+        ]
+
+        let empty = try {
+            let _ = plan_metadata_embedding("/in/video.mp4", "/out/final.mp4", "", [], [])?
+            SidecarErrorKind.InvalidEmbed
+        } catch {
+            e => e.kind
+        }
+        assert empty == .MissingMetadata
+        let same = try {
+            let _ = plan_metadata_embedding("/in/video.mp4", "/in/video.mp4", "", tag_fields, [])?
+            SidecarErrorKind.InvalidEmbed
+        } catch {
+            e => e.kind
+        }
+        assert same == .InvalidPath
+        let reused_metadata = try {
+            let _ = plan_metadata_embedding(
+                "/in/video.mp4",
+                "/out/final.mp4",
+                "/in/video.mp4",
+                fields,
+                chapters,
+            )?
+            SidecarErrorKind.InvalidEmbed
+        } catch {
+            e => e.kind
+        }
+        assert reused_metadata == .InvalidPath
+        let bad_tags: Vec<MetadataField> = []
+        bad_tags.push(MetadataField { key: "bad key", value: "value" })
+        let bad_tag = try {
+            let _ = plan_metadata_embedding("/in/video.mp4", "/out/final.mp4", "", bad_tags, [])?
+            SidecarErrorKind.InvalidEmbed
+        } catch {
+            e => e.kind
+        }
+        assert bad_tag == .InvalidMetadata
+        let overlapping: Vec<Chapter> = []
+        overlapping.push(Chapter { start_ms: 0, end_ms: 1000, title: "One" })
+        overlapping.push(Chapter { start_ms: 500, end_ms: 1500, title: "Two" })
+        let bad_chapters = try {
+            let _ = plan_metadata_embedding("/in/video.mp4", "/out/final.mp4", "/out/f.meta", [], overlapping)?
+            SidecarErrorKind.InvalidEmbed
+        } catch {
+            e => e.kind
+        }
+        assert bad_chapters == .InvalidChapter
+    }
+}
+
+test "embed metadata writer is atomic and skips tags-only plans" {
+    provide { std.sys.MemFs } {
+        let fields: Vec<MetadataField> = []
+        fields.push(MetadataField { key: "title", value: "My Video" })
+        let chapters: Vec<Chapter> = []
+        chapters.push(Chapter { start_ms: 0, end_ms: 1000, title: "Intro" })
+        let plan = plan_metadata_embedding(
+            "/in/video.mp4",
+            "/out/final.mp4",
+            "/embed.meta",
+            fields,
+            chapters,
+        )?
+        let expected_content = plan.metadata_file_content ?? ""
+        let written = write_embed_metadata(plan)?
+        assert written.is_some()
+        let record = written ?? SidecarWrite { kind: .Chapters, path: "", bytes_written: 0 }
+        assert record.path == "/embed.meta"
+        assert record.bytes_written == expected_content.len()
+        assert std.sys.Fs.read_text("/embed.meta")? == expected_content
+        assert !std.sys.Fs.exists("/embed.meta.tmp")?
+
+        let tags = plan_metadata_embedding(
+            "/in/video.mp4",
+            "/out/final.mp4",
+            "/unused.meta",
+            fields,
+            [],
+        )?
+        assert write_embed_metadata(tags)?.is_none()
+        assert !std.sys.Fs.exists("/unused.meta")?
+    }
+}

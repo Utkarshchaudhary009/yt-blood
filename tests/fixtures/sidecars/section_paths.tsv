@@ -1,0 +1,5 @@
+# base_output	section	title_suffix	expected_relative
+dir/My Video.mp4	*10-20	Intro	dir/My Video [10000-20000] Intro.mp4
+dir/My Video.mp4	*0-inf	../evil	dir/My Video [0-inf] .._evil.mp4
+/out/dir/My Video.mp4	*0-10	-	dir/My Video [0-10000].mp4
+dir/My Video.mp4	*1:00-2:00	Part/One	dir/My Video [60000-120000] Part_One.mp4

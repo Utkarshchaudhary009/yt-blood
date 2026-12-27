@@ -320,7 +320,7 @@ priv fn project_info(info: MediaInfo) -> InfoProjection fails { InfoError } {
     }
 }
 
-priv fn encode_info(info: MediaInfo) -> str fails { InfoError } {
+pub fn encode_info(info: MediaInfo) -> str fails { InfoError } {
     std.json.encode(project_info(info)?)
 }
 
