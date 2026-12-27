@@ -430,10 +430,14 @@ priv fn forbidden_user_arg(arg: str) -> bool {
             || name == "--json"
             || name == "--request"
             || name == "--method"
+            || name == "--insecure"
+            || name == "--no-check-certificate"
+            || name == "--check-certificate"
+            || name == "--verify"
     }
     if arg.starts_with("-") && arg.len() >= 2 {
         let short = arg.byte(1)
-        return short == 'o' || short == 'O' || short == 'K' || short == 'T'
+        return short == 'o' || short == 'O' || short == 'K' || short == 'k' || short == 'T'
             || short == 'C' || short == 'c' || short == 'd' || short == 'D'
             || short == 'F' || short == 'X' || short == 'P'
             || short == 'I' || short == 'i'
@@ -461,7 +465,7 @@ priv fn validate_user_args(user_args: [str]) fails { DownloaderError } {
         if forbidden_user_arg(arg) {
             fail downloader_error(
                 .InvalidArgs,
-                "downloader argument cannot override a fixed output, resume, or request option",
+                "downloader argument cannot override a fixed output, resume, request, or TLS option",
             )
         }
     }

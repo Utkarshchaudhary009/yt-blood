@@ -273,6 +273,15 @@ test "P33 downloader args tokenize shell-free and builders stay safe" {
     let forbidden_parse = args_error("curl:--output=/tmp/evil")
     assert forbidden_parse.kind == .InvalidArgs
     assert forbidden_parse.message.contains("fixed output")
+    let insecure_parse = args_error("curl:-k")
+    assert insecure_parse.kind == .InvalidArgs
+    assert insecure_parse.message.contains("fixed output")
+    let wget_insecure = args_error("wget:--no-check-certificate")
+    assert wget_insecure.kind == .InvalidArgs
+    let aria_insecure = args_error("aria2c:--check-certificate=false")
+    assert aria_insecure.kind == .InvalidArgs
+    let httpie_insecure = args_error("httpie:--verify=no")
+    assert httpie_insecure.kind == .InvalidArgs
     let bare = args_error("curl:--")
     assert bare.kind == .InvalidArgs
     let quote = args_error("curl:\"unterminated")
