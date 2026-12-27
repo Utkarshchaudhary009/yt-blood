@@ -268,3 +268,23 @@ test "parse never touches host services" {
     assert opts.command == .Download
     assert opts.targets.len() == 1
 }
+
+test "P32 SponsorBlock and hook options parse repeatably" {
+    let opts = app.options.parse([
+        "--sponsorblock-mark=intro,sponsor",
+        "--sponsorblock-mark", "outro",
+        "--sponsorblock-remove=selfpromo",
+        "--exec", "echo after",
+        "--exec-before-download", "echo before",
+    ])?
+    assert opts.sponsorblock_mark.len() == 2
+    assert opts.sponsorblock_mark[0] == "intro,sponsor"
+    assert opts.sponsorblock_mark[1] == "outro"
+    assert opts.sponsorblock_remove.len() == 1
+    assert opts.sponsorblock_remove[0] == "selfpromo"
+    assert opts.exec_hooks.len() == 2
+    assert opts.exec_hooks[0] == "echo after"
+    assert opts.exec_hooks[1] == "before_dl:echo before"
+    let missing = expect_error(["--exec"])
+    assert missing.kind == .MissingValue
+}

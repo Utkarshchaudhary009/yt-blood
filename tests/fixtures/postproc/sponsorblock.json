@@ -1,0 +1,34 @@
+[
+  {
+    "category": "sponsor",
+    "actionType": "skip",
+    "segment": [10.0, 25.5],
+    "UUID": "uuid-sponsor",
+    "votes": 5,
+    "locked": true
+  },
+  {
+    "category": "intro",
+    "actionType": "skip",
+    "segment": [0, 5],
+    "UUID": "uuid-intro"
+  },
+  {
+    "category": "selfpromo",
+    "actionType": "skip",
+    "segment": [30, 40],
+    "UUID": "uuid-self"
+  },
+  {
+    "category": "music_offtopic",
+    "actionType": "mute",
+    "segment": [25.5, 30],
+    "UUID": "uuid-music"
+  },
+  {
+    "category": "poi_highlight",
+    "actionType": "poi",
+    "segment": [5, 5.5],
+    "UUID": "uuid-poi"
+  }
+]

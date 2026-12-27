@@ -1,0 +1,379 @@
+namespace app.postproc
+
+priv fn fallback_error() -> PostprocessError {
+    PostprocessError {
+        kind: .InvalidSponsorBlock,
+        stage_index: .None,
+        stage_name: .None,
+        message: "expected failure",
+    }
+}
+
+priv fn context() -> HookContext {
+    HookContext {
+        id: "abc123",
+        title: "Demo Video",
+        filepath: "/out/Demo Video.mp4",
+        ext: "mp4",
+    }
+}
+
+priv fn env_value(env: Vec<(str, str)>, key: str) -> Option<str> {
+    for (name, value) in env {
+        if name == key {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+test "P32 SponsorBlock category config validates, dedupes, and rejects conflicts" {
+    let config = parse_sponsorblock_config(["sponsor, intro", "sponsor"], ["selfpromo", "selfpromo"])?
+    assert config.mark.len() == 2
+    assert config.mark[0] == .Sponsor
+    assert config.mark[1] == .Intro
+    assert config.remove.len() == 1
+    assert config.remove[0] == .SelfPromo
+
+    let all = parse_sponsorblock_config(["all"], [])?
+    assert all.mark.len() == 12
+
+    let conflict = try {
+        let _ = parse_sponsorblock_config(["intro"], ["intro"])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert conflict.kind == .SponsorBlockConflict
+    assert conflict.message.contains("cannot be both marked and removed")
+
+    let unknown = try {
+        let _ = parse_sponsorblock_config(["sponsor,SECRET_CATEGORY"], [])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert unknown.kind == .UnknownSponsorCategory
+    assert unknown.message.contains("SECRET_CATEGORY")
+
+    let empty = try {
+        let _ = parse_sponsorblock_config([""], [])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert empty.kind == .InvalidSponsorBlock
+}
+
+test "P32 SponsorBlock fixture parses timestamps and selects ordered edits" {
+    let text = provide { std.sys.Host } {
+        std.sys.Fs.read_text("tests/fixtures/postproc/sponsorblock.json")?
+    }
+    let config = parse_sponsorblock_config(["intro,selfpromo,music_offtopic,poi_highlight"], ["sponsor"])?
+    let segments = parse_sponsorblock_json(text, config)?
+    assert segments.len() == 5
+    assert segments[0].category == .Sponsor
+    assert segments[0].start_ms == 10000
+    assert segments[0].end_ms == 25500
+    assert segments[0].locked
+    assert segments[0].votes == 5
+    assert segments[0].uuid == "uuid-sponsor"
+
+    let edits = select_sponsorblock(segments, config)
+    assert edits.len() == 5
+    assert edits[0].category == .Intro && edits[0].operation == .MarkChapter && edits[0].start_ms == 0
+    assert edits[1].category == .PoiHighlight && edits[1].operation == .MarkChapter && edits[1].start_ms == 5000
+    assert edits[2].category == .Sponsor && edits[2].operation == .Remove && edits[2].start_ms == 10000
+    assert edits[3].category == .MusicOfftopic && edits[3].operation == .MarkMute && edits[3].start_ms == 25500
+    assert edits[4].category == .SelfPromo && edits[4].operation == .MarkChapter && edits[4].start_ms == 30000
+}
+
+test "P32 SponsorBlock rejects malformed JSON payloads and ranges" {
+    let config = parse_sponsorblock_config(["intro"], [])?
+    let empty = parse_sponsorblock_json("[]", config)?
+    assert empty.is_empty()
+
+    let bad_json = try {
+        let _ = parse_sponsorblock_json("{", config)?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_json.kind == .InvalidSponsorBlock
+
+    let bad_range = try {
+        let _ = parse_sponsorblock_json(
+            "[{\"category\":\"intro\",\"actionType\":\"skip\",\"segment\":[5,5]}]",
+            config,
+        )?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_range.kind == .InvalidSponsorBlock
+    assert bad_range.message.contains("end must be after its start")
+
+    let bad_number = try {
+        let _ = parse_sponsorblock_json(
+            "[{\"category\":\"intro\",\"actionType\":\"skip\",\"segment\":[1.2x,2]}]",
+            config,
+        )?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_number.kind == .InvalidSponsorBlock
+
+    let unknown_category = parse_sponsorblock_json(
+        "[{\"category\":\"unknown\",\"actionType\":\"skip\",\"segment\":[1,2]}]",
+        config,
+    )?
+    assert unknown_category.is_empty()
+}
+
+test "P32 hook command tokenizer is shell-free and stage-prefixed" {
+    let plan = parse_hook_command(
+        "before_dl:echo \"hello world\" 'x y' a\\ b 'quote\"inside'",
+        [("SAFE", "yes")],
+    )?
+    assert plan.timing == .BeforeDownload
+    assert plan.argv.len() == 5
+    assert plan.argv[0] == "echo"
+    assert plan.argv[1] == "hello world"
+    assert plan.argv[2] == "x y"
+    assert plan.argv[3] == "a b"
+    assert plan.argv[4] == "quote\"inside"
+
+    let plain = parse_hook_command("printf %(id)s; echo end", [])?
+    assert plain.timing == .AfterMove
+    assert plain.argv[0] == "printf"
+    assert plain.argv[1] == "%(id)s;"
+    assert plain.argv[2] == "echo"
+    assert plain.argv[3] == "end"
+
+    let video = parse_hook_command("after_video:echo done", [])?
+    assert video.timing == .AfterVideo
+
+    let bad_stage = try {
+        let _ = parse_hook_command("bogus_stage:echo nope", [])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_stage.kind == .InvalidHook
+
+    let bad_quote = try {
+        let _ = parse_hook_command("echo \"unterminated", [])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_quote.kind == .InvalidHook
+
+    let bad_program = try {
+        let _ = parse_hook_command("-c echo nope", [])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_program.kind == .InvalidHook
+
+    let bad_env = try {
+        let _ = parse_hook_command("echo ok", [("BAD-NAME", "value")])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_env.kind == .InvalidHookEnv
+}
+
+test "P32 hook resolution expands placeholders, drops secrets, and validates env" {
+    let plan = parse_hook_command(
+        "after_move:echo {filepath} {id} {title} {ext} {filename}",
+        [("AUTHORIZATION", "Bearer SECRET_SHOULD_NOT_LEAK"), ("SAFE", "yes")],
+    )?
+    let process_env: Vec<(str, str)> = [
+        ("YT_BLOOD_TOKEN", "SECRET_TOKEN"),
+        ("AWS_SECRET_ACCESS_KEY", "SECRET_AWS"),
+        ("OPENAI_KEY", "SECRET_OPENAI"),
+        ("YT_BLOOD_PROXY", "http://user:SECRET_PROXY@proxy:8080"),
+        ("YT_BLOOD_NORMAL", "plain"),
+    ]
+    let hook = resolve_hook(plan, context(), process_env)?
+    assert hook.timing == .AfterMove
+    assert hook.argv.len() == 6
+    assert hook.argv[1] == "/out/Demo Video.mp4"
+    assert hook.argv[2] == "abc123"
+    assert hook.argv[3] == "Demo Video"
+    assert hook.argv[4] == "mp4"
+    assert hook.argv[5] == "Demo Video.mp4"
+    assert (env_value(hook.env, "SAFE") ?? "") == "yes"
+    assert (env_value(hook.env, "YT_BLOOD_NORMAL") ?? "") == "plain"
+    assert env_value(hook.env, "AUTHORIZATION") is .None
+    assert env_value(hook.env, "YT_BLOOD_TOKEN") is .None
+    assert env_value(hook.env, "AWS_SECRET_ACCESS_KEY") is .None
+    assert env_value(hook.env, "OPENAI_KEY") is .None
+    assert !(env_value(hook.env, "YT_BLOOD_PROXY") ?? "").contains("SECRET_PROXY")
+    assert (env_value(hook.env, "YT_BLOOD_ID") ?? "") == "abc123"
+    assert (env_value(hook.env, "YT_BLOOD_FILEPATH") ?? "") == "/out/Demo Video.mp4"
+
+    let bad_placeholder = try {
+        let _ = parse_hook_command("echo {token}", [])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_placeholder.kind == .InvalidHookPlaceholder
+
+    let bad_empty_placeholder = try {
+        let _ = parse_hook_command("echo {}", [])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_empty_placeholder.kind == .InvalidHookPlaceholder
+
+    let bad_control = try {
+        let _ = parse_hook_command("echo line1\nline2", [])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_control.kind == .InvalidHook
+
+    let bad_value = try {
+        let _ = parse_hook_command("echo ok", [("SAFE", "line1\nline2")])?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert bad_value.kind == .InvalidHookEnv
+
+    let filtered = filter_hook_env([
+        ("API_KEY", "SECRET_API_KEY"),
+        ("NOTE", "token=SECRET_INLINE"),
+    ])?
+    assert filtered.len() == 1
+    assert filtered[0].0 == "NOTE"
+    assert !filtered[0].1.contains("SECRET_INLINE")
+}
+
+test "P32 pipeline orders stages deterministically and identifies failure stage" {
+    let hooks: Vec<HookPlan> = [
+        parse_hook_command("before_dl:echo pre", [])?,
+        parse_hook_command("after_dl:echo dl", [])?,
+        parse_hook_command("after_move:echo move", [])?,
+        parse_hook_command("after_video:echo video", [])?,
+    ]
+    let plan = build_pipeline(PostprocessOptions {
+        sponsorblock: .Some(parse_sponsorblock_config(["intro"], [])?),
+        media: true,
+        metadata: true,
+        sidecars: true,
+        hooks,
+        env: [],
+    })?
+    assert plan.stages.len() == 8
+    assert plan.stages[0].label == "hook:before_dl"
+    assert plan.stages[1].label == "sponsorblock"
+    assert plan.stages[2].label == "media"
+    assert plan.stages[3].label == "metadata"
+    assert plan.stages[4].label == "sidecars"
+    assert plan.stages[5].label == "hook:after_dl"
+    assert plan.stages[6].label == "hook:after_move"
+    assert plan.stages[7].label == "hook:after_video"
+
+    let seen: Vec<str> = []
+    let resolved_args: Vec<str> = []
+    let completed = execute_pipeline(plan.clone(), context(), |request: PipelineRunRequest| -> PipelineRunOutcome {
+        seen.push(request.label.clone())
+        if request.kind == .Hook {
+            match request.hook {
+                .Some(hook) => resolved_args.push(hook.argv[1].clone()),
+                .None => assert false,
+            }
+        }
+        .Completed
+    })?
+    assert completed.stages_completed == 8
+    assert completed.hooks_completed == 4
+    assert seen.len() == 8
+    assert resolved_args == ["pre", "dl", "move", "video"]
+
+    let failed = try {
+        let _ = execute_pipeline(plan.clone(), context(), |request: PipelineRunRequest| -> PipelineRunOutcome {
+            if request.index == 3 {
+                .Failed { message: "boom token=SECRET_STAGE" }
+            } else {
+                .Completed
+            }
+        })?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert failed.kind == .StageFailed
+    assert failed.stage_index == .Some(3)
+    assert failed.stage_name == .Some("metadata")
+    assert failed.message.contains("stage 'metadata' failed")
+    assert !failed.message.contains("SECRET_STAGE")
+
+    let cancelled = try {
+        let _ = execute_pipeline(plan, context(), |request: PipelineRunRequest| -> PipelineRunOutcome {
+            if request.index == 2 {
+                .Cancelled
+            } else {
+                .Completed
+            }
+        })?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert cancelled.kind == .Cancelled
+    assert cancelled.stage_index == .Some(2)
+    assert cancelled.stage_name == .Some("media")
+}
+
+test "P32 hook runner maps exit, failure, cancellation, and message bounds" {
+    let hook = ResolvedHook { timing: .AfterMove, argv: ["echo", "ok"], env: [] }
+    let ok = run_hook(hook.clone(), context(), |request: HookProcessRequest| -> HookProcessOutcome {
+        assert request.argv.len() == 2
+        .Exited { status: 0 }
+    })?
+    assert ok == 0
+
+    let failed = try {
+        let _ = run_hook(hook.clone(), context(), |_request: HookProcessRequest| -> HookProcessOutcome {
+            .Exited { status: 7 }
+        })?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert failed.kind == .HookFailed
+    assert failed.message.contains("status 7")
+
+    let message = "token=SECRET_HOOK ${std.text.repeat("x", 2000)}"
+    let failed_output = try {
+        let _ = run_hook(hook.clone(), context(), |_request: HookProcessRequest| -> HookProcessOutcome {
+            .Failed { message: message.clone() }
+        })?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert failed_output.kind == .HookFailed
+    assert !failed_output.message.contains("SECRET_HOOK")
+    assert failed_output.message.len() < 1300
+
+    let cancelled = try {
+        let _ = run_hook(hook, context(), |_request: HookProcessRequest| -> HookProcessOutcome {
+            .Cancelled
+        })?
+        fallback_error()
+    } catch {
+        e => e
+    }
+    assert cancelled.kind == .Cancelled
+}

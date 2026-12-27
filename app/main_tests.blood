@@ -701,3 +701,47 @@ test "transcript CLI options validate format, json conflicts, languages, transla
         assert resolved.transcript_format == .Some("srt")
     }
 }
+
+test "P32 postprocessing flags validate before the download gap" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--help"]) == EXIT_SUCCESS
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("--sponsorblock-mark CATS")
+        assert help.contains("--sponsorblock-remove CATS")
+        assert help.contains("--exec CMD")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_category = run(["--sponsorblock-mark", "bogus", "https://example.com/v"])
+        assert bad_category == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown SponsorBlock category 'bogus'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let conflict = run([
+            "--sponsorblock-mark", "intro",
+            "--sponsorblock-remove", "intro",
+            "https://example.com/v",
+        ])
+        assert conflict == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be both marked and removed")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_hook = run(["--exec", "echo {bogus}", "https://example.com/v"])
+        assert bad_hook == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown hook placeholder")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let accepted = run([
+            "--sponsorblock-mark", "intro",
+            "--exec", "after_move:echo ok",
+            "https://example.com/v",
+        ])
+        assert accepted == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
+    }
+}
