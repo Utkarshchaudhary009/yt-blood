@@ -1,0 +1,1056 @@
+namespace app.sidecars
+
+@derive(Copy, Eq, Show)
+pub enum SidecarErrorKind {
+    InvalidMetadata
+    MissingMetadata
+    InvalidPath
+    UnsafePath
+    TooLong
+    InvalidChapter
+    InvalidSection
+    InvalidEmbed
+    Io
+}
+
+@derive(Eq, Show)
+pub struct SidecarError {
+    pub kind: SidecarErrorKind
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum SidecarKind {
+    Thumbnail
+    Subtitle
+    Description
+    InfoJson
+    Chapters
+}
+
+@derive(Eq, Show)
+pub struct SidecarConfig {
+    pub output_root: str
+    pub max_path_bytes: u64 = app.template.DEFAULT_MAX_PATH_BYTES
+}
+
+@derive(Eq, Show)
+pub struct Sidecar {
+    pub kind: SidecarKind
+    pub relative: str
+    pub path: str
+    pub content: Option<str> = .None
+    pub source_url: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct SidecarWrite {
+    pub kind: SidecarKind
+    pub path: str
+    pub bytes_written: u64
+}
+
+@derive(Eq, Show)
+pub struct MetadataField {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct Chapter {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub title: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct SectionRange {
+    pub start_ms: u64
+    pub end_ms: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct SectionPlan {
+    pub range: SectionRange
+    pub input_path: str
+    pub relative_path: str
+    pub output_path: str
+    pub args: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct EmbedPlan {
+    pub input_path: str
+    pub output_path: str
+    pub metadata_file_path: Option<str> = .None
+    pub metadata_file_content: Option<str> = .None
+    pub args: Vec<str>
+}
+
+pub const MAX_DESCRIPTION_BYTES: u64 = 1024 * 1024
+pub const MAX_INFO_JSON_BYTES: u64 = 1024 * 1024
+pub const MAX_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024
+pub const MAX_THUMBNAIL_BYTES: u64 = 8 * 1024 * 1024
+pub const MAX_METADATA_FILE_BYTES: u64 = 1024 * 1024
+pub const MAX_METADATA_FIELDS: u64 = 128
+pub const MAX_METADATA_KEY_BYTES: u64 = 64
+pub const MAX_METADATA_VALUE_BYTES: u64 = 4096
+pub const MAX_CHAPTERS: u64 = 10000
+pub const MAX_CHAPTER_TITLE_BYTES: u64 = 1024
+pub const MAX_SECTION_TIME_MS: u64 = 100000 * 60 * 60 * 1000
+pub const MAX_SUBTITLE_LANGUAGE_BYTES: u64 = 64
+
+priv fn sidecar_error(kind: SidecarErrorKind, message: str) -> SidecarError {
+    SidecarError { kind, message: message.clone() }
+}
+
+priv fn is_control_byte(b: u8) -> bool {
+    b < 0x20 || b == 0x7f
+}
+
+priv fn has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if is_control_byte(text.byte(i)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+}
+
+priv fn is_alpha_num(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+}
+
+priv fn map_template_error(err: app.template.TemplateError) -> SidecarError {
+    let kind = match err.kind {
+        .TooLong => SidecarErrorKind.TooLong,
+        .UnsafePath => SidecarErrorKind.UnsafePath,
+        .EmptyFilename => SidecarErrorKind.InvalidPath,
+        .EmptyField => SidecarErrorKind.InvalidPath,
+        .Collision => SidecarErrorKind.InvalidPath,
+        _ => SidecarErrorKind.InvalidMetadata,
+    }
+    sidecar_error(kind, err.message.clone())
+}
+
+priv fn map_ffmpeg_error(err: app.ffmpeg.FfmpegError, kind: SidecarErrorKind) -> SidecarError {
+    sidecar_error(kind, err.message.clone())
+}
+
+priv fn validate_metadata_key(key: str) -> () fails { SidecarError } {
+    if key.is_empty() {
+        fail sidecar_error(.InvalidMetadata, "metadata key must not be empty")
+    }
+    if key.len() > MAX_METADATA_KEY_BYTES {
+        fail sidecar_error(.InvalidMetadata, "metadata key exceeds ${MAX_METADATA_KEY_BYTES} bytes")
+    }
+    let i: u64 = 0
+    while i < key.len() {
+        let b = key.byte(i)
+        if !is_key_byte(b) {
+            fail sidecar_error(.InvalidMetadata, "metadata key contains unsupported characters")
+        }
+        i += 1
+    }
+}
+
+priv fn validate_metadata_value(value: str) -> () fails { SidecarError } {
+    if value.len() > MAX_METADATA_VALUE_BYTES {
+        fail sidecar_error(.InvalidMetadata, "metadata value exceeds ${MAX_METADATA_VALUE_BYTES} bytes")
+    }
+    if has_control(value) {
+        fail sidecar_error(.InvalidMetadata, "metadata value must not contain control characters")
+    }
+}
+
+pub fn validate_metadata_fields(fields: [MetadataField]) -> () fails { SidecarError } {
+    if fields.len() > MAX_METADATA_FIELDS {
+        fail sidecar_error(.InvalidMetadata, "metadata field count exceeds ${MAX_METADATA_FIELDS}")
+    }
+    let seen: std.Set<str> = std.Set.new()
+    for field in fields {
+        validate_metadata_key(field.key)?
+        validate_metadata_value(field.value)?
+        if !seen.insert(field.key.clone()) {
+            fail sidecar_error(.InvalidMetadata, "duplicate metadata key: ${field.key}")
+        }
+    }
+}
+
+pub fn parse_metadata_fields(text: str) -> Vec<MetadataField> fails { SidecarError } {
+    if text.len() > MAX_METADATA_FILE_BYTES {
+        fail sidecar_error(.TooLong, "metadata input exceeds ${MAX_METADATA_FILE_BYTES} bytes")
+    }
+    let fields: Vec<MetadataField> = []
+    let lines = text.split("\n")
+    for raw in lines {
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let sep = line.find("\t") ?? line.len()
+        if sep >= line.len() {
+            fail sidecar_error(.InvalidMetadata, "metadata line must be 'key<TAB>value'")
+        }
+        let key = line[..sep].clone()
+        let value = line[sep + 1 ..].clone()
+        fields.push(MetadataField { key, value })
+    }
+    validate_metadata_fields(fields)?
+    fields
+}
+
+priv fn field_index(fields: [MetadataField], key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn merge_metadata(
+    base: [MetadataField],
+    overrides: [MetadataField],
+) -> Vec<MetadataField> fails { SidecarError } {
+    validate_metadata_fields(base)?
+    validate_metadata_fields(overrides)?
+    let merged: Vec<MetadataField> = []
+    for field in base {
+        merged.push(MetadataField { key: field.key.clone(), value: field.value.clone() })
+    }
+    for field in overrides {
+        match field_index(merged, field.key) {
+            .Some(index) => {
+                merged[index] = MetadataField {
+                    key: field.key.clone(),
+                    value: field.value.clone(),
+                }
+            },
+            .None => {
+                merged.push(MetadataField { key: field.key.clone(), value: field.value.clone() })
+            },
+        }
+    }
+    merged
+}
+
+priv fn escape_ffmetadata(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' || b == '=' || b == ';' || b == '#' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn validate_chapter_title(title: str) -> () fails { SidecarError } {
+    if title.trim().is_empty() {
+        fail sidecar_error(.InvalidChapter, "chapter title must not be empty")
+    }
+    if title.len() > MAX_CHAPTER_TITLE_BYTES {
+        fail sidecar_error(.TooLong, "chapter title exceeds ${MAX_CHAPTER_TITLE_BYTES} bytes")
+    }
+    if has_control(title) {
+        fail sidecar_error(.InvalidChapter, "chapter title must not contain control characters")
+    }
+}
+
+pub fn validate_chapters(chapters: [Chapter]) -> () fails { SidecarError } {
+    if chapters.is_empty() {
+        fail sidecar_error(.MissingMetadata, "chapter metadata is missing")
+    }
+    if chapters.len() > MAX_CHAPTERS {
+        fail sidecar_error(.TooLong, "chapter count exceeds ${MAX_CHAPTERS}")
+    }
+    let previous_end: u64 = 0
+    let first = true
+    for chapter in chapters {
+        validate_chapter_title(chapter.title)?
+        if chapter.start_ms >= chapter.end_ms {
+            fail sidecar_error(.InvalidChapter, "chapter end must be after start")
+        }
+        if chapter.end_ms > MAX_SECTION_TIME_MS {
+            fail sidecar_error(.InvalidChapter, "chapter time exceeds supported limit")
+        }
+        if !first && chapter.start_ms < previous_end {
+            fail sidecar_error(.InvalidChapter, "chapters must be ordered and non-overlapping")
+        }
+        previous_end = chapter.end_ms
+        first = false
+    }
+}
+
+priv fn parse_u64_or_chapter(text: str) -> u64 fails { SidecarError } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail sidecar_error(.InvalidChapter, "chapter time must be a non-negative integer"),
+        std.Overflow { .. } => fail sidecar_error(.InvalidChapter, "chapter time is too large"),
+    }
+}
+
+pub fn parse_chapters(text: str) -> Vec<Chapter> fails { SidecarError } {
+    if text.len() > MAX_METADATA_FILE_BYTES {
+        fail sidecar_error(.TooLong, "chapter input exceeds ${MAX_METADATA_FILE_BYTES} bytes")
+    }
+    let chapters: Vec<Chapter> = []
+    let lines = text.split("\n")
+    for raw in lines {
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let columns = line.split("\t")
+        if columns.len() != 3 {
+            fail sidecar_error(.InvalidChapter, "chapter line must be 'start_ms<TAB>end_ms<TAB>title'")
+        }
+        let start_ms = parse_u64_or_chapter(columns[0])?
+        let end_ms = parse_u64_or_chapter(columns[1])?
+        chapters.push(Chapter {
+            start_ms,
+            end_ms,
+            title: columns[2].clone(),
+        })
+    }
+    validate_chapters(chapters)?
+    chapters
+}
+
+pub fn render_chapters_metadata(chapters: [Chapter]) -> str fails { SidecarError } {
+    validate_chapters(chapters)?
+    let out = std.bytes.Bytes.with_capacity(chapters.len() * 128)
+    let index: u64 = 0
+    while index < chapters.len() {
+        let chapter = chapters[index].clone()
+        if index > 0 {
+            out.push_byte('\n')
+        }
+        out.push_str("[CHAPTER]\n")
+        out.push_str("TIMEBASE=1/1000\n")
+        out.push_str("START=${chapter.start_ms}\n")
+        out.push_str("END=${chapter.end_ms}\n")
+        out.push_str("title=${escape_ffmetadata(chapter.title)}\n")
+        index += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn render_metadata_file(fields: [MetadataField], chapters: [Chapter]) -> str fails { SidecarError } {
+    validate_metadata_fields(fields)?
+    if fields.is_empty() && chapters.is_empty() {
+        fail sidecar_error(.MissingMetadata, "metadata is missing")
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + fields.len() * 64)
+    out.push_str(";FFMETADATA1\n")
+    for field in fields {
+        out.push_str("${field.key}=${escape_ffmetadata(field.value)}\n")
+    }
+    if !chapters.is_empty() {
+        let rendered = render_chapters_metadata(chapters)?
+        out.push_byte('\n')
+        out.push_str(rendered)
+    }
+    let text = out.to_str() ?? ""
+    if text.len() > MAX_METADATA_FILE_BYTES {
+        fail sidecar_error(.TooLong, "metadata file exceeds ${MAX_METADATA_FILE_BYTES} bytes")
+    }
+    text
+}
+
+priv fn validate_output_path(
+    config: SidecarConfig,
+    relative_candidate: str,
+) -> app.template.RenderedPath needs { std.sys.Fs } fails { SidecarError } {
+    try {
+        app.template.validate_output_path(config.output_root, relative_candidate, config.max_path_bytes)?
+    } catch {
+        e => fail map_template_error(e),
+    }
+}
+
+priv fn validated_base_relative(config: SidecarConfig, base_output: str) -> str needs { std.sys.Fs } fails { SidecarError } {
+    let validated = validate_output_path(config, base_output)?
+    validated.relative
+}
+
+priv fn split_relative_base(relative: str) -> (str, str, str) fails { SidecarError } {
+    let slash: u64 = 0
+    let i: u64 = 0
+    while i < relative.len() {
+        if relative.byte(i) == '/' {
+            slash = i + 1
+        }
+        i += 1
+    }
+    let directory = relative[..slash].clone()
+    let filename = relative[slash..].clone()
+    let dot = filename.rfind(".") ?? filename.len()
+    if dot >= filename.len() || dot == 0 || dot + 1 >= filename.len() {
+        fail sidecar_error(.InvalidPath, "base output path must include a file extension")
+    }
+    let stem = filename[..dot].clone()
+    let ext = filename[dot + 1 ..].clone()
+    (directory, stem, ext)
+}
+
+priv fn sanitize_filename(raw: str) -> str fails { SidecarError } {
+    try {
+        app.template.sanitize_segment(raw, app.template.DEFAULT_MAX_FILENAME_BYTES, .Unicode)?
+    } catch {
+        e => fail map_template_error(e),
+    }
+}
+
+priv fn sidecar_from_suffix(
+    kind: SidecarKind,
+    config: SidecarConfig,
+    base_output: str,
+    suffix: str,
+    content: Option<str>,
+    source_url: Option<str>,
+) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
+    let relative_base = validated_base_relative(config, base_output)?
+    let (directory, stem, _) = split_relative_base(relative_base)?
+    let filename = sanitize_filename("${stem}${suffix}")?
+    let candidate = "${directory}${filename}"
+    let validated = validate_output_path(config, candidate)?
+    Sidecar {
+        kind,
+        relative: validated.relative,
+        path: validated.absolute,
+        content: content.clone(),
+        source_url: source_url.clone(),
+    }
+}
+
+pub fn subtitle_extension(format: app.transcript.TranscriptOutputFormat) -> str {
+    match format {
+        .Text => "txt",
+        .Timestamps => "txt",
+        .Json => "json",
+        .Srt => "srt",
+        .Vtt => "vtt",
+    }
+}
+
+priv fn thumbnail_extension(url: str) -> str fails { SidecarError } {
+    let lower = ascii_lower(url)
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        fail sidecar_error(.InvalidMetadata, "thumbnail URL must use HTTP(S)")
+    }
+    let fragment_at = lower.find("#") ?? lower.len()
+    let without_fragment = if fragment_at < lower.len() { lower[..fragment_at].clone() } else { lower.clone() }
+    let query_at = without_fragment.find("?") ?? without_fragment.len()
+    let without_query = if query_at < without_fragment.len() {
+        without_fragment[..query_at].clone()
+    } else {
+        without_fragment.clone()
+    }
+    let slash = without_query.rfind("/") ?? without_query.len()
+    let basename = without_query[slash..].clone()
+    let dot = basename.rfind(".") ?? basename.len()
+    if dot >= basename.len() || dot + 1 >= basename.len() {
+        fail sidecar_error(.InvalidMetadata, "thumbnail URL has no image extension")
+    }
+    let ext = basename[dot + 1 ..].clone()
+    if ext.is_empty() || ext.len() > 8 {
+        fail sidecar_error(.InvalidMetadata, "thumbnail URL has an unsupported image extension")
+    }
+    let i: u64 = 0
+    while i < ext.len() {
+        if !is_alpha_num(ext.byte(i)) {
+            fail sidecar_error(.InvalidMetadata, "thumbnail URL has an unsupported image extension")
+        }
+        i += 1
+    }
+    if ext == "jpeg" {
+        return "jpg"
+    }
+    if ext == "jpg" || ext == "png" || ext == "webp" || ext == "gif" {
+        return ext
+    }
+    fail sidecar_error(.InvalidMetadata, "thumbnail URL has an unsupported image extension")
+}
+
+pub fn plan_thumbnail(
+    config: SidecarConfig,
+    base_output: str,
+    thumbnail_url: Option<str>,
+) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
+    let url = match thumbnail_url {
+        .Some(value) => value,
+        .None => fail sidecar_error(.MissingMetadata, "thumbnail metadata is missing"),
+    }
+    let ext = thumbnail_extension(url)?
+    sidecar_from_suffix(
+        .Thumbnail,
+        config,
+        base_output,
+        ".${ext}",
+        .None,
+        .Some(url.clone()),
+    )?
+}
+
+priv fn subtitle_language(raw: str) -> str fails { SidecarError } {
+    if raw.trim().is_empty() || raw.len() > MAX_SUBTITLE_LANGUAGE_BYTES || has_control(raw) {
+        fail sidecar_error(.InvalidMetadata, "subtitle language code is invalid")
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if is_alpha_num(b) || b == '-' || b == '_' {
+            out.push_byte(b)
+        } else {
+            fail sidecar_error(.InvalidMetadata, "subtitle language code contains unsupported characters")
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn plan_subtitle(
+    config: SidecarConfig,
+    base_output: str,
+    document: app.transcript.TranscriptDocument,
+    format: app.transcript.TranscriptOutputFormat,
+) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
+    let language = match document.translation_language {
+        .Some(value) => value.clone(),
+        .None => document.language_code.clone(),
+    }
+    let safe_language = subtitle_language(language)?
+    let content = app.transcript.format_transcript(document, format)
+    if content.len() > MAX_SUBTITLE_BYTES {
+        fail sidecar_error(.TooLong, "subtitle sidecar exceeds ${MAX_SUBTITLE_BYTES} bytes")
+    }
+    let ext = subtitle_extension(format)
+    sidecar_from_suffix(
+        .Subtitle,
+        config,
+        base_output,
+        ".${safe_language}.${ext}",
+        .Some(content),
+        .None,
+    )?
+}
+
+pub fn plan_description(
+    config: SidecarConfig,
+    base_output: str,
+    description: Option<str>,
+) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
+    let text = match description {
+        .Some(value) => value,
+        .None => fail sidecar_error(.MissingMetadata, "description metadata is missing"),
+    }
+    if text.len() > MAX_DESCRIPTION_BYTES {
+        fail sidecar_error(.TooLong, "description exceeds ${MAX_DESCRIPTION_BYTES} bytes")
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 0 {
+            fail sidecar_error(.InvalidMetadata, "description must not contain NUL bytes")
+        }
+        i += 1
+    }
+    sidecar_from_suffix(.Description, config, base_output, ".description", .Some(text.clone()), .None)?
+}
+
+pub fn plan_info_json(
+    config: SidecarConfig,
+    base_output: str,
+    info: app.info.MediaInfo,
+) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
+    let encoded = try {
+        app.info.encode_info(info)?
+    } catch {
+        e => fail sidecar_error(.InvalidMetadata, e.message.clone()),
+    }
+    let content = "${encoded}\n"
+    if content.len() > MAX_INFO_JSON_BYTES {
+        fail sidecar_error(.TooLong, "info JSON exceeds ${MAX_INFO_JSON_BYTES} bytes")
+    }
+    sidecar_from_suffix(.InfoJson, config, base_output, ".info.json", .Some(content), .None)?
+}
+
+pub fn plan_chapters(
+    config: SidecarConfig,
+    base_output: str,
+    chapters: [Chapter],
+) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
+    let content = render_metadata_file([], chapters)?
+    sidecar_from_suffix(.Chapters, config, base_output, ".chapters", .Some(content), .None)?
+}
+
+priv fn sidecar_limit(kind: SidecarKind) -> u64 {
+    match kind {
+        .Thumbnail => MAX_THUMBNAIL_BYTES,
+        .Subtitle => MAX_SUBTITLE_BYTES,
+        .Description => MAX_DESCRIPTION_BYTES,
+        .InfoJson => MAX_INFO_JSON_BYTES,
+        .Chapters => MAX_METADATA_FILE_BYTES,
+    }
+}
+
+priv fn validate_sidecar_path(path: str) -> str fails { SidecarError } {
+    try {
+        app.ffmpeg.validate_file_path(path, "sidecar")?
+    } catch {
+        e => fail map_ffmpeg_error(e, .InvalidPath),
+    }
+}
+
+priv fn write_sidecar_checked(
+    sidecar: Sidecar,
+    expected: SidecarKind,
+    bytes: [u8],
+    byte_count: u64,
+) -> SidecarWrite needs { std.sys.Fs } fails { SidecarError } {
+    if sidecar.kind != expected {
+        fail sidecar_error(.InvalidMetadata, "sidecar kind does not match writer")
+    }
+    let path = validate_sidecar_path(sidecar.path)?
+    if byte_count > sidecar_limit(expected) {
+        fail sidecar_error(.TooLong, "sidecar exceeds ${sidecar_limit(expected)} bytes")
+    }
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail sidecar_error(.Io, "sidecar file could not be written atomically"),
+    }
+    SidecarWrite {
+        kind: expected,
+        path: sidecar.path.clone(),
+        bytes_written: byte_count,
+    }
+}
+
+priv fn write_text_sidecar_kind(
+    sidecar: Sidecar,
+    expected: SidecarKind,
+) -> SidecarWrite needs { std.sys.Fs } fails { SidecarError } {
+    let text = match sidecar.content {
+        .Some(value) => value,
+        .None => fail sidecar_error(.InvalidMetadata, "text sidecar has no content"),
+    }
+    let payload = std.bytes.of_str(text)
+    write_sidecar_checked(sidecar, expected, payload.view_of(), text.len())?
+}
+
+pub fn write_thumbnail_sidecar(
+    sidecar: Sidecar,
+    bytes: [u8],
+) -> SidecarWrite needs { std.sys.Fs } fails { SidecarError } {
+    write_sidecar_checked(sidecar, .Thumbnail, bytes, bytes.len())?
+}
+
+pub fn write_subtitle_sidecar(sidecar: Sidecar) -> SidecarWrite needs { std.sys.Fs } fails { SidecarError } {
+    write_text_sidecar_kind(sidecar, .Subtitle)?
+}
+
+pub fn write_description_sidecar(sidecar: Sidecar) -> SidecarWrite needs { std.sys.Fs } fails { SidecarError } {
+    write_text_sidecar_kind(sidecar, .Description)?
+}
+
+pub fn write_info_json_sidecar(sidecar: Sidecar) -> SidecarWrite needs { std.sys.Fs } fails { SidecarError } {
+    write_text_sidecar_kind(sidecar, .InfoJson)?
+}
+
+pub fn write_chapters_sidecar(sidecar: Sidecar) -> SidecarWrite needs { std.sys.Fs } fails { SidecarError } {
+    write_text_sidecar_kind(sidecar, .Chapters)?
+}
+
+priv fn pad3(value: u64) -> str {
+    if value < 10 {
+        "00${value}"
+    } else if value < 100 {
+        "0${value}"
+    } else {
+        "${value}"
+    }
+}
+
+priv fn format_seconds(ms: u64) -> str {
+    "${ms / 1000}.${pad3(ms % 1000)}"
+}
+
+priv fn checked_add_time(left: u64, right: u64) -> u64 fails { SidecarError } {
+    if left > MAX_SECTION_TIME_MS || right > MAX_SECTION_TIME_MS || right > MAX_SECTION_TIME_MS - left {
+        fail sidecar_error(.InvalidSection, "section time exceeds supported limit")
+    }
+    left + right
+}
+
+priv fn parse_time_part(text: str, allow_decimal: bool) -> (u64, u64) fails { SidecarError } {
+    let raw = text.trim().clone()
+    if raw.is_empty() {
+        fail sidecar_error(.InvalidSection, "section time part is empty")
+    }
+    let dot = raw.find(".") ?? raw.len()
+    let whole_text = if dot < raw.len() { raw[..dot].clone() } else { raw.clone() }
+    if whole_text.is_empty() {
+        fail sidecar_error(.InvalidSection, "section time must contain digits")
+    }
+    let whole = try {
+        std.num.parse_u64(whole_text)?
+    } catch {
+        std.Malformed { .. } => fail sidecar_error(.InvalidSection, "section time is not a number"),
+        std.Overflow { .. } => fail sidecar_error(.InvalidSection, "section time is too large"),
+    }
+    let millis: u64 = 0
+    if dot < raw.len() {
+        if !allow_decimal {
+            fail sidecar_error(.InvalidSection, "section time part must be an integer")
+        }
+        let fraction = raw[dot + 1 ..].clone()
+        if fraction.is_empty() || fraction.len() > 3 {
+            fail sidecar_error(.InvalidSection, "section seconds may have at most three decimal digits")
+        }
+        let i: u64 = 0
+        while i < fraction.len() {
+            let b = fraction.byte(i)
+            if b < '0' || b > '9' {
+                fail sidecar_error(.InvalidSection, "section seconds contain invalid digits")
+            }
+            i += 1
+        }
+        let fraction_value = try {
+            std.num.parse_u64(fraction)?
+        } catch {
+            std.Malformed { .. } => fail sidecar_error(.InvalidSection, "section seconds are invalid"),
+            std.Overflow { .. } => fail sidecar_error(.InvalidSection, "section seconds are invalid"),
+        }
+        if fraction.len() == 1 {
+            millis = fraction_value * 100
+        } else if fraction.len() == 2 {
+            millis = fraction_value * 10
+        } else {
+            millis = fraction_value
+        }
+    }
+    (whole, millis)
+}
+
+priv fn parse_time_ms(raw: str) -> u64 fails { SidecarError } {
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        fail sidecar_error(.InvalidSection, "section time is empty")
+    }
+    let parts = text.split(":")
+    if parts.is_empty() || parts.len() > 3 {
+        fail sidecar_error(.InvalidSection, "section time supports seconds, MM:SS, or HH:MM:SS")
+    }
+    let hours: u64 = 0
+    let minutes: u64 = 0
+    let seconds: u64 = 0
+    let millis: u64 = 0
+    if parts.len() == 1 {
+        let (whole_seconds, fractional) = parse_time_part(parts[0], true)?
+        seconds = whole_seconds
+        millis = fractional
+    } else if parts.len() == 2 {
+        let (whole_minutes, minute_fraction) = parse_time_part(parts[0], false)?
+        if minute_fraction != 0 {
+            fail sidecar_error(.InvalidSection, "section minutes must be an integer")
+        }
+        let (whole_seconds, fractional) = parse_time_part(parts[1], true)?
+        if whole_seconds >= 60 {
+            fail sidecar_error(.InvalidSection, "section seconds must be less than 60")
+        }
+        minutes = whole_minutes
+        seconds = whole_seconds
+        millis = fractional
+    } else {
+        let (whole_hours, hour_fraction) = parse_time_part(parts[0], false)?
+        let (whole_minutes, minute_fraction) = parse_time_part(parts[1], false)?
+        let (whole_seconds, fractional) = parse_time_part(parts[2], true)?
+        if hour_fraction != 0 || minute_fraction != 0 {
+            fail sidecar_error(.InvalidSection, "section hours and minutes must be integers")
+        }
+        if whole_minutes >= 60 {
+            fail sidecar_error(.InvalidSection, "section minutes must be less than 60")
+        }
+        if whole_seconds >= 60 {
+            fail sidecar_error(.InvalidSection, "section seconds must be less than 60")
+        }
+        hours = whole_hours
+        minutes = whole_minutes
+        seconds = whole_seconds
+        millis = fractional
+    }
+    if hours > MAX_SECTION_TIME_MS / 3600000 {
+        fail sidecar_error(.InvalidSection, "section time exceeds supported limit")
+    }
+    if minutes > MAX_SECTION_TIME_MS / 60000 {
+        fail sidecar_error(.InvalidSection, "section time exceeds supported limit")
+    }
+    if seconds > MAX_SECTION_TIME_MS / 1000 {
+        fail sidecar_error(.InvalidSection, "section time exceeds supported limit")
+    }
+    let mut_total: u64 = hours * 3600000
+    let minutes_ms = minutes * 60000
+    let seconds_ms = seconds * 1000
+    if minutes_ms > MAX_SECTION_TIME_MS - mut_total {
+        fail sidecar_error(.InvalidSection, "section time exceeds supported limit")
+    }
+    mut_total += minutes_ms
+    if seconds_ms + millis > MAX_SECTION_TIME_MS - mut_total {
+        fail sidecar_error(.InvalidSection, "section time exceeds supported limit")
+    }
+    mut_total + seconds_ms + millis
+}
+
+pub fn parse_section(raw: str) -> SectionRange fails { SidecarError } {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        fail sidecar_error(.InvalidSection, "section range is empty")
+    }
+    let body = if trimmed.starts_with("*") {
+        trimmed[1..].clone()
+    } else {
+        trimmed.clone()
+    }
+    if body.is_empty() {
+        fail sidecar_error(.InvalidSection, "section range is empty")
+    }
+    let dash = body.find("-") ?? body.len()
+    if dash >= body.len() {
+        fail sidecar_error(.InvalidSection, "section range must be 'start-end'")
+    }
+    let start_text = body[..dash].clone()
+    let end_text = body[dash + 1 ..].clone()
+    if start_text.is_empty() || end_text.is_empty() {
+        fail sidecar_error(.InvalidSection, "section range must contain start and end")
+    }
+    let start_ms = parse_time_ms(start_text)?
+    let lower_end = ascii_lower(end_text)
+    let end_ms: Option<u64> = if lower_end == "inf" {
+        .None
+    } else if lower_end.starts_with("t") {
+        let duration_text = end_text[1..].clone()
+        let duration = parse_time_ms(duration_text)?
+        if duration == 0 {
+            fail sidecar_error(.InvalidSection, "section duration must be positive")
+        }
+        let end = checked_add_time(start_ms, duration)?
+        .Some(end)
+    } else {
+        let end = parse_time_ms(end_text)?
+        if end <= start_ms {
+            fail sidecar_error(.InvalidSection, "section end must be after start")
+        }
+        if end > MAX_SECTION_TIME_MS {
+            fail sidecar_error(.InvalidSection, "section time exceeds supported limit")
+        }
+        .Some(end)
+    }
+    if start_ms > MAX_SECTION_TIME_MS {
+        fail sidecar_error(.InvalidSection, "section time exceeds supported limit")
+    }
+    SectionRange { start_ms, end_ms }
+}
+
+pub fn plan_section(
+    config: SidecarConfig,
+    input_path: str,
+    base_output: str,
+    raw_section: str,
+    title_suffix: str,
+) -> SectionPlan needs { std.sys.Fs } fails { SidecarError } {
+    let safe_input = try {
+        app.ffmpeg.validate_file_path(input_path, "input")?
+    } catch {
+        e => fail map_ffmpeg_error(e, .InvalidPath),
+    }
+    let range = parse_section(raw_section)?
+    let relative_base = validated_base_relative(config, base_output)?
+    let (directory, stem, ext) = split_relative_base(relative_base)?
+    let time_label = match range.end_ms {
+        .Some(end) => "${range.start_ms}-${end}",
+        .None => "${range.start_ms}-inf",
+    }
+    let safe_title: str = if title_suffix.trim().is_empty() {
+        ""
+    } else {
+        let sanitized = sanitize_filename(title_suffix)?
+        " ${sanitized}"
+    }
+    let filename = sanitize_filename("${stem} [${time_label}]${safe_title}.${ext}")?
+    let candidate = "${directory}${filename}"
+    let validated = validate_output_path(config, candidate)?
+    if std.path.normalize(safe_input) == std.path.normalize(validated.absolute) {
+        fail sidecar_error(.InvalidPath, "section output path must differ from input path")
+    }
+    let args = app.ffmpeg.argv_new()
+    try {
+        app.ffmpeg.argv_flag(mut args, "-hide_banner")?
+        app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
+        app.ffmpeg.argv_flag(mut args, "-y")?
+        app.ffmpeg.argv_kv(mut args, "-ss", format_seconds(range.start_ms))?
+        app.ffmpeg.argv_input(mut args, safe_input)?
+        if range.end_ms is .Some(end) {
+            let duration = end - range.start_ms
+            app.ffmpeg.argv_kv(mut args, "-t", format_seconds(duration))?
+        }
+        app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+        app.ffmpeg.argv_output(mut args, validated.absolute)?
+    } catch {
+        e => fail map_ffmpeg_error(e, .InvalidSection),
+    }
+    SectionPlan {
+        range,
+        input_path: safe_input.clone(),
+        relative_path: validated.relative,
+        output_path: validated.absolute,
+        args,
+    }
+}
+
+pub fn plan_metadata_embedding(
+    input_path: str,
+    output_path: str,
+    metadata_file_path: str,
+    fields: [MetadataField],
+    chapters: [Chapter],
+) -> EmbedPlan fails { SidecarError } {
+    validate_metadata_fields(fields)?
+    if fields.is_empty() && chapters.is_empty() {
+        fail sidecar_error(.MissingMetadata, "metadata or chapters are required for embedding")
+    }
+    if !chapters.is_empty() {
+        validate_chapters(chapters)?
+    }
+    let safe_input = try {
+        app.ffmpeg.validate_file_path(input_path, "input")?
+    } catch {
+        e => fail map_ffmpeg_error(e, .InvalidPath),
+    }
+    let safe_output = try {
+        app.ffmpeg.validate_file_path(output_path, "output")?
+    } catch {
+        e => fail map_ffmpeg_error(e, .InvalidPath),
+    }
+    if std.path.normalize(safe_input) == std.path.normalize(safe_output) {
+        fail sidecar_error(.InvalidPath, "embed output path must differ from input path")
+    }
+    let has_chapters = !chapters.is_empty()
+    let mut_file_path: Option<str> = .None
+    let mut_file_content: Option<str> = .None
+    let args = app.ffmpeg.argv_new()
+    if has_chapters {
+        let safe_metadata = try {
+            app.ffmpeg.validate_file_path(metadata_file_path, "metadata")?
+        } catch {
+            e => fail map_ffmpeg_error(e, .InvalidPath),
+        }
+        if std.path.normalize(safe_metadata) == std.path.normalize(safe_input)
+            || std.path.normalize(safe_metadata) == std.path.normalize(safe_output) {
+            fail sidecar_error(.InvalidPath, "metadata file path must differ from media paths")
+        }
+        let content = render_metadata_file(fields, chapters)?
+        mut_file_path = .Some(safe_metadata.clone())
+        mut_file_content = .Some(content.clone())
+        try {
+            app.ffmpeg.argv_flag(mut args, "-hide_banner")?
+            app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
+            app.ffmpeg.argv_flag(mut args, "-y")?
+            app.ffmpeg.argv_input(mut args, safe_input)?
+            app.ffmpeg.argv_input(mut args, safe_metadata)?
+            app.ffmpeg.argv_kv(mut args, "-map", "0")?
+            app.ffmpeg.argv_kv(mut args, "-map_metadata", "1")?
+            app.ffmpeg.argv_kv(mut args, "-map_chapters", "1")?
+            app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+            app.ffmpeg.argv_output(mut args, safe_output)?
+        } catch {
+            e => fail map_ffmpeg_error(e, .InvalidEmbed),
+        }
+    } else {
+        try {
+            app.ffmpeg.argv_flag(mut args, "-hide_banner")?
+            app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
+            app.ffmpeg.argv_flag(mut args, "-y")?
+            app.ffmpeg.argv_input(mut args, safe_input)?
+            app.ffmpeg.argv_kv(mut args, "-map_metadata", "0")?
+            for field in fields {
+                app.ffmpeg.argv_kv(mut args, "-metadata", "${field.key}=${field.value}")?
+            }
+            app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+            app.ffmpeg.argv_output(mut args, safe_output)?
+        } catch {
+            e => fail map_ffmpeg_error(e, .InvalidEmbed),
+        }
+    }
+    EmbedPlan {
+        input_path: safe_input.clone(),
+        output_path: safe_output.clone(),
+        metadata_file_path: mut_file_path,
+        metadata_file_content: mut_file_content,
+        args,
+    }
+}
+
+pub fn write_embed_metadata(
+    plan: EmbedPlan,
+) -> Option<SidecarWrite> needs { std.sys.Fs } fails { SidecarError } {
+    let content = match plan.metadata_file_content {
+        .Some(value) => value,
+        .None => return Option<SidecarWrite>.None,
+    }
+    let path = match plan.metadata_file_path {
+        .Some(value) => value,
+        .None => fail sidecar_error(.InvalidEmbed, "metadata file path is missing"),
+    }
+    let safe_path = validate_sidecar_path(path)?
+    if content.len() > MAX_METADATA_FILE_BYTES {
+        fail sidecar_error(.TooLong, "metadata file exceeds ${MAX_METADATA_FILE_BYTES} bytes")
+    }
+    let payload = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write_atomic(safe_path, payload.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail sidecar_error(.Io, "metadata file could not be written atomically"),
+    }
+    Option<SidecarWrite>.Some(SidecarWrite {
+        kind: .Chapters,
+        path: path.clone(),
+        bytes_written: content.len(),
+    })
+}

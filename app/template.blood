@@ -377,7 +377,7 @@ priv fn truncate_filename(text: str, max_bytes: u64) -> str {
     trim_trailing_dots_and_spaces(text[..cut].clone())
 }
 
-priv fn sanitize_segment(raw: str, max_bytes: u64, mode: FilenameMode) -> str fails { TemplateError } {
+pub fn sanitize_segment(raw: str, max_bytes: u64, mode: FilenameMode) -> str fails { TemplateError } {
     let sanitized = match mode {
         .Unicode => sanitize_text(raw),
         .Restricted => sanitize_restricted(raw),
@@ -674,6 +674,93 @@ priv fn render_path(template: str, context: TemplateContext, config: TemplateCon
         }
     }
     RenderedPath { relative, absolute }
+}
+
+priv fn validate_relative_output(
+    normalized_root: str,
+    relative: str,
+    max_path_bytes: u64,
+) -> RenderedPath needs { std.sys.Fs } fails { TemplateError } {
+    if relative.is_empty() {
+        fail template_error(.EmptyFilename, "output path is empty")
+    }
+    if relative.len() > max_path_bytes {
+        fail template_error(.TooLong, "output path exceeds ${max_path_bytes} bytes")
+    }
+    let normalized_separators = relative.replace("\\", "/")
+    let raw_segments = normalized_separators.split("/")
+    for raw_segment in raw_segments {
+        if raw_segment.is_empty() {
+            fail template_error(.EmptyFilename, "output path contains an empty segment")
+        }
+        if raw_segment == "." || raw_segment == ".." {
+            fail template_error(.UnsafePath, "output path contains a traversal segment")
+        }
+    }
+    let absolute = std.path.normalize(std.path.join(normalized_root, normalized_separators))
+    if absolute == normalized_root {
+        fail template_error(.UnsafePath, "output path must name a file inside the output root")
+    }
+    if !is_inside_root(normalized_root, absolute) {
+        fail template_error(.UnsafePath, "output path escapes the output root")
+    }
+    let root_exists = try {
+        std.sys.Fs.exists(normalized_root)?
+    } catch {
+        std.sys.IoError { .. } => fail template_error(.UnsafePath, "cannot inspect the output root safely"),
+    }
+    if root_exists {
+        let resolved_root = resolved_path(normalized_root)?
+        let resolved_absolute = resolved_path(absolute)?
+        if !is_inside_root(resolved_root, resolved_absolute)
+            || resolved_root == resolved_absolute {
+            fail template_error(.UnsafePath, "output path escapes the output root after resolving symlinks")
+        }
+    }
+    RenderedPath { relative: normalized_separators, absolute }
+}
+
+pub fn validate_output_path(
+    output_root: str,
+    path: str,
+    max_path_bytes: u64,
+) -> RenderedPath needs { std.sys.Fs } fails { TemplateError } {
+    if path.is_empty() || path.trim().is_empty() {
+        fail template_error(.EmptyFilename, "output path is empty")
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b < 0x20 || b == 0x7f {
+            fail template_error(.UnsafePath, "output path contains control characters")
+        }
+        if b == '\\' {
+            fail template_error(.UnsafePath, "output path must use forward slashes")
+        }
+        i += 1
+    }
+    let normalized_root = std.path.normalize(output_root)
+    let is_absolute = std.path.OsPath.from_str(path).is_absolute()
+    if is_absolute {
+        let normalized_absolute = std.path.normalize(path)
+        if normalized_absolute == normalized_root {
+            fail template_error(.UnsafePath, "output path must name a file inside the output root")
+        }
+        if !is_inside_root(normalized_root, normalized_absolute) {
+            fail template_error(.UnsafePath, "output path is outside the output root")
+        }
+        let relative = if normalized_root == "/" {
+            normalized_absolute[1..].clone()
+        } else {
+            if normalized_absolute.len() <= normalized_root.len() + 1
+                || normalized_absolute.byte(normalized_root.len()) != '/' {
+                fail template_error(.UnsafePath, "output path is outside the output root")
+            }
+            normalized_absolute[normalized_root.len() + 1 ..].clone()
+        }
+        return validate_relative_output(normalized_root, relative, max_path_bytes)?
+    }
+    validate_relative_output(normalized_root, path.clone(), max_path_bytes)?
 }
 
 priv fn collision_path(path: str, index: u64, max_filename_bytes: u64) -> str fails { TemplateError } {
