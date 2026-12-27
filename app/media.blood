@@ -1,0 +1,539 @@
+namespace app.media
+
+@derive(Copy, Eq, Show)
+pub enum MediaErrorKind {
+    InvalidPlan
+    InvalidPath
+    Collision
+    Io
+    Cancelled
+    MissingTool
+    Timeout
+    ProcessFailed
+    Ffmpeg
+}
+
+@derive(Eq, Show)
+pub struct MediaError {
+    pub kind: MediaErrorKind
+    pub exit_code: Option<u32> = .None
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    Copy
+    H264
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioCodec {
+    Copy
+    Aac
+    Mp3
+    Opus
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaOperation {
+    Merge
+    Concat
+    Remux
+    Recode { video_codec: VideoCodec, audio_codec: AudioCodec }
+    ExtractAudio { audio_codec: AudioCodec, bitrate_kbps: Option<u64> }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MediaOptions {
+    pub allow_collision_suffix: bool
+    pub max_collision_suffix: u64
+}
+
+@derive(Eq, Show)
+pub struct MediaPlan {
+    pub operation: MediaOperation
+    pub inputs: Vec<str>
+    pub output_path: str
+    pub temp_path: str
+    pub concat_list_path: Option<str> = .None
+    pub concat_list_content: Option<str> = .None
+    pub args: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct MediaResult {
+    pub operation: MediaOperation
+    pub final_path: str
+    pub bytes_written: u64
+    pub temp_cleaned: bool
+}
+
+pub const DEFAULT_MAX_COLLISION_SUFFIX: u64 = 1000
+pub const MAX_CONCAT_INPUTS: u64 = 256
+pub const AUDIO_BITRATE_MIN_KBPS: u64 = 8
+pub const AUDIO_BITRATE_MAX_KBPS: u64 = 512
+
+pub fn default_options() -> MediaOptions {
+    MediaOptions {
+        allow_collision_suffix: false,
+        max_collision_suffix: DEFAULT_MAX_COLLISION_SUFFIX,
+    }
+}
+
+priv fn media_error(kind: MediaErrorKind, message: str) -> MediaError {
+    MediaError { kind, exit_code: .None, message: message.clone() }
+}
+
+priv fn map_ffmpeg_error(err: app.ffmpeg.FfmpegError) -> MediaError {
+    let kind = match err.kind {
+        .MissingTool => MediaErrorKind.MissingTool,
+        .Cancelled => MediaErrorKind.Cancelled,
+        .Timeout => MediaErrorKind.Timeout,
+        .NonZeroExit => MediaErrorKind.Ffmpeg,
+        .InvalidBinary => MediaErrorKind.InvalidPlan,
+        .InvalidArg => MediaErrorKind.InvalidPlan,
+        .ArgumentInjection => MediaErrorKind.InvalidPath,
+        .OutputTooLarge => MediaErrorKind.ProcessFailed,
+        .TooManyArgs => MediaErrorKind.InvalidPlan,
+        .ProcessFailed => MediaErrorKind.ProcessFailed,
+    }
+    MediaError {
+        kind,
+        exit_code: err.exit_code,
+        message: err.message.clone(),
+    }
+}
+
+priv fn validate_plan_path(path: str, label: str) -> str fails { MediaError } {
+    try {
+        app.ffmpeg.validate_file_path(path, label)?
+    } catch {
+        e => fail media_error(.InvalidPath, e.message.clone()),
+    }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn split_extension(path: str, label: str) -> (str, str) fails { MediaError } {
+    let basename_start: u64 = 0
+    let last_dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            basename_start = i + 1
+            last_dot = .None
+        } else if b == '.' {
+            last_dot = .Some(i)
+        }
+        i += 1
+    }
+    let dot = match last_dot {
+        .Some(d) => d,
+        .None => fail media_error(.InvalidPlan, "${label} path must include a file extension"),
+    }
+    if dot <= basename_start || dot + 1 >= path.len() {
+        fail media_error(.InvalidPlan, "${label} path must include a file extension")
+    }
+    (path[..dot].clone(), path[dot + 1..].clone())
+}
+
+priv fn path_extension(path: str, label: str) -> str fails { MediaError } {
+    let (_, ext) = split_extension(path, label)?
+    ext
+}
+
+priv fn video_encoder(codec: VideoCodec) -> str {
+    match codec {
+        .Copy => "copy",
+        .H264 => "libx264",
+    }
+}
+
+priv fn audio_encoder(codec: AudioCodec) -> str {
+    match codec {
+        .Copy => "copy",
+        .Aac => "aac",
+        .Mp3 => "libmp3lame",
+        .Opus => "libopus",
+    }
+}
+
+priv fn concat_list_content(inputs: [str]) -> str {
+    let out = ""
+    for path in inputs {
+        let escaped = path.replace("'", r#"'\''"#)
+        out = "${out}file '${escaped}'\n"
+    }
+    out
+}
+
+priv fn validate_operation_inputs(operation: MediaOperation, inputs: [str]) fails { MediaError } {
+    match operation {
+        .Merge => {
+            if inputs.len() != 2 {
+                fail media_error(.InvalidPlan, "merge requires exactly two inputs (video and audio)")
+            }
+        },
+        .Concat => {
+            if inputs.len() < 2 {
+                fail media_error(.InvalidPlan, "concat requires at least two inputs")
+            }
+            if inputs.len() > MAX_CONCAT_INPUTS {
+                fail media_error(.InvalidPlan, "concat input count exceeds limit ${MAX_CONCAT_INPUTS}")
+            }
+            let first_ext = ascii_lower(path_extension(inputs[0], "concat input")?)
+            let i: u64 = 1
+            while i < inputs.len() {
+                let ext = ascii_lower(path_extension(inputs[i], "concat input")?)
+                if ext != first_ext {
+                    fail media_error(.InvalidPlan, "concat inputs must share the same file extension")
+                }
+                i += 1
+            }
+        },
+        .Remux => {
+            if inputs.len() != 1 {
+                fail media_error(.InvalidPlan, "remux requires exactly one input")
+            }
+        },
+        .Recode { .. } => {
+            if inputs.len() != 1 {
+                fail media_error(.InvalidPlan, "recode requires exactly one input")
+            }
+        },
+        .ExtractAudio { audio_codec, bitrate_kbps } => {
+            if inputs.len() != 1 {
+                fail media_error(.InvalidPlan, "audio extraction requires exactly one input")
+            }
+            if bitrate_kbps is .Some(kbps) {
+                if audio_codec == .Copy {
+                    fail media_error(.InvalidPlan, "audio bitrate cannot be combined with audio copy")
+                }
+                if kbps < AUDIO_BITRATE_MIN_KBPS || kbps > AUDIO_BITRATE_MAX_KBPS {
+                    fail media_error(
+                        .InvalidPlan,
+                        "audio bitrate must be between ${AUDIO_BITRATE_MIN_KBPS} and ${AUDIO_BITRATE_MAX_KBPS} kbps",
+                    )
+                }
+            }
+        },
+    }
+}
+
+priv fn build_args(
+    operation: MediaOperation,
+    inputs: [str],
+    temp_path: str,
+    list_path: Option<str>,
+) -> Vec<str> fails { app.ffmpeg.FfmpegError } {
+    let args = app.ffmpeg.argv_new()
+    app.ffmpeg.argv_flag(mut args, "-hide_banner")?
+    app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
+    app.ffmpeg.argv_flag(mut args, "-y")?
+    match operation {
+        .Merge => {
+            app.ffmpeg.argv_input(mut args, inputs[0])?
+            app.ffmpeg.argv_input(mut args, inputs[1])?
+            app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+            app.ffmpeg.argv_kv(mut args, "-map", "0:v:0")?
+            app.ffmpeg.argv_kv(mut args, "-map", "1:a:0")?
+        },
+        .Concat => {
+            let path = list_path ?? ""
+            app.ffmpeg.argv_kv(mut args, "-f", "concat")?
+            app.ffmpeg.argv_kv(mut args, "-safe", "0")?
+            app.ffmpeg.argv_input(mut args, path)?
+            app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+        },
+        .Remux => {
+            app.ffmpeg.argv_input(mut args, inputs[0])?
+            app.ffmpeg.argv_kv(mut args, "-map", "0")?
+            app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+        },
+        .Recode { video_codec, audio_codec } => {
+            app.ffmpeg.argv_input(mut args, inputs[0])?
+            app.ffmpeg.argv_kv(mut args, "-c:v", video_encoder(video_codec))?
+            app.ffmpeg.argv_kv(mut args, "-c:a", audio_encoder(audio_codec))?
+        },
+        .ExtractAudio { audio_codec, bitrate_kbps } => {
+            app.ffmpeg.argv_input(mut args, inputs[0])?
+            app.ffmpeg.argv_flag(mut args, "-vn")?
+            app.ffmpeg.argv_kv(mut args, "-c:a", audio_encoder(audio_codec))?
+            if bitrate_kbps is .Some(kbps) {
+                app.ffmpeg.argv_kv(mut args, "-b:a", "${kbps}k")?
+            }
+        },
+    }
+    app.ffmpeg.argv_output(mut args, temp_path)?
+    args
+}
+
+priv fn build_plan(
+    operation: MediaOperation,
+    input_paths: [str],
+    output_path: str,
+) -> MediaPlan fails { MediaError } {
+    let safe_output = validate_plan_path(output_path, "output")?
+    let safe_inputs: Vec<str> = Vec.with_capacity(input_paths.len())
+    for input in input_paths {
+        safe_inputs.push(validate_plan_path(input, "input")?)
+    }
+    validate_operation_inputs(operation, safe_inputs)?
+    let normalized_output = std.path.normalize(safe_output)
+    for input in safe_inputs {
+        if std.path.normalize(input) == normalized_output {
+            fail media_error(.InvalidPath, "output path must differ from input paths")
+        }
+    }
+    let (_, ext) = split_extension(safe_output, "output")?
+    let temp_path = validate_plan_path("${safe_output}.yt-blood.part.${ext}", "temporary output")?
+    for input in safe_inputs {
+        if std.path.normalize(input) == std.path.normalize(temp_path) {
+            fail media_error(.InvalidPath, "temporary output path must differ from input paths")
+        }
+    }
+    let list_path: Option<str> = match operation {
+        .Concat => {
+            let candidate = validate_plan_path(
+                "${safe_output}.yt-blood.concat.txt",
+                "temporary concat list",
+            )?
+            if std.path.normalize(candidate) == normalized_output {
+                fail media_error(.InvalidPath, "temporary concat list path must differ from output path")
+            }
+            for input in safe_inputs {
+                if std.path.normalize(input) == std.path.normalize(candidate) {
+                    fail media_error(.InvalidPath, "temporary concat list path must differ from input paths")
+                }
+            }
+            .Some(candidate)
+        },
+        _ => .None,
+    }
+    let list_content: Option<str> = match operation {
+        .Concat => .Some(concat_list_content(safe_inputs)),
+        _ => .None,
+    }
+    let args = try {
+        build_args(operation, safe_inputs, temp_path, list_path)?
+    } catch {
+        e => fail map_ffmpeg_error(e),
+    }
+    MediaPlan {
+        operation,
+        inputs: safe_inputs.clone(),
+        output_path: safe_output,
+        temp_path,
+        concat_list_path: list_path.clone(),
+        concat_list_content: list_content,
+        args,
+    }
+}
+
+pub fn plan_merge(video_path: str, audio_path: str, output_path: str) -> MediaPlan fails { MediaError } {
+    build_plan(.Merge, [video_path.clone(), audio_path.clone()], output_path)?
+}
+
+pub fn plan_concat(input_paths: [str], output_path: str) -> MediaPlan fails { MediaError } {
+    build_plan(.Concat, input_paths, output_path)?
+}
+
+pub fn plan_remux(input_path: str, output_path: str) -> MediaPlan fails { MediaError } {
+    build_plan(.Remux, [input_path.clone()], output_path)?
+}
+
+pub fn plan_recode(
+    input_path: str,
+    output_path: str,
+    video_codec: VideoCodec,
+    audio_codec: AudioCodec,
+) -> MediaPlan fails { MediaError } {
+    build_plan(.Recode { video_codec, audio_codec }, [input_path.clone()], output_path)?
+}
+
+pub fn plan_extract_audio(
+    input_path: str,
+    output_path: str,
+    audio_codec: AudioCodec,
+    bitrate_kbps: Option<u64>,
+) -> MediaPlan fails { MediaError } {
+    build_plan(.ExtractAudio { audio_codec, bitrate_kbps }, [input_path.clone()], output_path)?
+}
+
+priv fn validate_options(options: MediaOptions) fails { MediaError } {
+    if options.max_collision_suffix > DEFAULT_MAX_COLLISION_SUFFIX {
+        fail media_error(
+            .InvalidPlan,
+            "max_collision_suffix must not exceed ${DEFAULT_MAX_COLLISION_SUFFIX}",
+        )
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { MediaError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail media_error(.Io, "could not inspect output path"),
+    }
+}
+
+priv fn choose_final_path(base: str, options: MediaOptions) -> str needs { std.sys.Fs } fails { MediaError } {
+    if !path_exists(base)? {
+        return base.clone()
+    }
+    if !options.allow_collision_suffix {
+        fail media_error(.Collision, "final output file already exists")
+    }
+    let (stem, ext) = split_extension(base, "output")?
+    let index: u64 = 1
+    while index <= options.max_collision_suffix {
+        let candidate = "${stem}.${index}.${ext}"
+        if !path_exists(candidate)? {
+            return candidate
+        }
+        index += 1
+    }
+    fail media_error(.Collision, "could not find a free output path")
+}
+
+priv fn reserve_temp(
+    path: str,
+    label: str,
+    mut created_temps: Vec<str>,
+) -> () needs { std.sys.Fs } fails { MediaError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew)?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.Exists {
+                fail media_error(.Collision, "${label} already exists")
+            }
+            fail media_error(.Io, "could not create ${label}")
+        },
+    }
+    created_temps.push(path.clone())
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn cleanup_path(path: str) -> bool needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !exists {
+        return true
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cleanup_temps(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    let ok = true
+    for path in paths {
+        if !cleanup_path(path) {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn publish_temp(temp_path: str, final_path: str) -> () needs { std.sys.Fs } fails { MediaError } {
+    let source = std.path.OsPath.from_str(temp_path)
+    let destination = std.path.OsPath.from_str(final_path)
+    try {
+        std.sys.Fs.link_os(source, destination)?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.Exists {
+                fail media_error(.Collision, "final output file already exists")
+            }
+            fail media_error(.Io, "could not finalize media output")
+        },
+    }
+}
+
+priv fn execute_effective(
+    plan: MediaPlan,
+    runner_options: app.ffmpeg.RunnerOptions,
+    runner: (app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome,
+) -> MediaResult needs { std.sys.Fs } fails { MediaError } {
+    let created_temps: Vec<str> = []
+    let result = try {
+        reserve_temp(plan.temp_path, "temporary output", mut created_temps)?
+        if plan.concat_list_path is .Some(list_path) {
+            reserve_temp(list_path, "temporary concat list", mut created_temps)?
+            let content = plan.concat_list_content ?? ""
+            try {
+                std.sys.write_text(list_path, content)?
+            } catch {
+                std.sys.IoError { .. } => fail media_error(.Io, "could not write temporary concat list"),
+            }
+        }
+        try {
+            app.ffmpeg.run_ffmpeg(plan.args, .None, runner_options, runner)?
+        } catch {
+            e => fail map_ffmpeg_error(e),
+        }
+        publish_temp(plan.temp_path, plan.output_path)?
+        let bytes_written = try {
+            std.sys.Fs.stat(plan.output_path)?.len
+        } catch {
+            std.sys.IoError { .. } => fail media_error(.Io, "could not inspect finalized media output"),
+        }
+        if !cleanup_temps(created_temps) {
+            fail media_error(.Io, "media output finalized but temporary cleanup failed")
+        }
+        MediaResult {
+            operation: plan.operation,
+            final_path: plan.output_path.clone(),
+            bytes_written,
+            temp_cleaned: true,
+        }
+    } catch {
+        e => {
+            let cleaned = cleanup_temps(created_temps)
+            if cleaned {
+                fail e
+            } else {
+                fail MediaError {
+                    kind: e.kind,
+                    exit_code: e.exit_code,
+                    message: "${e.message}; temporary cleanup failed",
+                }
+            }
+        },
+    }
+    result
+}
+
+pub fn execute_plan(
+    plan: MediaPlan,
+    options: MediaOptions,
+    runner_options: app.ffmpeg.RunnerOptions,
+    runner: (app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome,
+) -> MediaResult needs { std.sys.Fs } fails { MediaError } {
+    validate_options(options)?
+    let requested = build_plan(plan.operation, plan.inputs, plan.output_path)?
+    let final_path = choose_final_path(requested.output_path, options)?
+    let effective = build_plan(plan.operation, plan.inputs, final_path)?
+    execute_effective(effective, runner_options, runner)?
+}
