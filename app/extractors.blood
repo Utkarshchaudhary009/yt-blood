@@ -2527,7 +2527,14 @@ priv fn parse_soundcloud(input: ExtractionInput) -> ExtractedMedia fails { Extra
     while i < items.len() {
         let item = items[i].clone()
         if item.is_object() && json_string(item, "hydratable") == .Some("sound") {
-            found_track = .Some(item)
+            let data = match json_field(item, "data") {
+                .Some(found) => found,
+                .None => fail extract_error(.InvalidMetadata, "SoundCloud sound hydration entry is missing data"),
+            }
+            if !data.is_object() {
+                fail extract_error(.InvalidMetadata, "SoundCloud track data must be a JSON object")
+            }
+            found_track = .Some(data)
             break
         }
         i += 1

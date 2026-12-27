@@ -202,6 +202,14 @@ test "extractor wave soundcloud pilot reports empty, malformed, and unsupported 
         assert empty.kind == .NoMedia
         assert empty.message.contains("no track")
 
+        let wrapped_missing = wave_require_error(wave_extract_error(
+            "https://soundcloud.com/demo-artist/demo-track",
+            .Some("text/html"),
+            "<html><script>window.__sc_hydration = [{\"hydratable\":\"sound\",\"id\":1}];</script></html>",
+        ))
+        assert wrapped_missing.kind == .InvalidMetadata
+        assert wrapped_missing.message.contains("missing data")
+
         let malformed_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/soundcloud_malformed.html")?
         let malformed = wave_require_error(wave_extract_error(
             "https://soundcloud.com/demo-artist/demo-track",
