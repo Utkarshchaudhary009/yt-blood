@@ -110,6 +110,18 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("--exec=${value}")
         return
     }
+    if key == "downloader" {
+        out.push("--downloader=${value}")
+        return
+    }
+    if key == "downloader-args" {
+        out.push("--downloader-args=${value}")
+        return
+    }
+    if key == "http-chunk-size" {
+        out.push("--http-chunk-size=${value}")
+        return
+    }
     if key == "cookies" {
         out.push("--cookies=${value}")
         return
@@ -161,7 +173,8 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         }
         fail config_error("config line ${line_no}: invalid value for 'force-ip'; expected any, ipv4, or ipv6")
     }
-    if key == "retries" || key == "timeout" || key == "max-redirects" || key == "max-filesize" {
+    if key == "retries" || key == "timeout" || key == "max-redirects" || key == "max-filesize"
+        || key == "concurrent-fragments" {
         if !parse_number(value) {
             fail config_error("config line ${line_no}: invalid value for '${key}'; expected a non-negative integer")
         }
@@ -171,8 +184,10 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
             "--timeout"
         } else if key == "max-redirects" {
             "--max-redirects"
-        } else {
+        } else if key == "max-filesize" {
             "--max-filesize"
+        } else {
+            "--concurrent-fragments"
         }
         out.push("${flag}=${value}")
         return
@@ -238,6 +253,9 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     push_env_string(env, "YT_BLOOD_SPONSORBLOCK_MARK", "--sponsorblock-mark", mut out)?
     push_env_string(env, "YT_BLOOD_SPONSORBLOCK_REMOVE", "--sponsorblock-remove", mut out)?
     push_env_string(env, "YT_BLOOD_EXEC", "--exec", mut out)?
+    push_env_string(env, "YT_BLOOD_DOWNLOADER", "--downloader", mut out)?
+    push_env_string(env, "YT_BLOOD_DOWNLOADER_ARGS", "--downloader-args", mut out)?
+    push_env_string(env, "YT_BLOOD_HTTP_CHUNK_SIZE", "--http-chunk-size", mut out)?
     push_env_string(env, "YT_BLOOD_COOKIES", "--cookies", mut out)?
     push_env_string(env, "YT_BLOOD_PROXY", "--proxy", mut out)?
     push_env_string(env, "YT_BLOOD_GEO_BYPASS_COUNTRY", "--geo-bypass-country", mut out)?
@@ -252,6 +270,7 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
         ("YT_BLOOD_TIMEOUT", "--timeout"),
         ("YT_BLOOD_MAX_REDIRECTS", "--max-redirects"),
         ("YT_BLOOD_MAX_FILESIZE", "--max-filesize"),
+        ("YT_BLOOD_CONCURRENT_FRAGMENTS", "--concurrent-fragments"),
     ]
     for (var, flag) in ints {
         if env.get(var) is .Some(value) {

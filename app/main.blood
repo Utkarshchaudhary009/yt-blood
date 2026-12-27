@@ -223,6 +223,10 @@ Global options:
       --sponsorblock-remove CATS  Remove SponsorBlock categories; repeatable
       --exec CMD             Run a post-download hook; prefix before_dl:, after_dl:, after_move:, after_video:
       --exec-before-download CMD  Alias for --exec before_dl:CMD
+      --downloader SPEC      External downloader [PROTO:][NAME][:PATH]; repeatable
+      --downloader-args NAME:ARGS  Shell-tokenized extra arguments for a downloader; repeatable
+      --http-chunk-size SIZE HTTP chunk size in bytes with optional K/M/G/T suffix
+  -N, --concurrent-fragments N  Fragment concurrency 1-64 (default 1)
       --lang LIST            Preferred transcript language codes (comma-separated)
       --prefer-auto          Prefer auto-generated transcript tracks
       --no-prefer-auto       Prefer manual transcript tracks (default)
@@ -251,8 +255,9 @@ Configuration:
   Format: one key = value per line; blank lines and # comments are ignored.
         Keys: output, format, print (repeatable), download-archive, header
         (repeatable), extractor-args (repeatable), sponsorblock-mark (repeatable),
-        sponsorblock-remove (repeatable), exec (repeatable), cookies, proxy, retries,
-        timeout, max-redirects, max-filesize, progress, check-certificates, geo-bypass,
+        sponsorblock-remove (repeatable), exec (repeatable), downloader (repeatable),
+        downloader-args (repeatable), http-chunk-size, concurrent-fragments, cookies, proxy,
+        retries, timeout, max-redirects, max-filesize, progress, check-certificates, geo-bypass,
         geo-bypass-country, geo-bypass-ip-block, force-ip, json, dump-json,
         simulate, quiet, verbose, lang, prefer-auto, translate, transcript-format.
         Booleans accept true/false.
@@ -537,6 +542,16 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
                 } catch {
                     e => return usage_error(e.message, opts.json),
                 }
+            }
+            try {
+                let _ = app.downloaders.validate_advanced_options(
+                    opts.downloaders,
+                    opts.downloader_args,
+                    opts.http_chunk_size,
+                    opts.concurrent_fragments,
+                )?
+            } catch {
+                e => return usage_error(e.message, opts.json),
             }
             try {
                 let _ = app.targets.normalize_all(opts.targets)?

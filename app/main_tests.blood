@@ -745,3 +745,56 @@ test "P32 postprocessing flags validate before the download gap" {
         assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
     }
 }
+
+test "P33 downloader flags validate before the download gap" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--help"]) == EXIT_SUCCESS
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("--downloader SPEC")
+        assert help.contains("--downloader-args NAME:ARGS")
+        assert help.contains("--http-chunk-size SIZE")
+        assert help.contains("--concurrent-fragments N")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_protocol = run(["--downloader", "m3u8:curl", "https://example.com/v"])
+        assert bad_protocol == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unsupported downloader protocol 'm3u8'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_args = run([
+            "--downloader", "curl",
+            "--downloader-args", "curl:--",
+            "https://example.com/v",
+        ])
+        assert bad_args == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("must not contain '--'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_chunk = run(["--http-chunk-size", "0", "https://example.com/v"])
+        assert bad_chunk == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--http-chunk-size must be greater than zero")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_fragments = run(["-N", "0", "https://example.com/v"])
+        assert bad_fragments == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--concurrent-fragments must be between 1 and 64")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let accepted = run([
+            "--downloader", "https:curl:/opt/tools/curl",
+            "--downloader-args", "curl:--retry 3",
+            "--http-chunk-size", "2M",
+            "-N", "4",
+            "https://example.com/v",
+        ])
+        assert accepted == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
+    }
+}

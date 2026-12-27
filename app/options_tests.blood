@@ -288,3 +288,35 @@ test "P32 SponsorBlock and hook options parse repeatably" {
     let missing = expect_error(["--exec"])
     assert missing.kind == .MissingValue
 }
+
+test "P33 external downloader and advanced options parse" {
+    let opts = app.options.parse([
+        "--downloader", "http:curl",
+        "--downloader=https:wget",
+        "--downloader-args", "curl:--retry 3",
+        "--downloader-args=aria2c:-x 2",
+        "--http-chunk-size", "2M",
+        "-N", "4",
+    ])?
+    assert opts.downloaders.len() == 2
+    assert opts.downloaders[0] == "http:curl"
+    assert opts.downloaders[1] == "https:wget"
+    assert opts.downloader_args.len() == 2
+    assert opts.downloader_args[0] == "curl:--retry 3"
+    assert opts.downloader_args[1] == "aria2c:-x 2"
+    assert (opts.http_chunk_size ?? "") == "2M"
+    assert opts.concurrent_fragments == 4
+
+    let defaults = app.options.parse([])?
+    assert defaults.downloaders.is_empty()
+    assert defaults.downloader_args.is_empty()
+    assert defaults.http_chunk_size.is_none()
+    assert defaults.concurrent_fragments == 1
+
+    let long = app.options.parse(["--concurrent-fragments=8"])?
+    assert long.concurrent_fragments == 8
+    let missing = expect_error(["--downloader"])
+    assert missing.kind == .MissingValue
+    let bad_n = expect_error(["-N", "nope"])
+    assert bad_n.kind == .InvalidValue
+}
