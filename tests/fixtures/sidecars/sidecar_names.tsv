@@ -1,0 +1,6 @@
+# base_output	kind	input	expected_relative
+dir/My Video.mp4	thumbnail	https://i.ytimg.example.test/vi/id/maxresdefault.jpg	dir/My Video.jpg
+dir/My Video.mp4	subtitle	en|vtt	dir/My Video.en.vtt
+dir/My Video.mp4	description	Hello world	dir/My Video.description
+dir/My Video.mp4	info	-	dir/My Video.info.json
+dir/My Video.mp4	chapters	-	dir/My Video.chapters

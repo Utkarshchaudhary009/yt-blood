@@ -1,0 +1,10 @@
+# input	start_ms	end_ms	note
+*10	10000	none	plain seconds
+*1:30-2:45.5	90000	165500	MM:SS and fractional seconds
+*01:02:03-01:04:05	3723000	3845000	HH:MM:SS
+*120-inf	120000	none	open ended
+*10-t1:30	10000	100000	duration suffix
+*10-5	error	error	reversed range
+*10to20	error	error	missing separator
+*1:60-2:00	error	error	invalid seconds
+*10-t0	error	error	zero duration
