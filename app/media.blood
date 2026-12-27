@@ -131,10 +131,11 @@ priv fn ascii_lower(text: str) -> str {
 priv fn split_extension(path: str, label: str) -> (str, str) fails { MediaError } {
     let basename_start: u64 = 0
     let last_dot: Option<u64> = .None
+    let flavor = std.path.host_flavor()
     let i: u64 = 0
     while i < path.len() {
         let b = path.byte(i)
-        if b == '/' {
+        if std.path.is_sep_in(flavor, b) {
             basename_start = i + 1
             last_dot = .None
         } else if b == '.' {
@@ -294,11 +295,12 @@ priv fn build_args(
     args
 }
 
-priv fn build_plan(
+priv fn build_plan_with_content(
     operation: MediaOperation,
     input_paths: [str],
     output_path: str,
-) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
+    list_content: Option<str>,
+) -> MediaPlan fails { MediaError } {
     let safe_output = validate_plan_path(output_path, "output")?
     let safe_inputs: Vec<str> = Vec.with_capacity(input_paths.len())
     for input in input_paths {
@@ -342,16 +344,6 @@ priv fn build_plan(
         },
         _ => .None,
     }
-    let list_content: Option<str> = match operation {
-        .Concat => {
-            let resolved_inputs: Vec<str> = Vec.with_capacity(safe_inputs.len())
-            for input in safe_inputs {
-                resolved_inputs.push(resolve_concat_input(input)?)
-            }
-            .Some(concat_list_content(resolved_inputs))
-        },
-        _ => .None,
-    }
     let args = try {
         build_args(operation, safe_inputs, temp_path, list_path)?
     } catch {
@@ -364,17 +356,38 @@ priv fn build_plan(
         work_dir,
         temp_path,
         concat_list_path: list_path.clone(),
-        concat_list_content: list_content,
+        concat_list_content: list_content.clone(),
         args,
     }
+}
+
+priv fn resolve_concat_list_content(input_paths: [str]) -> str needs { std.sys.Fs } fails { MediaError } {
+    let resolved_inputs: Vec<str> = Vec.with_capacity(input_paths.len())
+    for input in input_paths {
+        let safe = validate_plan_path(input, "input")?
+        resolved_inputs.push(resolve_concat_input(safe)?)
+    }
+    concat_list_content(resolved_inputs)
+}
+
+priv fn build_plan(
+    operation: MediaOperation,
+    input_paths: [str],
+    output_path: str,
+) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
+    let content: Option<str> = match operation {
+        .Concat => .Some(resolve_concat_list_content(input_paths)?),
+        _ => .None,
+    }
+    build_plan_with_content(operation, input_paths, output_path, content)?
 }
 
 pub fn plan_merge(
     video_path: str,
     audio_path: str,
     output_path: str,
-) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
-    build_plan(.Merge, [video_path.clone(), audio_path.clone()], output_path)?
+) -> MediaPlan fails { MediaError } {
+    build_plan_with_content(.Merge, [video_path.clone(), audio_path.clone()], output_path, .None)?
 }
 
 pub fn plan_concat(
@@ -384,8 +397,8 @@ pub fn plan_concat(
     build_plan(.Concat, input_paths, output_path)?
 }
 
-pub fn plan_remux(input_path: str, output_path: str) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
-    build_plan(.Remux, [input_path.clone()], output_path)?
+pub fn plan_remux(input_path: str, output_path: str) -> MediaPlan fails { MediaError } {
+    build_plan_with_content(.Remux, [input_path.clone()], output_path, .None)?
 }
 
 pub fn plan_recode(
@@ -393,8 +406,13 @@ pub fn plan_recode(
     output_path: str,
     video_codec: VideoCodec,
     audio_codec: AudioCodec,
-) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
-    build_plan(.Recode { video_codec, audio_codec }, [input_path.clone()], output_path)?
+) -> MediaPlan fails { MediaError } {
+    build_plan_with_content(
+        .Recode { video_codec, audio_codec },
+        [input_path.clone()],
+        output_path,
+        .None,
+    )?
 }
 
 pub fn plan_extract_audio(
@@ -402,8 +420,13 @@ pub fn plan_extract_audio(
     output_path: str,
     audio_codec: AudioCodec,
     bitrate_kbps: Option<u64>,
-) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
-    build_plan(.ExtractAudio { audio_codec, bitrate_kbps }, [input_path.clone()], output_path)?
+) -> MediaPlan fails { MediaError } {
+    build_plan_with_content(
+        .ExtractAudio { audio_codec, bitrate_kbps },
+        [input_path.clone()],
+        output_path,
+        .None,
+    )?
 }
 
 priv fn validate_options(options: MediaOptions) fails { MediaError } {
