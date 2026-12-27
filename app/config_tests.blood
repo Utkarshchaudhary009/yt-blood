@@ -276,3 +276,44 @@ test "P32 postprocessing config and env keys map with precedence" {
     }
     assert err.message.contains("YT_BLOOD_EXEC")
 }
+
+test "P33 downloader config and env keys map with precedence" {
+    let text = "downloader = http:curl\ndownloader = https:wget\ndownloader-args = curl:--retry 3\nhttp-chunk-size = 10M\nconcurrent-fragments = 4\n"
+    let args = app.config.parse_text(text)?
+    assert args.len() == 5
+    assert args[0] == "--downloader=http:curl"
+    assert args[1] == "--downloader=https:wget"
+    assert args[2] == "--downloader-args=curl:--retry 3"
+    assert args[3] == "--http-chunk-size=10M"
+    assert args[4] == "--concurrent-fragments=4"
+    let opts = app.options.parse(args)?
+    assert opts.downloaders.len() == 2
+    assert opts.downloader_args.len() == 1
+    assert (opts.http_chunk_size ?? "") == "10M"
+    assert opts.concurrent_fragments == 4
+
+    let map = env([
+        ("YT_BLOOD_DOWNLOADER", "aria2c"),
+        ("YT_BLOOD_DOWNLOADER_ARGS", "aria2c:-x 2"),
+        ("YT_BLOOD_HTTP_CHUNK_SIZE", "5K"),
+        ("YT_BLOOD_CONCURRENT_FRAGMENTS", "6"),
+    ])
+    let from_env = app.options.parse(app.config.env_args(map)?)?
+    assert from_env.downloaders.len() == 1 && from_env.downloaders[0] == "aria2c"
+    assert from_env.downloader_args.len() == 1 && from_env.downloader_args[0] == "aria2c:-x 2"
+    assert (from_env.http_chunk_size ?? "") == "5K"
+    assert from_env.concurrent_fragments == 6
+
+    let bad_config = expect_config_error("concurrent-fragments = SECRET_COUNT")
+    assert bad_config.message.contains("invalid value for 'concurrent-fragments'")
+    assert !bad_config.message.contains("SECRET_COUNT")
+    let hidden = env([("YT_BLOOD_CONCURRENT_FRAGMENTS", "SECRET_ENV")])
+    let err = try {
+        let _ = app.config.env_args(hidden)?
+        app.config.ConfigError { message: "expected failure" }
+    } catch {
+        e => e
+    }
+    assert err.message.contains("YT_BLOOD_CONCURRENT_FRAGMENTS")
+    assert !err.message.contains("SECRET_ENV")
+}

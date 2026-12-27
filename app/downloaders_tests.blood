@@ -1,0 +1,766 @@
+namespace app.downloaders
+
+priv fn expected_error() -> DownloaderError {
+    DownloaderError { kind: .InvalidSpec, message: "expected failure" }
+}
+
+priv fn spec_error(raw: str) -> DownloaderError {
+    try {
+        let _ = parse_downloader_spec(raw)?
+        expected_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn args_error(raw: str) -> DownloaderError {
+    try {
+        let _ = parse_downloader_args(raw)?
+        expected_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn chunk_error(raw: str) -> DownloaderError {
+    try {
+        let _ = parse_http_chunk_size(raw)?
+        expected_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn advanced_error(
+    specs: [str],
+    args: [str],
+    chunk: Option<str>,
+    fragments: u64,
+) -> DownloaderError {
+    try {
+        let _ = validate_advanced_options(specs, args, chunk, fragments)?
+        expected_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn invocation_error(
+    spec: Option<DownloaderSpec>,
+    request: DownloaderRequest,
+    user_args: [str],
+) -> DownloaderError {
+    try {
+        let _ = build_downloader_invocation(spec, request, user_args)?
+        expected_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn execution_error(
+    spec: Option<DownloaderSpec>,
+    request: DownloaderRequest,
+    user_args: [str],
+    runtime: DownloaderRuntime,
+    fallback: DownloaderFallback,
+    runner: (app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome,
+) -> DownloaderError {
+    try {
+        let _ = execute_download(spec, request, user_args, runtime, fallback, runner)?
+        expected_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn request(url: str, output: str, resume: bool) -> DownloaderRequest {
+    DownloaderRequest { url: url.clone(), output_path: output.clone(), resume }
+}
+
+priv fn selected(specs: [DownloaderSpec], protocol: DownloadProtocol) -> DownloaderSpec {
+    match select_downloader_spec(specs, protocol) {
+        .Some(found) => found,
+        .None => DownloaderSpec { kind: .Native, protocol: .None, path: .None },
+    }
+}
+
+priv fn cancelled_ok(op: app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome {
+    match op {
+        .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+        .Run { .. } => .Exited { status: 0, stdout: "", stderr: "" },
+    }
+}
+
+test "P33 downloader specs parse protocols, kinds, paths, and advanced bounds" {
+    let aria = parse_downloader_spec("aria2c")?
+    assert aria.kind == .Aria2c
+    assert aria.protocol is .None
+    assert aria.path is .None
+
+    let curl_path = parse_downloader_spec("https:curl:/opt/tools/curl")?
+    assert curl_path.kind == .Curl
+    assert curl_path.protocol == .Some(.Https)
+    assert curl_path.path == .Some("/opt/tools/curl")
+
+    let inferred = parse_downloader_spec("/opt/tools/aria2c")?
+    assert inferred.kind == .Aria2c
+    assert inferred.path == .Some("/opt/tools/aria2c")
+
+    let windows_path = parse_downloader_spec("C:\\tools\\curl.exe")?
+    assert windows_path.kind == .Curl
+    assert windows_path.path == .Some("C:\\tools\\curl.exe")
+
+    let httpie = parse_downloader_spec("http:/usr/local/bin/httpie")?
+    assert httpie.kind == .Httpie
+    assert httpie.protocol == .Some(.Http)
+    assert httpie.path == .Some("/usr/local/bin/httpie")
+
+    let ftp_wget = parse_downloader_spec("ftp:wget")?
+    assert ftp_wget.kind == .Wget
+    assert ftp_wget.protocol == .Some(.Ftp)
+
+    let ftps_curl = parse_downloader_spec("FTPS:CURL")?
+    assert ftps_curl.kind == .Curl
+    assert ftps_curl.protocol == .Some(.Ftps)
+
+    let native = parse_downloader_spec("native")?
+    assert native.kind == .Native
+    assert native.path is .None
+
+    let bad_protocol = spec_error("m3u8:curl")
+    assert bad_protocol.kind == .UnsupportedProtocol
+    assert bad_protocol.message.contains("m3u8")
+
+    let unknown = spec_error("unknown-downloader")
+    assert unknown.kind == .InvalidSpec
+
+    let native_path = spec_error("native:/bin/true")
+    assert native_path.kind == .InvalidSpec
+    assert native_path.message.contains("native downloader")
+
+    let empty_spec = spec_error("  ")
+    assert empty_spec.kind == .InvalidSpec
+
+    let control_spec = spec_error("curl\u{1}")
+    assert control_spec.kind == .InvalidSpec
+
+    let dash_path = spec_error("curl:-evil")
+    assert dash_path.kind == .InvalidSpec
+
+    let specs = [
+        parse_downloader_spec("http:curl")?,
+        parse_downloader_spec("https:wget")?,
+        parse_downloader_spec("aria2c")?,
+    ]
+    assert selected(specs, .Http).kind == .Curl
+    assert selected(specs, .Https).kind == .Wget
+    assert selected(specs, .Ftp).kind == .Aria2c
+    let only_exact = [parse_downloader_spec("http:curl")?]
+    assert select_downloader_spec(only_exact, .Https) is .None
+
+    assert parse_http_chunk_size("1024")? == 1024
+    assert parse_http_chunk_size(" 10K ")? == 10240
+    assert parse_http_chunk_size("2m")? == 2097152
+    assert parse_http_chunk_size("1G")? == 1073741824
+
+    let zero_chunk = chunk_error("0")
+    assert zero_chunk.kind == .InvalidOption
+    let bad_suffix = chunk_error("10KB")
+    assert bad_suffix.kind == .InvalidOption
+    assert bad_suffix.message.contains("suffix")
+    let bad_chunk = chunk_error("1.5")
+    assert bad_chunk.kind == .InvalidOption
+    let empty_chunk = chunk_error("  ")
+    assert empty_chunk.kind == .InvalidOption
+    let huge_chunk = chunk_error("999999G")
+    assert huge_chunk.kind == .InvalidOption
+    assert huge_chunk.message.contains("exceeds")
+
+    let advanced = validate_advanced_options(
+        ["http:curl", "aria2c"],
+        ["curl:--retry 3"],
+        .Some("2M"),
+        4,
+    )?
+    assert advanced.downloaders.len() == 2
+    assert advanced.downloader_args.len() == 1
+    assert (advanced.http_chunk_size ?? 0) == 2097152
+    assert advanced.concurrent_fragments == 4
+    let curl_args = downloader_args_for(advanced, .Curl)?
+    assert curl_args.len() == 2 && curl_args[0] == "--retry" && curl_args[1] == "3"
+    assert downloader_args_for(advanced, .Wget)?.is_empty()
+
+    let defaults = validate_advanced_options([], [], .None, 1)?
+    assert defaults.downloaders.is_empty()
+    assert defaults.downloader_args.is_empty()
+    assert defaults.http_chunk_size.is_none()
+    assert defaults.concurrent_fragments == 1
+
+    let bad_low = advanced_error([], [], .None, 0)
+    assert bad_low.kind == .InvalidOption
+    let bad_high = advanced_error([], [], .None, 65)
+    assert bad_high.kind == .InvalidOption
+    let bad_advanced_spec = advanced_error(["m3u8:curl"], [], .None, 1)
+    assert bad_advanced_spec.kind == .UnsupportedProtocol
+
+    let many_specs: Vec<str> = []
+    let i: u64 = 0
+    while i < 33 {
+        many_specs.push("curl")
+        i += 1
+    }
+    let too_many_specs = advanced_error(many_specs, [], .None, 1)
+    assert too_many_specs.kind == .InvalidOption
+    let many_args: Vec<str> = []
+    while i < 66 {
+        many_args.push("curl:--retry 3")
+        i += 1
+    }
+    let too_many_args = advanced_error([], many_args, .None, 1)
+    assert too_many_args.kind == .InvalidOption
+}
+
+test "P33 downloader args tokenize shell-free and builders stay safe" {
+    let args = parse_downloader_args("curl:--retry 3 --header \"X-Test: a b\" --connect-timeout 5")?
+    assert args.kind == .Curl
+    assert args.args.len() == 6
+    assert args.args[0] == "--retry"
+    assert args.args[1] == "3"
+    assert args.args[2] == "--header"
+    assert args.args[3] == "X-Test: a b"
+    assert args.args[4] == "--connect-timeout"
+    assert args.args[5] == "5"
+
+    let escaped = parse_downloader_args("aria2c:-x 2 'a b' c\\ d \"quote\\\"inside\"")?
+    assert escaped.kind == .Aria2c
+    assert escaped.args.len() == 5
+    assert escaped.args[2] == "a b"
+    assert escaped.args[3] == "c d"
+    assert escaped.args[4] == "quote\"inside"
+
+    let no_colon = args_error("curl --retry 3")
+    assert no_colon.kind == .InvalidArgs
+    assert no_colon.message.contains("NAME:ARGS")
+    let no_name = args_error(":--retry 3")
+    assert no_name.kind == .InvalidArgs
+    assert no_name.message.contains("missing a downloader name")
+    let unknown = args_error("mystery:--flag")
+    assert unknown.kind == .InvalidArgs
+    assert unknown.message.contains("unknown external downloader")
+    let native_args = args_error("native:--flag")
+    assert native_args.kind == .InvalidArgs
+    assert native_args.message.contains("native downloader")
+    let no_args = args_error("curl:  ")
+    assert no_args.kind == .InvalidArgs
+    assert no_args.message.contains("requires arguments")
+    let bare = args_error("curl:--")
+    assert bare.kind == .InvalidArgs
+    let quote = args_error("curl:\"unterminated")
+    assert quote.kind == .InvalidArgs
+    let dangling = args_error("curl:abc\\")
+    assert dangling.kind == .InvalidArgs
+    let control = args_error("curl:--retry\n3")
+    assert control.kind == .InvalidArgs
+    let empty_token = args_error("curl:\"\"")
+    assert empty_token.kind == .InvalidArgs
+
+    let native = build_downloader_invocation(
+        .None,
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+    )?
+    assert native.kind == .Native
+    assert native.program is .None
+    assert native.argv.is_empty()
+    assert native.protocol == .Https
+
+    let curl_spec = parse_downloader_spec("https:curl:/opt/tools/curl")?
+    let curl = build_downloader_invocation(
+        .Some(curl_spec),
+        request("https://example.com/v.mp4", "out file.mp4", true),
+        ["--retry", "3"],
+    )?
+    assert curl.kind == .Curl
+    assert curl.program == .Some("/opt/tools/curl")
+    assert curl.protocol == .Https
+    assert curl.argv == [
+        "--fail",
+        "--location",
+        "--output",
+        "out file.mp4",
+        "--continue-at",
+        "-",
+        "--retry",
+        "3",
+        "--",
+        "https://example.com/v.mp4",
+    ]
+
+    let wget = build_downloader_invocation(
+        .Some(parse_downloader_spec("wget")?),
+        request("http://example.com/file.bin", "out.bin", false),
+        [],
+    )?
+    assert wget.protocol == .Http
+    assert wget.argv == [
+        "--output-document",
+        "out.bin",
+        "--nv",
+        "--compression=auto",
+        "--",
+        "http://example.com/file.bin",
+    ]
+
+    let aria = build_downloader_invocation(
+        .Some(parse_downloader_spec("ftp:aria2c")?),
+        request("ftp://example.com/file.bin", "file.bin", true),
+        ["--max-connection-per-server=4"],
+    )?
+    assert aria.protocol == .Ftp
+    assert aria.program == .Some("aria2c")
+    assert aria.argv[8] == "--continue=true"
+    assert aria.argv[9] == "--out=file.bin"
+    assert aria.argv[10] == "--max-connection-per-server=4"
+    assert aria.argv[11] == "--"
+    assert aria.argv[12] == "ftp://example.com/file.bin"
+
+    let axel = build_downloader_invocation(
+        .Some(parse_downloader_spec("ftp:axel")?),
+        request("ftp://example.com/file.bin", "file.bin", false),
+        [],
+    )?
+    assert axel.argv == ["--output", "file.bin", "--", "ftp://example.com/file.bin"]
+
+    let httpie_ftp = invocation_error(
+        .Some(parse_downloader_spec("httpie")?),
+        request("ftp://example.com/file.bin", "file.bin", false),
+        [],
+    )
+    assert httpie_ftp.kind == .UnsupportedProtocol
+    let native_ftp = invocation_error(
+        .Some(parse_downloader_spec("native")?),
+        request("ftp://example.com/file.bin", "file.bin", false),
+        [],
+    )
+    assert native_ftp.kind == .UnsupportedProtocol
+    let axel_ftps = invocation_error(
+        .Some(parse_downloader_spec("axel")?),
+        request("ftps://example.com/file.bin", "file.bin", false),
+        [],
+    )
+    assert axel_ftps.kind == .UnsupportedProtocol
+
+    let bad_url = invocation_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("file:///tmp/file", "out.bin", false),
+        [],
+    )
+    assert bad_url.kind == .InvalidUrl
+    let no_host = invocation_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https:///path", "out.bin", false),
+        [],
+    )
+    assert no_host.kind == .InvalidUrl
+    let space_url = invocation_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/a b", "out.bin", false),
+        [],
+    )
+    assert space_url.kind == .InvalidUrl
+    let bad_output = invocation_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v", "-out.bin", false),
+        [],
+    )
+    assert bad_output.kind == .InvalidOutput
+    let empty_output = invocation_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v", "  ", false),
+        [],
+    )
+    assert empty_output.kind == .InvalidOutput
+    let dash_user_arg = invocation_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v", "out.bin", false),
+        ["--"],
+    )
+    assert dash_user_arg.kind == .InvalidArgs
+    let native_user_arg = invocation_error(
+        .Some(parse_downloader_spec("native")?),
+        request("https://example.com/v", "out.bin", false),
+        ["--quiet"],
+    )
+    assert native_user_arg.kind == .InvalidArgs
+}
+
+test "P33 probe detects availability, parses versions, and bounds output" {
+    let native_calls: u64 = 0
+    let native = probe_downloader(
+        parse_downloader_spec("native")?,
+        default_runtime(),
+        { op => {
+            native_calls += 1
+            match op {
+                .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+                .Run { .. } => .Exited { status: 0, stdout: "native 1.0.0\n", stderr: "" },
+            }
+        } },
+    )?
+    assert native_calls == 0
+    match native {
+        .Available { capabilities } => {
+            assert capabilities.kind == .Native
+            assert capabilities.version_raw == "native"
+        },
+        _ => assert false,
+    }
+
+    let seen_program = ""
+    let seen_args: Vec<str> = []
+    let available = probe_downloader(
+        parse_downloader_spec("/opt/tools/aria2c")?,
+        default_runtime(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { req } => {
+                seen_program = req.program.clone()
+                seen_args = req.args.clone()
+                .Exited { status: 0, stdout: "aria2c version 1.36.0\n", stderr: "" }
+            },
+        } },
+    )?
+    assert seen_program == "/opt/tools/aria2c"
+    assert seen_args == ["--version"]
+    match available {
+        .Available { capabilities } => {
+            assert capabilities.kind == .Aria2c
+            assert capabilities.program == "/opt/tools/aria2c"
+            assert capabilities.version_raw == "1.36.0"
+            assert (capabilities.major ?? 0) == 1
+            assert (capabilities.minor ?? 0) == 36
+            assert (capabilities.patch ?? 0) == 0
+        },
+        _ => assert false,
+    }
+
+    let missing = probe_downloader(
+        parse_downloader_spec("curl")?,
+        default_runtime(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .NotFound,
+        } },
+    )?
+    match missing {
+        .Missing { kind, program } => {
+            assert kind == .Curl
+            assert program == "curl"
+        },
+        _ => assert false,
+    }
+
+    let failed = probe_downloader(
+        parse_downloader_spec("curl")?,
+        default_runtime(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .Exited { status: 2, stdout: "", stderr: "boom\n" },
+        } },
+    )?
+    match failed {
+        .Failed { kind, detail, .. } => {
+            assert kind == .Curl
+            assert detail.contains("status 2")
+            assert detail.contains("boom")
+        },
+        _ => assert false,
+    }
+
+    let unparseable = probe_downloader(
+        parse_downloader_spec("curl")?,
+        default_runtime(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .Exited { status: 0, stdout: "no version here\n", stderr: "" },
+        } },
+    )?
+    match unparseable {
+        .Failed { detail, .. } => assert detail.contains("could not parse"),
+        _ => assert false,
+    }
+
+    let timed_out = probe_downloader(
+        parse_downloader_spec("curl")?,
+        default_runtime(),
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .TimedOut,
+        } },
+    )?
+    match timed_out {
+        .Failed { detail, .. } => assert detail.contains("timed out"),
+        _ => assert false,
+    }
+
+    let cancelled = probe_downloader(
+        parse_downloader_spec("curl")?,
+        default_runtime(),
+        { _op => .Cancelled },
+    )?
+    match cancelled {
+        .Cancelled { kind, program } => {
+            assert kind == .Curl
+            assert program == "curl"
+        },
+        _ => assert false,
+    }
+
+    let oversize_runtime = DownloaderRuntime {
+        timeout_ms: DEFAULT_DOWNLOADER_TIMEOUT_MS,
+        max_output_bytes: 4,
+        max_args: DEFAULT_MAX_ARGS,
+    }
+    let oversize = probe_downloader(
+        parse_downloader_spec("curl")?,
+        oversize_runtime,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .Exited { status: 0, stdout: "123456789", stderr: "" },
+        } },
+    )?
+    match oversize {
+        .Failed { detail, .. } => assert detail.contains("exceeded"),
+        _ => assert false,
+    }
+
+    let bad_runtime = try {
+        let _ = probe_downloader(
+            parse_downloader_spec("curl")?,
+            DownloaderRuntime { timeout_ms: 0, max_output_bytes: 1024, max_args: 16 },
+            { op => match op {
+                .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+                .Run { .. } => .NotFound,
+            } },
+        )?
+        expected_error()
+    } catch {
+        e => e
+    }
+    assert bad_runtime.kind == .InvalidRuntime
+}
+
+test "P33 execution requires explicit fallback and never falls back on cancel" {
+    let native_calls: u64 = 0
+    let native = execute_download(
+        .None,
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .OnMissingOrFailure,
+        { op => {
+            native_calls += 1
+            match op {
+                .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+                .Run { .. } => .Exited { status: 0, stdout: "", stderr: "" },
+            }
+        } },
+    )?
+    assert native_calls == 0
+    match native {
+        .Native => {},
+        _ => assert false,
+    }
+
+    let run_calls: u64 = 0
+    let seen_args: Vec<str> = []
+    let completed = execute_download(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        ["--retry", "3"],
+        default_runtime(),
+        .Never,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { req } => {
+                run_calls += 1
+                seen_args = req.args.clone()
+                .Exited { status: 0, stdout: "", stderr: "" }
+            },
+        } },
+    )?
+    assert run_calls == 1
+    assert seen_args[0] == "--fail"
+    assert seen_args[seen_args.len() - 1] == "https://example.com/v.mp4"
+    match completed {
+        .ExternalCompleted { kind, program } => {
+            assert kind == .Curl
+            assert program == "curl"
+        },
+        _ => assert false,
+    }
+
+    let missing_never = execution_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .Never,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .NotFound,
+        } },
+    )
+    assert missing_never.kind == .MissingTool
+    assert missing_never.message.contains("not found")
+
+    let missing_on_failure = execution_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .OnFailure,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .NotFound,
+        } },
+    )
+    assert missing_on_failure.kind == .MissingTool
+
+    let missing_fallback = execute_download(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .OnMissing,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .NotFound,
+        } },
+    )?
+    match missing_fallback {
+        .FallbackToNative { reason, detail } => {
+            assert reason == .ToolMissing
+            assert detail.contains("not found")
+        },
+        _ => assert false,
+    }
+
+    let failure_never = execution_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .OnMissing,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .Exited { status: 22, stdout: "", stderr: "HTTP 403\n" },
+        } },
+    )
+    assert failure_never.kind == .NonZeroExit
+    assert failure_never.message.contains("status 22")
+    assert failure_never.message.contains("HTTP 403")
+
+    let redacted_failure = execute_download(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .OnMissingOrFailure,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .Exited {
+                status: 22,
+                stdout: "",
+                stderr: "failed https://example.com/v?token=SECRET_SIG\n",
+            },
+        } },
+    )?
+    match redacted_failure {
+        .FallbackToNative { reason, detail } => {
+            assert reason == .ToolFailed
+            assert detail.contains("status 22")
+            assert !detail.contains("SECRET_SIG")
+        },
+        _ => assert false,
+    }
+
+    let timeout_failure = execution_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .Never,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .TimedOut,
+        } },
+    )
+    assert timeout_failure.kind == .Timeout
+
+    let spawn_failure = execution_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .Never,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .SpawnFailed { message: "permission denied" },
+        } },
+    )
+    assert spawn_failure.kind == .SpawnFailed
+
+    let output_failure = execution_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .Never,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .OutputExceeded { stream: "stderr" },
+        } },
+    )
+    assert output_failure.kind == .OutputTooLarge
+
+    let cancel_outcome = execute_download(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .OnMissingOrFailure,
+        { _op => .Cancelled },
+    )?
+    match cancel_outcome {
+        .Cancelled => {},
+        _ => assert false,
+    }
+
+    let cancel_after_start = execute_download(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+        default_runtime(),
+        .OnMissingOrFailure,
+        { op => match op {
+            .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+            .Run { .. } => .Cancelled,
+        } },
+    )?
+    match cancel_after_start {
+        .Cancelled => {},
+        _ => assert false,
+    }
+
+    let bad_request = execution_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "-out.mp4", false),
+        [],
+        default_runtime(),
+        .OnMissingOrFailure,
+        cancelled_ok,
+    )
+    assert bad_request.kind == .InvalidOutput
+}

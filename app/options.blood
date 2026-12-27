@@ -62,6 +62,10 @@ pub struct Options {
     pub sponsorblock_mark: Vec<str>
     pub sponsorblock_remove: Vec<str>
     pub exec_hooks: Vec<str>
+    pub downloaders: Vec<str>
+    pub downloader_args: Vec<str>
+    pub http_chunk_size: Option<str>
+    pub concurrent_fragments: u64
     pub transcript_languages: Option<str>
     pub prefer_auto: bool
     pub translate: Option<str>
@@ -72,6 +76,7 @@ pub struct Options {
 pub const DEFAULT_RETRIES: u64 = 3
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30
 pub const DEFAULT_MAX_REDIRECTS: u64 = 10
+pub const DEFAULT_CONCURRENT_FRAGMENTS: u64 = 1
 
 priv fn is_youtube_id(text: str) -> bool {
     if text.len() != 11 {
@@ -139,6 +144,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let sponsorblock_mark: Vec<str> = []
     let sponsorblock_remove: Vec<str> = []
     let exec_hooks: Vec<str> = []
+    let downloaders: Vec<str> = []
+    let downloader_args: Vec<str> = []
+    let http_chunk_size: Option<str> = .None
+    let concurrent_fragments: u64 = DEFAULT_CONCURRENT_FRAGMENTS
     let transcript_languages: Option<str> = .None
     let prefer_auto = false
     let translate: Option<str> = .None
@@ -342,6 +351,8 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 || name == "--extractor-args"
                 || name == "--sponsorblock-mark" || name == "--sponsorblock-remove"
                 || name == "--exec" || name == "--exec-before-download"
+                || name == "--downloader" || name == "--downloader-args"
+                || name == "--http-chunk-size" || name == "-N" || name == "--concurrent-fragments"
                 || name == "--lang" || name == "--translate" || name == "--transcript-format"
             if !is_value_option {
                 fail parse_error(.UnknownOption, "unknown option")
@@ -405,6 +416,22 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
             }
             if name == "--exec-before-download" {
                 exec_hooks.push("before_dl:${value}")
+                continue
+            }
+            if name == "--downloader" {
+                downloaders.push(value)
+                continue
+            }
+            if name == "--downloader-args" {
+                downloader_args.push(value)
+                continue
+            }
+            if name == "--http-chunk-size" {
+                http_chunk_size = .Some(value)
+                continue
+            }
+            if name == "-N" || name == "--concurrent-fragments" {
+                concurrent_fragments = parse_u64_value(name, value)?
                 continue
             }
             if name == "--proxy" {
@@ -519,6 +546,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         sponsorblock_mark,
         sponsorblock_remove,
         exec_hooks,
+        downloaders,
+        downloader_args,
+        http_chunk_size,
+        concurrent_fragments,
         transcript_languages,
         prefer_auto,
         translate,
