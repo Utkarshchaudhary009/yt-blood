@@ -243,3 +243,36 @@ test "geo ip tls request boundaries map through file and environment" {
     assert err.message.contains("YT_BLOOD_FORCE_IP")
     assert !err.message.contains("SECRET_IP")
 }
+
+test "P32 postprocessing config and env keys map with precedence" {
+    let text = "sponsorblock-mark = intro,sponsor\nsponsorblock-mark = outro\nsponsorblock-remove = selfpromo\nexec = after_move:echo moved\n"
+    let args = app.config.parse_text(text)?
+    assert args.len() == 4
+    assert args[0] == "--sponsorblock-mark=intro,sponsor"
+    assert args[1] == "--sponsorblock-mark=outro"
+    assert args[2] == "--sponsorblock-remove=selfpromo"
+    assert args[3] == "--exec=after_move:echo moved"
+    let opts = app.options.parse(args)?
+    assert opts.sponsorblock_mark.len() == 2
+    assert opts.sponsorblock_remove.len() == 1
+    assert opts.exec_hooks.len() == 1
+
+    let map = env([
+        ("YT_BLOOD_SPONSORBLOCK_MARK", "hook"),
+        ("YT_BLOOD_SPONSORBLOCK_REMOVE", "filler"),
+        ("YT_BLOOD_EXEC", "echo env"),
+    ])
+    let from_env = app.options.parse(app.config.env_args(map)?)?
+    assert from_env.sponsorblock_mark.len() == 1 && from_env.sponsorblock_mark[0] == "hook"
+    assert from_env.sponsorblock_remove.len() == 1 && from_env.sponsorblock_remove[0] == "filler"
+    assert from_env.exec_hooks.len() == 1 && from_env.exec_hooks[0] == "echo env"
+
+    let hidden = env([("YT_BLOOD_EXEC", "")])
+    let err = try {
+        let _ = app.config.env_args(hidden)?
+        app.config.ConfigError { message: "expected failure" }
+    } catch {
+        e => e
+    }
+    assert err.message.contains("YT_BLOOD_EXEC")
+}

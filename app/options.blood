@@ -59,6 +59,9 @@ pub struct Options {
     pub download_archive: Option<str>
     pub print_templates: Vec<str>
     pub extractor_args: Vec<str>
+    pub sponsorblock_mark: Vec<str>
+    pub sponsorblock_remove: Vec<str>
+    pub exec_hooks: Vec<str>
     pub transcript_languages: Option<str>
     pub prefer_auto: bool
     pub translate: Option<str>
@@ -133,6 +136,9 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let download_archive: Option<str> = .None
     let print_templates: Vec<str> = []
     let extractor_args: Vec<str> = []
+    let sponsorblock_mark: Vec<str> = []
+    let sponsorblock_remove: Vec<str> = []
+    let exec_hooks: Vec<str> = []
     let transcript_languages: Option<str> = .None
     let prefer_auto = false
     let translate: Option<str> = .None
@@ -334,6 +340,8 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 || name == "--geo-bypass-country" || name == "--geo-bypass-ip-block"
                 || name == "-O" || name == "--print" || name == "--download-archive"
                 || name == "--extractor-args"
+                || name == "--sponsorblock-mark" || name == "--sponsorblock-remove"
+                || name == "--exec" || name == "--exec-before-download"
                 || name == "--lang" || name == "--translate" || name == "--transcript-format"
             if !is_value_option {
                 fail parse_error(.UnknownOption, "unknown option")
@@ -381,6 +389,22 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
             }
             if name == "--extractor-args" {
                 extractor_args.push(value)
+                continue
+            }
+            if name == "--sponsorblock-mark" {
+                sponsorblock_mark.push(value)
+                continue
+            }
+            if name == "--sponsorblock-remove" {
+                sponsorblock_remove.push(value)
+                continue
+            }
+            if name == "--exec" {
+                exec_hooks.push(value)
+                continue
+            }
+            if name == "--exec-before-download" {
+                exec_hooks.push("before_dl:${value}")
                 continue
             }
             if name == "--proxy" {
@@ -492,6 +516,9 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         download_archive,
         print_templates,
         extractor_args,
+        sponsorblock_mark,
+        sponsorblock_remove,
+        exec_hooks,
         transcript_languages,
         prefer_auto,
         translate,

@@ -1,0 +1,1149 @@
+namespace app.postproc
+
+@derive(Copy, Eq, Show)
+pub enum PostprocessErrorKind {
+    InvalidStage
+    InvalidHook
+    InvalidHookEnv
+    InvalidHookPlaceholder
+    StageFailed
+    HookFailed
+    Cancelled
+    InvalidSponsorBlock
+    UnknownSponsorCategory
+    SponsorBlockConflict
+    TooManyStages
+    TooManySegments
+    TooManyHooks
+    TooLarge
+}
+
+@derive(Eq, Show)
+pub struct PostprocessError {
+    pub kind: PostprocessErrorKind
+    pub stage_index: Option<u64> = .None
+    pub stage_name: Option<str> = .None
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum SponsorCategory {
+    Sponsor
+    Intro
+    Outro
+    SelfPromo
+    Preview
+    Filler
+    Interaction
+    MusicOfftopic
+    PoiHighlight
+    Hook
+    Chapter
+    ExclusiveAccess
+}
+
+@derive(Copy, Eq, Show)
+pub enum SponsorBlockOperation {
+    Remove
+    MarkChapter
+    MarkMute
+}
+
+@derive(Eq, Show)
+pub struct SponsorBlockSegment {
+    pub category: SponsorCategory
+    pub action_type: str
+    pub start_ms: u64
+    pub end_ms: u64
+    pub uuid: str
+    pub votes: i64
+    pub locked: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct SponsorBlockEdit {
+    pub category: SponsorCategory
+    pub operation: SponsorBlockOperation
+    pub start_ms: u64
+    pub end_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct SponsorBlockConfig {
+    pub mark: Vec<SponsorCategory>
+    pub remove: Vec<SponsorCategory>
+}
+
+@derive(Copy, Eq, Show)
+pub enum HookTiming {
+    BeforeDownload
+    AfterDownload
+    AfterMove
+    AfterVideo
+}
+
+@derive(Eq, Show)
+pub struct HookPlan {
+    pub timing: HookTiming
+    pub argv: Vec<str>
+    pub env: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
+pub struct HookContext {
+    pub id: str
+    pub title: str
+    pub filepath: str
+    pub ext: str
+}
+
+@derive(Eq, Show)
+pub struct ResolvedHook {
+    pub timing: HookTiming
+    pub argv: Vec<str>
+    pub env: Vec<(str, str)>
+}
+
+@derive(Copy, Eq, Show)
+pub enum PostprocessStageKind {
+    Hook
+    SponsorBlock
+    Media
+    Metadata
+    Sidecar
+}
+
+@derive(Eq, Show)
+pub struct PostprocessStage {
+    pub kind: PostprocessStageKind
+    pub label: str
+    pub hook: Option<HookPlan> = .None
+}
+
+@derive(Eq, Show)
+pub struct PostprocessOptions {
+    pub sponsorblock: Option<SponsorBlockConfig> = .None
+    pub media: bool = false
+    pub metadata: bool = false
+    pub sidecars: bool = false
+    pub hooks: Vec<HookPlan> = []
+    pub env: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+pub struct PipelinePlan {
+    pub stages: Vec<PostprocessStage>
+    pub hooks: Vec<HookPlan>
+    pub env: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
+pub struct PipelineRunRequest {
+    pub index: u64
+    pub kind: PostprocessStageKind
+    pub label: str
+    pub hook: Option<ResolvedHook> = .None
+}
+
+@derive(Eq, Show)
+pub enum PipelineRunOutcome {
+    Completed
+    Failed { message: str }
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+pub struct PipelineResult {
+    pub stages_completed: u64
+    pub hooks_completed: u64
+}
+
+pub const MAX_HOOKS: u64 = 64
+pub const MAX_HOOK_ARGV: u64 = 128
+pub const MAX_HOOK_ARG_BYTES: u64 = 4096
+pub const MAX_HOOK_ENV: u64 = 128
+pub const MAX_HOOK_ENV_NAME_BYTES: u64 = 128
+pub const MAX_HOOK_ENV_VALUE_BYTES: u64 = 4096
+pub const MAX_HOOK_MESSAGE_BYTES: u64 = 1024
+pub const MAX_STAGES: u64 = 64
+pub const MAX_SPONSORBLOCK_BYTES: u64 = 4 * 1024 * 1024
+pub const MAX_SPONSORBLOCK_SEGMENTS: u64 = 10000
+pub const MAX_SPONSORBLOCK_ID_BYTES: u64 = 128
+pub const MAX_SPONSORBLOCK_MS: u64 = 100000 * 60 * 60 * 1000
+
+priv fn postproc_error(kind: PostprocessErrorKind, message: str) -> PostprocessError {
+    PostprocessError {
+        kind,
+        stage_index: .None,
+        stage_name: .None,
+        message: app.errors.redact(message),
+    }
+}
+
+priv fn stage_error(
+    kind: PostprocessErrorKind,
+    index: u64,
+    label: str,
+    message: str,
+) -> PostprocessError {
+    PostprocessError {
+        kind,
+        stage_index: .Some(index),
+        stage_name: .Some(label.clone()),
+        message: app.errors.redact("stage '${label}' failed: ${message}"),
+    }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn category_name(category: SponsorCategory) -> str {
+    match category {
+        .Sponsor => "sponsor",
+        .Intro => "intro",
+        .Outro => "outro",
+        .SelfPromo => "selfpromo",
+        .Preview => "preview",
+        .Filler => "filler",
+        .Interaction => "interaction",
+        .MusicOfftopic => "music_offtopic",
+        .PoiHighlight => "poi_highlight",
+        .Hook => "hook",
+        .Chapter => "chapter",
+        .ExclusiveAccess => "exclusive_access",
+    }
+}
+
+priv fn parse_sponsor_category(raw: str) -> Option<SponsorCategory> {
+    let name = ascii_lower(raw.trim().clone())
+    if name == "sponsor" {
+        .Some(.Sponsor)
+    } else if name == "intro" {
+        .Some(.Intro)
+    } else if name == "outro" {
+        .Some(.Outro)
+    } else if name == "selfpromo" || name == "self-promo" || name == "self_promo" {
+        .Some(.SelfPromo)
+    } else if name == "preview" {
+        .Some(.Preview)
+    } else if name == "filler" {
+        .Some(.Filler)
+    } else if name == "interaction" {
+        .Some(.Interaction)
+    } else if name == "music_offtopic" || name == "music-offtopic" {
+        .Some(.MusicOfftopic)
+    } else if name == "poi_highlight" || name == "poi-highlight" || name == "highlight" {
+        .Some(.PoiHighlight)
+    } else if name == "hook" {
+        .Some(.Hook)
+    } else if name == "chapter" {
+        .Some(.Chapter)
+    } else if name == "exclusive_access" || name == "exclusive-access" {
+        .Some(.ExclusiveAccess)
+    } else {
+        .None
+    }
+}
+
+priv fn all_sponsor_categories() -> Vec<SponsorCategory> {
+    [
+        .Sponsor,
+        .Intro,
+        .Outro,
+        .SelfPromo,
+        .Preview,
+        .Filler,
+        .Interaction,
+        .MusicOfftopic,
+        .PoiHighlight,
+        .Hook,
+        .Chapter,
+        .ExclusiveAccess,
+    ]
+}
+
+priv fn category_in(list: Vec<SponsorCategory>, wanted: SponsorCategory) -> bool {
+    for item in list {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_category_list(raw: str, option: str) -> Vec<SponsorCategory> fails { PostprocessError } {
+    if raw.len() > MAX_HOOK_ARG_BYTES {
+        fail postproc_error(.InvalidSponsorBlock, "${option} exceeds ${MAX_HOOK_ARG_BYTES} bytes")
+    }
+    if has_control(raw) {
+        fail postproc_error(.InvalidSponsorBlock, "${option} must not contain control characters")
+    }
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        fail postproc_error(.InvalidSponsorBlock, "${option} must not be empty")
+    }
+    let out: Vec<SponsorCategory> = []
+    for part in trimmed.split(",") {
+        let raw_item = part.trim().clone()
+        let item = ascii_lower(raw_item)
+        if item.is_empty() {
+            fail postproc_error(.InvalidSponsorBlock, "${option} contains an empty category")
+        }
+        if item == "all" {
+            for category in all_sponsor_categories() {
+                if !category_in(out, category) {
+                    out.push(category)
+                }
+            }
+            continue
+        }
+        let category = match parse_sponsor_category(item) {
+            .Some(value) => value,
+            .None => fail postproc_error(
+                .UnknownSponsorCategory,
+                "${option} has unknown SponsorBlock category '${raw_item}'",
+            ),
+        }
+        if !category_in(out, category) {
+            out.push(category)
+        }
+    }
+    out
+}
+
+pub fn parse_sponsorblock_config(
+    mark_raw: Vec<str>,
+    remove_raw: Vec<str>,
+) -> SponsorBlockConfig fails { PostprocessError } {
+    let mark: Vec<SponsorCategory> = []
+    for raw in mark_raw {
+        for category in parse_category_list(raw, "sponsorblock-mark")? {
+            if !category_in(mark, category) {
+                mark.push(category)
+            }
+        }
+    }
+    let remove: Vec<SponsorCategory> = []
+    for raw in remove_raw {
+        for category in parse_category_list(raw, "sponsorblock-remove")? {
+            if category_in(mark, category) {
+                fail postproc_error(
+                    .SponsorBlockConflict,
+                    "SponsorBlock category '${category_name(category)}' cannot be both marked and removed",
+                )
+            }
+            if !category_in(remove, category) {
+                remove.push(category)
+            }
+        }
+    }
+    SponsorBlockConfig { mark, remove }
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_str(value: std.json.Value, key: str, label: str) -> str fails { PostprocessError } {
+    match json_field(value, key) {
+        .Some(.Str { value: found }) => found.clone(),
+        .Some(_) => fail postproc_error(.InvalidSponsorBlock, "${label} must be a string"),
+        .None => fail postproc_error(.InvalidSponsorBlock, "${label} is missing"),
+    }
+}
+
+priv fn json_bool_or(value: std.json.Value, key: str, fallback: bool) -> bool {
+    match json_field(value, key) {
+        .Some(.Bool { value: found }) => found,
+        _ => fallback,
+    }
+}
+
+priv fn parse_u64_opt(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_i64_opt(text: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn json_i64_or(value: std.json.Value, key: str, fallback: i64) -> i64 {
+    match json_field(value, key) {
+        .Some(.Number { value: number }) => parse_i64_opt(number.text) ?? fallback,
+        _ => fallback,
+    }
+}
+
+priv fn parse_seconds_ms(number: std.json.Value, label: str) -> u64 fails { PostprocessError } {
+    let text = match number {
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.trim().clone(),
+        _ => fail postproc_error(.InvalidSponsorBlock, "${label} must be a number"),
+    }
+    if text.is_empty() || text.len() > 64 {
+        fail postproc_error(.InvalidSponsorBlock, "${label} is invalid")
+    }
+    let dot = text.find(".") ?? text.len()
+    let whole_text = text[..dot].trim().clone()
+    if whole_text.is_empty() {
+        fail postproc_error(.InvalidSponsorBlock, "${label} is invalid")
+    }
+    let whole = parse_u64_opt(whole_text) ?? fail postproc_error(.InvalidSponsorBlock, "${label} is invalid")
+    let millis = if dot < text.len() {
+        let rest = text[dot + 1 ..].clone()
+        if rest.is_empty() || rest.len() > 9 {
+            fail postproc_error(.InvalidSponsorBlock, "${label} is invalid")
+        }
+        let ri: u64 = 0
+        while ri < rest.len() {
+            let b = rest.byte(ri)
+            if b < '0' || b > '9' {
+                fail postproc_error(.InvalidSponsorBlock, "${label} is invalid")
+            }
+            ri += 1
+        }
+        let digits = if rest.len() >= 3 { rest[..3].clone() } else { rest.clone() }
+        let scale: u64 = if digits.len() == 1 { 100 } else if digits.len() == 2 { 10 } else { 1 }
+        let fraction = parse_u64_opt(digits) ?? fail postproc_error(.InvalidSponsorBlock, "${label} is invalid")
+        fraction * scale
+    } else {
+        0
+    }
+    if whole > MAX_SPONSORBLOCK_MS / 1000 {
+        fail postproc_error(.InvalidSponsorBlock, "${label} exceeds supported duration")
+    }
+    let base = whole * 1000
+    if millis > MAX_SPONSORBLOCK_MS - base {
+        fail postproc_error(.InvalidSponsorBlock, "${label} exceeds supported duration")
+    }
+    base + millis
+}
+
+priv fn parse_segment(
+    node: std.json.Value,
+    config: SponsorBlockConfig,
+) -> Option<SponsorBlockSegment> fails { PostprocessError } {
+    if !node.is_object() {
+        fail postproc_error(.InvalidSponsorBlock, "SponsorBlock segment must be an object")
+    }
+    let raw_category = ascii_lower(json_str(node, "category", "SponsorBlock segment category")?)
+    let category = match parse_sponsor_category(raw_category) {
+        .Some(value) => value,
+        .None => {
+            if raw_category.is_empty() {
+                fail postproc_error(.InvalidSponsorBlock, "SponsorBlock segment category is empty")
+            }
+            return .None
+        },
+    }
+    let mark = category_in(config.mark, category)
+    let remove = category_in(config.remove, category)
+    if !mark && !remove {
+        return .None
+    }
+    let action_type = match json_field(node, "actionType") {
+        .Some(.Str { value }) => {
+            let lower = ascii_lower(value.trim().clone())
+            if lower.is_empty() {
+                fail postproc_error(.InvalidSponsorBlock, "SponsorBlock segment actionType is empty")
+            }
+            lower
+        },
+        .Some(_) => fail postproc_error(.InvalidSponsorBlock, "SponsorBlock segment actionType must be a string"),
+        .None => "skip",
+    }
+    if action_type != "skip"
+        && action_type != "mute"
+        && action_type != "chapter"
+        && action_type != "poi"
+        && action_type != "full" {
+        fail postproc_error(.InvalidSponsorBlock, "unsupported SponsorBlock actionType '${action_type}'")
+    }
+    let interval = match json_field(node, "segment") {
+        .Some(.List { items }) => items,
+        .Some(_) => fail postproc_error(.InvalidSponsorBlock, "SponsorBlock segment must be a list"),
+        .None => fail postproc_error(.InvalidSponsorBlock, "SponsorBlock segment range is missing"),
+    }
+    if interval.len() != 2 {
+        fail postproc_error(.InvalidSponsorBlock, "SponsorBlock segment range must have two timestamps")
+    }
+    let start_ms = parse_seconds_ms(interval[0].clone(), "SponsorBlock segment start")?
+    let end_ms = parse_seconds_ms(interval[1].clone(), "SponsorBlock segment end")?
+    if end_ms <= start_ms {
+        fail postproc_error(.InvalidSponsorBlock, "SponsorBlock segment end must be after its start")
+    }
+    let uuid = match json_field(node, "UUID") {
+        .Some(.Str { value }) => value.clone(),
+        _ => "",
+    }
+    if uuid.len() > MAX_SPONSORBLOCK_ID_BYTES || has_control(uuid) {
+        fail postproc_error(.InvalidSponsorBlock, "SponsorBlock segment UUID is invalid")
+    }
+    let votes = json_i64_or(node, "votes", 0)
+    let locked = json_bool_or(node, "locked", false)
+    .Some(SponsorBlockSegment {
+        category,
+        action_type,
+        start_ms,
+        end_ms,
+        uuid,
+        votes,
+        locked,
+    })
+}
+
+pub fn parse_sponsorblock_json(text: str, config: SponsorBlockConfig) -> Vec<SponsorBlockSegment> fails { PostprocessError } {
+    if text.len() > MAX_SPONSORBLOCK_BYTES {
+        fail postproc_error(.TooLarge, "SponsorBlock payload exceeds ${MAX_SPONSORBLOCK_BYTES} bytes")
+    }
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail postproc_error(.InvalidSponsorBlock, "invalid SponsorBlock JSON payload"),
+    }
+    let items = match root {
+        .List { items } => items,
+        _ => fail postproc_error(.InvalidSponsorBlock, "SponsorBlock payload must be a JSON list"),
+    }
+    if items.len() > MAX_SPONSORBLOCK_SEGMENTS {
+        fail postproc_error(.TooManySegments, "SponsorBlock payload exceeds ${MAX_SPONSORBLOCK_SEGMENTS} segments")
+    }
+    let segments: Vec<SponsorBlockSegment> = []
+    let i: u64 = 0
+    while i < items.len() {
+        match parse_segment(items[i].clone(), config)? {
+            .Some(segment) => segments.push(segment),
+            .None => {},
+        }
+        i += 1
+    }
+    segments
+}
+
+pub fn select_sponsorblock(
+    segments: Vec<SponsorBlockSegment>,
+    config: SponsorBlockConfig,
+) -> Vec<SponsorBlockEdit> {
+    let edits: Vec<SponsorBlockEdit> = []
+    for segment in segments {
+        let operation: Option<SponsorBlockOperation> = if category_in(config.remove, segment.category) {
+            .Some(.Remove)
+        } else if category_in(config.mark, segment.category) {
+            if segment.action_type == "mute" {
+                .Some(.MarkMute)
+            } else {
+                .Some(.MarkChapter)
+            }
+        } else {
+            .None
+        }
+        match operation {
+            .Some(op) => edits.push(SponsorBlockEdit {
+                category: segment.category,
+                operation: op,
+                start_ms: segment.start_ms,
+                end_ms: segment.end_ms,
+            }),
+            .None => {},
+        }
+    }
+    edits.sort_by(|a: SponsorBlockEdit, b: SponsorBlockEdit| -> std.Ordering {
+        if a.start_ms < b.start_ms {
+            .Less
+        } else if a.start_ms > b.start_ms {
+            .Greater
+        } else if a.end_ms < b.end_ms {
+            .Less
+        } else if a.end_ms > b.end_ms {
+            .Greater
+        } else if category_name(a.category) < category_name(b.category) {
+            .Less
+        } else if category_name(a.category) > category_name(b.category) {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    edits
+}
+
+priv fn parse_hook_timing(raw: str) -> Option<HookTiming> {
+    let name = ascii_lower(raw.trim().clone())
+    if name == "before_dl" || name == "before_download" {
+        .Some(.BeforeDownload)
+    } else if name == "after_dl" || name == "after_download" {
+        .Some(.AfterDownload)
+    } else if name == "after_move" {
+        .Some(.AfterMove)
+    } else if name == "after_video" {
+        .Some(.AfterVideo)
+    } else {
+        .None
+    }
+}
+
+priv fn is_stage_prefix_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_known_stage(raw: str) -> bool {
+    let lower = ascii_lower(raw)
+    lower == "before_dl"
+        || lower == "before_download"
+        || lower == "after_dl"
+        || lower == "after_download"
+        || lower == "after_move"
+        || lower == "after_video"
+}
+
+priv fn tokenize_hook(raw: str) -> Vec<str> fails { PostprocessError } {
+    if raw.len() > MAX_HOOK_ARG_BYTES * MAX_HOOK_ARGV {
+        fail postproc_error(.InvalidHook, "hook command exceeds supported size")
+    }
+    if has_control(raw) {
+        fail postproc_error(.InvalidHook, "hook command must not contain control characters")
+    }
+    let out: Vec<str> = []
+    let current = std.bytes.Bytes.with_capacity(64)
+    let has_token = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if (b < 32 && b != '\t') || b == 127 {
+            fail postproc_error(.InvalidHook, "hook command contains control characters")
+        }
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            } else if b == '\\' && quote == '"' && i + 1 < raw.len() {
+                i += 1
+                current.push_byte(raw.byte(i))
+            } else {
+                current.push_byte(b)
+            }
+            i += 1
+            continue
+        }
+        if b == ' ' || b == '\t' {
+            if has_token {
+                out.push(current.to_str() ?? "")
+                let reset = std.bytes.Bytes.with_capacity(64)
+                current = reset
+                has_token = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            has_token = true
+            i += 1
+            continue
+        }
+        if b == '\\' {
+            if i + 1 >= raw.len() {
+                fail postproc_error(.InvalidHook, "hook command ends with a dangling escape")
+            }
+            i += 1
+            current.push_byte(raw.byte(i))
+            has_token = true
+            i += 1
+            continue
+        }
+        current.push_byte(b)
+        has_token = true
+        i += 1
+    }
+    if quote != 0 {
+        fail postproc_error(.InvalidHook, "hook command has an unterminated quote")
+    }
+    if has_token {
+        out.push(current.to_str() ?? "")
+    }
+    if out.is_empty() {
+        fail postproc_error(.InvalidHook, "hook command must not be empty")
+    }
+    if out.len() > MAX_HOOK_ARGV {
+        fail postproc_error(.InvalidHook, "hook command exceeds ${MAX_HOOK_ARGV} arguments")
+    }
+    for arg in out {
+        if arg.len() > MAX_HOOK_ARG_BYTES {
+            fail postproc_error(.InvalidHook, "hook command argument exceeds ${MAX_HOOK_ARG_BYTES} bytes")
+        }
+        if arg.contains("{") || arg.contains("}") {
+            validate_placeholders(arg)?
+        }
+    }
+    out
+}
+
+priv fn validate_placeholders(arg: str) -> () fails { PostprocessError } {
+    let i: u64 = 0
+    while i < arg.len() {
+        let b = arg.byte(i)
+        if b == '{' {
+            let end = i + 1 + (arg[i + 1 ..].find("}") ?? fail postproc_error(.InvalidHookPlaceholder, "hook placeholder is not closed"))
+            let name = arg[i + 1 .. end].clone()
+            let lower = ascii_lower(name)
+            if name.is_empty() {
+                fail postproc_error(.InvalidHookPlaceholder, "hook placeholder name is empty")
+            }
+            if lower != "filepath" && lower != "id" && lower != "title" && lower != "ext" && lower != "filename" {
+                fail postproc_error(.InvalidHookPlaceholder, "unknown hook placeholder '{${name}}'")
+            }
+            i = end + 1
+            continue
+        }
+        if b == '}' {
+            fail postproc_error(.InvalidHookPlaceholder, "hook placeholder has an unmatched '}'")
+        }
+        i += 1
+    }
+}
+
+priv fn hook_stage_and_command(raw: str) -> (HookTiming, str) fails { PostprocessError } {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        fail postproc_error(.InvalidHook, "hook command must not be empty")
+    }
+    let colon = trimmed.find(":") ?? trimmed.len()
+    if colon < trimmed.len() && colon > 0 {
+        let prefix = trimmed[..colon].clone()
+        let valid_prefix = true
+        let i: u64 = 0
+        while i < prefix.len() {
+            if !is_stage_prefix_char(prefix.byte(i)) {
+                valid_prefix = false
+                break
+            }
+            i += 1
+        }
+        if valid_prefix {
+            if is_known_stage(prefix) {
+                let timing = parse_hook_timing(prefix) ?? .AfterMove
+                return (timing, trimmed[colon + 1 ..].trim().clone())
+            }
+            if prefix.len() <= 32 && ascii_lower(prefix).contains("_") {
+                fail postproc_error(.InvalidHook, "unknown hook stage '${prefix}'")
+            }
+        }
+    }
+    (.AfterMove, trimmed)
+}
+
+pub fn parse_hook_command(raw: str, env: Vec<(str, str)>) -> HookPlan fails { PostprocessError } {
+    let (timing, command) = hook_stage_and_command(raw)?
+    let argv = tokenize_hook(command)?
+    if argv[0].starts_with("-") {
+        fail postproc_error(.InvalidHook, "hook program must not start with '-'")
+    }
+    validate_env(env)?
+    HookPlan { timing, argv, env: env.clone() }
+}
+
+priv fn is_sensitive_env_name(name: str) -> bool {
+    let lower = ascii_lower(name.trim().clone())
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("passphrase")
+        || lower.contains("cookie")
+        || lower.contains("authorization")
+        || lower.contains("auth")
+        || lower.contains("bearer")
+        || lower.contains("credential")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("api-key")
+        || lower.contains("key")
+        || lower.contains("private")
+        || lower.contains("session")
+        || lower.contains("signature")
+        || lower == "netrc"
+}
+
+priv fn valid_env_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_HOOK_ENV_NAME_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn valid_env_value(value: str) -> bool {
+    value.len() <= MAX_HOOK_ENV_VALUE_BYTES && !value.contains("\n") && !value.contains("\r")
+}
+
+priv fn validate_env(env: Vec<(str, str)>) -> () fails { PostprocessError } {
+    if env.len() > MAX_HOOK_ENV {
+        fail postproc_error(.InvalidHookEnv, "hook environment exceeds ${MAX_HOOK_ENV} entries")
+    }
+    for (name, value) in env {
+        if !valid_env_name(name) {
+            fail postproc_error(.InvalidHookEnv, "hook environment variable name is invalid")
+        }
+        if !valid_env_value(value) {
+            fail postproc_error(.InvalidHookEnv, "hook environment variable '${name}' has an invalid value")
+        }
+    }
+}
+
+pub fn filter_hook_env(env: Vec<(str, str)>) -> Vec<(str, str)> fails { PostprocessError } {
+    validate_env(env)?
+    let out: Vec<(str, str)> = []
+    for (name, value) in env {
+        if is_sensitive_env_name(name) {
+            continue
+        }
+        out.push((name.clone(), app.errors.redact(value)))
+    }
+    out
+}
+
+priv fn context_value(context: HookContext, name: str) -> Option<str> {
+    let lower = ascii_lower(name)
+    if lower == "filepath" {
+        return .Some(context.filepath.clone())
+    }
+    if lower == "id" {
+        return .Some(context.id.clone())
+    }
+    if lower == "title" {
+        return .Some(context.title.clone())
+    }
+    if lower == "ext" {
+        return .Some(context.ext.clone())
+    }
+    if lower == "filename" {
+        let slash = context.filepath.find("/") ?? context.filepath.len()
+        let _ = slash
+        let start: u64 = 0
+        let i: u64 = 0
+        while i < context.filepath.len() {
+            if context.filepath.byte(i) == '/' {
+                start = i + 1
+            }
+            i += 1
+        }
+        return .Some(context.filepath[start..].clone())
+    }
+    .None
+}
+
+priv fn render_arg(arg: str, context: HookContext) -> str fails { PostprocessError } {
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 32)
+    let i: u64 = 0
+    while i < arg.len() {
+        let b = arg.byte(i)
+        if b == '{' {
+            let end = i + 1 + (arg[i + 1 ..].find("}") ?? fail postproc_error(.InvalidHookPlaceholder, "hook placeholder is not closed"))
+            let name = arg[i + 1 .. end].clone()
+            let value = match context_value(context, name) {
+                .Some(found) => found,
+                .None => fail postproc_error(.InvalidHookPlaceholder, "unknown hook placeholder '{${name}}'"),
+            }
+            out.push_str(app.errors.redact(value))
+            i = end + 1
+            continue
+        }
+        if b == '}' {
+            fail postproc_error(.InvalidHookPlaceholder, "hook placeholder has an unmatched '}'")
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn resolve_hook(
+    plan: HookPlan,
+    context: HookContext,
+    process_env: Vec<(str, str)>,
+) -> ResolvedHook fails { PostprocessError } {
+    validate_env(plan.env)?
+    validate_env(process_env)?
+    if plan.argv.is_empty() {
+        fail postproc_error(.InvalidHook, "hook program is missing")
+    }
+    if plan.argv.len() > MAX_HOOK_ARGV {
+        fail postproc_error(.InvalidHook, "hook command exceeds ${MAX_HOOK_ARGV} arguments")
+    }
+    let argv: Vec<str> = []
+    for arg in plan.argv {
+        let rendered = render_arg(arg, context)?
+        if rendered.len() > MAX_HOOK_ARG_BYTES {
+            fail postproc_error(.InvalidHook, "resolved hook argument exceeds ${MAX_HOOK_ARG_BYTES} bytes")
+        }
+        if has_control(rendered) {
+            fail postproc_error(.InvalidHook, "resolved hook argument contains control characters")
+        }
+        argv.push(rendered)
+    }
+    if argv.is_empty() {
+        fail postproc_error(.InvalidHook, "resolved hook command is empty")
+    }
+    let env_out: Vec<(str, str)> = []
+    for pair in filter_hook_env(plan.env)? {
+        env_out.push(pair.clone())
+    }
+    for pair in filter_hook_env(process_env)? {
+        if !env_has_name(env_out, pair.0) {
+            env_out.push(pair.clone())
+        }
+    }
+    let context_env: Vec<(str, str)> = [
+        ("YT_BLOOD_ID", app.errors.redact(context.id)),
+        ("YT_BLOOD_TITLE", app.errors.redact(context.title)),
+        ("YT_BLOOD_FILEPATH", app.errors.redact(context.filepath)),
+        ("YT_BLOOD_EXT", app.errors.redact(context.ext)),
+    ]
+    for pair in context_env {
+        if !env_has_name(env_out, pair.0) {
+            env_out.push(pair.clone())
+        }
+    }
+    ResolvedHook {
+        timing: plan.timing,
+        argv,
+        env: env_out,
+    }
+}
+
+priv fn env_has_name(env: Vec<(str, str)>, name: str) -> bool {
+    for (key, _value) in env {
+        if key == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn hook_process_request(hook: ResolvedHook, context: HookContext) -> HookProcessRequest {
+    HookProcessRequest {
+        argv: hook.argv.clone(),
+        env: hook.env.clone(),
+        context: context.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct HookProcessRequest {
+    pub argv: Vec<str>
+    pub env: Vec<(str, str)>
+    pub context: HookContext
+}
+
+@derive(Eq, Show)
+pub enum HookProcessOutcome {
+    Exited { status: u32 }
+    Failed { message: str }
+    Cancelled
+}
+
+pub fn run_hook(
+    hook: ResolvedHook,
+    context: HookContext,
+    runner: (HookProcessRequest) -> HookProcessOutcome,
+) -> u64 fails { PostprocessError } {
+    let request = hook_process_request(hook, context)
+    let outcome = runner(request)
+    match outcome {
+        .Exited { status } => {
+            if status == 0 {
+                0
+            } else {
+                fail postproc_error(.HookFailed, "hook exited with status ${status}")
+            }
+        },
+        .Failed { message } => fail postproc_error(
+            .HookFailed,
+            "hook failed: ${clip_message(message)}",
+        ),
+        .Cancelled => fail postproc_error(.Cancelled, "hook cancelled"),
+    }
+}
+
+priv fn clip_message(message: str) -> str {
+    let redacted = app.errors.redact(message)
+    if redacted.len() <= MAX_HOOK_MESSAGE_BYTES {
+        redacted
+    } else {
+        let cut = redacted.floor_char_boundary(MAX_HOOK_MESSAGE_BYTES)
+        redacted[..cut].clone()
+    }
+}
+
+priv fn validate_hook_plan(plan: HookPlan) -> () fails { PostprocessError } {
+    validate_env(plan.env)?
+    if plan.argv.is_empty() {
+        fail postproc_error(.InvalidHook, "hook program is missing")
+    }
+    if plan.argv.len() > MAX_HOOK_ARGV {
+        fail postproc_error(.InvalidHook, "hook command exceeds ${MAX_HOOK_ARGV} arguments")
+    }
+    for arg in plan.argv {
+        if arg.len() > MAX_HOOK_ARG_BYTES {
+            fail postproc_error(.InvalidHook, "hook command argument exceeds ${MAX_HOOK_ARG_BYTES} bytes")
+        }
+        if arg.contains("{") || arg.contains("}") {
+            validate_placeholders(arg)?
+        }
+    }
+}
+
+pub fn build_pipeline(options: PostprocessOptions) -> PipelinePlan fails { PostprocessError } {
+    validate_env(options.env)?
+    if options.hooks.len() > MAX_HOOKS {
+        fail postproc_error(.TooManyHooks, "hook count exceeds ${MAX_HOOKS}")
+    }
+    let stages: Vec<PostprocessStage> = []
+    let ordered_hooks: Vec<HookPlan> = options.hooks.clone()
+    for hook in ordered_hooks.clone() {
+        validate_hook_plan(hook)?
+    }
+    for hook in ordered_hooks {
+        if hook.timing == .BeforeDownload {
+            stages.push(PostprocessStage {
+                kind: .Hook,
+                label: "hook:before_dl",
+                hook: .Some(hook.clone()),
+            })
+        }
+    }
+    if options.sponsorblock is .Some(_) {
+        stages.push(PostprocessStage { kind: .SponsorBlock, label: "sponsorblock" })
+    }
+    if options.media {
+        stages.push(PostprocessStage { kind: .Media, label: "media" })
+    }
+    if options.metadata {
+        stages.push(PostprocessStage { kind: .Metadata, label: "metadata" })
+    }
+    if options.sidecars {
+        stages.push(PostprocessStage { kind: .Sidecar, label: "sidecars" })
+    }
+    for hook in options.hooks.clone() {
+        if hook.timing == .AfterDownload {
+            stages.push(PostprocessStage {
+                kind: .Hook,
+                label: "hook:after_dl",
+                hook: .Some(hook.clone()),
+            })
+        }
+    }
+    for hook in options.hooks.clone() {
+        if hook.timing == .AfterMove {
+            stages.push(PostprocessStage {
+                kind: .Hook,
+                label: "hook:after_move",
+                hook: .Some(hook.clone()),
+            })
+        }
+    }
+    for hook in options.hooks.clone() {
+        if hook.timing == .AfterVideo {
+            stages.push(PostprocessStage {
+                kind: .Hook,
+                label: "hook:after_video",
+                hook: .Some(hook.clone()),
+            })
+        }
+    }
+    if stages.len() > MAX_STAGES {
+        fail postproc_error(.TooManyStages, "pipeline exceeds ${MAX_STAGES} stages")
+    }
+    PipelinePlan { stages, hooks: options.hooks.clone(), env: options.env.clone() }
+}
+
+pub fn execute_pipeline(
+    plan: PipelinePlan,
+    context: HookContext,
+    runner: (PipelineRunRequest) -> PipelineRunOutcome,
+) -> PipelineResult fails { PostprocessError } {
+    if plan.stages.len() > MAX_STAGES {
+        fail postproc_error(.TooManyStages, "pipeline exceeds ${MAX_STAGES} stages")
+    }
+    let completed: u64 = 0
+    let hooks_completed: u64 = 0
+    let index: u64 = 0
+    while index < plan.stages.len() {
+        let stage = plan.stages[index].clone()
+        let resolved: Option<ResolvedHook> = match stage.hook.clone() {
+            .Some(hook) => .Some(resolve_hook(hook, context, plan.env)?),
+            .None => .None,
+        }
+        let outcome = runner(PipelineRunRequest {
+            index,
+            kind: stage.kind,
+            label: stage.label.clone(),
+            hook: resolved,
+        })
+        match outcome {
+            .Completed => {
+                completed += 1
+                if stage.kind == .Hook {
+                    hooks_completed += 1
+                }
+            },
+            .Failed { message } => fail stage_error(.StageFailed, index, stage.label, clip_message(message)),
+            .Cancelled => fail stage_error(.Cancelled, index, stage.label, "pipeline cancelled"),
+        }
+        index += 1
+    }
+    PipelineResult { stages_completed: completed, hooks_completed }
+}

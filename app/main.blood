@@ -219,6 +219,10 @@ Global options:
       --max-redirects N      Redirect limit (default 10)
       --max-filesize BYTES   Reject responses larger than BYTES
       --extractor-args SPEC  Extractor arguments as IE:key=value[;...]; repeatable
+      --sponsorblock-mark CATS  Mark SponsorBlock categories (comma-separated or all); repeatable
+      --sponsorblock-remove CATS  Remove SponsorBlock categories; repeatable
+      --exec CMD             Run a post-download hook; prefix before_dl:, after_dl:, after_move:, after_video:
+      --exec-before-download CMD  Alias for --exec before_dl:CMD
       --lang LIST            Preferred transcript language codes (comma-separated)
       --prefer-auto          Prefer auto-generated transcript tracks
       --no-prefer-auto       Prefer manual transcript tracks (default)
@@ -246,7 +250,8 @@ Configuration:
         --ignore-config skips file loading. A missing default file is ignored.
   Format: one key = value per line; blank lines and # comments are ignored.
         Keys: output, format, print (repeatable), download-archive, header
-        (repeatable), extractor-args (repeatable), cookies, proxy, retries,
+        (repeatable), extractor-args (repeatable), sponsorblock-mark (repeatable),
+        sponsorblock-remove (repeatable), exec (repeatable), cookies, proxy, retries,
         timeout, max-redirects, max-filesize, progress, check-certificates, geo-bypass,
         geo-bypass-country, geo-bypass-ip-block, force-ip, json, dump-json,
         simulate, quiet, verbose, lang, prefer-auto, translate, transcript-format.
@@ -520,6 +525,18 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
                 let _ = app.extractors.parse_extractor_args(opts.extractor_args)?
             } catch {
                 e => return usage_error(e.message, opts.json),
+            }
+            try {
+                let _ = app.postproc.parse_sponsorblock_config(opts.sponsorblock_mark, opts.sponsorblock_remove)?
+            } catch {
+                e => return usage_error(e.message, opts.json),
+            }
+            for raw_hook in opts.exec_hooks {
+                try {
+                    let _ = app.postproc.parse_hook_command(raw_hook, [])?
+                } catch {
+                    e => return usage_error(e.message, opts.json),
+                }
             }
             try {
                 let _ = app.targets.normalize_all(opts.targets)?
