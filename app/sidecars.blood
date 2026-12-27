@@ -932,13 +932,13 @@ pub fn plan_section(
     try {
         app.ffmpeg.argv_flag(mut args, "-hide_banner")?
         app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
-        app.ffmpeg.argv_flag(mut args, "-y")?
         app.ffmpeg.argv_kv(mut args, "-ss", format_seconds(range.start_ms))?
         app.ffmpeg.argv_input(mut args, safe_input)?
         if range.end_ms is .Some(end) {
             let duration = end - range.start_ms
             app.ffmpeg.argv_kv(mut args, "-t", format_seconds(duration))?
         }
+        app.ffmpeg.argv_kv(mut args, "-map", "0")?
         app.ffmpeg.argv_kv(mut args, "-c", "copy")?
         app.ffmpeg.argv_output(mut args, validated.absolute)?
     } catch {
@@ -1000,8 +1000,7 @@ pub fn plan_metadata_embedding(
         try {
             app.ffmpeg.argv_flag(mut args, "-hide_banner")?
             app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
-            app.ffmpeg.argv_flag(mut args, "-y")?
-            app.ffmpeg.argv_input(mut args, safe_input)?
+                app.ffmpeg.argv_input(mut args, safe_input)?
             app.ffmpeg.argv_input(mut args, safe_metadata)?
             app.ffmpeg.argv_kv(mut args, "-map", "0")?
             app.ffmpeg.argv_kv(mut args, "-map_metadata", "1")?
@@ -1015,8 +1014,8 @@ pub fn plan_metadata_embedding(
         try {
             app.ffmpeg.argv_flag(mut args, "-hide_banner")?
             app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
-            app.ffmpeg.argv_flag(mut args, "-y")?
-            app.ffmpeg.argv_input(mut args, safe_input)?
+                app.ffmpeg.argv_input(mut args, safe_input)?
+            app.ffmpeg.argv_kv(mut args, "-map", "0")?
             app.ffmpeg.argv_kv(mut args, "-map_metadata", "0")?
             for field in fields {
                 app.ffmpeg.argv_kv(mut args, "-metadata", "${field.key}=${field.value}")?
