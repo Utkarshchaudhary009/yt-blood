@@ -177,6 +177,22 @@ test "P33 downloader specs parse protocols, kinds, paths, and advanced bounds" {
     assert huge_chunk.kind == .InvalidOption
     assert huge_chunk.message.contains("exceeds")
 
+    let orphan_args = advanced_error([], ["curl:--retry 3"], .None, 1)
+    assert orphan_args.kind == .InvalidArgs
+    assert orphan_args.message.contains("matching --downloader")
+    let mismatched_args = advanced_error(["wget"], ["curl:--retry 3"], .None, 1)
+    assert mismatched_args.kind == .InvalidArgs
+    assert mismatched_args.message.contains("curl")
+
+    let many_tokens_raw = "curl:"
+    let token_i: u64 = 0
+    while token_i < 129 {
+        many_tokens_raw = "${many_tokens_raw}a "
+        token_i += 1
+    }
+    let too_many_tokens = args_error(many_tokens_raw)
+    assert too_many_tokens.kind == .TooManyArgs
+
     let advanced = validate_advanced_options(
         ["http:curl", "aria2c"],
         ["curl:--retry 3"],
@@ -254,6 +270,9 @@ test "P33 downloader args tokenize shell-free and builders stay safe" {
     let no_args = args_error("curl:  ")
     assert no_args.kind == .InvalidArgs
     assert no_args.message.contains("requires arguments")
+    let forbidden_parse = args_error("curl:--output=/tmp/evil")
+    assert forbidden_parse.kind == .InvalidArgs
+    assert forbidden_parse.message.contains("fixed output")
     let bare = args_error("curl:--")
     assert bare.kind == .InvalidArgs
     let quote = args_error("curl:\"unterminated")
@@ -287,15 +306,44 @@ test "P33 downloader args tokenize shell-free and builders stay safe" {
     assert curl.argv == [
         "--fail",
         "--location",
+        "--retry",
+        "3",
         "--output",
         "out file.mp4",
         "--continue-at",
         "-",
-        "--retry",
-        "3",
         "--",
         "https://example.com/v.mp4",
     ]
+
+    let httpie = build_downloader_invocation(
+        .Some(parse_downloader_spec("httpie")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        [],
+    )?
+    assert httpie.kind == .Httpie
+    assert httpie.program == .Some("http")
+    assert httpie.argv == [
+        "--download",
+        "--output",
+        "out.mp4",
+        "--",
+        "https://example.com/v.mp4",
+    ]
+
+    let override_output = invocation_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        ["--output", "/tmp/evil"],
+    )
+    assert override_output.kind == .InvalidArgs
+    assert override_output.message.contains("fixed output")
+    let upload_override = invocation_error(
+        .Some(parse_downloader_spec("curl")?),
+        request("https://example.com/v.mp4", "out.mp4", false),
+        ["-T", "local.bin"],
+    )
+    assert upload_override.kind == .InvalidArgs
 
     let wget = build_downloader_invocation(
         .Some(parse_downloader_spec("wget")?),
@@ -304,10 +352,10 @@ test "P33 downloader args tokenize shell-free and builders stay safe" {
     )?
     assert wget.protocol == .Http
     assert wget.argv == [
-        "--output-document",
-        "out.bin",
         "--nv",
         "--compression=auto",
+        "--output-document",
+        "out.bin",
         "--",
         "http://example.com/file.bin",
     ]
@@ -319,9 +367,9 @@ test "P33 downloader args tokenize shell-free and builders stay safe" {
     )?
     assert aria.protocol == .Ftp
     assert aria.program == .Some("aria2c")
-    assert aria.argv[8] == "--continue=true"
+    assert aria.argv[8] == "--max-connection-per-server=4"
     assert aria.argv[9] == "--out=file.bin"
-    assert aria.argv[10] == "--max-connection-per-server=4"
+    assert aria.argv[10] == "--continue=true"
     assert aria.argv[11] == "--"
     assert aria.argv[12] == "ftp://example.com/file.bin"
 
