@@ -49,6 +49,7 @@ pub struct Options {
     pub format: Option<str>
     pub headers: Vec<str>
     pub cookies: Option<str>
+    pub cookies_from_browser: Option<str>
     pub proxy: Option<str>
     pub retries: u64
     pub timeout_secs: u64
@@ -131,6 +132,7 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let format: Option<str> = .None
     let headers: Vec<str> = []
     let cookies: Option<str> = .None
+    let cookies_from_browser: Option<str> = .None
     let proxy: Option<str> = .None
     let retries: u64 = DEFAULT_RETRIES
     let timeout_secs: u64 = DEFAULT_TIMEOUT_SECS
@@ -343,7 +345,7 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
 
             let is_value_option = name == "-o" || name == "--output" || name == "-f" || name == "--format"
                 || name == "-H" || name == "--header" || name == "--add-header"
-                || name == "--cookies" || name == "--cookie"
+                || name == "--cookies" || name == "--cookie" || name == "--cookies-from-browser"
                 || name == "--proxy" || name == "--retries" || name == "--timeout"
                 || name == "--max-redirects" || name == "--max-filesize" || name == "--config-location"
                 || name == "--geo-bypass-country" || name == "--geo-bypass-ip-block"
@@ -396,6 +398,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
             }
             if name == "--cookies" || name == "--cookie" {
                 cookies = .Some(value)
+                continue
+            }
+            if name == "--cookies-from-browser" {
+                cookies_from_browser = .Some(value)
                 continue
             }
             if name == "--extractor-args" {
@@ -533,6 +539,7 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         format,
         headers,
         cookies,
+        cookies_from_browser,
         proxy,
         retries,
         timeout_secs,

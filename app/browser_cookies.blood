@@ -1,0 +1,496 @@
+namespace app.browser_cookies
+
+@derive(Copy, Eq, Show)
+pub enum BrowserKind {
+    Chrome
+    Chromium
+    Firefox
+    Edge
+    Brave
+    Opera
+    Safari
+    Vivaldi
+    Whale
+}
+
+@derive(Copy, Eq, Show)
+pub enum BrowserKeyring {
+    Basic
+    GnomeKeyring
+    KWallet
+}
+
+@derive(Eq, Show)
+pub struct BrowserCookieSource {
+    pub browser: BrowserKind
+    pub keyring: Option<BrowserKeyring>
+    pub profile: Option<str>
+    pub container: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct BrowserProfile {
+    pub id: str
+    pub name: str
+    pub path: str = ""
+    pub is_default: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BrowserCookieRecord {
+    pub host: str
+    pub name: str
+    pub value: str
+    pub path: str = "/"
+    pub secure: bool = false
+    pub expires: u64 = 0
+    pub http_only: bool = false
+    pub include_subdomains: bool = false
+}
+
+@derive(Eq, Show)
+pub enum BrowserReaderOp {
+    Profiles { browser: BrowserKind }
+    Cookies {
+        browser: BrowserKind
+        profile: BrowserProfile
+        keyring: Option<BrowserKeyring>
+        container: Option<str>
+    }
+}
+
+@derive(Eq, Show)
+pub enum BrowserReaderReply {
+    Profiles { profiles: Vec<BrowserProfile> }
+    Records { records: Vec<BrowserCookieRecord> }
+    MissingBrowser { browser: BrowserKind }
+    MissingProfile { browser: BrowserKind, profile: str }
+    LockedStore { browser: BrowserKind }
+    Failed { message: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BrowserCookieErrorKind {
+    InvalidSource
+    InvalidBrowser
+    InvalidKeyring
+    InvalidProfile
+    InvalidContainer
+    InvalidRecord
+    TooManyProfiles
+    TooManyCookies
+    BrowserNotFound
+    ProfileNotFound
+    LockedStore
+    ReaderFailed
+}
+
+@derive(Eq, Show)
+pub struct BrowserCookieError {
+    pub kind: BrowserCookieErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct BrowserCookieImport {
+    pub browser: BrowserKind
+    pub profile: BrowserProfile
+    pub cookies: app.request.CookieJar
+}
+
+pub const MAX_SOURCE_BYTES: u64 = 512
+pub const MAX_PROFILE_BYTES: u64 = 256
+pub const MAX_PROFILE_FIELD_BYTES: u64 = 1024
+pub const MAX_CONTAINER_BYTES: u64 = 128
+pub const MAX_PROFILES: u64 = 64
+pub const MAX_COOKIE_RECORDS: u64 = 4096
+pub const MAX_COOKIE_FIELD_BYTES: u64 = 4096
+pub const MAX_ERROR_BYTES: u64 = 512
+
+priv fn ascii_lower(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_space(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn clip(text: str) -> str {
+    let redacted = app.errors.redact(text)
+    if redacted.len() > MAX_ERROR_BYTES {
+        let cut = redacted.floor_char_boundary(MAX_ERROR_BYTES)
+        return redacted[..cut].clone()
+    }
+    redacted
+}
+
+priv fn browser_cookie_error(kind: BrowserCookieErrorKind, message: str) -> BrowserCookieError {
+    BrowserCookieError { kind, message: clip(message) }
+}
+
+priv fn browser_name(browser: BrowserKind) -> str {
+    match browser {
+        .Chrome => "chrome",
+        .Chromium => "chromium",
+        .Firefox => "firefox",
+        .Edge => "edge",
+        .Brave => "brave",
+        .Opera => "opera",
+        .Safari => "safari",
+        .Vivaldi => "vivaldi",
+        .Whale => "whale",
+    }
+}
+
+priv fn parse_browser(raw: str) -> Option<BrowserKind> {
+    let lower = ascii_lower(raw.trim())
+    if lower == "chrome" {
+        .Some(.Chrome)
+    } else if lower == "chromium" {
+        .Some(.Chromium)
+    } else if lower == "firefox" {
+        .Some(.Firefox)
+    } else if lower == "edge" {
+        .Some(.Edge)
+    } else if lower == "brave" {
+        .Some(.Brave)
+    } else if lower == "opera" {
+        .Some(.Opera)
+    } else if lower == "safari" {
+        .Some(.Safari)
+    } else if lower == "vivaldi" {
+        .Some(.Vivaldi)
+    } else if lower == "whale" {
+        .Some(.Whale)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_keyring(raw: str) -> Option<BrowserKeyring> {
+    let lower = ascii_lower(raw.trim())
+    if lower == "basic" {
+        .Some(.Basic)
+    } else if lower == "gnomekeyring" || lower == "gnome-keyring" {
+        .Some(.GnomeKeyring)
+    } else if lower == "kwallet" || lower == "kwallet5" {
+        .Some(.KWallet)
+    } else {
+        .None
+    }
+}
+
+pub fn parse_browser_cookie_source(raw: str) -> BrowserCookieSource fails { BrowserCookieError } {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        fail browser_cookie_error(.InvalidSource, "--cookies-from-browser spec must not be empty")
+    }
+    if trimmed.len() > MAX_SOURCE_BYTES {
+        fail browser_cookie_error(.InvalidSource, "--cookies-from-browser spec exceeds ${MAX_SOURCE_BYTES} bytes")
+    }
+    if has_control(trimmed) {
+        fail browser_cookie_error(.InvalidSource, "--cookies-from-browser spec contains control characters")
+    }
+    let container: Option<str> = .None
+    let before_container = trimmed.clone()
+    let double_colon = trimmed.find("::") ?? trimmed.len()
+    if double_colon < trimmed.len() {
+        let raw_container = trimmed[double_colon + 2 ..].trim().clone()
+        if raw_container.is_empty() {
+            fail browser_cookie_error(.InvalidContainer, "browser cookie container must not be empty")
+        }
+        if raw_container.len() > MAX_CONTAINER_BYTES {
+            fail browser_cookie_error(.InvalidContainer, "browser cookie container exceeds ${MAX_CONTAINER_BYTES} bytes")
+        }
+        if raw_container.contains("::") {
+            fail browser_cookie_error(.InvalidContainer, "browser cookie container must not contain '::'")
+        }
+        container = .Some(raw_container)
+        before_container = trimmed[..double_colon].clone()
+    }
+    let colon = before_container.find(":") ?? before_container.len()
+    let browser_part = before_container[..colon].clone()
+    let profile: Option<str> = .None
+    if colon < before_container.len() {
+        let raw_profile = before_container[colon + 1 ..].trim().clone()
+        if raw_profile.is_empty() {
+            fail browser_cookie_error(.InvalidProfile, "browser profile name must not be empty")
+        }
+        if raw_profile.len() > MAX_PROFILE_BYTES {
+            fail browser_cookie_error(.InvalidProfile, "browser profile name exceeds ${MAX_PROFILE_BYTES} bytes")
+        }
+        profile = .Some(raw_profile)
+    }
+    if browser_part.trim().is_empty() {
+        fail browser_cookie_error(.InvalidSource, "browser name is required in --cookies-from-browser")
+    }
+    let plus = browser_part.find("+") ?? browser_part.len()
+    let browser_raw = browser_part[..plus].clone()
+    let keyring: Option<BrowserKeyring> = .None
+    if plus < browser_part.len() {
+        let raw_keyring = browser_part[plus + 1 ..].clone()
+        if raw_keyring.is_empty() || raw_keyring.contains("+") {
+            fail browser_cookie_error(.InvalidKeyring, "browser keyring name is invalid")
+        }
+        let parsed_keyring = match parse_keyring(raw_keyring) {
+            .Some(found) => found,
+            .None => fail browser_cookie_error(
+                .InvalidKeyring,
+                "unsupported browser keyring; supported values are basic, gnomekeyring, or kwallet",
+            ),
+        }
+        keyring = .Some(parsed_keyring)
+    }
+    let browser = match parse_browser(browser_raw) {
+        .Some(found) => found,
+        .None => fail browser_cookie_error(
+            .InvalidBrowser,
+            "unsupported browser for --cookies-from-browser; supported browsers are brave, chrome, chromium, edge, firefox, opera, safari, vivaldi, and whale",
+        ),
+    }
+    BrowserCookieSource { browser, keyring, profile, container }
+}
+
+priv fn validate_profile(profile: BrowserProfile, index: u64) -> () fails { BrowserCookieError } {
+    if profile.id.trim().is_empty() || profile.id.len() > MAX_PROFILE_FIELD_BYTES || has_control(profile.id) {
+        fail browser_cookie_error(.InvalidProfile, "browser profile ${index} has an invalid id")
+    }
+    if profile.name.trim().is_empty() || profile.name.len() > MAX_PROFILE_FIELD_BYTES || has_control(profile.name) {
+        fail browser_cookie_error(.InvalidProfile, "browser profile ${index} has an invalid name")
+    }
+    if profile.path.len() > MAX_PROFILE_FIELD_BYTES || has_control(profile.path) {
+        fail browser_cookie_error(.InvalidProfile, "browser profile ${index} has an invalid path")
+    }
+}
+
+pub fn select_profile(profiles: [BrowserProfile], requested: Option<str>) -> BrowserProfile fails { BrowserCookieError } {
+    if profiles.len() > MAX_PROFILES {
+        fail browser_cookie_error(.TooManyProfiles, "browser profile list exceeds ${MAX_PROFILES} entries")
+    }
+    if profiles.is_empty() {
+        fail browser_cookie_error(.ProfileNotFound, "no browser profiles were found")
+    }
+    let index: u64 = 0
+    for profile in profiles {
+        index += 1
+        validate_profile(profile, index)?
+        let earlier: u64 = 0
+        for previous in profiles {
+            earlier += 1
+            if earlier < index && previous.id == profile.id {
+                fail browser_cookie_error(.InvalidProfile, "browser profile ids must be unique")
+            }
+        }
+    }
+    let selector: Option<str> = .None
+    if requested is .Some(raw_selector) {
+        let trimmed_selector = raw_selector.trim().clone()
+        if trimmed_selector.is_empty() {
+            fail browser_cookie_error(.InvalidProfile, "browser profile selector must not be empty")
+        }
+        if trimmed_selector.len() > MAX_PROFILE_BYTES || has_control(trimmed_selector) {
+            fail browser_cookie_error(.InvalidProfile, "browser profile selector is invalid")
+        }
+        selector = .Some(trimmed_selector)
+    }
+    if selector is .Some(wanted) {
+        let lower_wanted = ascii_lower(wanted)
+        let name_match: Option<BrowserProfile> = .None
+        let name_count: u64 = 0
+        let path_match: Option<BrowserProfile> = .None
+        let path_count: u64 = 0
+        for profile in profiles {
+            if profile.id == wanted {
+                return profile.clone()
+            }
+            if ascii_lower(profile.name) == lower_wanted {
+                name_count += 1
+                if name_match is .None {
+                    name_match = .Some(profile.clone())
+                }
+            }
+            if !profile.path.is_empty() && profile.path == wanted {
+                path_count += 1
+                if path_match is .None {
+                    path_match = .Some(profile.clone())
+                }
+            }
+        }
+        if name_count > 1 || path_count > 1 {
+            fail browser_cookie_error(.InvalidProfile, "browser profile selector is ambiguous")
+        }
+        if name_count == 1 && name_match is .Some(found) {
+            return found
+        }
+        if path_count == 1 && path_match is .Some(found) {
+            return found
+        }
+        fail browser_cookie_error(.ProfileNotFound, "requested browser profile was not found")
+    }
+    let default_count: u64 = 0
+    let default_profile: Option<BrowserProfile> = .None
+    for profile in profiles {
+        if profile.is_default {
+            default_count += 1
+            if default_profile is .None {
+                default_profile = .Some(profile.clone())
+            }
+        }
+    }
+    if default_count > 1 {
+        fail browser_cookie_error(.InvalidProfile, "multiple default browser profiles were reported")
+    }
+    if default_count == 1 && default_profile is .Some(found) {
+        return found
+    }
+    profiles[0].clone()
+}
+
+pub fn records_to_cookie_jar(records: [BrowserCookieRecord]) -> app.request.CookieJar fails { BrowserCookieError } {
+    if records.len() > MAX_COOKIE_RECORDS {
+        fail browser_cookie_error(.TooManyCookies, "browser cookie records exceed ${MAX_COOKIE_RECORDS} entries")
+    }
+    let cookies: Vec<app.request.Cookie> = []
+    let index: u64 = 0
+    for record in records {
+        index += 1
+        let raw_host = record.host.trim().clone()
+        if raw_host.is_empty()
+            || raw_host.len() > MAX_COOKIE_FIELD_BYTES
+            || has_space(raw_host)
+            || has_control(raw_host) {
+            fail browser_cookie_error(.InvalidRecord, "browser cookie record ${index}: invalid domain")
+        }
+        let include_subdomains = record.include_subdomains || raw_host.starts_with(".")
+        let domain = if raw_host.starts_with(".") {
+            raw_host[1..].clone()
+        } else {
+            raw_host.clone()
+        }
+        if domain.is_empty() {
+            fail browser_cookie_error(.InvalidRecord, "browser cookie record ${index}: invalid domain")
+        }
+        let trimmed_path = record.path.trim().clone()
+        let path = if trimmed_path.is_empty() { "/" } else { trimmed_path }
+        if path.len() > MAX_COOKIE_FIELD_BYTES || has_space(path) || has_control(path) {
+            fail browser_cookie_error(.InvalidRecord, "browser cookie record ${index}: invalid path")
+        }
+        if record.name.is_empty()
+            || record.name.len() > MAX_COOKIE_FIELD_BYTES
+            || has_space(record.name)
+            || has_control(record.name)
+            || record.name.contains(";") {
+            fail browser_cookie_error(.InvalidRecord, "browser cookie record ${index}: invalid cookie name")
+        }
+        if record.value.len() > MAX_COOKIE_FIELD_BYTES
+            || has_space(record.value)
+            || has_control(record.value)
+            || record.value.contains(";") {
+            fail browser_cookie_error(.InvalidRecord, "browser cookie record ${index}: invalid cookie value")
+        }
+        cookies.push(app.request.Cookie {
+            domain: ascii_lower(domain),
+            include_subdomains,
+            path,
+            secure: record.secure,
+            expires: record.expires,
+            name: record.name.clone(),
+            value: record.value.clone(),
+            http_only: record.http_only,
+        })
+    }
+    app.request.CookieJar { cookies }
+}
+
+pub fn import_browser_cookies(
+    source: BrowserCookieSource,
+    reader: (BrowserReaderOp) -> BrowserReaderReply,
+) -> BrowserCookieImport fails { BrowserCookieError } {
+    let browser = source.browser
+    let profiles = match reader(.Profiles { browser }) {
+        .Profiles { profiles: found } => found,
+        .Records { .. } => fail browser_cookie_error(
+            .ReaderFailed,
+            "browser reader returned cookie records while listing profiles",
+        ),
+        .MissingBrowser { .. } => fail browser_cookie_error(
+            .BrowserNotFound,
+            "browser '${browser_name(browser)}' is not installed or has no readable profile store",
+        ),
+        .MissingProfile { .. } => fail browser_cookie_error(
+            .ProfileNotFound,
+            "browser profile was not found for '${browser_name(browser)}'",
+        ),
+        .LockedStore { .. } => fail browser_cookie_error(
+            .LockedStore,
+            "browser store for '${browser_name(browser)}' is locked; close the browser and retry",
+        ),
+        .Failed { message } => fail browser_cookie_error(
+            .ReaderFailed,
+            "failed to list browser profiles for '${browser_name(browser)}': ${clip(message)}",
+        ),
+    }
+    let selected = select_profile(profiles, source.profile)?
+    let reply = reader(.Cookies {
+        browser,
+        profile: selected.clone(),
+        keyring: source.keyring,
+        container: source.container.clone(),
+    })
+    let records = match reply {
+        .Records { records: found } => found,
+        .Profiles { .. } => fail browser_cookie_error(
+            .ReaderFailed,
+            "browser reader returned profiles while reading cookies",
+        ),
+        .MissingBrowser { .. } => fail browser_cookie_error(
+            .BrowserNotFound,
+            "browser '${browser_name(browser)}' is not installed or has no readable profile store",
+        ),
+        .MissingProfile { .. } => fail browser_cookie_error(
+            .ProfileNotFound,
+            "browser profile '${selected.name}' was not found for '${browser_name(browser)}'",
+        ),
+        .LockedStore { .. } => fail browser_cookie_error(
+            .LockedStore,
+            "browser cookie store for '${browser_name(browser)}' profile '${selected.name}' is locked; close the browser and retry",
+        ),
+        .Failed { message } => fail browser_cookie_error(
+            .ReaderFailed,
+            "failed to read browser cookies for '${browser_name(browser)}' profile '${selected.name}': ${clip(message)}",
+        ),
+    }
+    let cookies = records_to_cookie_jar(records)?
+    BrowserCookieImport { browser, profile: selected, cookies }
+}

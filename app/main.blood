@@ -106,6 +106,7 @@ priv fn capabilities_report() -> CapabilityReport {
             "--add-header",
             "--cookies",
             "--cookie",
+            "--cookies-from-browser",
             "--proxy",
             "--retries",
             "--timeout",
@@ -213,6 +214,7 @@ Global options:
       --add-header LINE      Alias for --header
       --cookies FILE         Netscape cookie file
       --cookie FILE          Alias for --cookies
+      --cookies-from-browser SPEC  Import cookies from BROWSER[+KEYRING][:PROFILE][::CONTAINER]
       --proxy URL            HTTP/SOCKS proxy URL
       --retries N            Retry attempts for transient failures (default 3)
       --timeout SECONDS      Connect/read timeout in seconds (default 30)
@@ -241,7 +243,7 @@ Exit codes:
   0 success, 1 runtime or partial failure, 2 usage/configuration error, 101 internal error
 
 Current limits:
-  HTTP request options (P10), the bounded HTTP client (P09), config loading and precedence (P08), target
+  HTTP request options (P10), the bounded HTTP client (P09), browser cookie source parsing (P34), config loading and precedence (P08), target
   normalization (P07), option parsing (P02), the error model (P03), the
   output contract (P04), and metadata projection, print, simulate, and archive
   helpers (P16) are implemented. Download and transcript pipelines, including
@@ -256,7 +258,7 @@ Configuration:
         Keys: output, format, print (repeatable), download-archive, header
         (repeatable), extractor-args (repeatable), sponsorblock-mark (repeatable),
         sponsorblock-remove (repeatable), exec (repeatable), downloader (repeatable),
-        downloader-args (repeatable), http-chunk-size, concurrent-fragments, cookies, proxy,
+        downloader-args (repeatable), http-chunk-size, concurrent-fragments, cookies, cookies-from-browser, proxy,
         retries, timeout, max-redirects, max-filesize, progress, check-certificates, geo-bypass,
         geo-bypass-country, geo-bypass-ip-block, force-ip, json, dump-json,
         simulate, quiet, verbose, lang, prefer-auto, translate, transcript-format.
@@ -477,6 +479,14 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
         print_index += 1
     }
 
+    if opts.cookies_from_browser is .Some(raw_source) {
+        try {
+            let _ = app.browser_cookies.parse_browser_cookie_source(raw_source)?
+        } catch {
+            e => return usage_error(e.message, opts.json),
+        }
+    }
+
     match opts.command {
         .Capabilities => {
             if !opts.targets.is_empty() {
@@ -558,7 +568,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
             } catch {
                 e => return usage_error(app.targets.error_message(e), opts.json),
             }
-            gap_error("download pipeline is not implemented yet (planned P08-P33)", .Download, opts.json)
+            gap_error("download pipeline is not implemented yet (planned P08-P34)", .Download, opts.json)
         },
     }
 }
