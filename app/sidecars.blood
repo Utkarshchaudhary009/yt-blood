@@ -70,6 +70,14 @@ pub struct SectionRange {
 }
 
 @derive(Eq, Show)
+pub struct SectionRequest {
+    pub input_path: str
+    pub base_output: str
+    pub range: str
+    pub title_suffix: str = ""
+}
+
+@derive(Eq, Show)
 pub struct SectionPlan {
     pub range: SectionRange
     pub input_path: str
@@ -158,11 +166,11 @@ priv fn map_template_error(err: app.template.TemplateError) -> SidecarError {
         .Collision => SidecarErrorKind.InvalidPath,
         _ => SidecarErrorKind.InvalidMetadata,
     }
-    sidecar_error(kind, err.message.clone())
+    sidecar_error(kind, err.message)
 }
 
 priv fn map_ffmpeg_error(err: app.ffmpeg.FfmpegError, kind: SidecarErrorKind) -> SidecarError {
-    sidecar_error(kind, err.message.clone())
+    sidecar_error(kind, err.message)
 }
 
 priv fn validate_metadata_key(key: str) -> () fails { SidecarError } {
@@ -853,7 +861,11 @@ pub fn parse_section(raw: str) -> SectionRange fails { SidecarError } {
     }
     let dash = body.find("-") ?? body.len()
     if dash >= body.len() {
-        fail sidecar_error(.InvalidSection, "section range must be 'start-end'")
+        let start_ms = parse_time_ms(body)?
+        if start_ms > MAX_SECTION_TIME_MS {
+            fail sidecar_error(.InvalidSection, "section time exceeds supported limit")
+        }
+        return SectionRange { start_ms, end_ms: .None }
     }
     let start_text = body[..dash].clone()
     let end_text = body[dash + 1 ..].clone()
@@ -890,27 +902,24 @@ pub fn parse_section(raw: str) -> SectionRange fails { SidecarError } {
 
 pub fn plan_section(
     config: SidecarConfig,
-    input_path: str,
-    base_output: str,
-    raw_section: str,
-    title_suffix: str,
+    request: SectionRequest,
 ) -> SectionPlan needs { std.sys.Fs } fails { SidecarError } {
     let safe_input = try {
-        app.ffmpeg.validate_file_path(input_path, "input")?
+        app.ffmpeg.validate_file_path(request.input_path, "input")?
     } catch {
         e => fail map_ffmpeg_error(e, .InvalidPath),
     }
-    let range = parse_section(raw_section)?
-    let relative_base = validated_base_relative(config, base_output)?
+    let range = parse_section(request.range)?
+    let relative_base = validated_base_relative(config, request.base_output)?
     let (directory, stem, ext) = split_relative_base(relative_base)?
     let time_label = match range.end_ms {
         .Some(end) => "${range.start_ms}-${end}",
         .None => "${range.start_ms}-inf",
     }
-    let safe_title: str = if title_suffix.trim().is_empty() {
+    let safe_title: str = if request.title_suffix.trim().is_empty() {
         ""
     } else {
-        let sanitized = sanitize_filename(title_suffix)?
+        let sanitized = sanitize_filename(request.title_suffix)?
         " ${sanitized}"
     }
     let filename = sanitize_filename("${stem} [${time_label}]${safe_title}.${ext}")?

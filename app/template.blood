@@ -760,7 +760,7 @@ pub fn validate_output_path(
         }
         return validate_relative_output(normalized_root, relative, max_path_bytes)?
     }
-    validate_relative_output(normalized_root, path.clone(), max_path_bytes)?
+    validate_relative_output(normalized_root, path, max_path_bytes)?
 }
 
 priv fn collision_path(path: str, index: u64, max_filename_bytes: u64) -> str fails { TemplateError } {
