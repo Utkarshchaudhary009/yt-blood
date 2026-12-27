@@ -126,6 +126,10 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("--cookies=${value}")
         return
     }
+    if key == "cookies-from-browser" {
+        out.push("--cookies-from-browser=${value}")
+        return
+    }
     if key == "proxy" {
         out.push("--proxy=${value}")
         return
@@ -257,6 +261,7 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     push_env_string(env, "YT_BLOOD_DOWNLOADER_ARGS", "--downloader-args", mut out)?
     push_env_string(env, "YT_BLOOD_HTTP_CHUNK_SIZE", "--http-chunk-size", mut out)?
     push_env_string(env, "YT_BLOOD_COOKIES", "--cookies", mut out)?
+    push_env_string(env, "YT_BLOOD_COOKIES_FROM_BROWSER", "--cookies-from-browser", mut out)?
     push_env_string(env, "YT_BLOOD_PROXY", "--proxy", mut out)?
     push_env_string(env, "YT_BLOOD_GEO_BYPASS_COUNTRY", "--geo-bypass-country", mut out)?
     push_env_string(env, "YT_BLOOD_GEO_BYPASS_IP_BLOCK", "--geo-bypass-ip-block", mut out)?

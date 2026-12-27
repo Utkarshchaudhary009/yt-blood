@@ -32,6 +32,7 @@ test "help prints self-explanatory pipeline to stdout" {
         assert out.contains("--no-simulate")
         assert out.contains("--download-archive FILE")
         assert out.contains("--extractor-args SPEC")
+        assert out.contains("--cookies-from-browser SPEC")
         assert out.contains("README parity gaps")
     }
 }
@@ -167,6 +168,7 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.global_flags.contains("--dump-json")
         assert report.global_flags.contains("--no-dump-json")
         assert report.global_flags.contains("--extractor-args")
+        assert report.global_flags.contains("--cookies-from-browser")
         assert report.global_flags.contains("--lang")
         assert report.global_flags.contains("--prefer-auto")
         assert report.global_flags.contains("--no-prefer-auto")
@@ -254,7 +256,7 @@ test "unimplemented pipelines fail clearly with runtime exit" {
         let code = run(["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
         assert code == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet (planned P08-P33); see README parity gaps")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet (planned P08-P34); see README parity gaps")
 
         std.sys.Stdio.Capture.clear_stderr()
         let tcode = run(["transcript", "dQw4w9WgXcQ"])
@@ -792,6 +794,41 @@ test "P33 downloader flags validate before the download gap" {
             "--downloader-args", "curl:--retry 3",
             "--http-chunk-size", "2M",
             "-N", "4",
+            "https://example.com/v",
+        ])
+        assert accepted == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
+    }
+}
+
+test "P34 browser cookie flags validate before gaps and never echo values" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_browser = run(["--cookies-from-browser", "netscape", "https://example.com/v"])
+        assert bad_browser == EXIT_USAGE
+        let browser_err = std.sys.Stdio.Capture.stderr_text()?
+        assert browser_err.contains("unsupported browser")
+        assert browser_err.contains("--cookies-from-browser")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_keyring = run(["--cookies-from-browser", "chrome+SECRETKEY:Default", "https://example.com/v"])
+        assert bad_keyring == EXIT_USAGE
+        let keyring_err = std.sys.Stdio.Capture.stderr_text()?
+        assert keyring_err.contains("unsupported browser keyring")
+        assert !keyring_err.contains("SECRETKEY")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_profile = run(["--cookies-from-browser", "chrome:", "transcript", "https://example.com/v"])
+        assert bad_profile == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("browser profile name must not be empty")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let accepted = run([
+            "--cookies-from-browser", "chrome+gnomekeyring:Default::Work",
             "https://example.com/v",
         ])
         assert accepted == EXIT_RUNTIME

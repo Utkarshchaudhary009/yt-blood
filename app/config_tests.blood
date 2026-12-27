@@ -317,3 +317,15 @@ test "P33 downloader config and env keys map with precedence" {
     assert err.message.contains("YT_BLOOD_CONCURRENT_FRAGMENTS")
     assert !err.message.contains("SECRET_ENV")
 }
+
+test "P34 browser cookie config and env keys map" {
+    let args = app.config.parse_text("cookies-from-browser = chrome:Default\n")?
+    assert args.len() == 1
+    assert args[0] == "--cookies-from-browser=chrome:Default"
+    let opts = app.options.parse(args)?
+    assert (opts.cookies_from_browser ?? "") == "chrome:Default"
+
+    let map = env([("YT_BLOOD_COOKIES_FROM_BROWSER", "firefox+basic:Work::Personal")])
+    let from_env = app.options.parse(app.config.env_args(map)?)?
+    assert (from_env.cookies_from_browser ?? "") == "firefox+basic:Work::Personal"
+}

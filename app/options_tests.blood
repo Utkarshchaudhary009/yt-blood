@@ -320,3 +320,14 @@ test "P33 external downloader and advanced options parse" {
     let bad_n = expect_error(["-N", "nope"])
     assert bad_n.kind == .InvalidValue
 }
+
+test "P34 cookies-from-browser option parses explicitly" {
+    let opts = app.options.parse(["--cookies-from-browser", "chrome+gnomekeyring:Default::Work"])?
+    assert (opts.cookies_from_browser ?? "") == "chrome+gnomekeyring:Default::Work"
+    let equals = app.options.parse(["--cookies-from-browser=brave"])?
+    assert (equals.cookies_from_browser ?? "") == "brave"
+    let defaults = app.options.parse([])?
+    assert defaults.cookies_from_browser.is_none()
+    let missing = expect_error(["--cookies-from-browser"])
+    assert missing.kind == .MissingValue
+}

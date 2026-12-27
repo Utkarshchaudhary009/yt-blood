@@ -1,0 +1,430 @@
+namespace app.browser_cookies
+
+priv fn expected_error() -> BrowserCookieError {
+    BrowserCookieError { kind: .InvalidSource, message: "expected failure" }
+}
+
+priv fn source_error(raw: str) -> BrowserCookieError {
+    try {
+        let _ = parse_browser_cookie_source(raw)?
+        expected_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn profile_error(profiles: [BrowserProfile], requested: Option<str>) -> BrowserCookieError {
+    try {
+        let _ = select_profile(profiles, requested)?
+        expected_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn jar_error(records: [BrowserCookieRecord]) -> BrowserCookieError {
+    try {
+        let _ = records_to_cookie_jar(records)?
+        expected_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn import_error(
+    source: BrowserCookieSource,
+    reader: (BrowserReaderOp) -> BrowserReaderReply,
+) -> BrowserCookieError {
+    try {
+        let _ = import_browser_cookies(source, reader)?
+        expected_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn repeated(byte: u8, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(byte)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn base_profiles() -> Vec<BrowserProfile> {
+    let out: Vec<BrowserProfile> = []
+    out.push(BrowserProfile { id: "default", name: "Default", path: "/profiles/default", is_default: true })
+    out.push(BrowserProfile { id: "1", name: "Work", path: "/profiles/work", is_default: false })
+    out.push(BrowserProfile { id: "2", name: "Play", path: "/profiles/play", is_default: false })
+    out
+}
+
+priv fn base_records() -> Vec<BrowserCookieRecord> {
+    let out: Vec<BrowserCookieRecord> = []
+    out.push(BrowserCookieRecord {
+        host: ".example.com",
+        name: "sid",
+        value: "abc",
+        path: "/",
+        secure: true,
+        expires: 0,
+        http_only: false,
+        include_subdomains: false,
+    })
+    out.push(BrowserCookieRecord {
+        host: "API.Example.com",
+        name: "tok",
+        value: "xyz",
+        path: "/private",
+        secure: true,
+        expires: 2000000000,
+        http_only: true,
+        include_subdomains: false,
+    })
+    out
+}
+
+priv fn keyring_profiles() -> Vec<BrowserProfile> {
+    let out: Vec<BrowserProfile> = []
+    out.push(BrowserProfile { id: "0", name: "Default", path: "/profiles/default", is_default: true })
+    out.push(BrowserProfile { id: "1", name: "Work", path: "/profiles/work", is_default: false })
+    out
+}
+
+priv fn working_reader(op: BrowserReaderOp) -> BrowserReaderReply {
+    match op {
+        .Profiles { .. } => .Profiles { profiles: base_profiles() },
+        .Cookies { .. } => .Records { records: base_records() },
+    }
+}
+
+priv fn keyring_reader(op: BrowserReaderOp) -> BrowserReaderReply {
+    match op {
+        .Profiles { .. } => .Profiles { profiles: keyring_profiles() },
+        .Cookies { browser, profile, keyring, container } => {
+            if browser == .Chrome
+                && profile.id == "1"
+                && keyring is .Some(.GnomeKeyring)
+                && container is .Some("Work") {
+                let records: Vec<BrowserCookieRecord> = []
+                records.push(BrowserCookieRecord {
+                    host: "example.com",
+                    name: "auth",
+                    value: "token-value",
+                    path: "/",
+                    secure: true,
+                    expires: 0,
+                    http_only: true,
+                    include_subdomains: false,
+                })
+                return .Records { records }
+            }
+            .Failed { message: "unexpected keyring reader request" }
+        },
+    }
+}
+
+priv fn missing_browser_reader(op: BrowserReaderOp) -> BrowserReaderReply {
+    match op {
+        .Profiles { browser } => .MissingBrowser { browser },
+        .Cookies { browser, .. } => .MissingBrowser { browser },
+    }
+}
+
+priv fn missing_profile_reader(op: BrowserReaderOp) -> BrowserReaderReply {
+    match op {
+        .Profiles { .. } => .Profiles { profiles: base_profiles() },
+        .Cookies { browser, profile, .. } => .MissingProfile { browser, profile: profile.id.clone() },
+    }
+}
+
+priv fn locked_reader(op: BrowserReaderOp) -> BrowserReaderReply {
+    match op {
+        .Profiles { .. } => .Profiles { profiles: base_profiles() },
+        .Cookies { browser, .. } => .LockedStore { browser },
+    }
+}
+
+priv fn secret_failure_reader(op: BrowserReaderOp) -> BrowserReaderReply {
+    match op {
+        .Profiles { .. } => .Profiles { profiles: base_profiles() },
+        .Cookies { .. } => .Failed { message: "token=SECRET123 could not read cookie store" },
+    }
+}
+
+priv fn malformed_records_reader(op: BrowserReaderOp) -> BrowserReaderReply {
+    match op {
+        .Profiles { .. } => .Profiles { profiles: base_profiles() },
+        .Cookies { .. } => {
+            let records: Vec<BrowserCookieRecord> = []
+            records.push(BrowserCookieRecord {
+                host: "example.com",
+                name: "sid",
+                value: "SECRETVALUE;bad",
+                path: "/",
+                secure: false,
+                expires: 0,
+                http_only: false,
+                include_subdomains: false,
+            })
+            .Records { records }
+        },
+    }
+}
+
+priv fn unexpected_reader(op: BrowserReaderOp) -> BrowserReaderReply {
+    match op {
+        .Profiles { .. } => .Profiles {
+            profiles: keyring_profiles(),
+        },
+        .Cookies { browser, .. } => .Profiles { profiles: keyring_profiles() },
+    }
+}
+
+test "P34 browser cookie source spec parses browser keyring profile and container" {
+    let chrome = parse_browser_cookie_source("chrome")?
+    assert chrome.browser == .Chrome
+    assert chrome.keyring.is_none()
+    assert chrome.profile.is_none()
+    assert chrome.container.is_none()
+
+    let custom = parse_browser_cookie_source(" Chrome+gnomekeyring:Profile 1::Work ")?
+    assert custom.browser == .Chrome
+    assert custom.keyring == .Some(.GnomeKeyring)
+    assert custom.profile == .Some("Profile 1")
+    assert custom.container == .Some("Work")
+
+    let firefox = parse_browser_cookie_source("FIREFOX+basic:/tmp/firefox profile")?
+    assert firefox.browser == .Firefox
+    assert firefox.keyring == .Some(.Basic)
+    assert firefox.profile == .Some("/tmp/firefox profile")
+
+    let path = parse_browser_cookie_source("chromium:C:\\Users\\me::Default")?
+    assert path.browser == .Chromium
+    assert path.profile == .Some("C:\\Users\\me")
+    assert path.container == .Some("Default")
+
+    assert source_error("").kind == .InvalidSource
+    assert source_error("   ").kind == .InvalidSource
+    assert source_error("chrome\n").kind == .InvalidSource
+    assert source_error("chrome:").kind == .InvalidProfile
+    assert source_error("chrome::").kind == .InvalidContainer
+    assert source_error("chrome::one::two").kind == .InvalidContainer
+    assert source_error("unknown").kind == .InvalidBrowser
+    assert source_error("chrome+unknown").kind == .InvalidKeyring
+    assert source_error("chrome+").kind == .InvalidKeyring
+    assert source_error("chrome+a+b").kind == .InvalidKeyring
+    assert source_error(repeated('a', MAX_SOURCE_BYTES + 1)).kind == .InvalidSource
+    let long_profile = "chrome:${repeated('a', MAX_PROFILE_BYTES + 1)}"
+    assert source_error(long_profile).kind == .InvalidProfile
+    let long_container = "chrome::${repeated('a', MAX_CONTAINER_BYTES + 1)}"
+    assert source_error(long_container).kind == .InvalidContainer
+}
+
+test "P34 browser profile selection validates stores and resolves selectors" {
+    let profiles = base_profiles()
+    assert select_profile(profiles, .None)?.id == "default"
+    assert select_profile(profiles, .Some("1"))?.name == "Work"
+    assert select_profile(profiles, .Some("work"))?.id == "1"
+    assert select_profile(profiles, .Some("PLAY"))?.id == "2"
+    assert select_profile(profiles, .Some("/profiles/play"))?.id == "2"
+    assert select_profile(profiles, .Some(" 1 "))?.id == "1"
+
+    let none: Vec<BrowserProfile> = []
+    assert profile_error(none, .None).kind == .ProfileNotFound
+    assert profile_error(profiles, .Some("missing")).kind == .ProfileNotFound
+    assert profile_error(profiles, .Some("")).kind == .InvalidProfile
+    assert profile_error(profiles, .Some("bad\nname")).kind == .InvalidProfile
+
+    let no_default: Vec<BrowserProfile> = []
+    no_default.push(BrowserProfile { id: "a", name: "A", path: "/a", is_default: false })
+    no_default.push(BrowserProfile { id: "b", name: "B", path: "/b", is_default: false })
+    assert select_profile(no_default, .None)?.id == "a"
+
+    let duplicate_ids: Vec<BrowserProfile> = []
+    duplicate_ids.push(BrowserProfile { id: "a", name: "A", path: "/a", is_default: true })
+    duplicate_ids.push(BrowserProfile { id: "a", name: "B", path: "/b", is_default: false })
+    assert profile_error(duplicate_ids, .None).kind == .InvalidProfile
+
+    let ambiguous_names: Vec<BrowserProfile> = []
+    ambiguous_names.push(BrowserProfile { id: "a", name: "Personal", path: "/a", is_default: true })
+    ambiguous_names.push(BrowserProfile { id: "b", name: "personal", path: "/b", is_default: false })
+    assert profile_error(ambiguous_names, .Some("PERSONAL")).kind == .InvalidProfile
+
+    let multiple_defaults: Vec<BrowserProfile> = []
+    multiple_defaults.push(BrowserProfile { id: "a", name: "A", path: "/a", is_default: true })
+    multiple_defaults.push(BrowserProfile { id: "b", name: "B", path: "/b", is_default: true })
+    assert profile_error(multiple_defaults, .None).kind == .InvalidProfile
+
+    let invalid_fields: Vec<BrowserProfile> = []
+    invalid_fields.push(BrowserProfile { id: "a", name: "bad\nname", path: "/a", is_default: true })
+    assert profile_error(invalid_fields, .None).kind == .InvalidProfile
+
+    let many: Vec<BrowserProfile> = []
+    let i: u64 = 0
+    while i <= MAX_PROFILES {
+        many.push(BrowserProfile {
+            id: "profile-${i}",
+            name: "Profile ${i}",
+            path: "/profiles/${i}",
+            is_default: false,
+        })
+        i += 1
+    }
+    assert profile_error(many, .None).kind == .TooManyProfiles
+}
+
+test "P34 browser cookie import uses reader boundary and converts records" {
+    let source = parse_browser_cookie_source("brave")?
+    let imported = import_browser_cookies(source, working_reader)?
+    assert imported.browser == .Brave
+    assert imported.profile.id == "default"
+    assert imported.cookies.cookies.len() == 2
+    let first = imported.cookies.cookies[0].clone()
+    assert first.domain == "example.com"
+    assert first.include_subdomains
+    assert first.secure && first.http_only == false
+    assert first.name == "sid" && first.value == "abc"
+    let second = imported.cookies.cookies[1].clone()
+    assert second.domain == "api.example.com"
+    assert second.path == "/private"
+    assert second.http_only
+    assert second.expires == 2000000000
+
+    let base = app.request.resolve_options(app.options.parse([])?, .None, .None)?
+    let with_cookies = app.request.RequestOptions {
+        headers: base.headers,
+        cookies: imported.cookies.clone(),
+        netrc: base.netrc,
+        proxy: base.proxy,
+        geo_bypass: base.geo_bypass,
+        geo_country: base.geo_country,
+        geo_ip_block: base.geo_ip_block,
+        force_ip: base.force_ip,
+        tls: base.tls,
+    }
+    let per_request: Vec<(str, str)> = []
+    let headers = app.request.request_headers(with_cookies, "https://api.example.com/private/page", per_request, 50)?
+    let cookie_value = "none"
+    for (name, value) in headers {
+        if name == "Cookie" {
+            cookie_value = value.clone()
+        }
+    }
+    assert cookie_value == "sid=abc; tok=xyz"
+
+    let keyring_source = parse_browser_cookie_source("chrome+gnomekeyring:1::Work")?
+    let keyring_import = import_browser_cookies(keyring_source, keyring_reader)?
+    assert keyring_import.profile.id == "1"
+    assert keyring_import.cookies.cookies.len() == 1
+    assert keyring_import.cookies.cookies[0].value == "token-value"
+}
+
+test "P34 browser cookie reader errors are typed and redacted" {
+    let source = parse_browser_cookie_source("chrome")?
+    let missing_browser = import_error(source, missing_browser_reader)
+    assert missing_browser.kind == .BrowserNotFound
+    assert missing_browser.message.contains("chrome")
+
+    let missing_profile = import_error(source, missing_profile_reader)
+    assert missing_profile.kind == .ProfileNotFound
+    assert missing_profile.message.contains("Default")
+
+    let locked = import_error(source, locked_reader)
+    assert locked.kind == .LockedStore
+    assert locked.message.contains("locked")
+
+    let failed = import_error(source, secret_failure_reader)
+    assert failed.kind == .ReaderFailed
+    assert failed.message.contains("failed to read browser cookies")
+    assert !failed.message.contains("SECRET123")
+
+    let unexpected = import_error(source, unexpected_reader)
+    assert unexpected.kind == .ReaderFailed
+    assert unexpected.message.contains("profiles")
+}
+
+test "P34 malformed browser records fail closed and bounded" {
+    let records = base_records()
+    let jar = records_to_cookie_jar(records)?
+    assert jar.cookies.len() == 2
+
+    let bad_value: Vec<BrowserCookieRecord> = []
+    bad_value.push(BrowserCookieRecord {
+        host: "example.com",
+        name: "sid",
+        value: "SECRETVALUE;bad",
+        path: "/",
+        secure: false,
+        expires: 0,
+        http_only: false,
+        include_subdomains: false,
+    })
+    let value_err = jar_error(bad_value)
+    assert value_err.kind == .InvalidRecord
+    assert value_err.message.contains("record 1")
+    assert !value_err.message.contains("SECRETVALUE")
+
+    let bad_name: Vec<BrowserCookieRecord> = []
+    bad_name.push(BrowserCookieRecord {
+        host: "example.com",
+        name: "bad name",
+        value: "value",
+        path: "/",
+        secure: false,
+        expires: 0,
+        http_only: false,
+        include_subdomains: false,
+    })
+    assert jar_error(bad_name).kind == .InvalidRecord
+
+    let bad_domain: Vec<BrowserCookieRecord> = []
+    bad_domain.push(BrowserCookieRecord {
+        host: "",
+        name: "sid",
+        value: "value",
+        path: "/",
+        secure: false,
+        expires: 0,
+        http_only: false,
+        include_subdomains: false,
+    })
+    assert jar_error(bad_domain).kind == .InvalidRecord
+
+    let oversized: Vec<BrowserCookieRecord> = []
+    oversized.push(BrowserCookieRecord {
+        host: "example.com",
+        name: "sid",
+        value: repeated('a', MAX_COOKIE_FIELD_BYTES + 1),
+        path: "/",
+        secure: false,
+        expires: 0,
+        http_only: false,
+        include_subdomains: false,
+    })
+    assert jar_error(oversized).kind == .InvalidRecord
+
+    let many: Vec<BrowserCookieRecord> = []
+    let i: u64 = 0
+    while i <= MAX_COOKIE_RECORDS {
+        many.push(BrowserCookieRecord {
+            host: "example.com",
+            name: "c${i}",
+            value: "v",
+            path: "/",
+            secure: false,
+            expires: 0,
+            http_only: false,
+            include_subdomains: false,
+        })
+        i += 1
+    }
+    assert jar_error(many).kind == .TooManyCookies
+
+    let source = parse_browser_cookie_source("chrome")?
+    let malformed = import_error(source, malformed_records_reader)
+    assert malformed.kind == .InvalidRecord
+    assert !malformed.message.contains("SECRETVALUE")
+}
