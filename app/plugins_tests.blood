@@ -1,0 +1,639 @@
+namespace app.plugins
+
+priv fn expected_plugin_error() -> PluginError {
+    PluginError { kind: .InvalidName, plugin: "", message: "expected failure" }
+}
+
+priv fn strict_error_on(move base: app.extractors.ExtractorRegistry, plugin: Plugin) -> PluginError {
+    let host = empty_host(move base)
+    try {
+        let _ = register_plugin(mut host, plugin)?
+        expected_plugin_error()
+    } catch {
+        e => e
+    }
+}
+
+priv fn strict_error(plugin: Plugin) -> PluginError {
+    strict_error_on(move app.extractors.builtin_registry(), plugin)
+}
+
+priv fn has_failure(failures: [PluginError], name: str, kind: PluginErrorKind) -> bool {
+    for failure in failures {
+        if failure.plugin == name && failure.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn failure_message(failures: [PluginError], name: str) -> str {
+    for failure in failures {
+        if failure.plugin == name {
+            return failure.message.clone()
+        }
+    }
+    ""
+}
+
+priv fn always_match(target: app.targets.Target) -> bool {
+    let _ = target
+    true
+}
+
+priv fn never_match(target: app.targets.Target) -> bool {
+    let _ = target
+    false
+}
+
+priv fn extract_unused(input: app.extractors.ExtractionInput) -> std.Result<app.extractors.ExtractedMedia, app.extractors.ExtractError> {
+    let _ = input
+    .Err { error: app.extractors.ExtractError { kind: .NoMedia, message: "unused extractor" } }
+}
+
+priv fn tie_media(key: str, label: str, url: str) -> app.extractors.ExtractedMedia {
+    app.extractors.ExtractedMedia {
+        extractor_key: key.clone(),
+        extractor: label.clone(),
+        id: "${key}-id",
+        title: .Some("Tie"),
+        webpage_url: url.clone(),
+        formats: [app.extractors.ExtractedFormat {
+            format_id: "${key}-1",
+            url: "https://cdn.example/${key}.mp4",
+            ext: .Some("mp4"),
+            protocol: "http",
+            mime_type: .Some("video/mp4"),
+        }],
+    }
+}
+
+priv fn extract_tie_high(input: app.extractors.ExtractionInput) -> std.Result<app.extractors.ExtractedMedia, app.extractors.ExtractError> {
+    .Ok { value: tie_media("tie-high", "Tie High", input.url) }
+}
+
+priv fn extract_tie_alpha(input: app.extractors.ExtractionInput) -> std.Result<app.extractors.ExtractedMedia, app.extractors.ExtractError> {
+    .Ok { value: tie_media("tie-alpha", "Tie Alpha", input.url) }
+}
+
+priv fn extract_tie_beta(input: app.extractors.ExtractionInput) -> std.Result<app.extractors.ExtractedMedia, app.extractors.ExtractError> {
+    .Ok { value: tie_media("tie-beta", "Tie Beta", input.url) }
+}
+
+priv fn extract_good(input: app.extractors.ExtractionInput) -> std.Result<app.extractors.ExtractedMedia, app.extractors.ExtractError> {
+    .Ok { value: tie_media("good-key", "Good", input.url) }
+}
+
+priv fn extract_survivor(input: app.extractors.ExtractionInput) -> std.Result<app.extractors.ExtractedMedia, app.extractors.ExtractError> {
+    .Ok { value: tie_media("survivor-key", "Survivor", input.url) }
+}
+
+priv fn register_tie_high(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "tie-high",
+        name: "Tie High",
+        priority: 1,
+        matches: always_match,
+        extract: extract_tie_high,
+    }] }
+}
+
+priv fn register_tie_alpha(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "tie-alpha",
+        name: "Tie Alpha",
+        priority: 1,
+        matches: always_match,
+        extract: extract_tie_alpha,
+    }] }
+}
+
+priv fn register_tie_beta(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "tie-beta",
+        name: "Tie Beta",
+        priority: 1,
+        matches: always_match,
+        extract: extract_tie_beta,
+    }] }
+}
+
+priv fn register_good(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "good-key",
+        name: "Good",
+        priority: 3,
+        matches: always_match,
+        extract: extract_good,
+    }] }
+}
+
+priv fn register_survivor(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "survivor-key",
+        name: "Survivor",
+        priority: 4,
+        matches: always_match,
+        extract: extract_survivor,
+    }] }
+}
+
+priv fn echo_context(move context: PluginContext) -> PluginRegistrationReply {
+    .Failed { message: "name=${context.name} version=${context.version} priority=${context.priority}" }
+}
+
+priv fn register_should_not_run(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Failed { message: "callback should not run" }
+}
+
+priv fn register_fail_secret(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Failed { message: "plugin boom token=SECRET_PLUGIN_TOKEN cookie=session=SECRET_PLUGIN_COOKIE" }
+}
+
+priv fn register_fail_long(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Failed { message: "token=SECRET_LONG_TOKEN ${"x".repeat(MAX_PLUGIN_ERROR_BYTES * 2)}" }
+}
+
+priv fn register_empty(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    let items: Vec<app.extractors.Extractor> = []
+    .Registered { extractors: items }
+}
+
+priv fn register_invalid_key(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "Bad Key",
+        name: "Bad Key",
+        priority: 0,
+        matches: never_match,
+        extract: extract_unused,
+    }] }
+}
+
+priv fn register_duplicate_generic(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "generic",
+        name: "Generic Duplicate",
+        priority: 0,
+        matches: never_match,
+        extract: extract_unused,
+    }] }
+}
+
+priv fn register_partial(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    let items: Vec<app.extractors.Extractor> = []
+    items.push(app.extractors.Extractor {
+        key: "partial-one",
+        name: "Partial One",
+        priority: 0,
+        matches: never_match,
+        extract: extract_unused,
+    })
+    items.push(app.extractors.Extractor {
+        key: "Bad Key",
+        name: "Partial Bad",
+        priority: 0,
+        matches: never_match,
+        extract: extract_unused,
+    })
+    .Registered { extractors: items }
+}
+
+priv fn register_dupe_within(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    let items: Vec<app.extractors.Extractor> = []
+    items.push(app.extractors.Extractor {
+        key: "dupe-same",
+        name: "Dupe A",
+        priority: 0,
+        matches: never_match,
+        extract: extract_unused,
+    })
+    items.push(app.extractors.Extractor {
+        key: "dupe-same",
+        name: "Dupe B",
+        priority: 0,
+        matches: never_match,
+        extract: extract_unused,
+    })
+    .Registered { extractors: items }
+}
+
+priv fn register_control_name(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "control-name",
+        name: "Bad\nName",
+        priority: 0,
+        matches: never_match,
+        extract: extract_unused,
+    }] }
+}
+
+priv fn register_bad_priority(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "bad-priority",
+        name: "Bad Priority",
+        priority: MAX_PLUGIN_PRIORITY + 1,
+        matches: never_match,
+        extract: extract_unused,
+    }] }
+}
+
+priv fn register_many(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    let items: Vec<app.extractors.Extractor> = []
+    let i: u64 = 0
+    while i <= MAX_PLUGIN_EXTRACTORS {
+        items.push(app.extractors.Extractor {
+            key: "many-${i}",
+            name: "Many",
+            priority: 0,
+            matches: never_match,
+            extract: extract_unused,
+        })
+        i += 1
+    }
+    .Registered { extractors: items }
+}
+
+priv fn register_context_keyed(move context: PluginContext) -> PluginRegistrationReply {
+    .Registered { extractors: [app.extractors.Extractor {
+        key: context.name.clone(),
+        name: context.name.clone(),
+        priority: 0,
+        matches: never_match,
+        extract: extract_unused,
+    }] }
+}
+
+priv fn extract_secret_failure(input: app.extractors.ExtractionInput) -> std.Result<app.extractors.ExtractedMedia, app.extractors.ExtractError> {
+    let _ = input
+    .Err { error: app.extractors.ExtractError {
+        kind: .NoMedia,
+        message: "plugin failed token=SECRET_EXTRACT cookie=session=SECRET_COOKIE",
+    } }
+}
+
+priv fn register_secret_failure_extractor(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "leaky",
+        name: "Leaky",
+        priority: 5,
+        matches: always_match,
+        extract: extract_secret_failure,
+    }] }
+}
+
+priv fn extract_bad_media(input: app.extractors.ExtractionInput) -> std.Result<app.extractors.ExtractedMedia, app.extractors.ExtractError> {
+    .Ok { value: app.extractors.ExtractedMedia {
+        extractor_key: "badmedia",
+        extractor: "Bad Media",
+        id: "bad-id",
+        title: .Some("Bad"),
+        webpage_url: input.url.clone(),
+        formats: [app.extractors.ExtractedFormat {
+            format_id: "bad-1",
+            url: "ftp://example.com/bad.mp4",
+            ext: .Some("mp4"),
+            protocol: "ftp",
+            mime_type: .None,
+        }],
+    } }
+}
+
+priv fn register_bad_media(move context: PluginContext) -> PluginRegistrationReply {
+    let _ = context
+    .Registered { extractors: [app.extractors.Extractor {
+        key: "badmedia",
+        name: "Bad Media",
+        priority: 6,
+        matches: always_match,
+        extract: extract_bad_media,
+    }] }
+}
+
+priv fn base_with_count(count: u64) -> app.extractors.ExtractorRegistry fails { app.extractors.ExtractError } {
+    let registry = app.extractors.empty_registry()
+    let i: u64 = 0
+    while i < count {
+        app.extractors.register(mut registry, app.extractors.Extractor {
+            key: "base-${i}",
+            name: "Base",
+            priority: 0,
+            matches: never_match,
+            extract: extract_unused,
+        })?
+        i += 1
+    }
+    registry
+}
+
+priv fn url_target(url: str) -> app.targets.Target {
+    app.targets.Target {
+        original: url.clone(),
+        canonical: url.clone(),
+        kind: .Url,
+        id: "",
+    }
+}
+
+priv fn make_input(url: str) -> app.extractors.ExtractionInput {
+    app.extractors.ExtractionInput {
+        url: url.clone(),
+        content_type: .None,
+        body: "<html></html>",
+    }
+}
+
+priv fn page_error(
+    extractor: app.extractors.Extractor,
+    input: app.extractors.ExtractionInput,
+) -> app.extractors.ExtractError {
+    try {
+        let _ = app.extractors.extract_page(extractor, input)?
+        app.extractors.ExtractError { kind: .NoMedia, message: "expected failure" }
+    } catch {
+        e => e
+    }
+}
+
+test "P35 plugin loading orders deterministically and passes validated context" {
+    let plugins: Vec<Plugin> = []
+    plugins.push(Plugin {
+        name: "beta",
+        version: "1.0.0",
+        priority: 5,
+        register: register_tie_beta,
+    })
+    plugins.push(Plugin {
+        name: "high",
+        version: "2.0.0",
+        priority: 10,
+        register: register_tie_high,
+    })
+    plugins.push(Plugin {
+        name: "alpha",
+        version: "1.0.0",
+        priority: 5,
+        register: register_tie_alpha,
+    })
+    let host = load_plugins(move app.extractors.builtin_registry(), move plugins)
+    assert host.failures.is_empty()
+    assert host.plugins.len() == 3
+    assert host.plugins[0].name == "high"
+    assert host.plugins[1].name == "alpha"
+    assert host.plugins[2].name == "beta"
+    assert host.plugins[0].extractor_keys == ["tie-high"]
+    assert host.plugins[1].extractor_keys == ["tie-alpha"]
+    assert host.plugins[2].extractor_keys == ["tie-beta"]
+    assert host.extractors.extractors.len() == 4
+
+    let target = url_target("https://example.com/clip")
+    let routed = app.extractors.route(host.extractors, target)?
+    assert routed.key == "tie-high"
+    let media = app.extractors.extract_page(routed, make_input("https://example.com/clip"))?
+    assert media.extractor_key == "tie-high"
+    assert media.extractor == "Tie High"
+    assert media.id == "tie-high-id"
+
+    let context_plugins: Vec<Plugin> = []
+    context_plugins.push(Plugin {
+        name: "ctx",
+        version: "3.4.5",
+        priority: 7,
+        register: echo_context,
+    })
+    let context_host = load_plugins(move app.extractors.builtin_registry(), move context_plugins)
+    assert context_host.plugins.is_empty()
+    assert context_host.failures.len() == 1
+    let context_failure = context_host.failures[0]
+    assert context_failure.kind == .PluginFailed
+    assert context_failure.plugin == "ctx"
+    assert context_failure.message.contains("name=ctx")
+    assert context_failure.message.contains("version=3.4.5")
+    assert context_failure.message.contains("priority=7")
+}
+
+test "P35 plugin failures are isolated, atomic, and redacted" {
+    let plugins: Vec<Plugin> = []
+    plugins.push(Plugin { name: "good", version: "1.0.0", priority: 0, register: register_good })
+    plugins.push(Plugin { name: "badsecret", version: "1.0.0", priority: 0, register: register_fail_secret })
+    plugins.push(Plugin { name: "empty", version: "1.0.0", priority: 0, register: register_empty })
+    plugins.push(Plugin { name: "badkey", version: "1.0.0", priority: 0, register: register_invalid_key })
+    plugins.push(Plugin { name: "dupekey", version: "1.0.0", priority: 0, register: register_duplicate_generic })
+    plugins.push(Plugin { name: "partial", version: "1.0.0", priority: 0, register: register_partial })
+    plugins.push(Plugin { name: "dupewithin", version: "1.0.0", priority: 0, register: register_dupe_within })
+    plugins.push(Plugin { name: "controlname", version: "1.0.0", priority: 0, register: register_control_name })
+    plugins.push(Plugin { name: "badpriority", version: "1.0.0", priority: 0, register: register_bad_priority })
+    plugins.push(Plugin { name: "longfail", version: "1.0.0", priority: 0, register: register_fail_long })
+    plugins.push(Plugin { name: "good", version: "1.0.0", priority: 0, register: register_survivor })
+    plugins.push(Plugin { name: "survivor", version: "1.0.0", priority: 0, register: register_survivor })
+
+    let host = load_plugins(move app.extractors.builtin_registry(), move plugins)
+    assert host.plugins.len() == 2
+    assert host.plugins[0].name == "good"
+    assert host.plugins[1].name == "survivor"
+    assert host.extractors.extractors.len() == 3
+    assert host.failures.len() == 10
+    assert has_failure(host.failures, "badsecret", .PluginFailed)
+    assert has_failure(host.failures, "empty", .InvalidContribution)
+    assert has_failure(host.failures, "badkey", .InvalidContribution)
+    assert has_failure(host.failures, "dupekey", .DuplicateExtractor)
+    assert has_failure(host.failures, "partial", .InvalidContribution)
+    assert has_failure(host.failures, "dupewithin", .DuplicateExtractor)
+    assert has_failure(host.failures, "controlname", .InvalidContribution)
+    assert has_failure(host.failures, "badpriority", .InvalidContribution)
+    assert has_failure(host.failures, "good", .DuplicatePlugin)
+    assert has_failure(host.failures, "longfail", .PluginFailed)
+
+    let secret_message = failure_message(host.failures, "badsecret")
+    assert secret_message.contains("plugin boom")
+    assert secret_message.contains("[REDACTED]")
+    assert !secret_message.contains("SECRET_PLUGIN_TOKEN")
+    assert !secret_message.contains("SECRET_PLUGIN_COOKIE")
+
+    let long_message = failure_message(host.failures, "longfail")
+    assert long_message.len() <= MAX_PLUGIN_ERROR_BYTES
+    assert !long_message.contains("SECRET_LONG_TOKEN")
+
+    let partial_seen = false
+    let dupe_seen = false
+    for extractor in host.extractors.extractors {
+        if extractor.key == "partial-one" {
+            partial_seen = true
+        }
+        if extractor.key == "dupe-same" {
+            dupe_seen = true
+        }
+    }
+    assert !partial_seen
+    assert !dupe_seen
+}
+
+test "P35 strict registration rejects invalid metadata and enforces caps atomically" {
+    let empty_name = strict_error(Plugin { name: "", version: "1.0.0", priority: 0, register: register_should_not_run })
+    assert empty_name.kind == .InvalidName
+    let uppercase = strict_error(Plugin { name: "Bad", version: "1.0.0", priority: 0, register: register_should_not_run })
+    assert uppercase.kind == .InvalidName
+    let spaced = strict_error(Plugin { name: "bad name", version: "1.0.0", priority: 0, register: register_should_not_run })
+    assert spaced.kind == .InvalidName
+    let long_name = strict_error(Plugin {
+        name: "a".repeat(MAX_PLUGIN_NAME_BYTES + 1),
+        version: "1.0.0",
+        priority: 0,
+        register: register_should_not_run,
+    })
+    assert long_name.kind == .InvalidName
+    let secret_name = strict_error(Plugin {
+        name: "token=SECRET_NAME",
+        version: "1.0.0",
+        priority: 0,
+        register: register_should_not_run,
+    })
+    assert secret_name.kind == .InvalidName
+    assert !secret_name.plugin.contains("SECRET_NAME")
+    assert !secret_name.message.contains("callback should not run")
+
+    let empty_version = strict_error(Plugin { name: "p", version: "", priority: 0, register: register_should_not_run })
+    assert empty_version.kind == .InvalidVersion
+    let spaced_version = strict_error(Plugin { name: "p", version: "1 0", priority: 0, register: register_should_not_run })
+    assert spaced_version.kind == .InvalidVersion
+    let control_version = strict_error(Plugin { name: "p", version: "1\n0", priority: 0, register: register_should_not_run })
+    assert control_version.kind == .InvalidVersion
+    let long_version = strict_error(Plugin {
+        name: "p",
+        version: "1".repeat(MAX_PLUGIN_VERSION_BYTES + 1),
+        priority: 0,
+        register: register_should_not_run,
+    })
+    assert long_version.kind == .InvalidVersion
+
+    let low_priority = strict_error(Plugin {
+        name: "p",
+        version: "1.0.0",
+        priority: MIN_PLUGIN_PRIORITY - 1,
+        register: register_should_not_run,
+    })
+    assert low_priority.kind == .InvalidPriority
+    let high_priority = strict_error(Plugin {
+        name: "p",
+        version: "1.0.0",
+        priority: MAX_PLUGIN_PRIORITY + 1,
+        register: register_should_not_run,
+    })
+    assert high_priority.kind == .InvalidPriority
+
+    let many = strict_error(Plugin {
+        name: "many",
+        version: "1.0.0",
+        priority: 0,
+        register: register_many,
+    })
+    assert many.kind == .TooManyExtractors
+
+    let full_base = base_with_count(app.extractors.MAX_EXTRACTORS)?
+    let overflow = strict_error_on(move full_base, Plugin {
+        name: "overflow",
+        version: "1.0.0",
+        priority: 0,
+        register: register_context_keyed,
+    })
+    assert overflow.kind == .TooManyExtractors
+
+    let host = empty_host(move app.extractors.builtin_registry())
+    let partial_err = try {
+        let _ = register_plugin(mut host, Plugin {
+            name: "partial",
+            version: "1.0.0",
+            priority: 0,
+            register: register_partial,
+        })?
+        expected_plugin_error()
+    } catch {
+        e => e
+    }
+    assert partial_err.kind == .InvalidContribution
+    assert host.plugins.is_empty()
+    assert host.failures.is_empty()
+    assert host.extractors.extractors.len() == 1
+
+    register_plugin(mut host, Plugin {
+        name: "single",
+        version: "1.0.0-beta+meta",
+        priority: 0,
+        register: register_good,
+    })?
+    assert host.plugins.len() == 1
+    assert host.plugins[0].name == "single"
+    assert host.extractors.extractors.len() == 2
+
+    let batch: Vec<Plugin> = []
+    let i: u64 = 0
+    while i <= MAX_PLUGINS {
+        batch.push(Plugin {
+            name: "p${i}",
+            version: "1.0.0",
+            priority: 0,
+            register: register_context_keyed,
+        })
+        i += 1
+    }
+    let batch_host = load_plugins(move app.extractors.builtin_registry(), move batch)
+    assert batch_host.plugins.len() == MAX_PLUGINS
+    assert batch_host.failures.len() == 1
+    assert batch_host.failures[0].kind == .TooManyPlugins
+    assert batch_host.failures[0].message.contains("${MAX_PLUGINS}")
+    assert batch_host.extractors.extractors.len() == 1 + MAX_PLUGINS
+}
+
+test "P35 plugin extractor output stays within extraction limits and never leaks secrets" {
+    let host = empty_host(move app.extractors.builtin_registry())
+    register_plugin(mut host, Plugin {
+        name: "leaky",
+        version: "1.0.0",
+        priority: 0,
+        register: register_secret_failure_extractor,
+    })?
+    register_plugin(mut host, Plugin {
+        name: "badmedia",
+        version: "1.0.0",
+        priority: 0,
+        register: register_bad_media,
+    })?
+    assert host.plugins.len() == 2
+    assert host.extractors.extractors.len() == 3
+
+    let target = url_target("https://example.com/clip")
+    let routed = app.extractors.route(host.extractors, target)?
+    assert routed.key == "badmedia"
+    let invalid_media = page_error(routed, make_input("https://example.com/clip"))
+    assert invalid_media.kind == .InvalidMetadata
+    assert invalid_media.message.contains("http or https")
+
+    let leaky = app.extractors.Extractor {
+        key: "leaky",
+        name: "Leaky",
+        priority: 5,
+        matches: always_match,
+        extract: extract_secret_failure,
+    }
+    let leaky_error = page_error(leaky, make_input("https://example.com/clip"))
+    assert leaky_error.kind == .NoMedia
+    assert leaky_error.message.contains("[REDACTED]")
+    assert !leaky_error.message.contains("SECRET_EXTRACT")
+    assert !leaky_error.message.contains("SECRET_COOKIE")
+}
