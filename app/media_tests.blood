@@ -1,190 +1,216 @@
 namespace app.media
 
 test "merge remux recode and extract-audio plans are deterministic" {
-    let merge = plan_merge("/in/video.mp4", "/in/audio.m4a", "/out/final.mp4")?
-    assert merge.operation == .Merge
-    assert merge.output_path == "/out/final.mp4"
-    assert merge.temp_path == "/out/final.mp4.yt-blood.part.mp4"
-    assert merge.concat_list_path is .None
-    assert merge.concat_list_content is .None
-    assert merge.args == [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        "/in/video.mp4",
-        "-i",
-        "/in/audio.m4a",
-        "-c",
-        "copy",
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "/out/final.mp4.yt-blood.part.mp4",
-    ]
+    provide { std.sys.MemFs } {
+        let merge = plan_merge("/in/video.mp4", "/in/audio.m4a", "/out/final.mp4")?
+        assert merge.operation == .Merge
+        assert merge.output_path == "/out/final.mp4"
+        assert merge.work_dir == "/out/final.mp4.yt-blood.work"
+        assert merge.temp_path == "/out/final.mp4.yt-blood.work/output.mp4"
+        assert merge.concat_list_path is .None
+        assert merge.concat_list_content is .None
+        assert merge.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            "/in/video.mp4",
+            "-i",
+            "/in/audio.m4a",
+            "-c",
+            "copy",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "/out/final.mp4.yt-blood.work/output.mp4",
+        ]
 
-    let remux = plan_remux("/in/video.webm", "/out/final.mkv")?
-    assert remux.operation == .Remux
-    assert remux.args == [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        "/in/video.webm",
-        "-map",
-        "0",
-        "-c",
-        "copy",
-        "/out/final.mkv.yt-blood.part.mkv",
-    ]
+        let remux = plan_remux("/in/video.webm", "/out/final.mkv")?
+        assert remux.operation == .Remux
+        assert remux.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            "/in/video.webm",
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "/out/final.mkv.yt-blood.work/output.mkv",
+        ]
 
-    let recode = plan_recode("/in/video.webm", "/out/final.mp4", .H264, .Aac)?
-    assert recode.operation == .Recode { video_codec: .H264, audio_codec: .Aac }
-    assert recode.args == [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        "/in/video.webm",
-        "-c:v",
-        "libx264",
-        "-c:a",
-        "aac",
-        "/out/final.mp4.yt-blood.part.mp4",
-    ]
+        let recode = plan_recode("/in/video.webm", "/out/final.mp4", .H264, .Aac)?
+        assert recode.operation == .Recode { video_codec: .H264, audio_codec: .Aac }
+        assert recode.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            "/in/video.webm",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "/out/final.mp4.yt-blood.work/output.mp4",
+        ]
 
-    let extract = plan_extract_audio("/in/video.mp4", "/out/audio.mp3", .Mp3, .Some(192))?
-    assert extract.operation == .ExtractAudio { audio_codec: .Mp3, bitrate_kbps: .Some(192) }
-    assert extract.args == [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        "/in/video.mp4",
-        "-vn",
-        "-c:a",
-        "libmp3lame",
-        "-b:a",
-        "192k",
-        "/out/audio.mp3.yt-blood.part.mp3",
-    ]
+        let extract = plan_extract_audio("/in/video.mp4", "/out/audio.mp3", .Mp3, .Some(192))?
+        assert extract.operation == .ExtractAudio { audio_codec: .Mp3, bitrate_kbps: .Some(192) }
+        assert extract.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            "/in/video.mp4",
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            "/out/audio.mp3.yt-blood.work/output.mp3",
+        ]
 
-    let extract_copy = plan_extract_audio("/in/video.m4a", "/out/audio.m4a", .Copy, .None)?
-    assert extract_copy.args == [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        "/in/video.m4a",
-        "-vn",
-        "-c:a",
-        "copy",
-        "/out/audio.m4a.yt-blood.part.m4a",
-    ]
+        let extract_copy = plan_extract_audio("/in/video.m4a", "/out/audio.m4a", .Copy, .None)?
+        assert extract_copy.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            "/in/video.m4a",
+            "-vn",
+            "-c:a",
+            "copy",
+            "/out/audio.m4a.yt-blood.work/output.m4a",
+        ]
 
-    let extract_opus = plan_extract_audio("/in/video.webm", "/out/audio.opus", .Opus, .None)?
-    assert extract_opus.args == [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        "/in/video.webm",
-        "-vn",
-        "-c:a",
-        "libopus",
-        "/out/audio.opus.yt-blood.part.opus",
-    ]
+        let extract_opus = plan_extract_audio("/in/video.webm", "/out/audio.opus", .Opus, .None)?
+        assert extract_opus.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            "/in/video.webm",
+            "-vn",
+            "-c:a",
+            "libopus",
+            "/out/audio.opus.yt-blood.work/output.opus",
+        ]
+    }
 }
 
 test "concat plan builds an escaped list and rejects mixed or unsafe inputs" {
-    let plan = plan_concat(["/in/ep 1's.mp4", "/in/ep2.mp4"], "/out/merged.mp4")?
-    assert plan.operation == .Concat
-    assert plan.output_path == "/out/merged.mp4"
-    assert plan.temp_path == "/out/merged.mp4.yt-blood.part.mp4"
-    assert plan.concat_list_path.is_some()
-    let list_path = plan.concat_list_path ?? ""
-    assert list_path == "/out/merged.mp4.yt-blood.concat.txt"
-    assert plan.concat_list_content.is_some()
-    let content = plan.concat_list_content ?? ""
-    assert content == "file '/in/ep 1'\\''s.mp4'\nfile '/in/ep2.mp4'\n"
-    assert plan.args == [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        "/out/merged.mp4.yt-blood.concat.txt",
-        "-c",
-        "copy",
-        "/out/merged.mp4.yt-blood.part.mp4",
-    ]
+    provide { std.sys.MemFs } {
+        let plan = plan_concat(["/in/ep 1's.mp4", "/in/ep2 #\\cut.mp4"], "/out/merged.mp4")?
+        assert plan.operation == .Concat
+        assert plan.output_path == "/out/merged.mp4"
+        assert plan.work_dir == "/out/merged.mp4.yt-blood.work"
+        assert plan.temp_path == "/out/merged.mp4.yt-blood.work/output.mp4"
+        assert plan.concat_list_path.is_some()
+        let list_path = plan.concat_list_path ?? ""
+        assert list_path == "/out/merged.mp4.yt-blood.work/concat.txt"
+        assert plan.concat_list_content.is_some()
+        let content = plan.concat_list_content ?? ""
+        assert content == "file '/in/ep 1'\\''s.mp4'\nfile '/in/ep2 #\\cut.mp4'\n"
+        assert plan.args == [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            "/out/merged.mp4.yt-blood.work/concat.txt",
+            "-c",
+            "copy",
+            "/out/merged.mp4.yt-blood.work/output.mp4",
+        ]
 
-    let single_failed = try {
-        let _ = plan_concat(["/in/only.mp4"], "/out/merged.mp4")?
-        false
-    } catch {
-        e => e.kind == .InvalidPlan,
-    }
-    assert single_failed
+        let (stem, ext) = split_extension("/in/archive.2026\\clip", "input")?
+        assert stem == "/in/archive"
+        assert ext == "2026\\clip"
 
-    let mixed_failed = try {
-        let _ = plan_concat(["/in/a.mp4", "/in/b.webm"], "/out/merged.mp4")?
-        false
-    } catch {
-        e => e.kind == .InvalidPlan,
-    }
-    assert mixed_failed
+        let single_failed = try {
+            let _ = plan_concat(["/in/only.mp4"], "/out/merged.mp4")?
+            false
+        } catch {
+            e => e.kind == .InvalidPlan,
+        }
+        assert single_failed
 
-    let same_path_failed = try {
-        let _ = plan_remux("/out/same.mp4", "/out/same.mp4")?
-        false
-    } catch {
-        e => e.kind == .InvalidPath,
-    }
-    assert same_path_failed
+        let mixed_failed = try {
+            let _ = plan_concat(["/in/a.mp4", "/in/b.webm"], "/out/merged.mp4")?
+            false
+        } catch {
+            e => e.kind == .InvalidPlan,
+        }
+        assert mixed_failed
 
-    let option_failed = try {
-        let _ = plan_merge("-video.mp4", "/in/audio.m4a", "/out/final.mp4")?
-        false
-    } catch {
-        e => e.kind == .InvalidPath,
-    }
-    assert option_failed
+        let same_path_failed = try {
+            let _ = plan_remux("/out/same.mp4", "/out/same.mp4")?
+            false
+        } catch {
+            e => e.kind == .InvalidPath,
+        }
+        assert same_path_failed
 
-    let no_ext_failed = try {
-        let _ = plan_remux("/in/video.mp4", "/out/no-extension")?
-        false
-    } catch {
-        e => e.kind == .InvalidPlan,
-    }
-    assert no_ext_failed
+        let option_failed = try {
+            let _ = plan_merge("-video.mp4", "/in/audio.m4a", "/out/final.mp4")?
+            false
+        } catch {
+            e => e.kind == .InvalidPath,
+        }
+        assert option_failed
 
-    let bitrate_copy_failed = try {
-        let _ = plan_extract_audio("/in/video.mp4", "/out/audio.m4a", .Copy, .Some(128))?
-        false
-    } catch {
-        e => e.kind == .InvalidPlan,
-    }
-    assert bitrate_copy_failed
+        let no_ext_failed = try {
+            let _ = plan_remux("/in/video.mp4", "/out/no-extension")?
+            false
+        } catch {
+            e => e.kind == .InvalidPlan,
+        }
+        assert no_ext_failed
 
-    let bitrate_bounds_failed = try {
-        let _ = plan_extract_audio("/in/video.mp4", "/out/audio.mp3", .Mp3, .Some(4))?
-        false
-    } catch {
-        e => e.kind == .InvalidPlan,
+        let bitrate_copy_failed = try {
+            let _ = plan_extract_audio("/in/video.mp4", "/out/audio.m4a", .Copy, .Some(128))?
+            false
+        } catch {
+            e => e.kind == .InvalidPlan,
+        }
+        assert bitrate_copy_failed
+
+        let bitrate_bounds_failed = try {
+            let _ = plan_extract_audio("/in/video.mp4", "/out/audio.mp3", .Mp3, .Some(4))?
+            false
+        } catch {
+            e => e.kind == .InvalidPlan,
+        }
+        assert bitrate_bounds_failed
     }
-    assert bitrate_bounds_failed
+}
+
+test "concat list resolves relative inputs against the working directory" {
+    provide { std.sys.Host } {
+        let plan = plan_concat(["clips/ep 1's.mp4", "clips/ep2.mp4"], "out/merged.mp4")?
+        let first = std.path.resolve("clips/ep 1's.mp4")?
+        let second = std.path.resolve("clips/ep2.mp4")?
+        assert first.starts_with("/")
+        assert second.starts_with("/")
+        assert plan.temp_path == "out/merged.mp4.yt-blood.work/output.mp4"
+        let list_path = plan.concat_list_path ?? ""
+        assert list_path == "out/merged.mp4.yt-blood.work/concat.txt"
+        let escaped_first = first.replace("'", r#"'\''"#)
+        let content = plan.concat_list_content ?? ""
+        assert content == "file '${escaped_first}'\nfile '${second}'\n"
+    }
 }
 
 test "fake runner executes each planned operation and publishes staged output" {
@@ -198,6 +224,24 @@ test "fake runner executes each planned operation and publishes staged output" {
             { op => match op {
                 .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
                 .Run { req } => {
+                    assert req.args == [
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        "/video.mp4",
+                        "-i",
+                        "/audio.m4a",
+                        "-c",
+                        "copy",
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "1:a:0",
+                        "/out/merged.mp4.yt-blood.work/output.mp4",
+                    ]
                     let temp = req.args[req.args.len() - 1].clone()
                     let _ = std.sys.Fs.write(temp, std.bytes.of_str("merged")) ?? ()
                     .Exited { status: 0, stdout: "", stderr: "" }
@@ -208,7 +252,7 @@ test "fake runner executes each planned operation and publishes staged output" {
         assert merge_result.bytes_written == 6
         assert merge_result.temp_cleaned
         assert std.sys.Fs.read_text("/out/merged.mp4")? == "merged"
-        assert !std.sys.Fs.exists("/out/merged.mp4.yt-blood.part.mp4")?
+        assert !std.sys.Fs.exists("/out/merged.mp4.yt-blood.work")?
 
         let concat = plan_concat(["/part1.mp4", "/part2.mp4"], "/out/concat.mp4")?
         let list_seen: bool = false
@@ -220,8 +264,24 @@ test "fake runner executes each planned operation and publishes staged output" {
             { op => match op {
                 .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
                 .Run { req } => {
-                    list_seen = std.sys.Fs.exists("/out/concat.mp4.yt-blood.concat.txt") ?? false
-                    list_text = std.sys.Fs.read_text("/out/concat.mp4.yt-blood.concat.txt") ?? ""
+                    assert req.args == [
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        "/out/concat.mp4.yt-blood.work/concat.txt",
+                        "-c",
+                        "copy",
+                        "/out/concat.mp4.yt-blood.work/output.mp4",
+                    ]
+                    list_seen = std.sys.Fs.exists("/out/concat.mp4.yt-blood.work/concat.txt") ?? false
+                    list_text = std.sys.Fs.read_text("/out/concat.mp4.yt-blood.work/concat.txt") ?? ""
                     let temp = req.args[req.args.len() - 1].clone()
                     let _ = std.sys.Fs.write(temp, std.bytes.of_str("concatenated")) ?? ()
                     .Exited { status: 0, stdout: "", stderr: "" }
@@ -233,8 +293,7 @@ test "fake runner executes each planned operation and publishes staged output" {
         assert concat_result.final_path == "/out/concat.mp4"
         assert concat_result.bytes_written == 12
         assert std.sys.Fs.read_text("/out/concat.mp4")? == "concatenated"
-        assert !std.sys.Fs.exists("/out/concat.mp4.yt-blood.concat.txt")?
-        assert !std.sys.Fs.exists("/out/concat.mp4.yt-blood.part.mp4")?
+        assert !std.sys.Fs.exists("/out/concat.mp4.yt-blood.work")?
 
         let remux = plan_remux("/in/video.webm", "/out/remux.mkv")?
         let remux_result = execute_plan(
@@ -244,6 +303,20 @@ test "fake runner executes each planned operation and publishes staged output" {
             { op => match op {
                 .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
                 .Run { req } => {
+                    assert req.args == [
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        "/in/video.webm",
+                        "-map",
+                        "0",
+                        "-c",
+                        "copy",
+                        "/out/remux.mkv.yt-blood.work/output.mkv",
+                    ]
                     let temp = req.args[req.args.len() - 1].clone()
                     let _ = std.sys.Fs.write(temp, std.bytes.of_str("remuxed")) ?? ()
                     .Exited { status: 0, stdout: "", stderr: "" }
@@ -253,6 +326,7 @@ test "fake runner executes each planned operation and publishes staged output" {
         assert remux_result.final_path == "/out/remux.mkv"
         assert remux_result.bytes_written == 7
         assert std.sys.Fs.read_text("/out/remux.mkv")? == "remuxed"
+        assert !std.sys.Fs.exists("/out/remux.mkv.yt-blood.work")?
 
         let recode = plan_recode("/in/video.webm", "/out/recode.mp4", .H264, .Aac)?
         let recode_result = execute_plan(
@@ -262,6 +336,20 @@ test "fake runner executes each planned operation and publishes staged output" {
             { op => match op {
                 .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
                 .Run { req } => {
+                    assert req.args == [
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        "/in/video.webm",
+                        "-c:v",
+                        "libx264",
+                        "-c:a",
+                        "aac",
+                        "/out/recode.mp4.yt-blood.work/output.mp4",
+                    ]
                     let temp = req.args[req.args.len() - 1].clone()
                     let _ = std.sys.Fs.write(temp, std.bytes.of_str("recoded")) ?? ()
                     .Exited { status: 0, stdout: "", stderr: "" }
@@ -271,6 +359,7 @@ test "fake runner executes each planned operation and publishes staged output" {
         assert recode_result.final_path == "/out/recode.mp4"
         assert recode_result.bytes_written == 7
         assert std.sys.Fs.read_text("/out/recode.mp4")? == "recoded"
+        assert !std.sys.Fs.exists("/out/recode.mp4.yt-blood.work")?
 
         let extract = plan_extract_audio("/in/video.mp4", "/out/audio.mp3", .Mp3, .Some(192))?
         let extract_result = execute_plan(
@@ -280,6 +369,21 @@ test "fake runner executes each planned operation and publishes staged output" {
             { op => match op {
                 .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
                 .Run { req } => {
+                    assert req.args == [
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        "/in/video.mp4",
+                        "-vn",
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "192k",
+                        "/out/audio.mp3.yt-blood.work/output.mp3",
+                    ]
                     let temp = req.args[req.args.len() - 1].clone()
                     let _ = std.sys.Fs.write(temp, std.bytes.of_str("audio")) ?? ()
                     .Exited { status: 0, stdout: "", stderr: "" }
@@ -289,6 +393,7 @@ test "fake runner executes each planned operation and publishes staged output" {
         assert extract_result.final_path == "/out/audio.mp3"
         assert extract_result.bytes_written == 5
         assert std.sys.Fs.read_text("/out/audio.mp3")? == "audio"
+        assert !std.sys.Fs.exists("/out/audio.mp3.yt-blood.work")?
     }
 }
 
@@ -327,13 +432,29 @@ test "fake runner failure cleans temps and preserves inputs and existing output"
         }
         assert failed
         assert calls == 1
-        assert seen_args[0] == "-nostdin"
-        assert seen_args[seen_args.len() - 1] == "/out.1.mp4.yt-blood.part.mp4"
+        assert seen_args == [
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            "/video.mp4",
+            "-i",
+            "/audio.m4a",
+            "-c",
+            "copy",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "/out.1.mp4.yt-blood.work/output.mp4",
+        ]
         assert std.sys.Fs.read_text("/out.mp4")? == "existing-final"
         assert std.sys.Fs.read_text("/video.mp4")? == "video-bytes"
         assert std.sys.Fs.read_text("/audio.m4a")? == "audio-bytes"
         assert !std.sys.Fs.exists("/out.mp4.1.mp4")?
-        assert !std.sys.Fs.exists("/out.1.mp4.yt-blood.part.mp4")?
+        assert !std.sys.Fs.exists("/out.1.mp4.yt-blood.work")?
     }
 }
 
@@ -353,8 +474,8 @@ test "concat failure and cancellation clean both list and output staging files" 
                 { op => match op {
                     .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
                     .Run { req } => {
-                        list_seen = std.sys.Fs.exists("/out/concat.mp4.yt-blood.concat.txt") ?? false
-                        list_text = std.sys.Fs.read_text("/out/concat.mp4.yt-blood.concat.txt") ?? ""
+                        list_seen = std.sys.Fs.exists("/out/concat.mp4.yt-blood.work/concat.txt") ?? false
+                        list_text = std.sys.Fs.read_text("/out/concat.mp4.yt-blood.work/concat.txt") ?? ""
                         let temp = req.args[req.args.len() - 1].clone()
                         let _ = std.sys.Fs.write(temp, std.bytes.of_str("partial")) ?? ()
                         .Exited { status: 1, stdout: "", stderr: "concat failed" }
@@ -369,8 +490,7 @@ test "concat failure and cancellation clean both list and output staging files" 
         assert list_seen
         assert list_text == "file '/a.mp4'\nfile '/b.mp4'\n"
         assert !std.sys.Fs.exists("/out/concat.mp4")?
-        assert !std.sys.Fs.exists("/out/concat.mp4.yt-blood.concat.txt")?
-        assert !std.sys.Fs.exists("/out/concat.mp4.yt-blood.part.mp4")?
+        assert !std.sys.Fs.exists("/out/concat.mp4.yt-blood.work")?
         assert std.sys.Fs.read_text("/a.mp4")? == "a"
         assert std.sys.Fs.read_text("/b.mp4")? == "b"
 
@@ -395,7 +515,7 @@ test "concat failure and cancellation clean both list and output staging files" 
         }
         assert cancelled
         assert !std.sys.Fs.exists("/out/cancelled.mp4")?
-        assert !std.sys.Fs.exists("/out/cancelled.mp4.yt-blood.part.mp4")?
+        assert !std.sys.Fs.exists("/out/cancelled.mp4.yt-blood.work")?
         assert std.sys.Fs.read_text("/a.mp4")? == "a"
     }
 }
@@ -426,7 +546,7 @@ test "output collision refuses overwrite and optional suffix preserves existing 
         assert blocked
         assert calls == 0
         assert std.sys.Fs.read_text("/out.mp4")? == "existing"
-        assert !std.sys.Fs.exists("/out.mp4.yt-blood.part.mp4")?
+        assert !std.sys.Fs.exists("/out.mp4.yt-blood.work")?
 
         let suffix_options = MediaOptions {
             allow_collision_suffix: true,
@@ -439,6 +559,20 @@ test "output collision refuses overwrite and optional suffix preserves existing 
             { op => match op {
                 .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
                 .Run { req } => {
+                    assert req.args == [
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        "/in.mp4",
+                        "-map",
+                        "0",
+                        "-c",
+                        "copy",
+                        "/out.1.mp4.yt-blood.work/output.mp4",
+                    ]
                     let temp = req.args[req.args.len() - 1].clone()
                     let _ = std.sys.Fs.write(temp, std.bytes.of_str("new-output")) ?? ()
                     .Exited { status: 0, stdout: "", stderr: "" }
@@ -449,7 +583,7 @@ test "output collision refuses overwrite and optional suffix preserves existing 
         assert result.bytes_written == 10
         assert std.sys.Fs.read_text("/out.mp4")? == "existing"
         assert std.sys.Fs.read_text("/out.1.mp4")? == "new-output"
-        assert !std.sys.Fs.exists("/out.1.mp4.yt-blood.part.mp4")?
+        assert !std.sys.Fs.exists("/out.1.mp4.yt-blood.work")?
     }
 }
 
@@ -477,10 +611,11 @@ test "publish refuses a race-created final file and stale staging is not overwri
         }
         assert raced
         assert std.sys.Fs.read_text("/out/race.mp4")? == "racer"
-        assert !std.sys.Fs.exists("/out/race.mp4.yt-blood.part.mp4")?
+        assert !std.sys.Fs.exists("/out/race.mp4.yt-blood.work")?
         assert std.sys.Fs.read_text("/in.mp4")? == "input"
 
-        std.sys.Fs.write("/out/busy.mp4.yt-blood.part.mp4", std.bytes.of_str("busy-temp"))?
+        std.sys.Fs.create_dir_mode("/out/busy.mp4.yt-blood.work", 448)?
+        std.sys.Fs.write("/out/busy.mp4.yt-blood.work/output.mp4", std.bytes.of_str("busy-temp"))?
         let busy_plan = plan_remux("/in.mp4", "/out/busy.mp4")?
         let busy_blocked = try {
             let _ = execute_plan(
@@ -497,10 +632,11 @@ test "publish refuses a race-created final file and stale staging is not overwri
             e => e.kind == .Collision,
         }
         assert busy_blocked
-        assert std.sys.Fs.read_text("/out/busy.mp4.yt-blood.part.mp4")? == "busy-temp"
+        assert std.sys.Fs.read_text("/out/busy.mp4.yt-blood.work/output.mp4")? == "busy-temp"
         assert !std.sys.Fs.exists("/out/busy.mp4")?
 
-        std.sys.Fs.write("/out/list-busy.mp4.yt-blood.concat.txt", std.bytes.of_str("busy-list"))?
+        std.sys.Fs.create_dir_mode("/out/list-busy.mp4.yt-blood.work", 448)?
+        std.sys.Fs.write("/out/list-busy.mp4.yt-blood.work/concat.txt", std.bytes.of_str("busy-list"))?
         let list_plan = plan_concat(["/in.mp4", "/in.mp4"], "/out/list-busy.mp4")?
         let list_blocked = try {
             let _ = execute_plan(
@@ -517,8 +653,7 @@ test "publish refuses a race-created final file and stale staging is not overwri
             e => e.kind == .Collision,
         }
         assert list_blocked
-        assert std.sys.Fs.read_text("/out/list-busy.mp4.yt-blood.concat.txt")? == "busy-list"
-        assert !std.sys.Fs.exists("/out/list-busy.mp4.yt-blood.part.mp4")?
+        assert std.sys.Fs.read_text("/out/list-busy.mp4.yt-blood.work/concat.txt")? == "busy-list"
         assert !std.sys.Fs.exists("/out/list-busy.mp4")?
     }
 }

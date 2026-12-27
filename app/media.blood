@@ -54,6 +54,7 @@ pub struct MediaPlan {
     pub operation: MediaOperation
     pub inputs: Vec<str>
     pub output_path: str
+    pub work_dir: str
     pub temp_path: str
     pub concat_list_path: Option<str> = .None
     pub concat_list_content: Option<str> = .None
@@ -133,7 +134,7 @@ priv fn split_extension(path: str, label: str) -> (str, str) fails { MediaError 
     let i: u64 = 0
     while i < path.len() {
         let b = path.byte(i)
-        if b == '/' || b == '\\' {
+        if b == '/' {
             basename_start = i + 1
             last_dot = .None
         } else if b == '.' {
@@ -179,6 +180,17 @@ priv fn concat_list_content(inputs: [str]) -> str {
         out = "${out}file '${escaped}'\n"
     }
     out
+}
+
+priv fn resolve_concat_input(path: str) -> str needs { std.sys.Fs } fails { MediaError } {
+    if std.path.OsPath.from_str(path).is_absolute() {
+        return path.clone()
+    }
+    try {
+        std.path.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => fail media_error(.Io, "could not resolve concat input path"),
+    }
 }
 
 priv fn validate_operation_inputs(operation: MediaOperation, inputs: [str]) fails { MediaError } {
@@ -286,7 +298,7 @@ priv fn build_plan(
     operation: MediaOperation,
     input_paths: [str],
     output_path: str,
-) -> MediaPlan fails { MediaError } {
+) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
     let safe_output = validate_plan_path(output_path, "output")?
     let safe_inputs: Vec<str> = Vec.with_capacity(input_paths.len())
     for input in input_paths {
@@ -300,7 +312,13 @@ priv fn build_plan(
         }
     }
     let (_, ext) = split_extension(safe_output, "output")?
-    let temp_path = validate_plan_path("${safe_output}.yt-blood.part.${ext}", "temporary output")?
+    let work_dir = validate_plan_path("${safe_output}.yt-blood.work", "temporary work directory")?
+    for input in safe_inputs {
+        if std.path.normalize(input) == std.path.normalize(work_dir) {
+            fail media_error(.InvalidPath, "temporary work directory path must differ from input paths")
+        }
+    }
+    let temp_path = validate_plan_path("${work_dir}/output.${ext}", "temporary output")?
     for input in safe_inputs {
         if std.path.normalize(input) == std.path.normalize(temp_path) {
             fail media_error(.InvalidPath, "temporary output path must differ from input paths")
@@ -309,7 +327,7 @@ priv fn build_plan(
     let list_path: Option<str> = match operation {
         .Concat => {
             let candidate = validate_plan_path(
-                "${safe_output}.yt-blood.concat.txt",
+                "${work_dir}/concat.txt",
                 "temporary concat list",
             )?
             if std.path.normalize(candidate) == normalized_output {
@@ -325,7 +343,13 @@ priv fn build_plan(
         _ => .None,
     }
     let list_content: Option<str> = match operation {
-        .Concat => .Some(concat_list_content(safe_inputs)),
+        .Concat => {
+            let resolved_inputs: Vec<str> = Vec.with_capacity(safe_inputs.len())
+            for input in safe_inputs {
+                resolved_inputs.push(resolve_concat_input(input)?)
+            }
+            .Some(concat_list_content(resolved_inputs))
+        },
         _ => .None,
     }
     let args = try {
@@ -337,6 +361,7 @@ priv fn build_plan(
         operation,
         inputs: safe_inputs.clone(),
         output_path: safe_output,
+        work_dir,
         temp_path,
         concat_list_path: list_path.clone(),
         concat_list_content: list_content,
@@ -344,15 +369,22 @@ priv fn build_plan(
     }
 }
 
-pub fn plan_merge(video_path: str, audio_path: str, output_path: str) -> MediaPlan fails { MediaError } {
+pub fn plan_merge(
+    video_path: str,
+    audio_path: str,
+    output_path: str,
+) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
     build_plan(.Merge, [video_path.clone(), audio_path.clone()], output_path)?
 }
 
-pub fn plan_concat(input_paths: [str], output_path: str) -> MediaPlan fails { MediaError } {
+pub fn plan_concat(
+    input_paths: [str],
+    output_path: str,
+) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
     build_plan(.Concat, input_paths, output_path)?
 }
 
-pub fn plan_remux(input_path: str, output_path: str) -> MediaPlan fails { MediaError } {
+pub fn plan_remux(input_path: str, output_path: str) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
     build_plan(.Remux, [input_path.clone()], output_path)?
 }
 
@@ -361,7 +393,7 @@ pub fn plan_recode(
     output_path: str,
     video_codec: VideoCodec,
     audio_codec: AudioCodec,
-) -> MediaPlan fails { MediaError } {
+) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
     build_plan(.Recode { video_codec, audio_codec }, [input_path.clone()], output_path)?
 }
 
@@ -370,7 +402,7 @@ pub fn plan_extract_audio(
     output_path: str,
     audio_codec: AudioCodec,
     bitrate_kbps: Option<u64>,
-) -> MediaPlan fails { MediaError } {
+) -> MediaPlan needs { std.sys.Fs } fails { MediaError } {
     build_plan(.ExtractAudio { audio_codec, bitrate_kbps }, [input_path.clone()], output_path)?
 }
 
@@ -410,11 +442,20 @@ priv fn choose_final_path(base: str, options: MediaOptions) -> str needs { std.s
     fail media_error(.Collision, "could not find a free output path")
 }
 
-priv fn reserve_temp(
-    path: str,
-    label: str,
-    mut created_temps: Vec<str>,
-) -> () needs { std.sys.Fs } fails { MediaError } {
+priv fn create_work_dir(path: str) -> () needs { std.sys.Fs } fails { MediaError } {
+    try {
+        std.sys.Fs.create_dir_mode(path, 448)?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.Exists {
+                fail media_error(.Collision, "temporary work directory already exists")
+            }
+            fail media_error(.Io, "could not create temporary work directory")
+        },
+    }
+}
+
+priv fn reserve_file(path: str, label: str) -> () needs { std.sys.Fs } fails { MediaError } {
     let fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew)?
     } catch {
@@ -425,11 +466,10 @@ priv fn reserve_temp(
             fail media_error(.Io, "could not create ${label}")
         },
     }
-    created_temps.push(path.clone())
     std.sys.Fs.close_quiet(move fd)
 }
 
-priv fn cleanup_path(path: str) -> bool needs { std.sys.Fs } {
+priv fn cleanup_work_dir(path: str) -> bool needs { std.sys.Fs } {
     let exists = try {
         std.sys.Fs.exists(path)?
     } catch {
@@ -439,21 +479,11 @@ priv fn cleanup_path(path: str) -> bool needs { std.sys.Fs } {
         return true
     }
     try {
-        std.sys.Fs.remove(path)?
+        std.sys.Fs.remove_tree(path)?
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
-}
-
-priv fn cleanup_temps(paths: Vec<str>) -> bool needs { std.sys.Fs } {
-    let ok = true
-    for path in paths {
-        if !cleanup_path(path) {
-            ok = false
-        }
-    }
-    ok
 }
 
 priv fn publish_temp(temp_path: str, final_path: str) -> () needs { std.sys.Fs } fails { MediaError } {
@@ -476,11 +506,13 @@ priv fn execute_effective(
     runner_options: app.ffmpeg.RunnerOptions,
     runner: (app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome,
 ) -> MediaResult needs { std.sys.Fs } fails { MediaError } {
-    let created_temps: Vec<str> = []
+    let created_dir: Option<str> = .None
     let result = try {
-        reserve_temp(plan.temp_path, "temporary output", mut created_temps)?
+        create_work_dir(plan.work_dir)?
+        created_dir = .Some(plan.work_dir.clone())
+        reserve_file(plan.temp_path, "temporary output")?
         if plan.concat_list_path is .Some(list_path) {
-            reserve_temp(list_path, "temporary concat list", mut created_temps)?
+            reserve_file(list_path, "temporary concat list")?
             let content = plan.concat_list_content ?? ""
             try {
                 std.sys.write_text(list_path, content)?
@@ -493,15 +525,17 @@ priv fn execute_effective(
         } catch {
             e => fail map_ffmpeg_error(e),
         }
-        publish_temp(plan.temp_path, plan.output_path)?
         let bytes_written = try {
-            std.sys.Fs.stat(plan.output_path)?.len
+            std.sys.Fs.stat(plan.temp_path)?.len
         } catch {
-            std.sys.IoError { .. } => fail media_error(.Io, "could not inspect finalized media output"),
+            std.sys.IoError { .. } => fail media_error(.Io, "could not inspect staged media output"),
         }
-        if !cleanup_temps(created_temps) {
+        publish_temp(plan.temp_path, plan.output_path)?
+        if !cleanup_work_dir(plan.work_dir) {
+            created_dir = .None
             fail media_error(.Io, "media output finalized but temporary cleanup failed")
         }
+        created_dir = .None
         MediaResult {
             operation: plan.operation,
             final_path: plan.output_path.clone(),
@@ -510,7 +544,10 @@ priv fn execute_effective(
         }
     } catch {
         e => {
-            let cleaned = cleanup_temps(created_temps)
+            let cleaned = match created_dir {
+                .Some(dir) => cleanup_work_dir(dir),
+                .None => true,
+            }
             if cleaned {
                 fail e
             } else {

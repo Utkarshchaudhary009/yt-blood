@@ -96,9 +96,11 @@ validated argv builders (path builders reject every ffmpeg protocol prefix and
 all builders reject control bytes), bounded output capture, timeout/cancel
 handling, and redacted diagnostics. P30 adds deterministic merge, concat,
 remux, recode, and extract-audio plans plus staged fake-runner execution:
-sibling staging files reserved with `ReadWriteCreateNew`, no-replace hard-link
-publication, collision suffixes, escaped concat lists, input preservation, and
-temporary cleanup on failure or cancellation.
+exclusive 0700 sibling work directories with staging files reserved via
+`ReadWriteCreateNew`, no-replace hard-link publication, collision suffixes,
+escaped concat lists with working-directory-resolved inputs, input
+preservation, and temporary cleanup attempted on failure or cancellation, with
+cleanup failures surfaced as errors.
 Templates, format selection, playlist selection, P16 metadata-output helpers,
 P17 extractor helpers, P18-P24 YouTube helpers, P25-P26 transcript helpers, and
 P27-P30 manifest/fragment/ffmpeg/media helpers are not wired to live network extraction yet; the CLI validates P16 options, print templates,
