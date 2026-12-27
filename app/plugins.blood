@@ -1,0 +1,336 @@
+namespace app.plugins
+
+@derive(Eq, Show)
+pub struct PluginContext {
+    pub name: str
+    pub version: str
+    pub priority: i64
+}
+
+pub struct Plugin {
+    pub name: str
+    pub version: str
+    pub priority: i64 = 0
+    pub register: fn(move PluginContext) -> PluginRegistrationReply
+}
+
+pub enum PluginRegistrationReply {
+    Registered { extractors: Vec<app.extractors.Extractor> }
+    Failed { message: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PluginErrorKind {
+    InvalidName
+    InvalidVersion
+    InvalidPriority
+    DuplicatePlugin
+    PluginFailed
+    InvalidContribution
+    DuplicateExtractor
+    TooManyPlugins
+    TooManyExtractors
+}
+
+@derive(Eq, Show)
+pub struct PluginError {
+    pub kind: PluginErrorKind
+    pub plugin: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct LoadedPlugin {
+    pub name: str
+    pub version: str
+    pub priority: i64
+    pub extractor_keys: Vec<str>
+}
+
+pub struct PluginHost {
+    pub extractors: app.extractors.ExtractorRegistry
+    pub plugins: Vec<LoadedPlugin>
+    pub failures: Vec<PluginError>
+}
+
+priv struct IndexedPlugin {
+    index: u64
+    plugin: Plugin
+}
+
+pub const MAX_PLUGINS: u64 = 32
+pub const MAX_PLUGIN_NAME_BYTES: u64 = 64
+pub const MAX_PLUGIN_VERSION_BYTES: u64 = 32
+pub const MAX_PLUGIN_EXTRACTORS: u64 = 16
+pub const MAX_PLUGIN_ERROR_BYTES: u64 = 512
+pub const MIN_PLUGIN_PRIORITY: i64 = -1000000
+pub const MAX_PLUGIN_PRIORITY: i64 = 1000000
+
+priv fn has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sanitize_controls(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn clip(text: str) -> str {
+    let sanitized = sanitize_controls(text)
+    let redacted = app.errors.redact(sanitized)
+    if redacted.len() > MAX_PLUGIN_ERROR_BYTES {
+        let cut = redacted.floor_char_boundary(MAX_PLUGIN_ERROR_BYTES)
+        return redacted[..cut].clone()
+    }
+    redacted
+}
+
+priv fn plugin_error(plugin_name: str, kind: PluginErrorKind, message: str) -> PluginError {
+    PluginError {
+        kind,
+        plugin: clip(plugin_name),
+        message: clip(message),
+    }
+}
+
+priv fn valid_plugin_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_PLUGIN_NAME_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let lower = b >= 'a' && b <= 'z'
+        let digit = b >= '0' && b <= '9'
+        let separator = b == '.' || b == '_' || b == '-'
+        if i == 0 {
+            if !(lower || digit) {
+                return false
+            }
+        } else if !(lower || digit || separator) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn valid_plugin_version(version: str) -> bool {
+    if version.is_empty() || version.len() > MAX_PLUGIN_VERSION_BYTES {
+        return false
+    }
+    let has_alphanumeric = false
+    let i: u64 = 0
+    while i < version.len() {
+        let b = version.byte(i)
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit = b >= '0' && b <= '9'
+        let separator = b == '.' || b == '-' || b == '+' || b == '_'
+        if alpha || digit {
+            has_alphanumeric = true
+        } else if !separator {
+            return false
+        }
+        i += 1
+    }
+    has_alphanumeric
+}
+
+priv fn validate_plugin(plugin: Plugin) -> () fails { PluginError } {
+    if !valid_plugin_name(plugin.name) {
+        fail plugin_error(
+            plugin.name,
+            .InvalidName,
+            "plugin name must start with a lowercase letter or digit and use only lowercase letters, digits, '.', '_', or '-' up to ${MAX_PLUGIN_NAME_BYTES} bytes",
+        )
+    }
+    if !valid_plugin_version(plugin.version) {
+        fail plugin_error(
+            plugin.name,
+            .InvalidVersion,
+            "plugin version must be non-empty ASCII alphanumeric with '.', '-', '+', or '_' separators up to ${MAX_PLUGIN_VERSION_BYTES} bytes",
+        )
+    }
+    if plugin.priority < MIN_PLUGIN_PRIORITY || plugin.priority > MAX_PLUGIN_PRIORITY {
+        fail plugin_error(
+            plugin.name,
+            .InvalidPriority,
+            "plugin priority must be between ${MIN_PLUGIN_PRIORITY} and ${MAX_PLUGIN_PRIORITY}",
+        )
+    }
+}
+
+priv fn validate_contribution(
+    extractor: app.extractors.Extractor,
+    plugin_name: str,
+    index: u64,
+) -> () fails { PluginError } {
+    if extractor.name.trim().is_empty() || has_control(extractor.name) {
+        fail plugin_error(
+            plugin_name,
+            .InvalidContribution,
+            "extractor contribution ${index} has an empty or control-containing name",
+        )
+    }
+    if extractor.priority < MIN_PLUGIN_PRIORITY || extractor.priority > MAX_PLUGIN_PRIORITY {
+        fail plugin_error(
+            plugin_name,
+            .InvalidContribution,
+            "extractor contribution ${index} priority is outside ${MIN_PLUGIN_PRIORITY}..${MAX_PLUGIN_PRIORITY}",
+        )
+    }
+}
+
+priv fn map_extract_error(kind: app.extractors.ExtractErrorKind) -> PluginErrorKind {
+    match kind {
+        .DuplicateExtractor => .DuplicateExtractor,
+        _ => .InvalidContribution,
+    }
+}
+
+pub fn empty_host(move base: app.extractors.ExtractorRegistry) -> PluginHost {
+    PluginHost {
+        extractors: base,
+        plugins: Vec.new(),
+        failures: Vec.new(),
+    }
+}
+
+pub fn register_plugin(mut host: PluginHost, plugin: Plugin) -> () fails { PluginError } {
+    validate_plugin(plugin)?
+    for existing in host.plugins {
+        if existing.name == plugin.name {
+            fail plugin_error(plugin.name, .DuplicatePlugin, "plugin '${plugin.name}' is already registered")
+        }
+    }
+    if host.plugins.len() >= MAX_PLUGINS {
+        fail plugin_error(plugin.name, .TooManyPlugins, "plugin host exceeds ${MAX_PLUGINS} plugins")
+    }
+    let context = PluginContext {
+        name: plugin.name.clone(),
+        version: plugin.version.clone(),
+        priority: plugin.priority,
+    }
+    let callback = plugin.register
+    let reply = callback(move context)
+    let extractors = match reply {
+        .Registered { extractors: items } => items,
+        .Failed { message } => fail plugin_error(plugin.name, .PluginFailed, message),
+    }
+    if extractors.is_empty() {
+        fail plugin_error(
+            plugin.name,
+            .InvalidContribution,
+            "plugin must register at least one extractor",
+        )
+    }
+    if extractors.len() > MAX_PLUGIN_EXTRACTORS {
+        fail plugin_error(
+            plugin.name,
+            .TooManyExtractors,
+            "plugin extractor contributions exceed ${MAX_PLUGIN_EXTRACTORS} entries",
+        )
+    }
+    let scratch = host.extractors.clone()
+    let keys: Vec<str> = Vec.new()
+    let index: u64 = 0
+    for extractor in move extractors {
+        index += 1
+        validate_contribution(extractor, plugin.name, index)?
+        if scratch.extractors.len() >= app.extractors.MAX_EXTRACTORS {
+            fail plugin_error(
+                plugin.name,
+                .TooManyExtractors,
+                "extractor registry exceeds ${app.extractors.MAX_EXTRACTORS} entries",
+            )
+        }
+        let key = extractor.key.clone()
+        try {
+            app.extractors.register(mut scratch, extractor)?
+        } catch {
+            e => fail plugin_error(
+                plugin.name,
+                map_extract_error(e.kind),
+                "extractor contribution ${index}: ${e.message}",
+            )
+        }
+        keys.push(key)
+    }
+    host.extractors = scratch
+    host.plugins.push(LoadedPlugin {
+        name: plugin.name.clone(),
+        version: plugin.version.clone(),
+        priority: plugin.priority,
+        extractor_keys: keys,
+    })
+}
+
+priv fn compare_plugins(a: IndexedPlugin, b: IndexedPlugin) -> std.Ordering {
+    if a.plugin.priority > b.plugin.priority {
+        .Less
+    } else if a.plugin.priority < b.plugin.priority {
+        .Greater
+    } else if a.plugin.name < b.plugin.name {
+        .Less
+    } else if a.plugin.name > b.plugin.name {
+        .Greater
+    } else if a.index < b.index {
+        .Less
+    } else if a.index > b.index {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn load_plugins(
+    move base: app.extractors.ExtractorRegistry,
+    move plugins: Vec<Plugin>,
+) -> PluginHost {
+    let host = empty_host(move base)
+    let indexed: Vec<IndexedPlugin> = []
+    let index: u64 = 0
+    for plugin in move plugins {
+        indexed.push(IndexedPlugin { index, plugin })
+        index += 1
+    }
+    indexed.sort_by(|a: IndexedPlugin, b: IndexedPlugin| -> std.Ordering {
+        compare_plugins(a, b)
+    })
+    let processed: u64 = 0
+    for item in indexed {
+        if processed >= MAX_PLUGINS {
+            host.failures.push(plugin_error(
+                "",
+                .TooManyPlugins,
+                "plugin batch exceeds ${MAX_PLUGINS} entries",
+            ))
+            break
+        }
+        processed += 1
+        try {
+            register_plugin(mut host, item.plugin)?
+        } catch {
+            e => host.failures.push(e)
+        }
+    }
+    host
+}
