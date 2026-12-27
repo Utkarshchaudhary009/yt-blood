@@ -315,10 +315,17 @@ priv fn normalize_mime_error_kind(raw: Option<str>) -> Option<ExtractErrorKind> 
 
 test "registry routes generic pages and reports unknown URLs" {
     let registry = builtin_registry()
-    assert registry.extractors.len() == 1
-    assert registry.extractors[0].key == "generic"
-    assert registry.extractors[0].name == "Generic"
-    assert registry.extractors[0].priority == 0
+    let generic_found = false
+    let i: u64 = 0
+    while i < registry.extractors.len() {
+        if registry.extractors[i].key == "generic" {
+            assert registry.extractors[i].name == "Generic"
+            assert registry.extractors[i].priority == 0
+            generic_found = true
+        }
+        i += 1
+    }
+    assert generic_found
 
     let target = make_url_target("https://example.com/watch/demo")
     let best = find_best(registry, target)

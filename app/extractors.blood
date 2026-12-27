@@ -2102,9 +2102,797 @@ priv fn generic_extractor() -> Extractor {
     }
 }
 
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_field2(value: std.json.Value, a: str, b: str) -> Option<std.json.Value> {
+    match json_field(value, a) {
+        .Some(found) => json_field(found, b),
+        .None => .None,
+    }
+}
+
+priv fn json_string(value: std.json.Value, key: str) -> Option<str> {
+    match json_field(value, key) {
+        .Some(.Str { value: found }) => .Some(found.clone()),
+        _ => .None,
+    }
+}
+
+priv fn json_u64_num(value: std.json.Value, key: str) -> Option<u64> {
+    match json_field(value, key) {
+        .Some(.Number { value: number }) => parse_u64_text(number.text),
+        .Some(.Str { value: found }) => parse_u64_text(found),
+        _ => .None,
+    }
+}
+
+priv fn json_string_or_num(value: std.json.Value, key: str) -> Option<str> {
+    match json_field(value, key) {
+        .Some(.Str { value: found }) => {
+            if found.trim().is_empty() {
+                .None
+            } else {
+                .Some(found.clone())
+            }
+        },
+        .Some(.Number { value: number }) => {
+            if number.text.is_empty() {
+                .None
+            } else {
+                .Some(number.text.clone())
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_list_field(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match json_field(value, key) {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn all_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_digit_byte(text.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < path.len() {
+        while i < path.len() && path.byte(i) == '/' {
+            i += 1
+        }
+        let start = i
+        while i < path.len() && path.byte(i) != '/' {
+            i += 1
+        }
+        if i > start {
+            out.push(path[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn require_html_input(input: ExtractionInput, label: str) -> () fails { ExtractError } {
+    if input.body.len() > MAX_HTML_BYTES {
+        fail extract_error(.ContentTooLarge, "${label} page exceeds ${MAX_HTML_BYTES} bytes")
+    }
+    if !is_html_content_type(input.content_type) {
+        fail extract_error(.InvalidContentType, "${label} page content type is not HTML")
+    }
+    if input.body.trim().is_empty() {
+        fail extract_error(.InvalidHtml, "${label} page body is empty")
+    }
+}
+
+priv fn parse_json_payload(raw: str, label: str) -> std.json.Value fails { ExtractError } {
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail extract_error(.InvalidHtml, "invalid ${label} JSON"),
+    }
+}
+
+priv fn embedded_json(body: str, marker: str, label: str) -> Option<str> fails { ExtractError } {
+    let pos = match find_literal(body, 0, marker) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let i = pos + marker.len()
+    while i < body.len() && is_space_byte(body.byte(i)) {
+        i += 1
+    }
+    if i >= body.len() {
+        fail extract_error(.InvalidHtml, "malformed ${label} payload")
+    }
+    let open = body.byte(i)
+    if open != '{' && open != '[' {
+        fail extract_error(.InvalidHtml, "malformed ${label} payload")
+    }
+    let start = i
+    let depth: i64 = 0
+    let in_string = false
+    let escaped = false
+    while i < body.len() {
+        let b = body.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+        } else if b == '{' || b == '[' {
+            depth += 1
+        } else if b == '}' || b == ']' {
+            depth -= 1
+            if depth == 0 {
+                return .Some(body[start..i + 1].clone())
+            }
+            if depth < 0 {
+                fail extract_error(.InvalidHtml, "malformed ${label} payload")
+            }
+        }
+        i += 1
+    }
+    fail extract_error(.InvalidHtml, "malformed ${label} payload")
+}
+
+priv fn vimeo_matches(target: app.targets.Target) -> bool {
+    if target.kind != .Url {
+        return false
+    }
+    let host = host_of(target.canonical)
+    host == "vimeo.com" || host == "www.vimeo.com" || host == "m.vimeo.com" || host == "player.vimeo.com"
+}
+
+priv fn vimeo_url_id(url: str) -> str fails { ExtractError } {
+    let host = host_of(url)
+    let segs = path_segments(path_of(url))
+    if host == "player.vimeo.com" {
+        if segs.len() == 2 && segs[0] == "video" && all_digits(segs[1]) {
+            return segs[1].clone()
+        }
+        fail extract_error(.UnsupportedUrl, "Vimeo player URLs must be https://player.vimeo.com/video/<numeric-id>")
+    }
+    if (host == "vimeo.com" || host == "www.vimeo.com" || host == "m.vimeo.com")
+        && segs.len() >= 1 && segs.len() <= 2 && all_digits(segs[0]) {
+        return segs[0].clone()
+    }
+    fail extract_error(.UnsupportedUrl, "Vimeo URLs must be https://vimeo.com/<numeric-id> or https://player.vimeo.com/video/<numeric-id>")
+}
+
+priv fn parse_vimeo(input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
+    require_html_input(input, "Vimeo")?
+    let url_id = vimeo_url_id(input.url)?
+    let raw = match embedded_json(input.body, "window.playerConfig = ", "Vimeo player config")? {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "Vimeo page did not contain player config"),
+    }
+    let root = parse_json_payload(raw, "Vimeo player config")?
+    if !root.is_object() {
+        fail extract_error(.InvalidMetadata, "Vimeo player config must be a JSON object")
+    }
+    let video = match json_field(root, "video") {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "Vimeo player config has no video data"),
+    }
+    if !video.is_object() {
+        fail extract_error(.InvalidMetadata, "Vimeo video data must be a JSON object")
+    }
+    let config_id = json_string_or_num(video, "id") ?? ""
+    if !config_id.is_empty() && config_id != url_id {
+        fail extract_error(.InvalidMetadata, "Vimeo player config id does not match the URL")
+    }
+    let raw_title = match json_string(video, "title") {
+        .Some(found) => found,
+        .None => fail extract_error(.InvalidMetadata, "Vimeo video title is missing"),
+    }
+    let title = match collapse_text(raw_title, "title")? {
+        .Some(found) => found,
+        .None => fail extract_error(.InvalidMetadata, "Vimeo video title is empty"),
+    }
+    let uploader: Option<str> = match json_field(video, "owner") {
+        .Some(owner) => match json_string(owner, "name") {
+            .Some(raw_name) => collapse_text(raw_name, "uploader")?,
+            .None => Option<str>.None,
+        },
+        .None => Option<str>.None,
+    }
+    let description: Option<str> = match json_string(video, "description") {
+        .Some(raw_description) => collapse_text(raw_description, "description")?,
+        .None => Option<str>.None,
+    }
+    let duration = json_u64_num(video, "duration")
+    let thumbnail_url: Option<str> = match json_string(video, "thumbnail_url") {
+        .Some(raw_thumb) => {
+            if raw_thumb.trim().is_empty() {
+                Option<str>.None
+            } else {
+                choose_url(input.url, .Some(raw_thumb.trim().clone()), "Vimeo thumbnail URL")?
+            }
+        },
+        .None => Option<str>.None,
+    }
+    let files = match json_field2(root, "request", "files") {
+        .Some(found) => found,
+        .None => match json_field(video, "files") {
+            .Some(found) => found,
+            .None => std.json.Value.Null,
+        },
+    }
+    let formats: Vec<ExtractedFormat> = []
+    match json_field(files, "progressive") {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                let item = items[i].clone()
+                if !item.is_object() {
+                    fail extract_error(.InvalidMetadata, "Vimeo progressive format must be an object")
+                }
+                let raw_url = match json_string(item, "url") {
+                    .Some(found) => found,
+                    .None => fail extract_error(.InvalidMetadata, "Vimeo progressive format URL is missing"),
+                }
+                let url = match choose_url(input.url, .Some(raw_url.trim().clone()), "Vimeo progressive URL")? {
+                    .Some(found) => found,
+                    .None => fail extract_error(.InvalidMetadata, "Vimeo progressive format URL is invalid"),
+                }
+                let mime: Option<str> = match json_string(item, "mime") {
+                    .Some(raw_mime) => normalize_mime(.Some(raw_mime))?,
+                    .None => Option<str>.None,
+                }
+                let ext = match mime.clone() {
+                    .Some(found) => match mime_to_ext(found) {
+                        .Some(found_ext) => found_ext,
+                        .None => "mp4",
+                    },
+                    .None => "mp4",
+                }
+                let width: Option<u64> = match json_u64_num(item, "width") {
+                    .Some(found) => if found > 0 { Option<u64>.Some(found) } else { Option<u64>.None },
+                    .None => Option<u64>.None,
+                }
+                let height: Option<u64> = match json_u64_num(item, "height") {
+                    .Some(found) => if found > 0 { Option<u64>.Some(found) } else { Option<u64>.None },
+                    .None => Option<u64>.None,
+                }
+                let format_id = "progressive-${formats.len() + 1}"
+                let protocol = format_protocol(url, .Some(ext.clone()))
+                formats.push(ExtractedFormat {
+                    format_id,
+                    url,
+                    ext: .Some(ext),
+                    protocol,
+                    mime_type: mime,
+                    width,
+                    height,
+                })
+                i += 1
+            }
+        },
+        _ => {}
+    }
+    match json_field(files, "hls") {
+        .Some(hls) => match json_field(hls, "cdns") {
+            .Some(.Object { keys, values }) => {
+                let i: u64 = 0
+                while i < keys.len() {
+                    let cdn = values[i].clone()
+                    if cdn.is_object() {
+                        match json_string(cdn, "url") {
+                            .Some(raw_url) => {
+                                if !raw_url.trim().is_empty() {
+                                    let url = match choose_url(input.url, .Some(raw_url.trim().clone()), "Vimeo HLS URL")? {
+                                        .Some(found) => found,
+                                        .None => fail extract_error(.InvalidMetadata, "Vimeo HLS URL is invalid"),
+                                    }
+                                    let format_id = "hls-${formats.len() + 1}"
+                                    formats.push(ExtractedFormat {
+                                        format_id,
+                                        url,
+                                        ext: .Some("mp4"),
+                                        protocol: "m3u8_native",
+                                        mime_type: .None,
+                                        width: .None,
+                                        height: .None,
+                                    })
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                    i += 1
+                }
+            },
+            _ => {}
+        },
+        _ => {}
+    }
+    if formats.is_empty() {
+        fail extract_error(.NoMedia, "Vimeo player config has no playable formats")
+    }
+    ExtractedMedia {
+        extractor_key: "vimeo",
+        extractor: "Vimeo",
+        id: url_id,
+        title: .Some(title),
+        uploader,
+        duration,
+        description,
+        thumbnail_url,
+        webpage_url: input.url.clone(),
+        formats,
+    }
+}
+
+priv fn vimeo_extract(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    let result: std.Result<ExtractedMedia, ExtractError> = try {
+        .Ok { value: parse_vimeo(input)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    result
+}
+
+priv fn vimeo_extractor() -> Extractor {
+    Extractor {
+        key: "vimeo",
+        name: "Vimeo",
+        priority: 10,
+        matches: vimeo_matches,
+        extract: vimeo_extract,
+    }
+}
+
+priv fn soundcloud_matches(target: app.targets.Target) -> bool {
+    if target.kind != .Url {
+        return false
+    }
+    let host = host_of(target.canonical)
+    host == "soundcloud.com" || host == "www.soundcloud.com" || host == "m.soundcloud.com"
+}
+
+priv fn soundcloud_track_url(url: str) -> str fails { ExtractError } {
+    let host = host_of(url)
+    if host != "soundcloud.com" && host != "www.soundcloud.com" && host != "m.soundcloud.com" {
+        fail extract_error(.UnsupportedUrl, "SoundCloud URLs must use soundcloud.com")
+    }
+    let segs = path_segments(path_of(url))
+    if segs.len() != 2 {
+        fail extract_error(.UnsupportedUrl, "SoundCloud URLs must be https://soundcloud.com/<user>/<track>")
+    }
+    let first = ascii_lower(segs[0].clone())
+    let reserved = first == "discover" || first == "stream" || first == "upload" || first == "you"
+        || first == "home" || first == "search" || first == "charts" || first == "settings"
+        || first == "notifications" || first == "messages" || first == "feed" || first == "jobs"
+        || first == "terms" || first == "pages"
+    if reserved || segs[1].is_empty() || segs[1] == "tracks" || segs[1] == "sets" {
+        fail extract_error(.UnsupportedUrl, "SoundCloud URLs must be https://soundcloud.com/<user>/<track>")
+    }
+    url.clone()
+}
+
+priv fn parse_soundcloud(input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
+    require_html_input(input, "SoundCloud")?
+    let _ = soundcloud_track_url(input.url)?
+    let raw = match embedded_json(input.body, "window.__sc_hydration = ", "SoundCloud hydration")? {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "SoundCloud page did not contain hydration data"),
+    }
+    let root = parse_json_payload(raw, "SoundCloud hydration")?
+    let items = match root {
+        .List { items } => items,
+        _ => fail extract_error(.InvalidMetadata, "SoundCloud hydration payload must be a JSON list"),
+    }
+    let found_track: Option<std.json.Value> = .None
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        if item.is_object() && json_string(item, "hydratable") == .Some("sound") {
+            found_track = .Some(item)
+            break
+        }
+        i += 1
+    }
+    let track = match found_track {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "SoundCloud hydration data has no track"),
+    }
+    let id = match json_string_or_num(track, "id") {
+        .Some(found) => found,
+        .None => fail extract_error(.InvalidMetadata, "SoundCloud track id is missing"),
+    }
+    let raw_title = match json_string(track, "title") {
+        .Some(found) => found,
+        .None => fail extract_error(.InvalidMetadata, "SoundCloud track title is missing"),
+    }
+    let title = match collapse_text(raw_title, "title")? {
+        .Some(found) => found,
+        .None => fail extract_error(.InvalidMetadata, "SoundCloud track title is empty"),
+    }
+    let user = match json_field(track, "user") {
+        .Some(found) => found,
+        .None => std.json.Value.Null,
+    }
+    let uploader: Option<str> = match json_string(user, "username") {
+        .Some(raw_name) => collapse_text(raw_name, "uploader")?,
+        .None => Option<str>.None,
+    }
+    let description: Option<str> = match json_string(track, "description") {
+        .Some(raw_description) => collapse_text(raw_description, "description")?,
+        .None => Option<str>.None,
+    }
+    let duration: Option<u64> = match json_u64_num(track, "duration") {
+        .Some(ms) => if ms > 0 { Option<u64>.Some(ms / 1000) } else { Option<u64>.None },
+        .None => Option<u64>.None,
+    }
+    let thumbnail_url: Option<str> = match json_string(track, "artwork_url") {
+        .Some(raw_thumb) => {
+            if raw_thumb.trim().is_empty() {
+                Option<str>.None
+            } else {
+                choose_url(input.url, .Some(raw_thumb.trim().clone()), "SoundCloud thumbnail URL")?
+            }
+        },
+        .None => match json_string(user, "avatar_url") {
+            .Some(raw_thumb) => {
+                if raw_thumb.trim().is_empty() {
+                    Option<str>.None
+                } else {
+                    choose_url(input.url, .Some(raw_thumb.trim().clone()), "SoundCloud avatar URL")?
+                }
+            },
+            .None => Option<str>.None,
+        },
+    }
+    let transcodings = match json_field(track, "media") {
+        .Some(media) => match json_field(media, "transcodings") {
+            .Some(.List { items: found }) => found,
+            .Some(_) => fail extract_error(.InvalidMetadata, "SoundCloud transcodings must be a list"),
+            .None => fail extract_error(.NoMedia, "SoundCloud track has no playable transcodings"),
+        },
+        .None => fail extract_error(.NoMedia, "SoundCloud track has no playable transcodings"),
+    }
+    let formats: Vec<ExtractedFormat> = []
+    let t: u64 = 0
+    while t < transcodings.len() {
+        let item = transcodings[t].clone()
+        if !item.is_object() {
+            fail extract_error(.InvalidMetadata, "SoundCloud transcoding must be an object")
+        }
+        let raw_url = match json_string(item, "url") {
+            .Some(found) => found,
+            .None => fail extract_error(.InvalidMetadata, "SoundCloud transcoding URL is missing"),
+        }
+        let url = match choose_url(input.url, .Some(raw_url.trim().clone()), "SoundCloud transcoding URL")? {
+            .Some(found) => found,
+            .None => fail extract_error(.InvalidMetadata, "SoundCloud transcoding URL is invalid"),
+        }
+        let format_node = match json_field(item, "format") {
+            .Some(found) => found,
+            .None => std.json.Value.Null,
+        }
+        let raw_protocol = json_string(format_node, "protocol") ?? ""
+        let protocol_lower = ascii_lower(raw_protocol.trim().clone())
+        if protocol_lower != "progressive" && protocol_lower != "hls" {
+            fail extract_error(.InvalidMetadata, "SoundCloud transcoding protocol is unsupported")
+        }
+        let is_hls = protocol_lower == "hls"
+        let mime: Option<str> = match json_string(format_node, "mime_type") {
+            .Some(raw_mime) => normalize_mime(.Some(raw_mime))?,
+            .None => Option<str>.None,
+        }
+        let ext = if is_hls {
+            "mp4"
+        } else {
+            match mime.clone() {
+                .Some(found) => match mime_to_ext(found) {
+                    .Some(found_ext) => found_ext,
+                    .None => "mp3",
+                },
+                .None => "mp3",
+            }
+        }
+        let format_id = if is_hls {
+            "hls-${formats.len() + 1}"
+        } else {
+            "progressive-${formats.len() + 1}"
+        }
+        let protocol = if is_hls { "m3u8_native" } else { format_protocol(url, .Some(ext.clone())) }
+        formats.push(ExtractedFormat {
+            format_id,
+            url,
+            ext: .Some(ext),
+            protocol,
+            mime_type: mime,
+            width: .None,
+            height: .None,
+        })
+        t += 1
+    }
+    if formats.is_empty() {
+        fail extract_error(.NoMedia, "SoundCloud track has no playable transcodings")
+    }
+    ExtractedMedia {
+        extractor_key: "soundcloud",
+        extractor: "SoundCloud",
+        id,
+        title: .Some(title),
+        uploader,
+        duration,
+        description,
+        thumbnail_url,
+        webpage_url: input.url.clone(),
+        formats,
+    }
+}
+
+priv fn soundcloud_extract(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    let result: std.Result<ExtractedMedia, ExtractError> = try {
+        .Ok { value: parse_soundcloud(input)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    result
+}
+
+priv fn soundcloud_extractor() -> Extractor {
+    Extractor {
+        key: "soundcloud",
+        name: "SoundCloud",
+        priority: 10,
+        matches: soundcloud_matches,
+        extract: soundcloud_extract,
+    }
+}
+
+priv fn twitter_matches(target: app.targets.Target) -> bool {
+    if target.kind != .Url {
+        return false
+    }
+    let host = host_of(target.canonical)
+    host == "twitter.com" || host == "www.twitter.com" || host == "mobile.twitter.com"
+        || host == "x.com" || host == "www.x.com" || host == "mobile.x.com"
+}
+
+priv fn twitter_status_id(url: str) -> str fails { ExtractError } {
+    let segs = path_segments(path_of(url))
+    let i: u64 = 0
+    while i < segs.len() {
+        if (segs[i] == "status" || segs[i] == "statuses") && i + 1 < segs.len() && all_digits(segs[i + 1]) {
+            return segs[i + 1].clone()
+        }
+        i += 1
+    }
+    fail extract_error(.UnsupportedUrl, "Twitter/X URLs must be https://x.com/<user>/status/<numeric-id>")
+}
+
+priv fn parse_twitter(input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
+    require_html_input(input, "Twitter/X")?
+    let url_id = twitter_status_id(input.url)?
+    let raw = match embedded_json(input.body, "window.__INITIAL_STATE__ = ", "Twitter/X initial state")? {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "Twitter/X page did not contain tweet state"),
+    }
+    let root = parse_json_payload(raw, "Twitter/X initial state")?
+    if !root.is_object() {
+        fail extract_error(.InvalidMetadata, "Twitter/X initial state must be a JSON object")
+    }
+    let tweet = match json_field(root, "tweet") {
+        .Some(found) => found,
+        .None => match json_field(root, "full_text") {
+            .Some(_) => root.clone(),
+            .None => fail extract_error(.NoMedia, "Twitter/X page did not contain a tweet"),
+        },
+    }
+    if !tweet.is_object() {
+        fail extract_error(.NoMedia, "Twitter/X page did not contain a tweet")
+    }
+    let payload_id: Option<str> = match json_string(tweet, "id_str") {
+        .Some(found) => Option<str>.Some(found),
+        .None => json_string_or_num(tweet, "id"),
+    }
+    match payload_id {
+        .Some(found) => if found != url_id {
+            fail extract_error(.InvalidMetadata, "Twitter/X tweet id does not match the URL")
+        },
+        .None => {},
+    }
+    let raw_text = match json_string(tweet, "full_text") {
+        .Some(found) => found,
+        .None => json_string(tweet, "text") ?? "",
+    }
+    let collapsed = collapse_text(raw_text, "title")?
+    let title = match collapsed.clone() {
+        .Some(found) => found,
+        .None => "Twitter video ${url_id}",
+    }
+    let description = collapsed
+    let user = match json_field(tweet, "user") {
+        .Some(found) => found,
+        .None => std.json.Value.Null,
+    }
+    let uploader: Option<str> = match json_string(user, "name") {
+        .Some(raw_name) => collapse_text(raw_name, "uploader")?,
+        .None => match json_string(user, "screen_name") {
+            .Some(raw_name) => collapse_text(raw_name, "uploader")?,
+            .None => Option<str>.None,
+        },
+    }
+    let media_items = match json_field(tweet, "extended_entities") {
+        .Some(entities) => json_list_field(entities, "media"),
+        .None => match json_field(tweet, "entities") {
+            .Some(entities) => json_list_field(entities, "media"),
+            .None => Vec.new(),
+        },
+    }
+    let formats: Vec<ExtractedFormat> = []
+    let thumbnail_url: Option<str> = .None
+    let duration: Option<u64> = .None
+    let m: u64 = 0
+    while m < media_items.len() {
+        let media_item = media_items[m].clone()
+        if media_item.is_object() {
+            let media_type = ascii_lower(json_string(media_item, "type") ?? "")
+            if media_type == "video" || media_type == "animated_gif" {
+                if thumbnail_url is .None {
+                    match json_string(media_item, "media_url_https") {
+                        .Some(raw_thumb) => {
+                            if !raw_thumb.trim().is_empty() {
+                                thumbnail_url = choose_url(input.url, .Some(raw_thumb.trim().clone()), "Twitter/X thumbnail URL")?
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+                let video_info = match json_field(media_item, "video_info") {
+                    .Some(found) => found,
+                    .None => std.json.Value.Null,
+                }
+                if duration is .None {
+                    match json_u64_num(video_info, "duration_millis") {
+                        .Some(ms) => if ms > 0 {
+                            duration = .Some(ms / 1000)
+                        },
+                        .None => {}
+                    }
+                }
+                let variants = json_list_field(video_info, "variants")
+                let v: u64 = 0
+                while v < variants.len() {
+                    let variant = variants[v].clone()
+                    if variant.is_object() {
+                        let raw_url = match json_string(variant, "url") {
+                            .Some(found) => found,
+                            .None => fail extract_error(.InvalidMetadata, "Twitter/X variant URL is missing"),
+                        }
+                        if !raw_url.trim().is_empty() {
+                            let url = match choose_url(input.url, .Some(raw_url.trim().clone()), "Twitter/X variant URL")? {
+                                .Some(found) => found,
+                                .None => fail extract_error(.InvalidMetadata, "Twitter/X variant URL is invalid"),
+                            }
+                            let content_type = json_string(variant, "content_type") ?? ""
+                            let lower_type = ascii_lower(content_type.trim().clone())
+                            let is_hls = lower_type.contains("mpegurl")
+                            let mime: Option<str> = if is_hls {
+                                Option<str>.None
+                            } else {
+                                normalize_mime(.Some(content_type.clone()))?
+                            }
+                            let ext = if is_hls {
+                                "mp4"
+                            } else {
+                                match mime.clone() {
+                                    .Some(found) => match mime_to_ext(found) {
+                                        .Some(found_ext) => found_ext,
+                                        .None => "mp4",
+                                    },
+                                    .None => "mp4",
+                                }
+                            }
+                            let format_id = if is_hls {
+                                "hls-${formats.len() + 1}"
+                            } else {
+                                "http-${formats.len() + 1}"
+                            }
+                            let protocol = if is_hls { "m3u8_native" } else { format_protocol(url, .Some(ext.clone())) }
+                            formats.push(ExtractedFormat {
+                                format_id,
+                                url,
+                                ext: .Some(ext),
+                                protocol,
+                                mime_type: mime,
+                                width: .None,
+                                height: .None,
+                            })
+                        }
+                    }
+                    v += 1
+                }
+            }
+        }
+        m += 1
+    }
+    if formats.is_empty() {
+        fail extract_error(.NoMedia, "Twitter/X tweet has no video media")
+    }
+    ExtractedMedia {
+        extractor_key: "twitter",
+        extractor: "Twitter",
+        id: url_id,
+        title: .Some(title),
+        uploader,
+        duration,
+        description,
+        thumbnail_url,
+        webpage_url: input.url.clone(),
+        formats,
+    }
+}
+
+priv fn twitter_extract(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    let result: std.Result<ExtractedMedia, ExtractError> = try {
+        .Ok { value: parse_twitter(input)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    result
+}
+
+priv fn twitter_extractor() -> Extractor {
+    Extractor {
+        key: "twitter",
+        name: "Twitter",
+        priority: 10,
+        matches: twitter_matches,
+        extract: twitter_extract,
+    }
+}
+
 pub fn builtin_registry() -> ExtractorRegistry {
     let extractors: Vec<Extractor> = Vec.new()
     extractors.push(generic_extractor())
+    extractors.push(vimeo_extractor())
+    extractors.push(soundcloud_extractor())
+    extractors.push(twitter_extractor())
     ExtractorRegistry { extractors }
 }
 

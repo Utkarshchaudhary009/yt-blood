@@ -342,6 +342,10 @@ priv fn base_with_count(count: u64) -> app.extractors.ExtractorRegistry fails { 
     registry
 }
 
+priv fn base_count() -> u64 {
+    app.extractors.builtin_registry().extractors.len()
+}
+
 priv fn url_target(url: str) -> app.targets.Target {
     app.targets.Target {
         original: url.clone(),
@@ -400,7 +404,7 @@ test "P35 plugin loading orders deterministically and passes validated context" 
     assert host.plugins[0].extractor_keys == ["tie-high"]
     assert host.plugins[1].extractor_keys == ["tie-alpha"]
     assert host.plugins[2].extractor_keys == ["tie-beta"]
-    assert host.extractors.extractors.len() == 4
+    assert host.extractors.extractors.len() == base_count() + 3
 
     let target = url_target("https://example.com/clip")
     let routed = app.extractors.route(host.extractors, target)?
@@ -447,7 +451,7 @@ test "P35 plugin failures are isolated, atomic, and redacted" {
     assert host.plugins.len() == 2
     assert host.plugins[0].name == "good"
     assert host.plugins[1].name == "survivor"
-    assert host.extractors.extractors.len() == 3
+    assert host.extractors.extractors.len() == base_count() + 2
     assert host.failures.len() == 10
     assert has_failure(host.failures, "badsecret", .PluginFailed)
     assert has_failure(host.failures, "empty", .InvalidContribution)
@@ -569,7 +573,7 @@ test "P35 strict registration rejects invalid metadata and enforces caps atomica
     assert partial_err.kind == .InvalidContribution
     assert host.plugins.is_empty()
     assert host.failures.is_empty()
-    assert host.extractors.extractors.len() == 1
+    assert host.extractors.extractors.len() == base_count()
 
     register_plugin(mut host, Plugin {
         name: "single",
@@ -579,7 +583,7 @@ test "P35 strict registration rejects invalid metadata and enforces caps atomica
     })?
     assert host.plugins.len() == 1
     assert host.plugins[0].name == "single"
-    assert host.extractors.extractors.len() == 2
+    assert host.extractors.extractors.len() == base_count() + 1
 
     let batch: Vec<Plugin> = []
     let i: u64 = 0
@@ -597,7 +601,7 @@ test "P35 strict registration rejects invalid metadata and enforces caps atomica
     assert batch_host.failures.len() == 1
     assert batch_host.failures[0].kind == .TooManyPlugins
     assert batch_host.failures[0].message.contains("${MAX_PLUGINS}")
-    assert batch_host.extractors.extractors.len() == 1 + MAX_PLUGINS
+    assert batch_host.extractors.extractors.len() == base_count() + MAX_PLUGINS
 }
 
 test "P35 plugin extractor output stays within extraction limits and never leaks secrets" {
@@ -615,7 +619,7 @@ test "P35 plugin extractor output stays within extraction limits and never leaks
         register: register_bad_media,
     })?
     assert host.plugins.len() == 2
-    assert host.extractors.extractors.len() == 3
+    assert host.extractors.extractors.len() == base_count() + 2
 
     let target = url_target("https://example.com/clip")
     let routed = app.extractors.route(host.extractors, target)?

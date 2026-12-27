@@ -1,0 +1,297 @@
+namespace app.extractors
+
+priv struct WaveError {
+    kind: ExtractErrorKind
+    message: str
+}
+
+priv fn wave_require_error(capture: Option<WaveError>) -> WaveError {
+    match capture {
+        .Some(value) => WaveError { kind: value.kind, message: value.message.clone() },
+        .None => {
+            assert false
+            WaveError { kind: .Network, message: "" }
+        },
+    }
+}
+
+priv fn wave_target(url: str) -> app.targets.Target {
+    app.targets.Target {
+        original: url.clone(),
+        canonical: url.clone(),
+        kind: .Url,
+        id: "",
+    }
+}
+
+priv fn wave_input(url: str, content_type: Option<str>, body: str) -> ExtractionInput {
+    ExtractionInput {
+        url: url.clone(),
+        content_type: content_type.clone(),
+        body: body.clone(),
+    }
+}
+
+priv fn wave_extract_media(url: str, content_type: Option<str>, body: str) -> ExtractedMedia fails { ExtractError } {
+    let registry = builtin_registry()
+    let extractor = route(registry, wave_target(url))?
+    extract_page(extractor, wave_input(url, content_type, body))?
+}
+
+priv fn wave_extract_error(url: str, content_type: Option<str>, body: str) -> Option<WaveError> {
+    try {
+        let _ = wave_extract_media(url, content_type, body)?
+        Option<WaveError>.None
+    } catch {
+        e => Option<WaveError>.Some(WaveError { kind: e.kind, message: e.message.clone() }),
+    }
+}
+
+test "extractor wave registers site extractors ahead of generic routing" {
+    let registry = builtin_registry()
+    assert registry.extractors.len() == 4
+    let has_vimeo = false
+    let has_soundcloud = false
+    let has_twitter = false
+    let i: u64 = 0
+    while i < registry.extractors.len() {
+        let key = registry.extractors[i].key
+        if key == "vimeo" {
+            has_vimeo = true
+            assert registry.extractors[i].priority == 10
+        } else if key == "soundcloud" {
+            has_soundcloud = true
+            assert registry.extractors[i].priority == 10
+        } else if key == "twitter" {
+            has_twitter = true
+            assert registry.extractors[i].priority == 10
+        }
+        i += 1
+    }
+    assert has_vimeo
+    assert has_soundcloud
+    assert has_twitter
+    assert route(registry, wave_target("https://vimeo.com/123456789"))?.key == "vimeo"
+    assert route(registry, wave_target("https://player.vimeo.com/video/123456789"))?.key == "vimeo"
+    assert route(registry, wave_target("https://soundcloud.com/demo-artist/demo-track"))?.key == "soundcloud"
+    assert route(registry, wave_target("https://x.com/demo/status/1234567890123456789"))?.key == "twitter"
+    assert route(registry, wave_target("https://twitter.com/demo/status/1234567890123456789"))?.key == "twitter"
+    assert route(registry, wave_target("https://example.com/watch/demo.mp4"))?.key == "generic"
+}
+
+test "extractor wave vimeo pilot fixture extracts progressive and HLS formats offline" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/vimeo_success.html")?
+        let media = wave_extract_media(
+            "https://vimeo.com/123456789",
+            .Some("text/html; charset=utf-8"),
+            body,
+        )?
+        assert media.extractor_key == "vimeo"
+        assert media.extractor == "Vimeo"
+        assert media.id == "123456789"
+        assert media.title == .Some("Demo Vimeo Clip")
+        assert media.uploader == .Some("Demo Uploader")
+        assert media.duration == .Some(83)
+        assert media.description == .Some("Sanitized Vimeo fixture")
+        assert media.thumbnail_url == .Some("https://vimeo.com/video/123456789/poster.jpg")
+        assert media.webpage_url == "https://vimeo.com/123456789"
+        assert media.formats.len() == 3
+        assert media.formats[0].format_id == "progressive-1"
+        assert media.formats[0].url == "https://cdn.example/vimeo/123456789/1080.mp4"
+        assert media.formats[0].ext == .Some("mp4")
+        assert media.formats[0].protocol == "https"
+        assert media.formats[0].mime_type == .Some("video/mp4")
+        assert media.formats[0].width == .Some(1920)
+        assert media.formats[0].height == .Some(1080)
+        assert media.formats[1].format_id == "progressive-2"
+        assert media.formats[1].width == .Some(1280)
+        assert media.formats[1].height == .Some(720)
+        assert media.formats[2].format_id == "hls-3"
+        assert media.formats[2].url == "https://cdn.example/vimeo/123456789/master.m3u8"
+        assert media.formats[2].ext == .Some("mp4")
+        assert media.formats[2].protocol == "m3u8_native"
+        assert media.formats[2].mime_type == .None
+
+        let player = wave_extract_media(
+            "https://player.vimeo.com/video/123456789",
+            .Some("text/html"),
+            body,
+        )?
+        assert player.extractor_key == "vimeo"
+        assert player.id == "123456789"
+    }
+}
+
+test "extractor wave vimeo pilot reports empty, malformed, and unsupported fixtures clearly" {
+    provide { std.sys.Host } {
+        let empty_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/vimeo_empty.html")?
+        let empty = wave_require_error(wave_extract_error(
+            "https://vimeo.com/123456789",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert empty.kind == .NoMedia
+        assert empty.message.contains("no video data")
+
+        let malformed_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/vimeo_malformed.html")?
+        let malformed = wave_require_error(wave_extract_error(
+            "https://vimeo.com/123456789",
+            .Some("text/html"),
+            malformed_body,
+        ))
+        assert malformed.kind == .InvalidHtml
+        assert malformed.message.contains("Vimeo player config")
+
+        let unsupported = wave_require_error(wave_extract_error(
+            "https://vimeo.com/channels/staff",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert unsupported.kind == .UnsupportedUrl
+        assert unsupported.message.contains("player.vimeo.com/video")
+
+        let bad_type = wave_require_error(wave_extract_error(
+            "https://vimeo.com/123456789",
+            .Some("application/json"),
+            empty_body,
+        ))
+        assert bad_type.kind == .InvalidContentType
+    }
+}
+
+test "extractor wave soundcloud pilot fixture extracts progressive and HLS formats offline" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/soundcloud_success.html")?
+        let media = wave_extract_media(
+            "https://soundcloud.com/demo-artist/demo-track",
+            .Some("text/html"),
+            body,
+        )?
+        assert media.extractor_key == "soundcloud"
+        assert media.extractor == "SoundCloud"
+        assert media.id == "987654321"
+        assert media.title == .Some("Demo SoundCloud Track")
+        assert media.uploader == .Some("Demo Artist")
+        assert media.duration == .Some(83)
+        assert media.description == .Some("Sanitized SoundCloud fixture")
+        assert media.thumbnail_url == .Some("https://i1.sndcdn.com/artworks-demo.jpg")
+        assert media.webpage_url == "https://soundcloud.com/demo-artist/demo-track"
+        assert media.formats.len() == 2
+        assert media.formats[0].format_id == "progressive-1"
+        assert media.formats[0].url == "https://api.example/soundcloud/987654321/progressive?client_id=fixture"
+        assert media.formats[0].ext == .Some("mp3")
+        assert media.formats[0].protocol == "https"
+        assert media.formats[0].mime_type == .Some("audio/mpeg")
+        assert media.formats[1].format_id == "hls-2"
+        assert media.formats[1].url == "https://api.example/soundcloud/987654321/hls?client_id=fixture"
+        assert media.formats[1].ext == .Some("mp4")
+        assert media.formats[1].protocol == "m3u8_native"
+        assert media.formats[1].mime_type == .Some("application/vnd.apple.mpegurl")
+    }
+}
+
+test "extractor wave soundcloud pilot reports empty, malformed, and unsupported fixtures clearly" {
+    provide { std.sys.Host } {
+        let empty_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/soundcloud_empty.html")?
+        let empty = wave_require_error(wave_extract_error(
+            "https://soundcloud.com/demo-artist/demo-track",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert empty.kind == .NoMedia
+        assert empty.message.contains("no track")
+
+        let malformed_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/soundcloud_malformed.html")?
+        let malformed = wave_require_error(wave_extract_error(
+            "https://soundcloud.com/demo-artist/demo-track",
+            .Some("text/html"),
+            malformed_body,
+        ))
+        assert malformed.kind == .InvalidHtml
+        assert malformed.message.contains("SoundCloud hydration")
+
+        let unsupported = wave_require_error(wave_extract_error(
+            "https://soundcloud.com/discover",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert unsupported.kind == .UnsupportedUrl
+        assert unsupported.message.contains("<user>/<track>")
+
+        let unsupported_sets = wave_require_error(wave_extract_error(
+            "https://soundcloud.com/demo-artist/sets/demo",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert unsupported_sets.kind == .UnsupportedUrl
+    }
+}
+
+test "extractor wave twitter pilot fixture extracts HTTP and HLS variants offline" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/twitter_success.html")?
+        let media = wave_extract_media(
+            "https://x.com/demo/status/1234567890123456789",
+            .Some("text/html"),
+            body,
+        )?
+        assert media.extractor_key == "twitter"
+        assert media.extractor == "Twitter"
+        assert media.id == "1234567890123456789"
+        assert media.title == .Some("Demo Twitter video post")
+        assert media.uploader == .Some("Demo Author")
+        assert media.duration == .Some(83)
+        assert media.description == .Some("Demo Twitter video post")
+        assert media.thumbnail_url == .Some("https://pbs.example/media/demo.jpg")
+        assert media.webpage_url == "https://x.com/demo/status/1234567890123456789"
+        assert media.formats.len() == 2
+        assert media.formats[0].format_id == "http-1"
+        assert media.formats[0].url == "https://video.example/twitter/123/1080.mp4"
+        assert media.formats[0].ext == .Some("mp4")
+        assert media.formats[0].protocol == "https"
+        assert media.formats[0].mime_type == .Some("video/mp4")
+        assert media.formats[1].format_id == "hls-2"
+        assert media.formats[1].url == "https://video.example/twitter/123/master.m3u8"
+        assert media.formats[1].ext == .Some("mp4")
+        assert media.formats[1].protocol == "m3u8_native"
+        assert media.formats[1].mime_type == .None
+    }
+}
+
+test "extractor wave twitter pilot reports empty, malformed, and unsupported fixtures clearly" {
+    provide { std.sys.Host } {
+        let empty_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/twitter_empty.html")?
+        let empty = wave_require_error(wave_extract_error(
+            "https://x.com/demo/status/1234567890123456789",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert empty.kind == .NoMedia
+        assert empty.message.contains("no video media")
+
+        let malformed_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/twitter_malformed.html")?
+        let malformed = wave_require_error(wave_extract_error(
+            "https://x.com/demo/status/1234567890123456789",
+            .Some("text/html"),
+            malformed_body,
+        ))
+        assert malformed.kind == .InvalidHtml
+        assert malformed.message.contains("Twitter/X initial state")
+
+        let unsupported = wave_require_error(wave_extract_error(
+            "https://x.com/home",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert unsupported.kind == .UnsupportedUrl
+        assert unsupported.message.contains("status")
+
+        let unsupported_id = wave_require_error(wave_extract_error(
+            "https://x.com/demo/status/not-a-number",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert unsupported_id.kind == .UnsupportedUrl
+    }
+}
