@@ -77,7 +77,7 @@ test "P40 live transcript CLI emits text, json, and srt from srv3 timedtext" {
     }
 }
 
-test "P40 live transcript surfaces bot-check playability error and rejects multi-target" {
+test "P40 live transcript surfaces bot-check playability error and supports multi-target" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -96,8 +96,27 @@ test "P40 live transcript surfaces bot-check playability error and rejects multi
             ["transcript", "dQw4w9WgXcQ", "jNQXAC9IVRw"],
             fake_transcript_transport,
         )
-        assert multi == app.EXIT_USAGE
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("one URL or video ID per invocation")
+        assert multi == app.EXIT_SUCCESS
+        let mout = std.sys.Stdio.Capture.stdout_text()?
+        assert mout.contains("==> dQw4w9WgXcQ\nHello world\n")
+        assert mout.contains("==> jNQXAC9IVRw\nHello world\n")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let multi_json = app.run_with_transport(
+            ["transcript", "--json", "dQw4w9WgXcQ", "jNQXAC9IVRw"],
+            fake_transcript_transport,
+        )
+        assert multi_json == app.EXIT_SUCCESS
+        let mjout = std.sys.Stdio.Capture.stdout_text()?
+        let menv = std.json.decode<app.output.ResultEnvelope<app.live.TranscriptBatchData>>(mjout)?
+        assert menv.ok
+        assert menv.command == "transcript"
+        assert menv.data.count == 2
+        assert menv.data.succeeded == 2
+        assert menv.data.failed == 0
+        assert menv.data.results[0].ok
+        assert menv.data.results[1].ok
     }
 }
 
@@ -395,4 +414,254 @@ test "Phase 1 list-formats, list-subs, transcript --list, and paginated search/y
         std.sys.Stdio.Capture.clear_stderr()
         assert app.run_with_transport(["-F", "ytsearch5:zoo"], fake_inspect_player) == app.EXIT_USAGE
     }
+}
+
+priv fn fake_meta_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        let video_id = if (req.body ?? "").contains("jNQXAC9IVRw") {
+            "jNQXAC9IVRw"
+        } else {
+            "dQw4w9WgXcQ"
+        }
+        let title = if video_id == "jNQXAC9IVRw" { "Me at the zoo" } else { "Sample: Video/Test" }
+        let uploader = if video_id == "jNQXAC9IVRw" { "jawed" } else { "Rick Astley" }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"${video_id}\",\"title\":\"${title}\",\"author\":\"${uploader}\",\"lengthSeconds\":\"19\",\"viewCount\":\"42\"},\"microformat\":{\"playerMicroformatRenderer\":{\"publishDate\":\"2009-10-25\"}},\"streamingData\":{\"formats\":[{\"itag\":18,\"url\":\"https://example.invalid/video.mp4\",\"mimeType\":\"video/mp4; codecs=\\\"avc1.42001E, mp4a.40.2\\\"\",\"width\":640,\"height\":360,\"bitrate\":500000,\"contentLength\":\"12\"}]}}",
+        }
+    }
+    if req.url.contains("/api/timedtext") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: fake_timedtext_srv3(),
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_partial_transcript_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        if (req.body ?? "").contains("jNQXAC9IVRw") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#,
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: fake_player_ok(),
+        }
+    }
+    if req.url.contains("/api/timedtext") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: fake_timedtext_srv3(),
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_net_check_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        let saw_header = false
+        let saw_ua_override = false
+        let hi: u64 = 0
+        while hi < req.headers.len() {
+            if req.headers[hi].0 == "X-Test" && req.headers[hi].1 == "ok" {
+                saw_header = true
+            }
+            if req.headers[hi].0 == "User-Agent" && req.headers[hi].1 == "custom-agent/1" {
+                saw_ua_override = true
+            }
+            hi += 1
+        }
+        let saw_proxy = match req.proxy {
+            .Some(p) => p == "http://127.0.0.1:8888",
+            .None => false,
+        }
+        let saw_cookie = match req.cookies_file {
+            .Some(c) => c == "/tmp/cookies.txt",
+            .None => false,
+        }
+        let saw_v4 = req.force_ip == app.options.ForceIp.V4
+        if !saw_header || !saw_ua_override || !saw_proxy || !saw_cookie || !saw_v4 {
+            return app.http.ExchangeResult.Response {
+                status: 500,
+                headers: [],
+                body: "",
+            }
+        }
+        return fake_meta_player(req)
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_net_check_download(req: app.live.FileDownloadRequest) -> app.live.FileDownloadOutcome needs { std.sys.Fs } {
+    let saw_header = false
+    let hi: u64 = 0
+    while hi < req.headers.len() {
+        if req.headers[hi].0 == "X-Test" && req.headers[hi].1 == "ok" {
+            saw_header = true
+        }
+        hi += 1
+    }
+    let saw_proxy = match req.proxy {
+        .Some(p) => p == "http://127.0.0.1:8888",
+        .None => false,
+    }
+    let saw_cookie = match req.cookies_file {
+        .Some(c) => c == "/tmp/cookies.txt",
+        .None => false,
+    }
+    if !saw_header || !saw_proxy || !saw_cookie || req.force_ip != app.options.ForceIp.V4 || req.max_bytes != 1024 {
+        return app.live.FileDownloadOutcome.Network { message: "network options missing on download request" }
+    }
+    fake_file_download_ok(req)
+}
+
+test "Phase 2 dump-json, print, template output, download-archive, batch-file, and network forwarding" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-phase2")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let archive_path = std.path.join(ws.path(), "archive.txt")
+        let tmpl = "${ws.path()}/%(uploader)s/%(title)s [%(id)s].%(ext)s"
+
+        // --dump-json emits projected InfoProjection JSON without downloading
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let dj = app.run_with_live(
+            ["--dump-json", "dQw4w9WgXcQ"],
+            fake_meta_player,
+            fake_file_download_fail,
+        )
+        assert dj == app.EXIT_SUCCESS
+        let djout = std.sys.Stdio.Capture.stdout_text()?
+        let info = std.json.decode<app.info.InfoProjection>(djout)?
+        assert info.id == "dQw4w9WgXcQ"
+        assert info.extractor == "youtube"
+        assert info.title == .Some("Sample: Video/Test")
+        assert info.uploader == .Some("Rick Astley")
+        assert info.duration == .Some(19)
+        assert info.ext == .Some("mp4")
+
+        // -O / --print evaluates template without downloading
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let pr = app.run_with_live(
+            ["-O", "%(id)s | %(title)s | %(duration)s", "dQw4w9WgXcQ"],
+            fake_meta_player,
+            fake_file_download_fail,
+        )
+        assert pr == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == "dQw4w9WgXcQ | Sample: Video/Test | 19\n"
+
+        // -o template creates parent subdir and writes archive; re-run skips cleanly
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let dl1 = app.run_with_live(
+            ["-o", tmpl.clone(), "--download-archive", archive_path.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_meta_player,
+            fake_file_download_ok,
+        )
+        assert dl1 == app.EXIT_SUCCESS
+        let env1 = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env1.ok
+        assert !env1.data.skipped
+        assert env1.data.path.contains("Rick Astley/Sample_ Video_Test [dQw4w9WgXcQ].mp4")
+        assert std.sys.Fs.exists(env1.data.path)?
+        assert std.sys.Fs.exists(archive_path)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let dl2 = app.run_with_live(
+            ["-o", tmpl.clone(), "--download-archive", archive_path.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_meta_player,
+            fake_file_download_fail,
+        )
+        assert dl2 == app.EXIT_SUCCESS
+        let env2 = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env2.ok
+        assert env2.data.skipped
+
+        // -a batch file processes multiple targets and skips already-archived entry
+        let batch_path = std.path.join(ws.path(), "targets.txt")
+        let batch_bytes = std.bytes.of_str("# comment\ndQw4w9WgXcQ\njNQXAC9IVRw\n")
+        std.sys.Fs.write_atomic(batch_path, batch_bytes.view_of())?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let batch_dl = app.run_with_live(
+            ["-a", batch_path.clone(), "-o", tmpl.clone(), "--download-archive", archive_path.clone(), "--json"],
+            fake_meta_player,
+            fake_file_download_ok,
+        )
+        assert batch_dl == app.EXIT_SUCCESS
+        let benv = std.json.decode<app.output.ResultEnvelope<app.live.DownloadBatchData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert benv.ok
+        assert benv.data.count == 2
+        assert benv.data.skipped == 1
+        assert benv.data.succeeded == 1
+        assert benv.data.failed == 0
+
+        // Multi-target transcript partial failure returns exit 1 and keeps success item
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let partial_tr = app.run_with_transport(
+            ["transcript", "--json", "dQw4w9WgXcQ", "jNQXAC9IVRw"],
+            fake_partial_transcript_player,
+        )
+        assert partial_tr == app.EXIT_RUNTIME
+        let ptenv = std.json.decode<app.output.ResultEnvelope<app.live.TranscriptBatchData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !ptenv.ok
+        assert ptenv.data.count == 2
+        assert ptenv.data.succeeded == 1
+        assert ptenv.data.failed == 1
+        assert ptenv.data.results[0].ok
+        assert !ptenv.data.results[1].ok
+
+        // Network flags forwarded cleanly into both player and download requests
+        let net_out = std.path.join(ws.path(), "net.mp4")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let net_ok = app.run_with_live(
+            [
+                "-H", "X-Test: ok",
+                "-H", "User-Agent: custom-agent/1",
+                "--proxy", "http://127.0.0.1:8888",
+                "--cookies", "/tmp/cookies.txt",
+                "-4",
+                "--max-filesize", "1024",
+                "-o", net_out.clone(),
+                "dQw4w9WgXcQ",
+            ],
+            fake_net_check_player,
+            fake_net_check_download,
+        )
+        assert net_ok == app.EXIT_SUCCESS
+
+        // Invalid network options fail fast with exit 2
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live(["--proxy", "ftp://127.0.0.1:21", "dQw4w9WgXcQ"], fake_meta_player, fake_file_download_fail) == app.EXIT_USAGE
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live(["--cookies", "bad=path.txt", "dQw4w9WgXcQ"], fake_meta_player, fake_file_download_fail) == app.EXIT_USAGE
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live(["-H", "not-a-header", "dQw4w9WgXcQ"], fake_meta_player, fake_file_download_fail) == app.EXIT_USAGE
+    }
+}
+
+test "Phase 2 youtube_mn_fallback_url rewrites valid mn cache host and rejects bad labels" {
+    let url = "https://rr1---sn-uphho-hqae.googlevideo.com/videoplayback?itag=18&mn=sn-uphho-hqae%2Csn-5uaeznse&sig=abc"
+    let alt = app.live.youtube_mn_fallback_url(url)
+    assert alt == .Some("https://rr1---sn-5uaeznse.googlevideo.com/videoplayback?itag=18&mn=sn-uphho-hqae%2Csn-5uaeznse&sig=abc")
+    assert app.live.youtube_mn_fallback_url("https://rr1---sn-uphho-hqae.googlevideo.com/videoplayback?mn=sn-uphho-hqae,evil.com") == Option<str>.None
+    assert app.live.youtube_mn_fallback_url("https://example.com/videoplayback?mn=a,b") == Option<str>.None
+    assert app.live.youtube_mn_fallback_url("http://rr1---sn-a.googlevideo.com/videoplayback?mn=sn-a,sn-b") == Option<str>.None
 }

@@ -151,7 +151,7 @@ priv fn parse_header(line: str) -> (str, str) fails { RequestError } {
     (name, value)
 }
 
-priv fn parse_headers(lines: Vec<str>) -> Vec<(str, str)> fails { RequestError } {
+pub fn parse_headers(lines: Vec<str>) -> Vec<(str, str)> fails { RequestError } {
     let out: Vec<(str, str)> = []
     for line in lines {
         let header = parse_header(line)?
@@ -172,7 +172,7 @@ priv fn find_header(headers: Vec<(str, str)>, name: str) -> Option<u64> {
     .None
 }
 
-priv fn merge_headers(base: Vec<(str, str)>, overrides: Vec<(str, str)>) -> Vec<(str, str)> {
+pub fn merge_headers(base: Vec<(str, str)>, overrides: Vec<(str, str)>) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for header in base {
         out.push((header.0.clone(), header.1.clone()))
@@ -598,7 +598,7 @@ priv fn netrc_authorization(netrc: Netrc, url: str) -> Option<str> {
     .Some("Basic ${encoded}")
 }
 
-priv fn validate_proxy(raw: str) -> str fails { RequestError } {
+pub fn validate_proxy(raw: str) -> str fails { RequestError } {
     let value = raw.trim().clone()
     if value.is_empty() {
         fail request_error(.InvalidProxy, "proxy URL is empty")

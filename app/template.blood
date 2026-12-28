@@ -618,7 +618,7 @@ priv fn resolved_path(path: str) -> str needs { std.sys.Fs } fails { TemplateErr
     }
 }
 
-priv fn render_path(template: str, context: TemplateContext, config: TemplateConfig) -> RenderedPath needs { std.sys.Fs } fails { TemplateError } {
+pub fn render_path(template: str, context: TemplateContext, config: TemplateConfig) -> RenderedPath needs { std.sys.Fs } fails { TemplateError } {
     let parts = parse_template(template)?
     let rendered = std.bytes.Bytes.with_capacity(template.len())
     for part in parts {

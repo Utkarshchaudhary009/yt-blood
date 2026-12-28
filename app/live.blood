@@ -26,6 +26,119 @@ pub struct TransportRequest {
     pub timeout_ms: u64 = 30000
     pub max_redirects: u64 = 10
     pub max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
+    pub proxy: Option<str> = Option<str>.None
+    pub cookies_file: Option<str> = Option<str>.None
+    pub force_ip: app.options.ForceIp = app.options.ForceIp.Any
+}
+
+pub struct NetworkContext {
+    pub headers: Vec<(str, str)>
+    pub proxy: Option<str>
+    pub cookies_file: Option<str>
+    pub force_ip: app.options.ForceIp
+}
+
+pub fn validate_cookie_file_path(raw: str) -> str fails { app.errors.AppError } {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        fail app.errors.usage("cookies file path is empty")
+    }
+    if trimmed.starts_with("-") {
+        fail app.errors.usage("cookies file path must not start with '-'")
+    }
+    if has_control_byte(trimmed) {
+        fail app.errors.usage("cookies file path contains control characters")
+    }
+    if trimmed.contains("=") {
+        fail app.errors.usage("cookies file path must not contain '='")
+    }
+    trimmed
+}
+
+pub fn network_context_from_options(opts: app.options.Options) -> NetworkContext fails { app.errors.AppError } {
+    let headers = try {
+        app.request.parse_headers(opts.headers)?
+    } catch {
+        e => fail app.errors.usage(app.errors.redact(e.message)),
+    }
+    let proxy: Option<str> = match opts.proxy {
+        .Some(raw) => {
+            let validated = try {
+                app.request.validate_proxy(raw)?
+            } catch {
+                e => fail app.errors.usage(app.errors.redact(e.message)),
+            }
+            Option<str>.Some(validated)
+        },
+        .None => Option<str>.None,
+    }
+    let cookies_file: Option<str> = match opts.cookies {
+        .Some(raw) => Option<str>.Some(validate_cookie_file_path(raw)?),
+        .None => Option<str>.None,
+    }
+    NetworkContext {
+        headers,
+        proxy,
+        cookies_file,
+        force_ip: opts.force_ip,
+    }
+}
+
+priv fn default_network_context() -> NetworkContext {
+    NetworkContext {
+        headers: [],
+        proxy: Option<str>.None,
+        cookies_file: Option<str>.None,
+        force_ip: app.options.ForceIp.Any,
+    }
+}
+
+priv fn append_curl_network_args(
+    mut args: Vec<str>,
+    headers: Vec<(str, str)>,
+    proxy: Option<str>,
+    cookies_file: Option<str>,
+    force_ip: app.options.ForceIp,
+) -> Option<str> {
+    if headers.len() > MAX_HEADERS {
+        return Option<str>.Some("too many request headers")
+    }
+    match force_ip {
+        .V4 => args.push("--ipv4"),
+        .V6 => args.push("--ipv6"),
+        .Any => {},
+    }
+    if proxy is .Some(raw_proxy) {
+        let valid_proxy = try {
+            app.request.validate_proxy(raw_proxy)?
+        } catch {
+            e => return Option<str>.Some(app.errors.redact(e.message)),
+        }
+        args.push("--proxy")
+        args.push(valid_proxy)
+    }
+    if cookies_file is .Some(raw_cookie) {
+        let valid_cookie = try {
+            validate_cookie_file_path(raw_cookie)?
+        } catch {
+            e => return Option<str>.Some(app.errors.redact(e.message)),
+        }
+        args.push("--cookie")
+        args.push(valid_cookie)
+    }
+    let hi: u64 = 0
+    while hi < headers.len() {
+        let key = headers[hi].0
+        let val = headers[hi].1
+        let line = "${key}: ${val}"
+        if !header_key_valid(key) || line.len() > MAX_HEADER_BYTES || has_control_byte(line) {
+            return Option<str>.Some("invalid request header")
+        }
+        args.push("--header")
+        args.push(line)
+        hi += 1
+    }
+    Option<str>.None
 }
 
 pub fn offline_send(_req: TransportRequest) -> app.http.ExchangeResult {
@@ -204,9 +317,6 @@ pub fn curl_send(req: TransportRequest) -> app.http.ExchangeResult needs { std.s
     let timeout_secs = timeout_secs_for(req.timeout_ms)
     let redirects = if req.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { req.max_redirects }
     let proto_redir = if req.url.starts_with("https://") { "=https" } else { "=http,https" }
-    if req.headers.len() > MAX_HEADERS {
-        return app.http.ExchangeResult.Network { message: "too many request headers" }
-    }
     let args: Vec<str> = [
         "--disable",
         "--silent",
@@ -226,17 +336,9 @@ pub fn curl_send(req: TransportRequest) -> app.http.ExchangeResult needs { std.s
         "--request",
         req.method.clone(),
     ]
-    let hi: u64 = 0
-    while hi < req.headers.len() {
-        let key = req.headers[hi].0
-        let val = req.headers[hi].1
-        let line = "${key}: ${val}"
-        if !header_key_valid(key) || line.len() > MAX_HEADER_BYTES || has_control_byte(line) {
-            return app.http.ExchangeResult.Network { message: "invalid request header" }
-        }
-        args.push("--header")
-        args.push(line)
-        hi += 1
+    let net_err = append_curl_network_args(mut args, req.headers, req.proxy, req.cookies_file, req.force_ip)
+    if net_err is .Some(err_msg) {
+        return app.http.ExchangeResult.Network { message: err_msg }
     }
     if req.body is .Some(body) {
         if body.len() > MAX_REQUEST_BODY_BYTES || has_nul_byte(body) {
@@ -399,13 +501,22 @@ pub fn fetch_youtube_player(
     config: app.http.ClientConfig,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> std.json.Value fails { app.errors.AppError } {
-    let (_raw, parsed) = fetch_youtube_player_with_raw(video_id, config, send)?
+    let (_raw, parsed) = fetch_youtube_player_with_raw_net(video_id, config, default_network_context(), send)?
     parsed
 }
 
 pub fn fetch_youtube_player_with_raw(
     video_id: str,
     config: app.http.ClientConfig,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> (str, std.json.Value) fails { app.errors.AppError } {
+    fetch_youtube_player_with_raw_net(video_id, config, default_network_context(), send)?
+}
+
+pub fn fetch_youtube_player_with_raw_net(
+    video_id: str,
+    config: app.http.ClientConfig,
+    net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> (str, std.json.Value) fails { app.errors.AppError } {
     if !is_video_id(video_id) {
@@ -417,19 +528,24 @@ pub fn fetch_youtube_player_with_raw(
     let i: u64 = 0
     while i < clients.len() {
         let client = clients[i]
+        let base_headers: Vec<(str, str)> = [
+            ("Content-Type", "application/json"),
+            ("User-Agent", client.user_agent.clone()),
+            ("X-YouTube-Client-Name", client.client_id.clone()),
+            ("X-YouTube-Client-Version", client.version.clone()),
+        ]
+        let headers = app.request.merge_headers(base_headers, net.headers)
         let req = TransportRequest {
             url: YOUTUBE_PLAYER_URL,
             method: "POST",
-            headers: [
-                ("Content-Type", "application/json"),
-                ("User-Agent", client.user_agent.clone()),
-                ("X-YouTube-Client-Name", client.client_id.clone()),
-                ("X-YouTube-Client-Version", client.version.clone()),
-            ],
+            headers,
             body: Option<str>.Some(player_body_for(client, video_id)),
             timeout_ms: config.timeout_ms,
             max_redirects: config.max_redirects,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            proxy: net.proxy.clone(),
+            cookies_file: net.cookies_file.clone(),
+            force_ip: net.force_ip,
         }
         let outcome = send(req)
         match outcome {
@@ -549,20 +665,25 @@ priv fn detect_transcript_format(
 priv fn http_get_with_transport(
     config: app.http.ClientConfig,
     request: app.http.Request,
+    net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> app.http.Response fails { app.http.HttpError } {
     app.http.fetch(
         config,
         request,
         |attempt: app.http.Request| -> app.http.ExchangeResult {
+            let headers = app.request.merge_headers(attempt.headers, net.headers)
             send(TransportRequest {
                 url: attempt.url.clone(),
                 method: attempt.method.clone(),
-                headers: attempt.headers.clone(),
+                headers,
                 body: Option<str>.None,
                 timeout_ms: attempt.timeout_ms,
                 max_redirects: config.max_redirects,
                 max_body_bytes: config.max_body_bytes,
+                proxy: net.proxy.clone(),
+                cookies_file: net.cookies_file.clone(),
+                force_ip: net.force_ip,
             })
         },
         |_ms: u64| {},
@@ -570,19 +691,20 @@ priv fn http_get_with_transport(
     )?
 }
 
-pub fn fetch_formatted_transcript(
+pub fn fetch_transcript_document(
     raw_target: str,
     opts: app.options.Options,
     send: TransportRequest -> app.http.ExchangeResult,
-) -> str fails { app.errors.AppError } {
+) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
-    let out_format = try {
+    let _ = try {
         app.transcript.resolve_output_format(opts.transcript_format, opts.json)?
     } catch {
         e => fail app.errors.usage(e.message),
     }
+    let net = network_context_from_options(opts)?
     let languages: Vec<str> = match opts.transcript_languages {
         .Some(raw_langs) => try {
             app.transcript.parse_language_preferences(raw_langs)?
@@ -619,7 +741,7 @@ pub fn fetch_formatted_transcript(
         backoff_cap_ms: 0,
         retry_after_cap_ms: 0,
     }
-    let player_root = fetch_youtube_player(input.video_id, config, send)?
+    let (_raw, player_root) = fetch_youtube_player_with_raw_net(input.video_id, config, net, send)?
     let source = try {
         app.youtube.parse_transcript_source(player_root)?
     } catch {
@@ -655,6 +777,7 @@ pub fn fetch_formatted_transcript(
                 range: Option<app.http.ByteRange>.None,
                 timeout_ms: config.timeout_ms,
             },
+            net,
             send,
         )?
     } catch {
@@ -669,11 +792,24 @@ pub fn fetch_formatted_transcript(
     } catch {
         e => fail app.errors.make(.Transcript, e.message),
     }
-    let doc = app.transcript.TranscriptDocument {
+    app.transcript.TranscriptDocument {
         language_code: track.language_code.clone(),
         translation_language: request.translation_language.clone(),
         segments,
     }
+}
+
+pub fn fetch_formatted_transcript(
+    raw_target: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> str fails { app.errors.AppError } {
+    let out_format = try {
+        app.transcript.resolve_output_format(opts.transcript_format, opts.json)?
+    } catch {
+        e => fail app.errors.usage(e.message),
+    }
+    let doc = fetch_transcript_document(raw_target, opts, send)?
     app.transcript.format_transcript(doc, out_format)
 }
 
@@ -813,21 +949,27 @@ pub fn parse_ytsearch_spec(raw: str) -> Option<(u64, str)> fails { app.errors.Ap
 priv fn send_search_post(
     body: str,
     opts: app.options.Options,
+    net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> str fails { app.errors.AppError } {
+    let base_headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        ("X-YouTube-Client-Name", "1"),
+        ("X-YouTube-Client-Version", "2.20250101.00.00"),
+    ]
+    let headers = app.request.merge_headers(base_headers, net.headers)
     let req = TransportRequest {
         url: YOUTUBE_SEARCH_URL,
         method: "POST",
-        headers: [
-            ("Content-Type", "application/json"),
-            ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
-            ("X-YouTube-Client-Name", "1"),
-            ("X-YouTube-Client-Version", "2.20250101.00.00"),
-        ],
+        headers,
         body: Option<str>.Some(body.clone()),
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
         max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
         max_body_bytes: clamp_max_body_bytes(opts.max_filesize, app.youtube.MAX_FEED_BYTES),
+        proxy: net.proxy.clone(),
+        cookies_file: net.cookies_file.clone(),
+        force_ip: net.force_ip,
     }
     let outcome = send(req)
     match outcome {
@@ -858,6 +1000,7 @@ pub fn search_youtube_with_limit(
     if limit == 0 || limit > MAX_SEARCH_LIMIT {
         fail app.errors.usage("search --limit must be between 1 and ${MAX_SEARCH_LIMIT}")
     }
+    let net = network_context_from_options(opts)?
     let query = validate_search_query(raw_query)?
     let pager = try {
         app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions {
@@ -870,7 +1013,7 @@ pub fn search_youtube_with_limit(
     }
     let encoded_query = std.json.encode(query)
     let first_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"query\":${encoded_query}}"
-    let first_resp = send_search_post(first_body, opts, send)?
+    let first_resp = send_search_post(first_body, opts, net, send)?
     let first_page = try {
         app.youtube.parse_search_response(first_resp)?
     } catch {
@@ -892,7 +1035,7 @@ pub fn search_youtube_with_limit(
         }
         let encoded_token = std.json.encode(token)
         let cont_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"continuation\":${encoded_token}}"
-        let cont_resp = send_search_post(cont_body, opts, send)?
+        let cont_resp = send_search_post(cont_body, opts, net, send)?
         let cont_page = try {
             app.youtube.parse_continuation_response(cont_resp)?
         } catch {
@@ -993,6 +1136,10 @@ pub struct FileDownloadRequest {
     pub timeout_ms: u64 = 120000
     pub max_redirects: u64 = 10
     pub max_bytes: u64 = DEFAULT_MAX_DOWNLOAD_BYTES
+    pub headers: Vec<(str, str)> = []
+    pub proxy: Option<str> = Option<str>.None
+    pub cookies_file: Option<str> = Option<str>.None
+    pub force_ip: app.options.ForceIp = app.options.ForceIp.Any
 }
 
 pub enum FileDownloadOutcome {
@@ -1011,6 +1158,7 @@ pub struct DownloadResultData {
     pub path: str
     pub bytes: u64
     pub simulated: bool
+    pub skipped: bool
 }
 
 pub fn offline_download_file(_req: FileDownloadRequest) -> FileDownloadOutcome {
@@ -1091,13 +1239,17 @@ pub fn curl_download_file(req: FileDownloadRequest) -> FileDownloadOutcome needs
         "${timeout_secs}",
         "--max-filesize",
         "${max_bytes}",
-        "--output",
-        req.part_path.clone(),
-        "--write-out",
-        "%{http_code}\t%{size_download}",
-        "--url",
-        req.url.clone(),
     ]
+    let net_err = append_curl_network_args(mut args, req.headers, req.proxy, req.cookies_file, req.force_ip)
+    if net_err is .Some(err_msg) {
+        return FileDownloadOutcome.Network { message: err_msg }
+    }
+    args.push("--output")
+    args.push(req.part_path.clone())
+    args.push("--write-out")
+    args.push("%{http_code}\t%{size_download}")
+    args.push("--url")
+    args.push(req.url.clone())
     let cmd = std.sys.Command {
         program: "curl",
         args,
@@ -1333,22 +1485,195 @@ priv fn reserve_part_file(path: str) -> () needs { std.sys.Fs } fails { app.erro
     }
 }
 
-pub fn download_youtube_video(
+priv fn format_upload_date_str(raw: Option<u64>) -> Option<str> {
+    match raw {
+        .Some(d) => {
+            if d >= 10000101 && d <= 99991231 {
+                Option<str>.Some("${d}")
+            } else {
+                Option<str>.None
+            }
+        },
+        .None => Option<str>.None,
+    }
+}
+
+priv fn select_info_format(video: app.youtube.YoutubeVideo) -> Option<app.youtube.YoutubeFormat> {
+    match select_progressive_format(video) {
+        .Some(fmt) => Option<app.youtube.YoutubeFormat>.Some(fmt),
+        .None => {
+            if video.formats.is_empty() {
+                Option<app.youtube.YoutubeFormat>.None
+            } else {
+                Option<app.youtube.YoutubeFormat>.Some(video.formats[0].clone())
+            }
+        },
+    }
+}
+
+pub fn media_info_from_video(
+    video: app.youtube.YoutubeVideo,
+    fmt: Option<app.youtube.YoutubeFormat>,
+) -> app.info.MediaInfo {
+    let (ext, filesize): (Option<str>, Option<u64>) = match fmt {
+        .Some(selected) => {
+            let sz = match selected.filesize {
+                .Some(s) => Option<u64>.Some(s),
+                .None => selected.filesize_approx,
+            }
+            (Option<str>.Some(safe_ext(selected.ext)), sz)
+        },
+        .None => (Option<str>.None, Option<u64>.None),
+    }
+    app.info.MediaInfo {
+        id: video.id.clone(),
+        extractor: "youtube",
+        title: Option<str>.Some(video.title.clone()),
+        uploader: video.uploader.clone(),
+        upload_date: format_upload_date_str(video.upload_date),
+        duration: video.duration,
+        view_count: video.view_count,
+        filesize,
+        ext,
+        webpage_url: Option<str>.Some(video.webpage_url.clone()),
+        playlist_id: Option<str>.None,
+        playlist_title: Option<str>.None,
+        playlist_index: Option<u64>.None,
+        playlist_count: Option<u64>.None,
+    }
+}
+
+priv fn is_template_path(raw: str) -> bool {
+    raw.contains("%(") || raw.contains("%%")
+}
+
+priv fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { app.errors.AppError } {
+    let slash: Option<u64> = Option<u64>.None
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            slash = Option<u64>.Some(i)
+        }
+        i += 1
+    }
+    let dir_end = match slash {
+        .Some(pos) => pos,
+        .None => return,
+    }
+    if dir_end == 0 {
+        return
+    }
+    let j: u64 = if path.byte(0) == '/' { 1 } else { 0 }
+    while j <= dir_end {
+        if j == dir_end || path.byte(j) == '/' {
+            if j > 0 {
+                let prefix = path[..j]
+                let exists = try {
+                    std.sys.Fs.exists(prefix)?
+                } catch {
+                    std.sys.IoError { .. } => fail app.errors.make(.Download, "could not inspect output directory"),
+                }
+                if !exists {
+                    try {
+                        std.sys.Fs.create_dir(prefix)?
+                    } catch {
+                        err => {
+                            if err.kind != std.sys.IoKind.Exists {
+                                fail app.errors.make(.Download, "could not create output directory")
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        j += 1
+    }
+}
+
+pub fn resolve_output_path_for_video(
+    raw_out: str,
+    info: app.info.MediaInfo,
+) -> str needs { std.sys.Fs } fails { app.errors.AppError } {
+    let trimmed = safe_output_path(raw_out)?
+    if !is_template_path(trimmed) {
+        return trimmed
+    }
+    let ctx = try {
+        app.info.template_context(info)?
+    } catch {
+        e => fail app.errors.usage(e.message),
+    }
+    let root = "."
+    let rel_template = trimmed.clone()
+    if trimmed.starts_with("/") {
+        let first_pct = trimmed.find("%") ?? trimmed.len()
+        let slash: Option<u64> = Option<u64>.None
+        let i: u64 = 0
+        while i < first_pct {
+            if trimmed.byte(i) == '/' {
+                slash = Option<u64>.Some(i)
+            }
+            i += 1
+        }
+        match slash {
+            .Some(pos) => {
+                root = if pos == 0 { "/" } else { trimmed[..pos].clone() }
+                rel_template = trimmed[pos + 1..].clone()
+            },
+            .None => fail app.errors.usage("absolute output templates must use a literal directory prefix"),
+        }
+    }
+    let cfg = app.template.TemplateConfig {
+        output_root: root,
+        max_filename_bytes: app.template.DEFAULT_MAX_FILENAME_BYTES,
+        max_path_bytes: app.template.DEFAULT_MAX_PATH_BYTES,
+        missing: app.template.MissingFieldPolicy.NA,
+        allow_collision_suffix: false,
+        max_collision_suffix: app.template.DEFAULT_MAX_COLLISION_SUFFIX,
+        filename_mode: app.template.FilenameMode.Unicode,
+    }
+    let rendered = try {
+        app.template.render_path(rel_template, ctx, cfg)?
+    } catch {
+        e => fail app.errors.usage(e.message),
+    }
+    safe_output_path(rendered.absolute)?
+}
+
+pub fn is_video_archived(
+    archive_path: Option<str>,
+    video_id: str,
+) -> bool needs { std.sys.Fs } fails { app.errors.AppError } {
+    if archive_path is .Some(path) {
+        let archive = try {
+            app.info.load_archive(path)?
+        } catch {
+            e => fail app.errors.make(.Config, app.errors.redact(e.message)),
+        }
+        return app.info.archive_contains(archive, "youtube ${video_id}")
+    }
+    false
+}
+
+pub fn inspect_youtube_metadata(
     raw_target: str,
     opts: app.options.Options,
     send: TransportRequest -> app.http.ExchangeResult,
-    download: FileDownloadRequest -> FileDownloadOutcome,
-) -> DownloadResultData needs { std.sys.Fs } fails { app.errors.AppError } {
+) -> Option<app.info.MediaInfo> needs { std.sys.Fs } fails { app.errors.AppError } {
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
+    let net = network_context_from_options(opts)?
     let target = try {
         app.targets.normalize(raw_target)?
     } catch {
         e => fail app.errors.usage(app.targets.error_message(e)),
     }
     if target.kind != app.targets.TargetKind.Video {
-        fail app.errors.make(.Download, "live download currently supports YouTube video URLs or IDs only")
+        fail app.errors.make(.Extraction, "live metadata inspection currently supports YouTube video URLs or IDs only")
+    }
+    if is_video_archived(opts.download_archive, target.id)? {
+        return Option<app.info.MediaInfo>.None
     }
     let config = app.http.ClientConfig {
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
@@ -1359,7 +1684,141 @@ pub fn download_youtube_video(
         backoff_cap_ms: 0,
         retry_after_cap_ms: 0,
     }
-    let (raw_player, _root) = fetch_youtube_player_with_raw(target.id, config, send)?
+    let (raw_player, _root) = fetch_youtube_player_with_raw_net(target.id, config, net, send)?
+    let video = try {
+        app.youtube.parse_player_response(raw_player)?
+    } catch {
+        e => fail app.errors.make(.Extraction, e.message),
+    }
+    if !is_video_id(video.id) || video.id != target.id {
+        fail app.errors.make(.Extraction, "player response video ID did not match target")
+    }
+    let fmt = select_info_format(video)
+    Option<app.info.MediaInfo>.Some(media_info_from_video(video, fmt))
+}
+
+priv fn is_valid_mn_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < label.len() {
+        let b = label.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn youtube_mn_fallback_url(url: str) -> Option<str> {
+    if !url.starts_with("https://") || url.len() > MAX_URL_BYTES || has_control_byte(url) {
+        return Option<str>.None
+    }
+    let rest = url[8..]
+    let slash = try {
+        rest.find("/")?
+    } catch {
+        NotFound => return Option<str>.None,
+    }
+    let host = rest[..slash]
+    let path_query = rest[slash..]
+    if !path_query.starts_with("/videoplayback?") {
+        return Option<str>.None
+    }
+    if !host.starts_with("rr") || !host.ends_with(".googlevideo.com") {
+        return Option<str>.None
+    }
+    let dash = try {
+        host.find("---")?
+    } catch {
+        NotFound => return Option<str>.None,
+    }
+    let rr_digits = host[2..dash]
+    if rr_digits.is_empty() {
+        return Option<str>.None
+    }
+    let di: u64 = 0
+    while di < rr_digits.len() {
+        if !is_ascii_digit(rr_digits.byte(di)) {
+            return Option<str>.None
+        }
+        di += 1
+    }
+    let suffix_len: u64 = ".googlevideo.com".len()
+    let label_start = dash + 3
+    if label_start >= host.len() - suffix_len {
+        return Option<str>.None
+    }
+    let current_label = host[label_start..host.len() - suffix_len]
+    let query_pos = try {
+        path_query.find("?")?
+    } catch {
+        NotFound => return Option<str>.None,
+    }
+    let query = path_query[query_pos + 1..].clone()
+    let parts = query.split("&")
+    for part in parts {
+        if part.starts_with("mn=") {
+            let raw_mn = part[3..].clone().replace("%2C", ",").replace("%2c", ",")
+            let labels = raw_mn.split(",")
+            for candidate in labels {
+                let label = candidate.trim().clone()
+                if label != current_label && is_valid_mn_label(label) {
+                    let alt = "https://rr${rr_digits}---${label}.googlevideo.com${path_query}"
+                    if alt.len() <= MAX_URL_BYTES {
+                        return Option<str>.Some(alt)
+                    }
+                }
+            }
+        }
+    }
+    Option<str>.None
+}
+
+pub fn download_youtube_video(
+    raw_target: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+    download: FileDownloadRequest -> FileDownloadOutcome,
+) -> DownloadResultData needs { std.sys.Fs } fails { app.errors.AppError } {
+    if !opts.check_certificates {
+        fail app.errors.usage("TLS certificate verification cannot be disabled")
+    }
+    let net = network_context_from_options(opts)?
+    let target = try {
+        app.targets.normalize(raw_target)?
+    } catch {
+        e => fail app.errors.usage(app.targets.error_message(e)),
+    }
+    if target.kind != app.targets.TargetKind.Video {
+        fail app.errors.make(.Download, "live download currently supports YouTube video URLs or IDs only")
+    }
+    if is_video_archived(opts.download_archive, target.id)? {
+        return DownloadResultData {
+            id: target.id.clone(),
+            title: target.id.clone(),
+            url: target.canonical.clone(),
+            format_id: "",
+            ext: "",
+            path: "",
+            bytes: 0,
+            simulated: opts.simulate,
+            skipped: true,
+        }
+    }
+    let config = app.http.ClientConfig {
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_retries: opts.retries,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        backoff_base_ms: 0,
+        backoff_cap_ms: 0,
+        retry_after_cap_ms: 0,
+    }
+    let (raw_player, _root) = fetch_youtube_player_with_raw_net(target.id, config, net, send)?
     let video = try {
         app.youtube.parse_player_response(raw_player)?
     } catch {
@@ -1372,13 +1831,18 @@ pub fn download_youtube_video(
         .Some(selected) => selected,
         .None => fail app.errors.make(.Download, "no direct progressive video+audio format available"),
     }
+    let media_info = media_info_from_video(video, Option<app.youtube.YoutubeFormat>.Some(fmt.clone()))
     let media_url = fmt.url ?? ""
     let ext = safe_ext(fmt.ext)
     let output_path = match opts.output {
-        .Some(raw_out) => safe_output_path(raw_out)?,
+        .Some(raw_out) => resolve_output_path_for_video(raw_out, media_info)?,
         .None => safe_output_path("${sanitize_filename_component(video.title)} [${video.id}].${ext}")?,
     }
     if opts.simulate {
+        let est_bytes = match fmt.filesize {
+            .Some(s) => s,
+            .None => fmt.filesize_approx ?? 0,
+        }
         return DownloadResultData {
             id: video.id.clone(),
             title: video.title.clone(),
@@ -1386,10 +1850,12 @@ pub fn download_youtube_video(
             format_id: fmt.format_id.clone(),
             ext,
             path: output_path,
-            bytes: fmt.filesize ?? 0,
+            bytes: est_bytes,
             simulated: true,
+            skipped: false,
         }
     }
+    ensure_parent_dir(output_path)?
     let (pid, seq) = std.sys.Fs.temp_seed(output_path)
     let part_path = "${output_path}.yt-blood-${pid}-${seq}.part"
     reserve_part_file(part_path)?
@@ -1401,14 +1867,42 @@ pub fn download_youtube_video(
     } else {
         120000
     }
+    let max_redir = if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects }
     let outcome = download(FileDownloadRequest {
-        url: media_url,
+        url: media_url.clone(),
         part_path: part_path.clone(),
         timeout_ms: dl_timeout,
-        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_redirects: max_redir,
         max_bytes,
+        headers: net.headers.clone(),
+        proxy: net.proxy.clone(),
+        cookies_file: net.cookies_file.clone(),
+        force_ip: net.force_ip,
     })
-    let bytes = match outcome {
+    let final_outcome = match outcome {
+        .Network { message } => {
+            if message.contains("exit code 7") {
+                match youtube_mn_fallback_url(media_url) {
+                    .Some(alt_url) => download(FileDownloadRequest {
+                        url: alt_url,
+                        part_path: part_path.clone(),
+                        timeout_ms: dl_timeout,
+                        max_redirects: max_redir,
+                        max_bytes,
+                        headers: net.headers,
+                        proxy: net.proxy,
+                        cookies_file: net.cookies_file,
+                        force_ip: net.force_ip,
+                    }),
+                    .None => FileDownloadOutcome.Network { message },
+                }
+            } else {
+                FileDownloadOutcome.Network { message }
+            }
+        },
+        other => other,
+    }
+    let bytes = match final_outcome {
         .Ok { bytes: count, .. } => count,
         .Timeout => {
             remove_part_quiet(part_path)
@@ -1427,6 +1921,13 @@ pub fn download_youtube_video(
             fail app.errors.make(.Download, "failed to move downloaded media to final path")
         },
     }
+    if opts.download_archive is .Some(archive_path) {
+        try {
+            let _ = app.info.record_archive(archive_path, media_info)?
+        } catch {
+            e => fail app.errors.make(.Download, app.errors.redact(e.message)),
+        }
+    }
     DownloadResultData {
         id: video.id.clone(),
         title: video.title.clone(),
@@ -1436,10 +1937,14 @@ pub fn download_youtube_video(
         path: output_path,
         bytes,
         simulated: false,
+        skipped: false,
     }
 }
 
 pub fn format_download_human(data: DownloadResultData) -> str {
+    if data.skipped {
+        return "skipped ${sanitize_terminal_text(data.id)} (already in archive)\n"
+    }
     let clean_path = sanitize_terminal_text(data.path)
     let clean_fmt = sanitize_terminal_text(data.format_id)
     if data.simulated {
@@ -1595,6 +2100,7 @@ pub fn list_formats_youtube(
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
+    let net = network_context_from_options(opts)?
     let video_id = resolve_video_id_for_inspect(raw_target)?
     let config = app.http.ClientConfig {
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
@@ -1605,7 +2111,7 @@ pub fn list_formats_youtube(
         backoff_cap_ms: app.http.DEFAULT_BACKOFF_CAP_MS,
         retry_after_cap_ms: app.http.DEFAULT_RETRY_AFTER_CAP_MS,
     }
-    let (raw_player, _parsed) = fetch_youtube_player_with_raw(video_id, config, send)?
+    let (raw_player, _parsed) = fetch_youtube_player_with_raw_net(video_id, config, net, send)?
     let video = try {
         app.youtube.parse_player_response(raw_player)?
     } catch {
@@ -1717,6 +2223,7 @@ pub fn list_subs_youtube(
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
+    let net = network_context_from_options(opts)?
     let video_id = resolve_video_id_for_inspect(raw_target)?
     let config = app.http.ClientConfig {
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
@@ -1727,7 +2234,7 @@ pub fn list_subs_youtube(
         backoff_cap_ms: app.http.DEFAULT_BACKOFF_CAP_MS,
         retry_after_cap_ms: app.http.DEFAULT_RETRY_AFTER_CAP_MS,
     }
-    let (raw_player, parsed) = fetch_youtube_player_with_raw(video_id, config, send)?
+    let (raw_player, parsed) = fetch_youtube_player_with_raw_net(video_id, config, net, send)?
     let title = match json_field(parsed, "videoDetails") {
         .Some(vd) => json_str(vd, "title") ?? video_id.clone(),
         .None => video_id.clone(),
@@ -1818,6 +2325,95 @@ pub fn format_subs_json(command_name: str, move data: SubListData) -> str {
         schema_version: app.output.SCHEMA_VERSION,
         ok: true,
         command: command_name.clone(),
+        empty: is_empty,
+        data,
+    }
+    "${std.json.encode(envelope)}\n"
+}
+
+@derive(std.Json)
+pub struct TranscriptBatchItem {
+    pub target: str
+    pub ok: bool
+    pub error: Option<str>
+    pub data: Option<app.transcript.TranscriptJsonData>
+}
+
+@derive(std.Json)
+pub struct TranscriptBatchData {
+    pub count: u64
+    pub succeeded: u64
+    pub failed: u64
+    pub results: Vec<TranscriptBatchItem>
+}
+
+pub fn format_transcript_batch_json(move data: TranscriptBatchData) -> str {
+    let is_empty = data.results.is_empty()
+    let all_ok = data.failed == 0
+    let envelope = app.output.ResultEnvelope {
+        schema_version: app.output.SCHEMA_VERSION,
+        ok: all_ok,
+        command: "transcript",
+        empty: is_empty,
+        data,
+    }
+    "${std.json.encode(envelope)}\n"
+}
+
+@derive(std.Json)
+pub struct SubListBatchItem {
+    pub target: str
+    pub ok: bool
+    pub error: Option<str>
+    pub data: Option<SubListData>
+}
+
+@derive(std.Json)
+pub struct SubListBatchData {
+    pub count: u64
+    pub succeeded: u64
+    pub failed: u64
+    pub results: Vec<SubListBatchItem>
+}
+
+pub fn format_subs_batch_json(command_name: str, move data: SubListBatchData) -> str {
+    let is_empty = data.results.is_empty()
+    let all_ok = data.failed == 0
+    let envelope = app.output.ResultEnvelope {
+        schema_version: app.output.SCHEMA_VERSION,
+        ok: all_ok,
+        command: command_name.clone(),
+        empty: is_empty,
+        data,
+    }
+    "${std.json.encode(envelope)}\n"
+}
+
+@derive(std.Json)
+pub struct DownloadBatchItem {
+    pub target: str
+    pub ok: bool
+    pub skipped: bool
+    pub error: Option<str>
+    pub data: Option<DownloadResultData>
+}
+
+@derive(std.Json)
+pub struct DownloadBatchData {
+    pub count: u64
+    pub succeeded: u64
+    pub skipped: u64
+    pub failed: u64
+    pub results: Vec<DownloadBatchItem>
+}
+
+pub fn format_download_batch_json(move data: DownloadBatchData) -> str {
+    let is_empty = data.results.is_empty()
+    let all_ok = data.failed == 0
+    let envelope = app.output.ResultEnvelope {
+        schema_version: app.output.SCHEMA_VERSION,
+        ok: all_ok,
+        command: "download",
         empty: is_empty,
         data,
     }

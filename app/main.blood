@@ -77,8 +77,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P01",
-        status: "live-inspection-and-search",
+        phase: "P02",
+        status: "live-metadata-batch-and-network",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: true },
@@ -192,7 +192,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript (P40), search (P41), and progressive video download (P42)\nmodes: download (default, available), transcript (available)\ncommands: capabilities (available), transcript (available), search (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript (P40), search (P41), progressive download (P42), inspection/paging (1), and metadata/templates/archive/batch/network (2)\nmodes: download (default, available), transcript (available)\ncommands: capabilities (available), transcript (available), search (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -239,9 +239,9 @@ Global options:
   -6, --force-ipv6           Resolve and connect using IPv6 only
       --config-location FILE Read options from FILE
       --ignore-config        Ignore default config files
-  -o, --output PATH          Output file path (literal path in P42; template wiring planned)
-  -f, --format SELECTOR      Format selector (planned P14)
-      --dump-json            Emit selected metadata as JSON (requires extractor wiring)
+  -o, --output PATH          Output path or template (e.g. "%(uploader)s - %(title)s [%(id)s].%(ext)s")
+  -f, --format SELECTOR      Format selector (planned Phase 3)
+      --dump-json            Emit selected metadata as JSON without downloading
       --no-dump-json         Disable JSON metadata output (default)
   -O, --print TEMPLATE       Print metadata with a template; repeatable
       --simulate             Simulate without writing files
@@ -377,10 +377,10 @@ Configuration:
   See 'yt-blood --help' for config discovery and redaction rules.
 
 Current limits:
-  Live YouTube transcript extraction (P40) works via curl and YouTube's
-  Innertube player API; language preferences, --prefer-auto, --translate, and
-  text/timestamps/json/srt/vtt formatters are wired. Multiple targets per
-  invocation and videos blocked by YouTube bot checks return clear exit errors.
+  Live YouTube transcript extraction works via curl and YouTube's Innertube
+  player API; language preferences, --prefer-auto, --translate, --list,
+  multi-target/-a batching, and text/timestamps/json/srt/vtt formatters are
+  wired. Videos blocked by YouTube bot checks return clear exit errors.
   See README parity gaps.
 "#
 }
@@ -584,13 +584,15 @@ pub fn run_with_live(
             .Unsupported => return emit_error(app.errors.make(.Update, e.message), opts.json),
         },
     }
+    let print_specs: Vec<app.info.PrintSpec> = []
     let print_index: u64 = 0
     while print_index < opts.print_templates.len() {
-        try {
-            let _ = app.info.parse_print_arg(opts.print_templates[print_index])?
+        let spec = try {
+            app.info.parse_print_arg(opts.print_templates[print_index])?
         } catch {
             e => return usage_error(e.message, opts.json),
         }
+        print_specs.push(spec)
         print_index += 1
     }
 
@@ -628,8 +630,8 @@ pub fn run_with_live(
             if targets.is_empty() {
                 return usage_error("transcript requires at least one URL or ID", opts.json)
             }
-            try {
-                let _ = app.transcript.resolve_output_format(opts.transcript_format, opts.json)?
+            let out_format = try {
+                app.transcript.resolve_output_format(opts.transcript_format, opts.json)?
             } catch {
                 e => return usage_error(e.message, opts.json),
             }
@@ -653,30 +655,174 @@ pub fn run_with_live(
                 e => return usage_error(e.message, opts.json),
             }
             try {
+                let _ = app.live.network_context_from_options(opts)?
+            } catch {
+                e => return emit_error(e, opts.json),
+            }
+            try {
                 let _ = app.targets.normalize_all(targets)?
             } catch {
                 e => return usage_error(app.targets.error_message(e), opts.json),
             }
-            if targets.len() > 1 {
-                return usage_error("transcript accepts one URL or video ID per invocation", opts.json)
-            }
-            if opts.list_tracks || opts.list_subs {
-                let subs = try {
-                    app.live.list_subs_youtube(targets[0], opts, send)?
+            if targets.len() == 1 {
+                if opts.list_tracks || opts.list_subs {
+                    let subs = try {
+                        app.live.list_subs_youtube(targets[0], opts, send)?
+                    } catch {
+                        e => return emit_error(e, opts.json),
+                    }
+                    if opts.json {
+                        return write_stdout(app.live.format_subs_json("transcript", move subs))
+                    }
+                    return write_stdout(app.live.format_subs_human(subs))
+                }
+                let formatted = try {
+                    app.live.fetch_formatted_transcript(targets[0], opts, send)?
                 } catch {
                     e => return emit_error(e, opts.json),
                 }
-                if opts.json {
-                    return write_stdout(app.live.format_subs_json("transcript", move subs))
+                return write_stdout(formatted)
+            }
+            if opts.list_tracks || opts.list_subs {
+                let items: Vec<app.live.SubListBatchItem> = []
+                let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
+                let succeeded: u64 = 0
+                let failed: u64 = 0
+                let ti: u64 = 0
+                while ti < targets.len() {
+                    let tgt = targets[ti].clone()
+                    let res: std.Result<app.live.SubListData, app.errors.AppError> = try {
+                        .Ok { value: app.live.list_subs_youtube(tgt, opts, send)? }
+                    } catch {
+                        e => .Err { error: e },
+                    }
+                    match res {
+                        .Ok { value: subs } => {
+                            succeeded += 1
+                            if opts.json {
+                                items.push(app.live.SubListBatchItem {
+                                    target: tgt,
+                                    ok: true,
+                                    error: Option<str>.None,
+                                    data: Option<app.live.SubListData>.Some(move subs),
+                                })
+                            } else {
+                                if ti > 0 {
+                                    out_buf.push_byte('\n')
+                                }
+                                out_buf.push_str("==> ${tgt}\n")
+                                out_buf.push_str(app.live.format_subs_human(subs))
+                            }
+                        },
+                        .Err { error: err } => {
+                            failed += 1
+                            if opts.json {
+                                items.push(app.live.SubListBatchItem {
+                                    target: tgt,
+                                    ok: false,
+                                    error: Option<str>.Some(app.errors.redact(err.message)),
+                                    data: Option<app.live.SubListData>.None,
+                                })
+                            } else {
+                                std.sys.Stdio.eprintln("${tgt}: ${app.errors.render_human(err)}")
+                            }
+                        },
+                    }
+                    ti += 1
                 }
-                return write_stdout(app.live.format_subs_human(subs))
+                if opts.json {
+                    let data = app.live.SubListBatchData {
+                        count: targets.len(),
+                        succeeded,
+                        failed,
+                        results: items,
+                    }
+                    let code = write_stdout(app.live.format_subs_batch_json("transcript", move data))
+                    if code != EXIT_SUCCESS {
+                        return code
+                    }
+                    return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
+                }
+                if out_buf.len() > 0 {
+                    let text = out_buf.to_str() ?? ""
+                    let code = write_stdout(text)
+                    if code != EXIT_SUCCESS {
+                        return code
+                    }
+                }
+                return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
             }
-            let formatted = try {
-                app.live.fetch_formatted_transcript(targets[0], opts, send)?
-            } catch {
-                e => return emit_error(e, opts.json),
+            let items: Vec<app.live.TranscriptBatchItem> = []
+            let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
+            let succeeded: u64 = 0
+            let failed: u64 = 0
+            let ti: u64 = 0
+            while ti < targets.len() {
+                let tgt = targets[ti].clone()
+                let res: std.Result<app.transcript.TranscriptDocument, app.errors.AppError> = try {
+                    .Ok { value: app.live.fetch_transcript_document(tgt, opts, send)? }
+                } catch {
+                    e => .Err { error: e },
+                }
+                match res {
+                    .Ok { value: doc } => {
+                        succeeded += 1
+                        if out_format == .Json {
+                            items.push(app.live.TranscriptBatchItem {
+                                target: tgt,
+                                ok: true,
+                                error: Option<str>.None,
+                                data: Option<app.transcript.TranscriptJsonData>.Some(app.transcript.transcript_json_data(doc)),
+                            })
+                        } else {
+                            let formatted = app.transcript.format_transcript(doc, out_format)
+                            if out_buf.len() > 0 {
+                                out_buf.push_byte('\n')
+                            }
+                            out_buf.push_str("==> ${tgt}\n")
+                            out_buf.push_str(formatted)
+                            if !formatted.ends_with("\n") {
+                                out_buf.push_byte('\n')
+                            }
+                        }
+                    },
+                    .Err { error: err } => {
+                        failed += 1
+                        if out_format == .Json {
+                            items.push(app.live.TranscriptBatchItem {
+                                target: tgt,
+                                ok: false,
+                                error: Option<str>.Some(app.errors.redact(err.message)),
+                                data: Option<app.transcript.TranscriptJsonData>.None,
+                            })
+                        } else {
+                            std.sys.Stdio.eprintln("${tgt}: ${app.errors.render_human(err)}")
+                        }
+                    },
+                }
+                ti += 1
             }
-            write_stdout(formatted)
+            if out_format == .Json {
+                let data = app.live.TranscriptBatchData {
+                    count: targets.len(),
+                    succeeded,
+                    failed,
+                    results: items,
+                }
+                let code = write_stdout(app.live.format_transcript_batch_json(move data))
+                if code != EXIT_SUCCESS {
+                    return code
+                }
+                return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
+            }
+            if out_buf.len() > 0 {
+                let text = out_buf.to_str() ?? ""
+                let code = write_stdout(text)
+                if code != EXIT_SUCCESS {
+                    return code
+                }
+            }
+            if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
         },
         .Search => {
             if targets.is_empty() {
@@ -727,6 +873,11 @@ pub fn run_with_live(
             if opts.list_formats && opts.list_subs {
                 return usage_error("options --list-formats and --list-subs cannot be combined", opts.json)
             }
+            try {
+                let _ = app.live.network_context_from_options(opts)?
+            } catch {
+                e => return emit_error(e, opts.json),
+            }
             if targets.len() == 1 {
                 let parsed_search = try {
                     app.live.parse_ytsearch_spec(targets[0])?
@@ -748,46 +899,233 @@ pub fn run_with_live(
                     }
                     return write_stdout(app.live.format_search_human(data))
                 }
-            }
-            try {
-                let _ = app.targets.normalize_all(targets)?
-            } catch {
-                e => return usage_error(app.targets.error_message(e), opts.json),
-            }
-            if targets.len() > 1 {
-                return usage_error("download accepts one URL or video ID per invocation", opts.json)
-            }
-            if opts.list_formats {
-                let formats = try {
-                    app.live.list_formats_youtube(targets[0], opts, send)?
+                try {
+                    let _ = app.targets.normalize(targets[0])?
+                } catch {
+                    e => return usage_error(app.targets.error_message(e), opts.json),
+                }
+                if opts.list_formats {
+                    let formats = try {
+                        app.live.list_formats_youtube(targets[0], opts, send)?
+                    } catch {
+                        e => return emit_error(e, opts.json),
+                    }
+                    if opts.json {
+                        return write_stdout(app.live.format_formats_json(move formats))
+                    }
+                    return write_stdout(app.live.format_formats_human(formats))
+                }
+                if opts.list_subs {
+                    let subs = try {
+                        app.live.list_subs_youtube(targets[0], opts, send)?
+                    } catch {
+                        e => return emit_error(e, opts.json),
+                    }
+                    if opts.json {
+                        return write_stdout(app.live.format_subs_json("subtitles", move subs))
+                    }
+                    return write_stdout(app.live.format_subs_human(subs))
+                }
+                if opts.dump_json || !print_specs.is_empty() {
+                    let maybe_info = try {
+                        app.live.inspect_youtube_metadata(targets[0], opts, send)?
+                    } catch {
+                        e => return emit_error(e, opts.json),
+                    }
+                    if maybe_info is .Some(info) {
+                        let out_buf = std.bytes.Bytes.with_capacity(256)
+                        if opts.dump_json {
+                            let line = try {
+                                app.info.dump_json_line(info)?
+                            } catch {
+                                e => return emit_error(app.errors.make(.Extraction, e.message), opts.json),
+                            }
+                            out_buf.push_str(line)
+                        }
+                        let si: u64 = 0
+                        while si < print_specs.len() {
+                            let line = try {
+                                app.info.render_print(info, print_specs[si])?
+                            } catch {
+                                e => return usage_error(e.message, opts.json),
+                            }
+                            out_buf.push_str(line)
+                            out_buf.push_byte('\n')
+                            si += 1
+                        }
+                        return write_stdout(out_buf.to_str() ?? "")
+                    }
+                    if !opts.quiet {
+                        std.sys.Stdio.eprintln("skipped ${targets[0]} (already in archive)")
+                    }
+                    return EXIT_SUCCESS
+                }
+                let result = try {
+                    app.live.download_youtube_video(targets[0], opts, send, download)?
                 } catch {
                     e => return emit_error(e, opts.json),
                 }
                 if opts.json {
-                    return write_stdout(app.live.format_formats_json(move formats))
+                    return write_stdout(app.live.format_download_json(move result))
                 }
-                return write_stdout(app.live.format_formats_human(formats))
+                return write_stdout(app.live.format_download_human(result))
             }
-            if opts.list_subs {
-                let subs = try {
-                    app.live.list_subs_youtube(targets[0], opts, send)?
+            if opts.list_formats || opts.list_subs {
+                return usage_error("options --list-formats and --list-subs accept one URL or video ID per invocation", opts.json)
+            }
+            let vi: u64 = 0
+            while vi < targets.len() {
+                let parsed_search = try {
+                    app.live.parse_ytsearch_spec(targets[vi])?
                 } catch {
                     e => return emit_error(e, opts.json),
                 }
-                if opts.json {
-                    return write_stdout(app.live.format_subs_json("subtitles", move subs))
+                if parsed_search.is_none() {
+                    try {
+                        let _ = app.targets.normalize(targets[vi])?
+                    } catch {
+                        e => return usage_error(app.targets.error_message(e), opts.json),
+                    }
                 }
-                return write_stdout(app.live.format_subs_human(subs))
+                vi += 1
             }
-            let result = try {
-                app.live.download_youtube_video(targets[0], opts, send, download)?
-            } catch {
-                e => return emit_error(e, opts.json),
+            if opts.dump_json || !print_specs.is_empty() {
+                let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
+                let failed: u64 = 0
+                let ti: u64 = 0
+                while ti < targets.len() {
+                    let tgt = targets[ti].clone()
+                    let res: std.Result<Option<app.info.MediaInfo>, app.errors.AppError> = try {
+                        .Ok { value: app.live.inspect_youtube_metadata(tgt, opts, send)? }
+                    } catch {
+                        e => .Err { error: e },
+                    }
+                    match res {
+                        .Ok { value: maybe_info } => {
+                            if maybe_info is .Some(info) {
+                                if opts.dump_json {
+                                    let line_res: std.Result<str, app.info.InfoError> = try {
+                                        .Ok { value: app.info.dump_json_line(info)? }
+                                    } catch {
+                                        e => .Err { error: e },
+                                    }
+                                    match line_res {
+                                        .Ok { value: line } => out_buf.push_str(line),
+                                        .Err { error: e } => {
+                                            failed += 1
+                                            std.sys.Stdio.eprintln("${tgt}: error: ${e.message}")
+                                        },
+                                    }
+                                }
+                                let si: u64 = 0
+                                while si < print_specs.len() {
+                                    let line_res: std.Result<str, app.info.InfoError> = try {
+                                        .Ok { value: app.info.render_print(info, print_specs[si])? }
+                                    } catch {
+                                        e => .Err { error: e },
+                                    }
+                                    match line_res {
+                                        .Ok { value: line } => {
+                                            out_buf.push_str(line)
+                                            out_buf.push_byte('\n')
+                                        },
+                                        .Err { error: e } => {
+                                            failed += 1
+                                            std.sys.Stdio.eprintln("${tgt}: error: ${e.message}")
+                                        },
+                                    }
+                                    si += 1
+                                }
+                            } else if !opts.quiet {
+                                std.sys.Stdio.eprintln("skipped ${tgt} (already in archive)")
+                            }
+                        },
+                        .Err { error: err } => {
+                            failed += 1
+                            std.sys.Stdio.eprintln("${tgt}: ${app.errors.render_human(err)}")
+                        },
+                    }
+                    ti += 1
+                }
+                if out_buf.len() > 0 {
+                    let code = write_stdout(out_buf.to_str() ?? "")
+                    if code != EXIT_SUCCESS {
+                        return code
+                    }
+                }
+                return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
+            }
+            let items: Vec<app.live.DownloadBatchItem> = []
+            let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 96)
+            let succeeded: u64 = 0
+            let skipped: u64 = 0
+            let failed: u64 = 0
+            let ti: u64 = 0
+            while ti < targets.len() {
+                let tgt = targets[ti].clone()
+                let res: std.Result<app.live.DownloadResultData, app.errors.AppError> = try {
+                    .Ok { value: app.live.download_youtube_video(tgt, opts, send, download)? }
+                } catch {
+                    e => .Err { error: e },
+                }
+                match res {
+                    .Ok { value: dl } => {
+                        let was_skipped = dl.skipped
+                        if was_skipped {
+                            skipped += 1
+                        } else {
+                            succeeded += 1
+                        }
+                        if opts.json {
+                            items.push(app.live.DownloadBatchItem {
+                                target: tgt,
+                                ok: true,
+                                skipped: was_skipped,
+                                error: Option<str>.None,
+                                data: Option<app.live.DownloadResultData>.Some(move dl),
+                            })
+                        } else {
+                            out_buf.push_str(app.live.format_download_human(dl))
+                        }
+                    },
+                    .Err { error: err } => {
+                        failed += 1
+                        if opts.json {
+                            items.push(app.live.DownloadBatchItem {
+                                target: tgt,
+                                ok: false,
+                                skipped: false,
+                                error: Option<str>.Some(app.errors.redact(err.message)),
+                                data: Option<app.live.DownloadResultData>.None,
+                            })
+                        } else {
+                            std.sys.Stdio.eprintln("${tgt}: ${app.errors.render_human(err)}")
+                        }
+                    },
+                }
+                ti += 1
             }
             if opts.json {
-                return write_stdout(app.live.format_download_json(move result))
+                let data = app.live.DownloadBatchData {
+                    count: targets.len(),
+                    succeeded,
+                    skipped,
+                    failed,
+                    results: items,
+                }
+                let code = write_stdout(app.live.format_download_batch_json(move data))
+                if code != EXIT_SUCCESS {
+                    return code
+                }
+                return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
             }
-            write_stdout(app.live.format_download_human(result))
+            if out_buf.len() > 0 {
+                let code = write_stdout(out_buf.to_str() ?? "")
+                if code != EXIT_SUCCESS {
+                    return code
+                }
+            }
+            if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
         },
     }
 }
