@@ -78,6 +78,24 @@ priv fn push_bool(mut out: Vec<str>, key: str, value: bool) {
         out.push(if value { "--extract-audio" } else { "--no-extract-audio" })
     } else if key == "continue" {
         out.push(if value { "--continue" } else { "--no-continue" })
+    } else if key == "write-subs" {
+        out.push(if value { "--write-subs" } else { "--no-write-subs" })
+    } else if key == "write-auto-subs" {
+        out.push(if value { "--write-auto-subs" } else { "--no-write-auto-subs" })
+    } else if key == "embed-subs" {
+        out.push(if value { "--embed-subs" } else { "--no-embed-subs" })
+    } else if key == "write-thumbnail" {
+        out.push(if value { "--write-thumbnail" } else { "--no-write-thumbnail" })
+    } else if key == "embed-thumbnail" {
+        out.push(if value { "--embed-thumbnail" } else { "--no-embed-thumbnail" })
+    } else if key == "write-info-json" {
+        out.push(if value { "--write-info-json" } else { "--no-write-info-json" })
+    } else if key == "write-description" {
+        out.push(if value { "--write-description" } else { "--no-write-description" })
+    } else if key == "embed-metadata" {
+        out.push(if value { "--embed-metadata" } else { "--no-embed-metadata" })
+    } else if key == "embed-chapters" {
+        out.push(if value { "--embed-chapters" } else { "--no-embed-chapters" })
     }
 }
 
@@ -188,6 +206,18 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("--transcript-format=${value}")
         return
     }
+    if key == "sub-langs" {
+        out.push("--sub-langs=${value}")
+        return
+    }
+    if key == "sub-format" {
+        out.push("--sub-format=${value}")
+        return
+    }
+    if key == "download-sections" {
+        out.push("--download-sections=${value}")
+        return
+    }
     if key == "preset" {
         out.push("--preset=${value}")
         return
@@ -234,7 +264,11 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
     }
     if key == "progress" || key == "check-certificates" || key == "json" || key == "quiet" || key == "verbose" || key == "geo-bypass"
         || key == "dump-json" || key == "simulate" || key == "prefer-auto" || key == "update"
-        || key == "extract-audio" || key == "continue" {
+        || key == "extract-audio" || key == "continue"
+        || key == "write-subs" || key == "write-auto-subs" || key == "embed-subs"
+        || key == "write-thumbnail" || key == "embed-thumbnail"
+        || key == "write-info-json" || key == "write-description"
+        || key == "embed-metadata" || key == "embed-chapters" {
         if parse_bool(value) is .Some(flag_value) {
             push_bool(mut out, key, flag_value)
             return
@@ -312,6 +346,9 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     push_env_string(env, "YT_BLOOD_LANG", "--lang", mut out)?
     push_env_string(env, "YT_BLOOD_TRANSLATE", "--translate", mut out)?
     push_env_string(env, "YT_BLOOD_TRANSCRIPT_FORMAT", "--transcript-format", mut out)?
+    push_env_string(env, "YT_BLOOD_SUB_LANGS", "--sub-langs", mut out)?
+    push_env_string(env, "YT_BLOOD_SUB_FORMAT", "--sub-format", mut out)?
+    push_env_string(env, "YT_BLOOD_DOWNLOAD_SECTIONS", "--download-sections", mut out)?
     push_env_string(env, "YT_BLOOD_PRESET", "--preset", mut out)?
     push_env_string(env, "YT_BLOOD_BATCH_FILE", "--batch-file", mut out)?
     let ints = [
@@ -343,6 +380,15 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     env_bool(env, "YT_BLOOD_UPDATE", "update", mut out)?
     env_bool(env, "YT_BLOOD_EXTRACT_AUDIO", "extract-audio", mut out)?
     env_bool(env, "YT_BLOOD_CONTINUE", "continue", mut out)?
+    env_bool(env, "YT_BLOOD_WRITE_SUBS", "write-subs", mut out)?
+    env_bool(env, "YT_BLOOD_WRITE_AUTO_SUBS", "write-auto-subs", mut out)?
+    env_bool(env, "YT_BLOOD_EMBED_SUBS", "embed-subs", mut out)?
+    env_bool(env, "YT_BLOOD_WRITE_THUMBNAIL", "write-thumbnail", mut out)?
+    env_bool(env, "YT_BLOOD_EMBED_THUMBNAIL", "embed-thumbnail", mut out)?
+    env_bool(env, "YT_BLOOD_WRITE_INFO_JSON", "write-info-json", mut out)?
+    env_bool(env, "YT_BLOOD_WRITE_DESCRIPTION", "write-description", mut out)?
+    env_bool(env, "YT_BLOOD_EMBED_METADATA", "embed-metadata", mut out)?
+    env_bool(env, "YT_BLOOD_EMBED_CHAPTERS", "embed-chapters", mut out)?
     if env.get("YT_BLOOD_FORCE_IP") is .Some(raw) {
         let value = lower_text(raw.trim())
         if value == "any" {

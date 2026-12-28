@@ -51,6 +51,7 @@ pub fn option_takes_value(name: str) -> bool {
         || name == "--downloader" || name == "--downloader-args"
         || name == "--http-chunk-size" || name == "-N" || name == "--concurrent-fragments"
         || name == "--lang" || name == "--translate" || name == "--transcript-format"
+        || name == "--sub-langs" || name == "--sub-format" || name == "--download-sections"
         || name == "--limit"
         || name == "-a" || name == "--batch-file"
 }

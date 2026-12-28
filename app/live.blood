@@ -1963,6 +1963,558 @@ pub fn validate_media_options(opts: app.options.Options) -> () fails { app.error
             e => fail app.errors.usage(e.message),
         }
     }
+    if opts.sub_format is .Some(raw_sub_fmt) {
+        let _ = try {
+            app.transcript.parse_output_format(raw_sub_fmt)?
+        } catch {
+            e => fail app.errors.usage(e.message),
+        }
+    }
+    if opts.download_sections is .Some(raw_section) {
+        let _ = try {
+            app.sidecars.parse_section(raw_section)?
+        } catch {
+            e => fail app.errors.usage(e.message),
+        }
+    }
+}
+
+priv fn sidecar_config_for(output_path: str) -> (app.sidecars.SidecarConfig, str) {
+    if output_path.starts_with("/") {
+        let slash: u64 = 0
+        let i: u64 = 0
+        while i < output_path.len() {
+            if output_path.byte(i) == '/' {
+                slash = i
+            }
+            i += 1
+        }
+        let root = if slash == 0 { "/" } else { output_path[..slash].clone() }
+        let rel = output_path[slash + 1..].clone()
+        return (app.sidecars.SidecarConfig { output_root: root }, rel)
+    }
+    (app.sidecars.SidecarConfig { output_root: "." }, output_path.clone())
+}
+
+priv fn fold_lang_code(raw: str) -> str {
+    lower_ascii_simple(raw.trim()).replace("_", "-")
+}
+
+priv fn sub_lang_matches_token(code: str, token: str) -> bool {
+    let norm_code = fold_lang_code(code)
+    let norm_tok = fold_lang_code(token)
+    if norm_tok.is_empty() {
+        return false
+    }
+    if norm_tok == "all" || norm_tok == "*" {
+        return true
+    }
+    if norm_tok.ends_with(".*") {
+        let prefix = norm_tok[..norm_tok.len() - 2]
+        return norm_code == prefix || norm_code.starts_with("${prefix}-")
+    }
+    if norm_tok.ends_with("*") {
+        let prefix = norm_tok[..norm_tok.len() - 1]
+        return norm_code.starts_with(prefix)
+    }
+    norm_code == norm_tok
+}
+
+priv fn sub_lang_selected(code: str, raw_langs: Option<str>) -> bool {
+    let spec = raw_langs ?? "en"
+    let parts = spec.split(",")
+    let has_positive = false
+    let matched = false
+    for raw_part in parts {
+        let tok = raw_part.trim().clone()
+        if tok.is_empty() {
+            continue
+        }
+        if tok.starts_with("-") {
+            let excl = tok[1..].clone()
+            if sub_lang_matches_token(code, excl) {
+                return false
+            }
+        } else {
+            has_positive = true
+            if sub_lang_matches_token(code, tok) {
+                matched = true
+            }
+        }
+    }
+    if has_positive { matched } else { true }
+}
+
+priv fn parse_timestamp_prefix_ms(token: str) -> Option<u64> {
+    let parts = token.split(":")
+    if parts.len() != 2 && parts.len() != 3 {
+        return Option<u64>.None
+    }
+    let vals: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() {
+            return Option<u64>.None
+        }
+        let v = try {
+            std.num.parse_u64(p)?
+        } catch {
+            std.Malformed { .. } => return Option<u64>.None,
+            std.Overflow { .. } => return Option<u64>.None,
+        }
+        vals.push(v)
+    }
+    if vals.len() == 2 {
+        if vals[1] >= 60 {
+            return Option<u64>.None
+        }
+        Option<u64>.Some((vals[0] * 60 + vals[1]) * 1000)
+    } else {
+        if vals[1] >= 60 || vals[2] >= 60 {
+            return Option<u64>.None
+        }
+        Option<u64>.Some((vals[0] * 3600 + vals[1] * 60 + vals[2]) * 1000)
+    }
+}
+
+priv fn parse_description_chapters(description: Option<str>, duration_secs: Option<u64>) -> Vec<app.sidecars.Chapter> {
+    let text = match description {
+        .Some(d) => d,
+        .None => return [],
+    }
+    let starts: Vec<u64> = []
+    let titles: Vec<str> = []
+    let lines = text.split("\n")
+    for raw in lines {
+        let line = raw.trim().clone()
+        let sp = line.find(" ") ?? line.len()
+        if sp >= line.len() {
+            continue
+        }
+        let ts = line[..sp].clone()
+        if parse_timestamp_prefix_ms(ts) is .Some(ms) {
+            let title = line[sp + 1..].trim().clone()
+            let clean_title = sanitize_terminal_text(title)
+            if !clean_title.is_empty() {
+                if starts.is_empty() || ms > starts[starts.len() - 1] {
+                    starts.push(ms)
+                    titles.push(clean_title)
+                }
+            }
+        }
+    }
+    if starts.len() < 2 {
+        return []
+    }
+    let chapters: Vec<app.sidecars.Chapter> = []
+    let i: u64 = 0
+    while i < starts.len() {
+        let end_ms: u64 = if i + 1 < starts.len() {
+            starts[i + 1]
+        } else {
+            let dur_ms = (duration_secs ?? 0) * 1000
+            if dur_ms > starts[i] { dur_ms } else { starts[i] + 1000 }
+        }
+        chapters.push(app.sidecars.Chapter {
+            start_ms: starts[i],
+            end_ms,
+            title: titles[i].clone(),
+        })
+        i += 1
+    }
+    chapters
+}
+
+priv fn has_supported_thumb_ext(url: str) -> bool {
+    let lower = lower_ascii_simple(url)
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return false
+    }
+    let q = lower.find("?") ?? lower.len()
+    let base = if q < lower.len() { lower[..q].clone() } else { lower }
+    base.ends_with(".jpg") || base.ends_with(".jpeg") || base.ends_with(".png") || base.ends_with(".webp") || base.ends_with(".gif")
+}
+
+priv fn select_best_thumbnail_url(video: app.youtube.YoutubeVideo) -> Option<str> {
+    let best_url: Option<str> = Option<str>.None
+    let best_area: u64 = 0
+    let i: u64 = 0
+    while i < video.thumbnails.len() {
+        let th = video.thumbnails[i]
+        if has_supported_thumb_ext(th.url) {
+            let area = (th.width ?? 0) * (th.height ?? 0)
+            if best_url.is_none() || area >= best_area {
+                best_area = area
+                best_url = Option<str>.Some(th.url.clone())
+            }
+        }
+        i += 1
+    }
+    if best_url.is_some() {
+        return best_url
+    }
+    if video.thumbnail_url is .Some(u) {
+        if has_supported_thumb_ext(u) {
+            return Option<str>.Some(u.clone())
+        }
+    }
+    Option<str>.None
+}
+
+priv fn build_embed_metadata_fields(video: app.youtube.YoutubeVideo) -> Vec<app.sidecars.MetadataField> {
+    let fields: Vec<app.sidecars.MetadataField> = []
+    let clean_title = sanitize_terminal_text(video.title).trim().clone()
+    if !clean_title.is_empty() {
+        fields.push(app.sidecars.MetadataField { key: "title", value: clean_title })
+    }
+    if video.uploader is .Some(u) {
+        let clean_u = sanitize_terminal_text(u).trim().clone()
+        if !clean_u.is_empty() {
+            fields.push(app.sidecars.MetadataField { key: "artist", value: clean_u })
+        }
+    }
+    if format_upload_date_str(video.upload_date) is .Some(d) {
+        fields.push(app.sidecars.MetadataField { key: "date", value: d })
+    }
+    let clean_url = sanitize_terminal_text(video.webpage_url).trim().clone()
+    if !clean_url.is_empty() {
+        fields.push(app.sidecars.MetadataField { key: "comment", value: clean_url })
+    }
+    fields
+}
+
+priv fn run_ffmpeg_live(
+    args: Vec<str>,
+    opts: app.options.Options,
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+) -> () fails { app.errors.AppError } {
+    let runner_opts = app.ffmpeg.RunnerOptions {
+        ffmpeg_path: opts.ffmpeg_location.clone(),
+        ffprobe_path: Option<str>.None,
+        timeout_ms: app.ffmpeg.DEFAULT_FFMPEG_TIMEOUT_MS,
+        max_output_bytes: 4 * 1024 * 1024,
+        max_args: app.ffmpeg.DEFAULT_MAX_ARGS,
+    }
+    let _ = try {
+        app.ffmpeg.run_ffmpeg(args, Option<str>.None, runner_opts, runner)?
+    } catch {
+        e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+    }
+}
+
+priv fn replace_file_atomic(temp_path: str, target_path: str) -> u64 needs { std.sys.Fs } fails { app.errors.AppError } {
+    let bytes = try {
+        std.sys.Fs.stat(temp_path)?.len
+    } catch {
+        std.sys.IoError { .. } => fail app.errors.make(.Postprocess, "could not inspect processed media file"),
+    }
+    try {
+        std.sys.Fs.rename(temp_path, target_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_part_quiet(temp_path)
+            fail app.errors.make(.Postprocess, "could not finalize processed media file")
+        },
+    }
+    bytes
+}
+
+priv fn run_phase4_post(
+    video: app.youtube.YoutubeVideo,
+    mut_info: app.info.MediaInfo,
+    input_path: str,
+    input_ext: str,
+    input_bytes: u64,
+    opts: app.options.Options,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+    download: FileDownloadRequest -> FileDownloadOutcome,
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+) -> (str, u64) needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    let cur_path = input_path.clone()
+    let cur_bytes = input_bytes
+    if opts.download_sections is .Some(raw_section) {
+        let (sc_cfg, sc_rel) = sidecar_config_for(cur_path)
+        let plan = try {
+            app.sidecars.plan_section(
+                sc_cfg,
+                app.sidecars.SectionRequest {
+                    input_path: cur_path.clone(),
+                    base_output: sc_rel,
+                    range: raw_section.clone(),
+                    title_suffix: "",
+                },
+            )?
+        } catch {
+            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+        }
+        emit_dl_progress(opts, "[ffmpeg] Cutting section ${sanitize_terminal_text(raw_section)} -> ${sanitize_terminal_text(plan.output_path)}")
+        run_ffmpeg_live(plan.args, opts, runner)?
+        let cut_bytes = try {
+            std.sys.Fs.stat(plan.output_path)?.len
+        } catch {
+            std.sys.IoError { .. } => fail app.errors.make(.Postprocess, "could not inspect section output file"),
+        }
+        remove_part_quiet(cur_path)
+        cur_path = plan.output_path.clone()
+        cur_bytes = cut_bytes
+    }
+
+    let (sidecar_cfg, sidecar_rel) = sidecar_config_for(cur_path)
+
+    if opts.write_description {
+        let desc_res: std.Result<app.sidecars.Sidecar, app.sidecars.SidecarError> = try {
+            .Ok { value: app.sidecars.plan_description(sidecar_cfg, sidecar_rel, video.description)? }
+        } catch {
+            e => .Err { error: e },
+        }
+        match desc_res {
+            .Ok { value: sc } => {
+                let w = try {
+                    app.sidecars.write_description_sidecar(sc)?
+                } catch {
+                    e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+                }
+                emit_dl_progress(opts, "[sidecar] Wrote description -> ${sanitize_terminal_text(w.path)} (${w.bytes_written} bytes)")
+            },
+            .Err { error: e } => {
+                if e.kind == app.sidecars.SidecarErrorKind.MissingMetadata {
+                    emit_dl_progress(opts, "[sidecar] No description available; skipping")
+                } else {
+                    fail app.errors.make(.Postprocess, app.errors.redact(e.message))
+                }
+            },
+        }
+    }
+
+    if opts.write_info_json {
+        let sc = try {
+            app.sidecars.plan_info_json(sidecar_cfg, sidecar_rel, mut_info)?
+        } catch {
+            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+        }
+        let w = try {
+            app.sidecars.write_info_json_sidecar(sc)?
+        } catch {
+            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+        }
+        emit_dl_progress(opts, "[sidecar] Wrote info JSON -> ${sanitize_terminal_text(w.path)} (${w.bytes_written} bytes)")
+    }
+
+    let written_sub_paths: Vec<str> = []
+    let sub_format: app.transcript.TranscriptOutputFormat = match opts.sub_format {
+        .Some(raw_fmt) => try {
+            app.transcript.parse_output_format(raw_fmt)?
+        } catch {
+            e => fail app.errors.usage(e.message),
+        },
+        .None => app.transcript.TranscriptOutputFormat.Vtt,
+    }
+    if opts.write_subs || opts.write_auto_subs || opts.embed_subs {
+        let source = video.transcript
+        let seen_langs: std.Set<str> = std.Set.new()
+        let http_cfg = app.http.ClientConfig {
+            timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+            max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+            max_retries: opts.retries,
+            max_body_bytes: app.transcript.MAX_TRANSCRIPT_BODY_BYTES,
+            backoff_base_ms: 0,
+            backoff_cap_ms: 0,
+            retry_after_cap_ms: 0,
+        }
+        let ti: u64 = 0
+        while ti < source.tracks.len() {
+            let tr = source.tracks[ti].clone()
+            let want_manual = (opts.write_subs || opts.embed_subs) && tr.kind == app.transcript.TranscriptKind.Manual
+            let want_auto = opts.write_auto_subs && tr.kind == app.transcript.TranscriptKind.Auto
+            if tr.available && (want_manual || want_auto) && sub_lang_selected(tr.language_code, opts.sub_langs) {
+                let norm_code = fold_lang_code(tr.language_code)
+                if !seen_langs.contains(norm_code) {
+                    let req = try {
+                        app.transcript.transcript_request(source, tr, app.transcript.TranscriptFetchOptions { translation_language: Option<str>.None })?
+                    } catch {
+                        e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+                    }
+                    let resp = try {
+                        http_get_with_transport(
+                            http_cfg,
+                            app.http.Request {
+                                url: req.url.clone(),
+                                method: "GET",
+                                headers: [],
+                                range: Option<app.http.ByteRange>.None,
+                                timeout_ms: http_cfg.timeout_ms,
+                            },
+                            net,
+                            send,
+                        )?
+                    } catch {
+                        e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+                    }
+                    let detected = detect_transcript_format(resp.body, req.format)
+                    let segments = try {
+                        app.transcript.parse_transcript_payload(resp.body, detected)?
+                    } catch {
+                        e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+                    }
+                    let doc = app.transcript.TranscriptDocument {
+                        language_code: tr.language_code.clone(),
+                        translation_language: Option<str>.None,
+                        segments,
+                    }
+                    let sc = try {
+                        app.sidecars.plan_subtitle(sidecar_cfg, sidecar_rel, doc, sub_format)?
+                    } catch {
+                        e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+                    }
+                    let w = try {
+                        app.sidecars.write_subtitle_sidecar(sc)?
+                    } catch {
+                        e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+                    }
+                    seen_langs.insert(norm_code)
+                    written_sub_paths.push(w.path.clone())
+                    emit_dl_progress(opts, "[sidecar] Wrote subtitle -> ${sanitize_terminal_text(w.path)} (${w.bytes_written} bytes)")
+                }
+            }
+            ti += 1
+        }
+    }
+
+    let thumb_path: Option<str> = Option<str>.None
+    if opts.write_thumbnail || opts.embed_thumbnail {
+        match select_best_thumbnail_url(video) {
+            .Some(thumb_url) => {
+                let sc = try {
+                    app.sidecars.plan_thumbnail(sidecar_cfg, sidecar_rel, Option<str>.Some(thumb_url.clone()))?
+                } catch {
+                    e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+                }
+                let tmp_thumb = "${sc.path}.dl"
+                let _ = download_single_stream(thumb_url, tmp_thumb, "thumbnail", opts, net, download)?
+                let raw_thumb = try {
+                    std.sys.Fs.read_regular_bounded(tmp_thumb, app.sidecars.MAX_THUMBNAIL_BYTES)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        remove_part_quiet(tmp_thumb)
+                        fail app.errors.make(.Postprocess, "could not read downloaded thumbnail")
+                    },
+                }
+                remove_part_quiet(tmp_thumb)
+                let w = try {
+                    app.sidecars.write_thumbnail_sidecar(sc, raw_thumb.view_of())?
+                } catch {
+                    e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+                }
+                thumb_path = Option<str>.Some(w.path.clone())
+                emit_dl_progress(opts, "[sidecar] Wrote thumbnail -> ${sanitize_terminal_text(w.path)} (${w.bytes_written} bytes)")
+            },
+            .None => {
+                emit_dl_progress(opts, "[sidecar] No supported thumbnail URL available; skipping")
+            },
+        }
+    }
+
+    if opts.embed_metadata || opts.embed_chapters {
+        let fields = if opts.embed_metadata { build_embed_metadata_fields(video) } else { [] }
+        let chapters = if opts.embed_chapters { parse_description_chapters(video.description, video.duration) } else { [] }
+        if !fields.is_empty() || !chapters.is_empty() {
+            let meta_out = replace_path_ext(cur_path, "meta.${input_ext}")
+            let meta_file = "${cur_path}.ffmetadata"
+            let plan = try {
+                app.sidecars.plan_metadata_embedding(cur_path, meta_out, meta_file, fields, chapters)?
+            } catch {
+                e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+            }
+            let _ = try {
+                app.sidecars.write_embed_metadata(plan)?
+            } catch {
+                e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+            }
+            emit_dl_progress(opts, "[ffmpeg] Embedding metadata -> ${sanitize_terminal_text(cur_path)}")
+            let run_res: std.Result<(), app.errors.AppError> = try {
+                run_ffmpeg_live(plan.args, opts, runner)?
+                .Ok { value: () }
+            } catch {
+                e => .Err { error: e },
+            }
+            if !chapters.is_empty() {
+                remove_part_quiet(meta_file)
+            }
+            match run_res {
+                .Ok { .. } => {},
+                .Err { error: e } => {
+                    remove_part_quiet(meta_out)
+                    fail e
+                },
+            }
+            cur_bytes = replace_file_atomic(meta_out, cur_path)?
+        }
+    }
+
+    if opts.embed_subs && !written_sub_paths.is_empty() && (input_ext == "mp4" || input_ext == "mkv" || input_ext == "webm") {
+        let sub_codec = if input_ext == "mp4" {
+            "mov_text"
+        } else if input_ext == "webm" {
+            "webvtt"
+        } else {
+            "srt"
+        }
+        let sub_out = replace_path_ext(cur_path, "subembed.${input_ext}")
+        let args = app.ffmpeg.argv_new()
+        try {
+            app.ffmpeg.argv_flag(mut args, "-hide_banner")?
+            app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
+            app.ffmpeg.argv_input(mut args, cur_path)?
+            app.ffmpeg.argv_input(mut args, written_sub_paths[0])?
+            app.ffmpeg.argv_kv(mut args, "-map", "0")?
+            app.ffmpeg.argv_kv(mut args, "-map", "1")?
+            app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+            app.ffmpeg.argv_kv(mut args, "-c:s", sub_codec)?
+            app.ffmpeg.argv_output(mut args, sub_out)?
+        } catch {
+            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+        }
+        emit_dl_progress(opts, "[ffmpeg] Embedding subtitles -> ${sanitize_terminal_text(cur_path)}")
+        run_ffmpeg_live(args, opts, runner)?
+        cur_bytes = replace_file_atomic(sub_out, cur_path)?
+        if !opts.write_subs && !opts.write_auto_subs {
+            let ri: u64 = 0
+            while ri < written_sub_paths.len() {
+                remove_part_quiet(written_sub_paths[ri])
+                ri += 1
+            }
+        }
+    }
+
+    if opts.embed_thumbnail {
+        if thumb_path is .Some(tp) {
+            if input_ext == "mp4" || input_ext == "m4a" || input_ext == "mp3" {
+                let th_out = replace_path_ext(cur_path, "thumbed.${input_ext}")
+                let args = app.ffmpeg.argv_new()
+                try {
+                    app.ffmpeg.argv_flag(mut args, "-hide_banner")?
+                    app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
+                    app.ffmpeg.argv_input(mut args, cur_path)?
+                    app.ffmpeg.argv_input(mut args, tp)?
+                    app.ffmpeg.argv_kv(mut args, "-map", "0")?
+                    app.ffmpeg.argv_kv(mut args, "-map", "1")?
+                    app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+                    app.ffmpeg.argv_kv(mut args, "-disposition:v:1", "attached_pic")?
+                    app.ffmpeg.argv_output(mut args, th_out)?
+                } catch {
+                    e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+                }
+                emit_dl_progress(opts, "[ffmpeg] Embedding thumbnail -> ${sanitize_terminal_text(cur_path)}")
+                run_ffmpeg_live(args, opts, runner)?
+                cur_bytes = replace_file_atomic(th_out, cur_path)?
+            }
+            if !opts.write_thumbnail {
+                remove_part_quiet(tp)
+            }
+        }
+    }
+
+    (cur_path, cur_bytes)
 }
 
 priv fn is_direct_downloadable_format(fmt: app.youtube.YoutubeFormat) -> bool {
@@ -2540,6 +3092,18 @@ pub fn download_youtube_video_with_runner(
         }
         final_bytes = out_bytes
     }
+    let (out_final_path, out_final_bytes) = run_phase4_post(
+        video,
+        mut_info,
+        final_output_path,
+        final_ext,
+        final_bytes,
+        opts,
+        net,
+        send,
+        download,
+        runner,
+    )?
     if opts.download_archive is .Some(archive_path) {
         try {
             let _ = app.info.record_archive(archive_path, mut_info)?
@@ -2553,8 +3117,8 @@ pub fn download_youtube_video_with_runner(
         url: video.webpage_url.clone(),
         format_id: chosen.format_id.clone(),
         ext: final_ext,
-        path: final_output_path,
-        bytes: final_bytes,
+        path: out_final_path,
+        bytes: out_final_bytes,
         simulated: false,
         skipped: false,
     }
