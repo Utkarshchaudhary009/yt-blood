@@ -2921,7 +2921,7 @@ pub fn download_youtube_video_with_tools(
         raw_ranked
     }
     if ranked.is_empty() {
-        if video.hls_manifest_url is .Some(hls_url) && !opts.simulate {
+        if video.hls_manifest_url is .Some(hls_url) {
             return download_manifest_url_with_tools(
                 MediaItemMeta { id: video.id.clone(), title: video.title.clone(), url: hls_url },
                 opts,
@@ -2933,7 +2933,7 @@ pub fn download_youtube_video_with_tools(
                 fetch_batch,
             )?
         }
-        if video.dash_manifest_url is .Some(dash_url) && !opts.simulate {
+        if video.dash_manifest_url is .Some(dash_url) {
             return download_manifest_url_with_tools(
                 MediaItemMeta { id: video.id.clone(), title: video.title.clone(), url: dash_url },
                 opts,
@@ -4071,6 +4071,7 @@ pub struct FragmentBatchRequest {
     pub max_parallel: u64
     pub opts: app.options.Options
     pub net: NetworkContext
+    pub scratch_dir: str = ""
 }
 
 pub fn offline_hook_runner(_req: app.postproc.HookProcessRequest) -> app.postproc.HookProcessOutcome {
@@ -4339,6 +4340,24 @@ priv fn coalesce_intervals(raw: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     merged
 }
 
+priv fn shift_timestamp_after_removals(t: u64, removed: Vec<(u64, u64)>) -> u64 {
+    let shift: u64 = 0
+    let i: u64 = 0
+    while i < removed.len() {
+        let rs = removed[i].0
+        let re = removed[i].1
+        if t <= rs {
+            break
+        } else if t >= re {
+            shift += re - rs
+        } else {
+            return if rs > shift { rs - shift } else { 0 }
+        }
+        i += 1
+    }
+    if t > shift { t - shift } else { 0 }
+}
+
 priv fn ms_to_secs_str(ms: u64) -> str {
     let whole = ms / 1000
     let frac = ms % 1000
@@ -4548,57 +4567,14 @@ priv fn run_sponsorblock_post(
         ei += 1
     }
 
-    if !mark_chapters.is_empty() && raw_removes.is_empty() {
-        let ffmeta_text = try {
-            app.sidecars.render_chapters_metadata(mark_chapters)?
-        } catch {
-            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
-        }
-        let meta_path = replace_path_ext(media_path, "sb.ffmeta")
-        let out_path = replace_path_ext(media_path, "sbmark.${media_ext}")
-        let meta_bytes = std.bytes.of_str(ffmeta_text)
-        write_bytes_atomic(meta_path, meta_bytes.view_of())?
-        let args = app.ffmpeg.argv_new()
-        try {
-            app.ffmpeg.argv_flag(mut args, "-hide_banner")?
-            app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
-            app.ffmpeg.argv_input(mut args, media_path)?
-            app.ffmpeg.argv_input(mut args, meta_path)?
-            app.ffmpeg.argv_kv(mut args, "-map", "0")?
-            app.ffmpeg.argv_kv(mut args, "-map_metadata", "1")?
-            app.ffmpeg.argv_kv(mut args, "-map_chapters", "1")?
-            app.ffmpeg.argv_kv(mut args, "-c", "copy")?
-            app.ffmpeg.argv_output(mut args, out_path)?
-        } catch {
-            e => {
-                remove_part_quiet(meta_path)
-                fail app.errors.make(.Postprocess, app.errors.redact(e.message))
-            },
-        }
-        emit_dl_progress(opts, "[SponsorBlock] Marking ${mark_chapters.len()} chapter(s)")
-        let run_res: std.Result<(), app.errors.AppError> = try {
-            run_ffmpeg_live(args, opts, runner)?
-            .Ok { value: () }
-        } catch {
-            e => .Err { error: e },
-        }
-        remove_part_quiet(meta_path)
-        match run_res {
-            .Ok { .. } => {},
-            .Err { error: err } => {
-                remove_part_quiet(out_path)
-                fail err
-            },
-        }
-        cur_bytes = replace_file_atomic(out_path, media_path)?
-    }
-
+    let removed_intervals: Vec<(u64, u64)> = []
     if !raw_removes.is_empty() {
         let total_ms = match probe_media_duration_ms(media_path, opts, runner) {
             .Some(ms) => ms,
             .None => fail app.errors.make(.Postprocess, "ffprobe could not determine media duration for SponsorBlock removal"),
         }
         let coalesced = coalesce_intervals(raw_removes)
+        removed_intervals = coalesced.clone()
         let keeps: Vec<(u64, u64)> = []
         let cursor: u64 = 0
         let ki: u64 = 0
@@ -4734,6 +4710,72 @@ priv fn run_sponsorblock_post(
             cur_bytes = replace_file_atomic(out_path, media_path)?
         }
     }
+
+    let final_chapters: Vec<app.sidecars.Chapter> = []
+    if !mark_chapters.is_empty() {
+        let ch_prev_end: u64 = 0
+        let ci: u64 = 0
+        while ci < mark_chapters.len() {
+            let ch = mark_chapters[ci]
+            let s = shift_timestamp_after_removals(ch.start_ms, removed_intervals)
+            let e = shift_timestamp_after_removals(ch.end_ms, removed_intervals)
+            let clamped_s = if s < ch_prev_end { ch_prev_end } else { s }
+            if e > clamped_s {
+                final_chapters.push(app.sidecars.Chapter {
+                    start_ms: clamped_s,
+                    end_ms: e,
+                    title: ch.title.clone(),
+                })
+                ch_prev_end = e
+            }
+            ci += 1
+        }
+    }
+
+    if !final_chapters.is_empty() {
+        let ffmeta_text = try {
+            app.sidecars.render_chapters_metadata(final_chapters)?
+        } catch {
+            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+        }
+        let meta_path = replace_path_ext(media_path, "sb.ffmeta")
+        let out_path = replace_path_ext(media_path, "sbmark.${media_ext}")
+        let meta_bytes = std.bytes.of_str(ffmeta_text)
+        write_bytes_atomic(meta_path, meta_bytes.view_of())?
+        let args = app.ffmpeg.argv_new()
+        try {
+            app.ffmpeg.argv_flag(mut args, "-hide_banner")?
+            app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
+            app.ffmpeg.argv_input(mut args, media_path)?
+            app.ffmpeg.argv_input(mut args, meta_path)?
+            app.ffmpeg.argv_kv(mut args, "-map", "0")?
+            app.ffmpeg.argv_kv(mut args, "-map_metadata", "1")?
+            app.ffmpeg.argv_kv(mut args, "-map_chapters", "1")?
+            app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+            app.ffmpeg.argv_output(mut args, out_path)?
+        } catch {
+            e => {
+                remove_part_quiet(meta_path)
+                fail app.errors.make(.Postprocess, app.errors.redact(e.message))
+            },
+        }
+        emit_dl_progress(opts, "[SponsorBlock] Marking ${final_chapters.len()} chapter(s)")
+        let run_res: std.Result<(), app.errors.AppError> = try {
+            run_ffmpeg_live(args, opts, runner)?
+            .Ok { value: () }
+        } catch {
+            e => .Err { error: e },
+        }
+        remove_part_quiet(meta_path)
+        match run_res {
+            .Ok { .. } => {},
+            .Err { error: err } => {
+                remove_part_quiet(out_path)
+                fail err
+            },
+        }
+        cur_bytes = replace_file_atomic(out_path, media_path)?
+    }
     cur_bytes
 }
 
@@ -4824,13 +4866,23 @@ pub fn curl_parallel_fragment_batch(
     if batch.requests.is_empty() {
         return outcomes
     }
-    let (pid, seq) = std.sys.Fs.temp_seed("yt-blood-frag")
-    let tmp_dir = "/tmp/yt-blood-frag-${pid}-${seq}"
-    let mk_ok = try {
-        std.sys.Fs.make_dir_all(tmp_dir)?
-        true
+    let base = if batch.scratch_dir.is_empty() { "yt-blood-frag" } else { batch.scratch_dir }
+    let (pid, seq) = std.sys.Fs.temp_seed(base)
+    let tmp_dir = "${base}-${pid}-${seq}"
+    let pre_exists = try {
+        std.sys.Fs.exists(tmp_dir)?
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { .. } => true,
+    }
+    let mk_ok = if pre_exists {
+        false
+    } else {
+        try {
+            std.sys.Fs.make_dir_all(tmp_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
     }
     if !mk_ok {
         let fi: u64 = 0
@@ -4847,6 +4899,8 @@ pub fn curl_parallel_fragment_batch(
     } else {
         batch.max_parallel
     }
+    let timeout_s = download_timeout_secs(timeout_ms_clamped(batch.opts.timeout_secs))
+    let connect_s = if timeout_s < 30 { timeout_s } else { 30 }
     let args: Vec<str> = [
         "--disable",
         "--globoff",
@@ -4854,8 +4908,8 @@ pub fn curl_parallel_fragment_batch(
         "--show-error",
         "--location",
         "--max-redirs", "${if batch.opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { batch.opts.max_redirects }}",
-        "--connect-timeout", "30",
-        "--max-time", "120",
+        "--connect-timeout", "${connect_s}",
+        "--max-time", "${timeout_s}",
         "--parallel",
         "--parallel-immediate",
         "--parallel-max", "${max_p}",
@@ -5071,6 +5125,7 @@ priv fn download_manifest_segments(
             max_parallel: max_par,
             opts: opts.clone(),
             net: net.clone(),
+            scratch_dir: "${output_path}.frags",
         })
         if outs.len() != batch_end - idx {
             std.sys.Fs.close_quiet(move fd)

@@ -1259,6 +1259,13 @@ priv fn fake_phase6_transport(req: app.live.TransportRequest) -> app.http.Exchan
     }
     if req.url.contains("/youtubei/v1/player") {
         let body = req.body ?? ""
+        if body.contains("HLSONLY0001") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"HLSONLY0001\",\"title\":\"HLS Only Demo\",\"lengthSeconds\":\"10\"},\"streamingData\":{\"hlsManifestUrl\":\"https://hls.example.invalid/playlist.m3u8\",\"formats\":[]}}",
+            }
+        }
         if body.contains("CIPHERVID01") {
             return app.http.ExchangeResult.Response {
                 status: 200,
@@ -1492,5 +1499,38 @@ test "Phase 6 HLS AES-128, JS decipher, SponsorBlock mark/remove, secret-safe ho
         assert g_env.ok
         assert g_env.data.title == "Generic Clip"
         assert g_env.data.ext == "mp4"
+
+        // 5. SponsorBlock combined --sponsorblock-remove + --sponsorblock-mark runs both (cut first, then shift+embed chapters)
+        let sbb_out = "${ws.path()}/sbb.%(ext)s"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let sbb_code = app.run_with_live_all(
+            ["--sponsorblock-remove", "intro", "--sponsorblock-mark", "outro", "-o", sbb_out, "--json", "dQw4w9WgXcQ"],
+            fake_phase6_transport,
+            fake_file_download_ok,
+            fake_sb_ffmpeg_runner,
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert sbb_code == app.EXIT_SUCCESS
+        let sbb_err = std.sys.Stdio.Capture.stderr_text()?
+        assert sbb_err.contains("Removing 1 segment(s)")
+        assert sbb_err.contains("Marking 1 chapter(s)")
+
+        // 6. Simulate mode on HLS-only YouTube video returns simulated: true without fetching segments
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let hs_code = app.run_with_live_all(
+            ["--simulate", "--json", "HLSONLY0001"],
+            fake_phase6_transport,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert hs_code == app.EXIT_SUCCESS
+        let hs_env = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert hs_env.data.simulated
+        assert hs_env.data.bytes == 0
     }
 }
