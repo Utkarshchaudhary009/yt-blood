@@ -4,6 +4,7 @@ namespace app.options
 pub enum Command {
     Download
     Transcript
+    Search
     Capabilities
 }
 
@@ -513,6 +514,11 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         if !saw_command && targets.is_empty() {
             if token == "transcript" {
                 command = Command.Transcript
+                saw_command = true
+                continue
+            }
+            if token == "search" {
+                command = Command.Search
                 saw_command = true
                 continue
             }

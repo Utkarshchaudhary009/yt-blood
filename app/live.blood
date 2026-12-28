@@ -1,8 +1,10 @@
 namespace app.live
 
 pub const YOUTUBE_PLAYER_URL: str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+pub const YOUTUBE_SEARCH_URL: str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024
 pub const MAX_REQUEST_BODY_BYTES: u64 = 65536
+pub const MAX_SEARCH_QUERY_BYTES: u64 = 512
 priv const MAX_URL_BYTES: u64 = 8192
 priv const MAX_HEADERS: u64 = 64
 priv const MAX_HEADER_BYTES: u64 = 8192
@@ -658,4 +660,213 @@ pub fn fetch_formatted_transcript(
         segments,
     }
     app.transcript.format_transcript(doc, out_format)
+}
+
+@derive(std.Json)
+pub struct SearchResultItem {
+    pub id: str
+    pub title: str
+    pub url: str
+    pub kind: str
+    pub uploader: Option<str>
+    pub duration: Option<u64>
+    pub view_count: Option<u64>
+}
+
+@derive(std.Json)
+pub struct SearchJsonData {
+    pub query: str
+    pub count: u64
+    pub results: Vec<SearchResultItem>
+}
+
+priv fn feed_kind_name(kind: app.youtube.FeedEntryKind) -> str {
+    match kind {
+        .Video => "video",
+        .Live => "live",
+        .Scheduled => "scheduled",
+        .Channel => "channel",
+        .Playlist => "playlist",
+    }
+}
+
+priv fn feed_kind_tag(kind: app.youtube.FeedEntryKind) -> str {
+    match kind {
+        .Video => "v",
+        .Live => "v",
+        .Scheduled => "v",
+        .Channel => "c",
+        .Playlist => "p",
+    }
+}
+
+priv fn is_safe_entry_id(id: str) -> bool {
+    if id.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn sanitize_terminal_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn feed_entry_url(entry: app.youtube.YoutubeFeedEntry) -> str {
+    match entry.kind {
+        .Channel => "https://www.youtube.com/channel/${entry.id}",
+        .Playlist => "https://www.youtube.com/playlist?list=${entry.id}",
+        _ => "https://www.youtube.com/watch?v=${entry.id}",
+    }
+}
+
+priv fn validate_search_query(raw: str) -> str fails { app.errors.AppError } {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        fail app.errors.usage("search query is empty")
+    }
+    if trimmed.len() > MAX_SEARCH_QUERY_BYTES {
+        fail app.errors.usage("search query exceeds ${MAX_SEARCH_QUERY_BYTES} bytes")
+    }
+    if has_control_byte(trimmed) {
+        fail app.errors.usage("search query contains control characters")
+    }
+    trimmed
+}
+
+pub fn search_youtube(
+    raw_query: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> SearchJsonData fails { app.errors.AppError } {
+    if !opts.check_certificates {
+        fail app.errors.usage("TLS certificate verification cannot be disabled")
+    }
+    let query = validate_search_query(raw_query)?
+    let encoded_query = std.json.encode(query)
+    let body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"query\":${encoded_query}}"
+    let req = TransportRequest {
+        url: YOUTUBE_SEARCH_URL,
+        method: "POST",
+        headers: [
+            ("Content-Type", "application/json"),
+            ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+            ("X-YouTube-Client-Name", "1"),
+            ("X-YouTube-Client-Version", "2.20250101.00.00"),
+        ],
+        body: Option<str>.Some(body),
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_body_bytes: clamp_max_body_bytes(opts.max_filesize, app.youtube.MAX_FEED_BYTES),
+    }
+    let outcome = send(req)
+    let response_body = match outcome {
+        .Cancelled => fail app.errors.make(.Network, "request cancelled"),
+        .Timeout => fail app.errors.make(.Network, "YouTube search request timed out"),
+        .Network { message } => fail app.errors.make(.Network, app.errors.redact(message)),
+        .Response { status, body, .. } => {
+            if status == 429 {
+                fail app.errors.make(.Network, "YouTube search rate-limited (HTTP 429)")
+            }
+            if status < 200 || status >= 300 {
+                fail app.errors.make(.Extraction, "YouTube search returned HTTP ${status}")
+            }
+            body
+        },
+    }
+    let page = try {
+        app.youtube.parse_search_response(response_body)?
+    } catch {
+        e => fail app.errors.make(.Extraction, e.message),
+    }
+    if page.rate_limited {
+        fail app.errors.make(.Network, "YouTube search rate-limited")
+    }
+    let results: Vec<SearchResultItem> = []
+    let seen: std.Set<str> = std.Set.new()
+    let i: u64 = 0
+    while i < page.entries.len() {
+        let entry = page.entries[i].clone()
+        if !is_safe_entry_id(entry.id) {
+            i += 1
+            continue
+        }
+        let key = "${feed_kind_tag(entry.kind)}:${entry.id}"
+        if !seen.contains(key) {
+            seen.insert(key)
+            results.push(SearchResultItem {
+                id: entry.id.clone(),
+                title: entry.title.clone(),
+                url: feed_entry_url(entry),
+                kind: feed_kind_name(entry.kind),
+                uploader: entry.uploader.clone(),
+                duration: entry.duration,
+                view_count: entry.view_count,
+            })
+        }
+        i += 1
+    }
+    SearchJsonData {
+        query,
+        count: results.len(),
+        results,
+    }
+}
+
+pub fn format_search_human(data: SearchJsonData) -> str {
+    if data.results.is_empty() {
+        return "no results found\n"
+    }
+    let out = std.bytes.Bytes.with_capacity(data.results.len() * 96)
+    let i: u64 = 0
+    while i < data.results.len() {
+        let item = data.results[i]
+        out.push_str(sanitize_terminal_text(item.id))
+        out.push_str("  ")
+        out.push_str(sanitize_terminal_text(item.title))
+        if item.uploader is .Some(name) {
+            let clean_name = sanitize_terminal_text(name)
+            if !clean_name.is_empty() {
+                out.push_str("  (")
+                out.push_str(clean_name)
+                out.push_byte(')')
+            }
+        }
+        out.push_str("  ")
+        out.push_str(sanitize_terminal_text(item.url))
+        out.push_byte('\n')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_search_json(move data: SearchJsonData) -> str {
+    let is_empty = data.results.is_empty()
+    let envelope = app.output.ResultEnvelope {
+        schema_version: app.output.SCHEMA_VERSION,
+        ok: true,
+        command: "search",
+        empty: is_empty,
+        data,
+    }
+    "${std.json.encode(envelope)}\n"
 }

@@ -141,7 +141,7 @@ test "capabilities --json is deterministic typed JSON" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert out.ends_with("\n")
-        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P40\",\"status\":\"live-transcript\"")
+        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P41\",\"status\":\"live-transcript-search\"")
         let envelope = std.json.decode<app.output.ResultEnvelope<CapabilityReport>>(out)?
         assert envelope.schema_version == 1
         assert envelope.ok
@@ -158,10 +158,12 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.modes[0].default_mode
         assert !report.modes[0].implemented
         assert report.modes[1].implemented
-        assert report.commands.len() == 2
+        assert report.commands.len() == 3
         assert report.commands[0].name == "capabilities"
         assert report.commands[0].implemented
         assert report.commands[1].implemented
+        assert report.commands[2].name == "search"
+        assert report.commands[2].implemented
         assert report.exit_codes.len() == 4
         assert report.exit_codes[0].code == 0
         assert report.exit_codes[2].code == 2
@@ -197,6 +199,7 @@ test "capabilities human output is concise and honest" {
         assert out.contains("yt-blood 0.1.0 capabilities")
         assert out.contains("download (default, planned)")
         assert out.contains("transcript (available)")
+        assert out.contains("search (available)")
         assert out.contains("capabilities --json")
     }
 }

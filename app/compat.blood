@@ -95,6 +95,7 @@ pub fn expand_presets(args: [str]) -> Vec<str> fails { CompatError } {
     let command_slot_open = true
     let explicit_transcript = false
     let explicit_capabilities = false
+    let explicit_search = false
     let last_selected = ""
     let last_start: u64 = 0
     let preset_count: u64 = 0
@@ -157,6 +158,9 @@ pub fn expand_presets(args: [str]) -> Vec<str> fails { CompatError } {
             if token == "transcript" {
                 explicit_transcript = true
                 command_slot_open = false
+            } else if token == "search" {
+                explicit_search = true
+                command_slot_open = false
             } else if token == "capabilities" {
                 explicit_capabilities = true
                 command_slot_open = false
@@ -210,7 +214,7 @@ pub fn expand_presets(args: [str]) -> Vec<str> fails { CompatError } {
         out.push(token)
     }
 
-    if last_selected == "transcript" && !explicit_transcript && !explicit_capabilities {
+    if last_selected == "transcript" && !explicit_transcript && !explicit_capabilities && !explicit_search {
         let prefixed: Vec<str> = []
         prefixed.push("transcript")
         for arg in out {
