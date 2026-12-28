@@ -444,6 +444,13 @@ test "extractor wave tiktok pilot reports unavailable, malformed, unsupported, a
         ))
         assert bad_id.kind == .InvalidMetadata
         assert bad_id.message.contains("numeric")
+        let missing_cursor = wave_require_error(wave_page_error(
+            "tiktok",
+            .Some("application/json"),
+            "{\"itemList\":[{\"id\":\"1\",\"desc\":\"x\"}],\"hasMore\":true}",
+        ))
+        assert missing_cursor.kind == .InvalidMetadata
+        assert missing_cursor.message.contains("next_cursor")
     }
 }
 
@@ -558,6 +565,13 @@ test "extractor wave instagram pilot reports unavailable, malformed, unsupported
         ))
         assert bad_more.kind == .InvalidMetadata
         assert bad_more.message.contains("has_next_page")
+        let missing_cursor = wave_require_error(wave_page_error(
+            "instagram",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"edge_owner_to_timeline_media\":{\"edges\":[{\"node\":{\"id\":\"1\",\"shortcode\":\"abc\"}}],\"page_info\":{\"has_next_page\":true}}}}}",
+        ))
+        assert missing_cursor.kind == .InvalidMetadata
+        assert missing_cursor.message.contains("next_cursor")
     }
 }
 
@@ -717,5 +731,12 @@ test "extractor wave twitch pilot reports unavailable, malformed, unsupported, a
         ))
         assert bad_more.kind == .InvalidMetadata
         assert bad_more.message.contains("hasNextPage")
+        let missing_cursor = wave_require_error(wave_page_error(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[{\"node\":{\"id\":\"333\"}}],\"pageInfo\":{\"hasNextPage\":true}}}}}",
+        ))
+        assert missing_cursor.kind == .InvalidMetadata
+        assert missing_cursor.message.contains("next_cursor")
     }
 }

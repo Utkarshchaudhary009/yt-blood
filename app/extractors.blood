@@ -3831,6 +3831,9 @@ priv fn validate_page(page: ExtractedPage, expected_key: str, expected_name: str
             fail extract_error(.InvalidMetadata, "page cursor contains whitespace or control bytes")
         }
     }
+    if page.has_more && page.next_cursor is .None {
+        fail extract_error(.InvalidMetadata, "page has_more is true but next_cursor is missing")
+    }
 }
 
 priv fn page_cursor_field(page_info: std.json.Value, key: str, label: str) -> Option<str> fails { ExtractError } {
