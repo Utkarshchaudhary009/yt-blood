@@ -141,7 +141,7 @@ test "capabilities --json is deterministic typed JSON" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert out.ends_with("\n")
-        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P05\",\"status\":\"live-playlists-channels-and-filters\"")
+        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P06\",\"status\":\"live-full-parity-phase-6\"")
         let envelope = std.json.decode<app.output.ResultEnvelope<CapabilityReport>>(out)?
         assert envelope.schema_version == 1
         assert envelope.ok
@@ -459,10 +459,10 @@ test "json download gap uses download category and exit 1" {
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert err == ""
         assert out.contains("\"ok\":false")
-        assert out.contains("\"code\":\"download_error\"")
-        assert out.contains("\"category\":\"download\"")
+        assert out.contains("\"code\":\"extraction_error\"")
+        assert out.contains("\"category\":\"extraction\"")
         assert out.contains("\"exit_code\":1")
-        assert out.contains("YouTube video URLs or IDs only")
+        assert out.contains("failed to fetch URL")
         assert !out.contains("SECRET789")
         assert !out.contains("SIG123")
     }
@@ -749,7 +749,7 @@ test "P32 postprocessing flags validate before the download gap" {
             "https://example.com/v",
         ])
         assert accepted == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("live download currently supports YouTube video URLs or IDs only")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("failed to fetch URL")
     }
 }
 
@@ -802,7 +802,7 @@ test "P33 downloader flags validate before the download gap" {
             "https://example.com/v",
         ])
         assert accepted == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("live download currently supports YouTube video URLs or IDs only")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("failed to fetch URL")
     }
 }
 
@@ -837,7 +837,7 @@ test "P34 browser cookie flags validate before gaps and never echo values" {
             "https://example.com/v",
         ])
         assert accepted == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("live download currently supports YouTube video URLs or IDs only")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("failed to fetch URL")
     }
 }
 
@@ -1006,7 +1006,7 @@ test "P38 batch file flags drive CLI targets and report line errors" {
         let code = run(["-a", batch.clone()])
         assert code == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("live download currently supports YouTube video URLs or IDs only")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("failed to fetch URL")
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
