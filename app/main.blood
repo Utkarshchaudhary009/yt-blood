@@ -77,16 +77,16 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P16",
-        status: "metadata-output",
+        phase: "P40",
+        status: "live-transcript",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: false },
-            ModeCapability { name: "transcript", default_mode: false, implemented: false },
+            ModeCapability { name: "transcript", default_mode: false, implemented: true },
         ],
         commands: [
             CommandCapability { name: "capabilities", implemented: true },
-            CommandCapability { name: "transcript", implemented: false },
+            CommandCapability { name: "transcript", implemented: true },
         ],
         global_flags: [
             "-h",
@@ -158,10 +158,10 @@ priv fn capabilities_report() -> CapabilityReport {
         ],
         features: FeatureCapabilities {
             download: false,
-            transcript: false,
+            transcript: true,
             format_selection: false,
             playlist_selection: false,
-            networking: false,
+            networking: true,
             cookies: false,
             javascript_challenges: false,
             hls_dash: false,
@@ -183,7 +183,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: metadata projection, print, simulate, and archive helpers (P16); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript extraction (P40); download and search pipelines are planned\nmodes: download (default, planned), transcript (available)\ncommands: capabilities (available), transcript (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -213,7 +213,7 @@ Commands:
 Global options:
   -h, --help                 Show this help
       --version              Show version
-      --json, --no-json      Emit deterministic JSON on stdout (capabilities now)
+      --json, --no-json      Emit deterministic JSON on stdout (capabilities, transcript)
   -q, --quiet                Suppress non-error diagnostics
   -v, --verbose              Emit extra diagnostics
       --progress             Show progress on stderr (default)
@@ -280,9 +280,10 @@ Current limits:
   normalization (P07), option parsing (P02), the error model (P03), the
   output contract (P04), and metadata projection, print, simulate, and archive
   helpers (P16), and automation surfaces (P38: aliases, presets, batch files,
-  library facade, explicit update refusal) are implemented. Download and
-  transcript pipelines, including extractor wiring for those helpers, are planned
-  phases; see README parity gaps. Invoking them now fails clearly.
+  library facade, explicit update refusal), and live YouTube transcript
+  extraction (P40, via curl and Innertube) are implemented. Search (P41) and
+  video downloads (P42) are planned; see README parity gaps. Invoking download
+  mode now fails clearly.
 
 Configuration:
   File: --config-location FILE, else $YT_BLOOD_CONFIG_LOCATION, else
@@ -347,7 +348,7 @@ Smart defaults:
 Streams and exit codes:
   stdout          Formatted transcript document (or one JSON error envelope with --json)
   stderr          Progress, diagnostics, and human-mode errors
-  exit codes      0 success, 1 runtime or live-fetch gap, 2 usage/configuration error, 101 internal error
+  exit codes      0 success, 1 runtime or network/extraction failure, 2 usage/configuration error, 101 internal error
 
 Configuration:
   Config keys: lang, prefer-auto, translate, transcript-format (and global keys).
@@ -355,9 +356,10 @@ Configuration:
   See 'yt-blood --help' for config discovery and redaction rules.
 
 Current limits:
-  Transcript source mapping (P23), selection (P24), fetch/parse/translate (P25),
-  and formatters (P26) are implemented. Live network extractor wiring is still
-  planned; invoking transcript mode now validates options and fails with exit 1.
+  Live YouTube transcript extraction (P40) works via curl and YouTube's
+  Innertube player API; language preferences, --prefer-auto, --translate, and
+  text/timestamps/json/srt/vtt formatters are wired. Multiple targets per
+  invocation and videos blocked by YouTube bot checks return clear exit errors.
   See README parity gaps.
 "#
 }
@@ -468,7 +470,10 @@ priv fn load_config_text(cli: app.options.Options, env: std.sys.EnvMap) -> Optio
     .None
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn run_with_transport(
+    args: Vec<str>,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let json_hint = args_json_hint(args)
     let cli = try {
         app.options.parse(args)?
@@ -591,7 +596,15 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
             } catch {
                 e => return usage_error(app.targets.error_message(e), opts.json),
             }
-            gap_error("transcript live extraction is not wired yet (P23-P26 library complete)", .Transcript, opts.json)
+            if targets.len() > 1 {
+                return usage_error("transcript accepts one URL or video ID per invocation", opts.json)
+            }
+            let formatted = try {
+                app.live.fetch_formatted_transcript(targets[0], opts, send)?
+            } catch {
+                e => return emit_error(e, opts.json),
+            }
+            write_stdout(formatted)
         },
         .Download => {
             if targets.is_empty() {
@@ -634,8 +647,14 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
     }
 }
 
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    run_with_transport(args, app.live.offline_send)
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    run(std.os.args())
+    provide { std.sys.SystemProcess } {
+        run_with_transport(std.os.args(), app.live.curl_send)
+    }
 }
 
 test "version is set" {
