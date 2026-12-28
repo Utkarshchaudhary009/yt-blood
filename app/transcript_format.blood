@@ -218,7 +218,7 @@ priv fn format_timestamp_lines(segments: Vec<TranscriptSegment>) -> str {
     out.to_str() ?? ""
 }
 
-priv fn format_json_document(doc: TranscriptDocument) -> str {
+pub fn transcript_json_data(doc: TranscriptDocument) -> TranscriptJsonData {
     let items: Vec<TranscriptJsonSegment> = Vec.with_capacity(doc.segments.len())
     let i: u64 = 0
     while i < doc.segments.len() {
@@ -232,17 +232,22 @@ priv fn format_json_document(doc: TranscriptDocument) -> str {
         })
         i += 1
     }
-    let data = TranscriptJsonData {
+    TranscriptJsonData {
         language_code: doc.language_code.clone(),
         translation_language: doc.translation_language.clone(),
         format: "json",
         segments: items,
     }
+}
+
+priv fn format_json_document(doc: TranscriptDocument) -> str {
+    let is_empty = doc.segments.is_empty()
+    let data = transcript_json_data(doc)
     let envelope = app.output.ResultEnvelope {
         schema_version: app.output.SCHEMA_VERSION,
         ok: true,
         command: "transcript",
-        empty: doc.segments.is_empty(),
+        empty: is_empty,
         data,
     }
     "${std.json.encode(envelope)}\n"

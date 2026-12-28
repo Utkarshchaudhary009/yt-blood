@@ -324,7 +324,7 @@ pub fn encode_info(info: MediaInfo) -> str fails { InfoError } {
     std.json.encode(project_info(info)?)
 }
 
-priv fn dump_json_line(info: MediaInfo) -> str fails { InfoError } {
+pub fn dump_json_line(info: MediaInfo) -> str fails { InfoError } {
     "${encode_info(info)?}\n"
 }
 
@@ -335,7 +335,7 @@ priv fn uint_option_text(value: Option<u64>) -> Option<str> {
     }
 }
 
-priv fn template_context(info: MediaInfo) -> app.template.TemplateContext fails { InfoError } {
+pub fn template_context(info: MediaInfo) -> app.template.TemplateContext fails { InfoError } {
     let p = project_info(info)?
     app.template.TemplateContext {
         id: .Some(p.id.clone()),
@@ -402,7 +402,7 @@ pub fn parse_print_arg(raw: str) -> PrintSpec fails { InfoError } {
     PrintSpec { when, template }
 }
 
-priv fn render_print(info: MediaInfo, spec: PrintSpec) -> str fails { InfoError } {
+pub fn render_print(info: MediaInfo, spec: PrintSpec) -> str fails { InfoError } {
     let context = template_context(info)?
     try {
         app.template.render_text(spec.template, context, .NA)?
@@ -411,7 +411,7 @@ priv fn render_print(info: MediaInfo, spec: PrintSpec) -> str fails { InfoError 
     }
 }
 
-priv fn archive_id(info: MediaInfo) -> str fails { InfoError } {
+pub fn archive_id(info: MediaInfo) -> str fails { InfoError } {
     validate_identity(info.id, info.extractor)?
     "${lower_ascii(info.extractor)} ${info.id}"
 }
@@ -471,7 +471,7 @@ priv fn parse_archive_text(text: str) -> Archive fails { InfoError } {
     Archive { entries }
 }
 
-priv fn load_archive(path: str) -> Archive needs { std.sys.Fs } fails { InfoError } {
+pub fn load_archive(path: str) -> Archive needs { std.sys.Fs } fails { InfoError } {
     let exists = try {
         std.sys.Fs.exists(path)?
     } catch {
@@ -525,7 +525,7 @@ priv fn write_archive(path: str, archive: Archive) -> () needs { std.sys.Fs } fa
     }
 }
 
-priv fn archive_contains(archive: Archive, entry: str) -> bool {
+pub fn archive_contains(archive: Archive, entry: str) -> bool {
     contains_entry(archive.entries, entry)
 }
 
@@ -552,7 +552,7 @@ priv fn record_archive_locked(path: str, id: str) -> ArchiveRecord needs { std.s
     }
 }
 
-priv fn record_archive(path: str, info: MediaInfo) -> ArchiveRecord needs { std.sys.Fs } fails { InfoError } {
+pub fn record_archive(path: str, info: MediaInfo) -> ArchiveRecord needs { std.sys.Fs } fails { InfoError } {
     let id = archive_id(info)?
     let lock_path = "${path}.lock"
     let outcome: std.Result<ArchiveRecord, InfoError> = try {
