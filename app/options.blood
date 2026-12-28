@@ -96,6 +96,17 @@ pub struct Options {
     pub embed_metadata: bool
     pub embed_chapters: bool
     pub download_sections: Option<str>
+    pub flat_playlist: bool
+    pub playlist_items: Option<str>
+    pub playlist_reverse: bool
+    pub match_title: Option<str>
+    pub reject_title: Option<str>
+    pub min_views: Option<u64>
+    pub max_views: Option<u64>
+    pub min_duration: Option<u64>
+    pub max_duration: Option<u64>
+    pub date_after: Option<str>
+    pub date_before: Option<str>
     pub batch_files: Vec<str>
     pub update: bool
     pub targets: Vec<str>
@@ -234,6 +245,17 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let embed_metadata = false
     let embed_chapters = false
     let download_sections: Option<str> = .None
+    let flat_playlist = false
+    let playlist_items: Option<str> = .None
+    let playlist_reverse = false
+    let match_title: Option<str> = .None
+    let reject_title: Option<str> = .None
+    let min_views: Option<u64> = .None
+    let max_views: Option<u64> = .None
+    let min_duration: Option<u64> = .None
+    let max_duration: Option<u64> = .None
+    let date_after: Option<str> = .None
+    let date_before: Option<str> = .None
     let batch_files: Vec<str> = []
     let update = false
     let targets: Vec<str> = []
@@ -620,6 +642,34 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 embed_chapters = false
                 continue
             }
+            if name == "--flat-playlist" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --flat-playlist does not take a value")
+                }
+                flat_playlist = true
+                continue
+            }
+            if name == "--no-flat-playlist" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-flat-playlist does not take a value")
+                }
+                flat_playlist = false
+                continue
+            }
+            if name == "--playlist-reverse" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --playlist-reverse does not take a value")
+                }
+                playlist_reverse = true
+                continue
+            }
+            if name == "--no-playlist-reverse" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-playlist-reverse does not take a value")
+                }
+                playlist_reverse = false
+                continue
+            }
             if name == "-U" || name == "--update" {
                 if has_value {
                     fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
@@ -808,6 +858,42 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 download_sections = .Some(value)
                 continue
             }
+            if name == "-I" || name == "--playlist-items" {
+                playlist_items = .Some(value)
+                continue
+            }
+            if name == "--match-title" {
+                match_title = .Some(value)
+                continue
+            }
+            if name == "--reject-title" {
+                reject_title = .Some(value)
+                continue
+            }
+            if name == "--min-views" {
+                min_views = .Some(parse_u64_value(name, value)?)
+                continue
+            }
+            if name == "--max-views" {
+                max_views = .Some(parse_u64_value(name, value)?)
+                continue
+            }
+            if name == "--min-duration" {
+                min_duration = .Some(parse_u64_value(name, value)?)
+                continue
+            }
+            if name == "--max-duration" {
+                max_duration = .Some(parse_u64_value(name, value)?)
+                continue
+            }
+            if name == "--dateafter" {
+                date_after = .Some(value)
+                continue
+            }
+            if name == "--datebefore" {
+                date_before = .Some(value)
+                continue
+            }
             if name == "--limit" {
                 search_limit = .Some(parse_u64_value(name, value)?)
                 continue
@@ -914,6 +1000,17 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         embed_metadata,
         embed_chapters,
         download_sections,
+        flat_playlist,
+        playlist_items,
+        playlist_reverse,
+        match_title,
+        reject_title,
+        min_views,
+        max_views,
+        min_duration,
+        max_duration,
+        date_after,
+        date_before,
         batch_files,
         update,
         targets,

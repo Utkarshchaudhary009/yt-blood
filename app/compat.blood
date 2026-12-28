@@ -52,6 +52,11 @@ pub fn option_takes_value(name: str) -> bool {
         || name == "--http-chunk-size" || name == "-N" || name == "--concurrent-fragments"
         || name == "--lang" || name == "--translate" || name == "--transcript-format"
         || name == "--sub-langs" || name == "--sub-format" || name == "--download-sections"
+        || name == "-I" || name == "--playlist-items"
+        || name == "--match-title" || name == "--reject-title"
+        || name == "--min-views" || name == "--max-views"
+        || name == "--min-duration" || name == "--max-duration"
+        || name == "--dateafter" || name == "--datebefore"
         || name == "--limit"
         || name == "-a" || name == "--batch-file"
 }

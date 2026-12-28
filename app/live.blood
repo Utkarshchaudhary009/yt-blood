@@ -2,6 +2,8 @@ namespace app.live
 
 pub const YOUTUBE_PLAYER_URL: str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 pub const YOUTUBE_SEARCH_URL: str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+pub const YOUTUBE_BROWSE_URL: str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
+pub const MAX_PLAYLIST_PAGES: u64 = 20
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024
 pub const MAX_DOWNLOAD_BYTES_HARD_CAP: u64 = 16 * 1024 * 1024 * 1024
@@ -3508,6 +3510,376 @@ pub fn format_subs_json(command_name: str, move data: SubListData) -> str {
         schema_version: app.output.SCHEMA_VERSION,
         ok: true,
         command: command_name.clone(),
+        empty: is_empty,
+        data,
+    }
+    "${std.json.encode(envelope)}\n"
+}
+
+@derive(std.Json)
+pub struct PlaylistFlatItem {
+    pub index: u64
+    pub id: str
+    pub title: str
+    pub url: str
+    pub uploader: Option<str>
+    pub duration: Option<u64>
+    pub view_count: Option<u64>
+}
+
+@derive(std.Json)
+pub struct PlaylistFlatData {
+    pub id: str
+    pub title: str
+    pub url: str
+    pub total_count: u64
+    pub count: u64
+    pub truncated: bool
+    pub entries: Vec<PlaylistFlatItem>
+}
+
+priv fn send_browse_post(
+    body: str,
+    opts: app.options.Options,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> str fails { app.errors.AppError } {
+    let base_headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        ("X-YouTube-Client-Name", "1"),
+        ("X-YouTube-Client-Version", "2.20250101.00.00"),
+    ]
+    let headers = app.request.merge_headers(base_headers, net.headers)
+    let req = TransportRequest {
+        url: YOUTUBE_BROWSE_URL,
+        method: "POST",
+        headers,
+        body: Option<str>.Some(body.clone()),
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_body_bytes: clamp_max_body_bytes(opts.max_filesize, app.youtube.MAX_PLAYLIST_BYTES),
+        proxy: net.proxy.clone(),
+        cookies_file: net.cookies_file.clone(),
+        force_ip: net.force_ip,
+    }
+    let outcome = send(req)
+    match outcome {
+        .Cancelled => fail app.errors.make(.Network, "request cancelled"),
+        .Timeout => fail app.errors.make(.Network, "YouTube browse request timed out"),
+        .Network { message } => fail app.errors.make(.Network, app.errors.redact(message)),
+        .Response { status, body: resp_body, .. } => {
+            if status == 429 {
+                fail app.errors.make(.Network, "YouTube browse rate-limited (HTTP 429)")
+            }
+            if status < 200 || status >= 300 {
+                fail app.errors.make(.Extraction, "YouTube browse returned HTTP ${status}")
+            }
+            resp_body
+        },
+    }
+}
+
+priv fn is_valid_uc_channel_id(text: str) -> bool {
+    if text.len() != 24 || !text.starts_with("UC") {
+        return false
+    }
+    let i: u64 = 2
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn extract_channel_id_from_html(html: str) -> Option<str> {
+    let markers: Vec<str> = ["\"externalId\":\"", "\"browseId\":\""]
+    for marker in markers {
+        let pos: u64 = 0
+        while pos < html.len() {
+            let found = html.find_from(marker, pos) ?? html.len()
+            if found >= html.len() {
+                break
+            }
+            let start = found + marker.len()
+            if start + 24 <= html.len() {
+                let candidate = html[start..start + 24].clone()
+                if is_valid_uc_channel_id(candidate) {
+                    return Option<str>.Some(candidate)
+                }
+            }
+            pos = start
+        }
+    }
+    Option<str>.None
+}
+
+priv fn channel_tab_from_canonical(canonical: str) -> str {
+    let last_slash: u64 = 0
+    let pos: u64 = 0
+    while pos < canonical.len() {
+        let found = canonical.find_from("/", pos) ?? canonical.len()
+        if found >= canonical.len() {
+            break
+        }
+        last_slash = found
+        pos = found + 1
+    }
+    if last_slash + 1 < canonical.len() {
+        return canonical[last_slash + 1..].clone()
+    }
+    ""
+}
+
+priv fn resolve_channel_uploads_list_id(
+    target: app.targets.Target,
+    opts: app.options.Options,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> str fails { app.errors.AppError } {
+    if !target.canonical.ends_with("/videos") {
+        let tab = channel_tab_from_canonical(target.canonical)
+        fail app.errors.usage("channel tab '/${tab}' is not supported yet; only '/videos' uploads are supported")
+    }
+    if is_valid_uc_channel_id(target.id) {
+        return "UU${target.id[2..]}"
+    }
+    let config = app.http.ClientConfig {
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_retries: opts.retries,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        backoff_base_ms: 0,
+        backoff_cap_ms: 0,
+        retry_after_cap_ms: 0,
+    }
+    let resp = try {
+        http_get_with_transport(
+            config,
+            app.http.Request {
+                url: target.canonical.clone(),
+                method: "GET",
+                headers: [("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")],
+                range: Option<app.http.ByteRange>.None,
+                timeout_ms: config.timeout_ms,
+            },
+            net,
+            send,
+        )?
+    } catch {
+        e => fail app.errors.make(.Extraction, "failed to fetch YouTube channel page: ${app.errors.redact(e.message)}"),
+    }
+    let channel_id = match extract_channel_id_from_html(resp.body) {
+        .Some(cid) => cid,
+        .None => fail app.errors.make(.Extraction, "could not locate channel ID on channel page"),
+    }
+    "UU${channel_id[2..]}"
+}
+
+priv fn find_first_continuation_token(json_text: str) -> Option<str> {
+    let marker = "\"continuationCommand\":{\"token\":\""
+    let found = json_text.find(marker) ?? json_text.len()
+    if found >= json_text.len() {
+        return Option<str>.None
+    }
+    let start = found + marker.len()
+    let end = json_text.find_from("\"", start) ?? json_text.len()
+    if end >= json_text.len() || end <= start {
+        return Option<str>.None
+    }
+    let token = json_text[start..end].clone()
+    if token.len() > app.youtube.MAX_FEED_CONTINUATION_BYTES {
+        return Option<str>.None
+    }
+    Option<str>.Some(token)
+}
+
+pub fn fetch_youtube_playlist(
+    raw_target: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> PlaylistFlatData fails { app.errors.AppError } {
+    if !opts.check_certificates {
+        fail app.errors.usage("TLS certificate verification cannot be disabled")
+    }
+    if opts.date_after.is_some() || opts.date_before.is_some() {
+        fail app.errors.usage("--dateafter/--datebefore are not supported for live YouTube playlist browse (entries omit upload dates)")
+    }
+    let net = network_context_from_options(opts)?
+    let target = try {
+        app.targets.normalize(raw_target)?
+    } catch {
+        e => fail app.errors.usage(app.targets.error_message(e)),
+    }
+    let list_id = match target.kind {
+        .Playlist => target.id.clone(),
+        .Channel => resolve_channel_uploads_list_id(target, opts, net, send)?,
+        _ => fail app.errors.usage("expected a YouTube playlist or channel URL"),
+    }
+    let browse_id = if list_id.starts_with("VL") { list_id.clone() } else { "VL${list_id}" }
+    let encoded_browse = std.json.encode(browse_id)
+    let first_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"browseId\":${encoded_browse}}"
+    let first_resp = send_browse_post(first_body, opts, net, send)?
+    let parsed_pl = try {
+        app.youtube.parse_playlist_initial_data(first_resp)?
+    } catch {
+        e => fail app.errors.make(.Extraction, e.message),
+    }
+    let collected: Vec<app.playlist.PlaylistEntry> = []
+    let seen: std.Set<str> = std.Set.new()
+    let ei: u64 = 0
+    while ei < parsed_pl.entries.len() {
+        let entry = parsed_pl.entries[ei].clone()
+        if is_video_id(entry.id) && !seen.contains(entry.id) {
+            seen.insert(entry.id.clone())
+            collected.push(entry)
+        }
+        ei += 1
+    }
+    let seen_tokens: std.Set<str> = std.Set.new()
+    let next_token = find_first_continuation_token(first_resp)
+    let truncated = false
+    let page_no: u64 = 1
+    while page_no < MAX_PLAYLIST_PAGES {
+        let tok = match next_token {
+            .Some(t) => t,
+            .None => break,
+        }
+        if seen_tokens.contains(tok) {
+            next_token = Option<str>.None
+            break
+        }
+        seen_tokens.insert(tok.clone())
+        let encoded_tok = std.json.encode(tok)
+        let cont_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"continuation\":${encoded_tok}}"
+        let cont_resp = send_browse_post(cont_body, opts, net, send)?
+        let cont_page = try {
+            app.youtube.parse_continuation_response(cont_resp)?
+        } catch {
+            e => fail app.errors.make(.Extraction, e.message),
+        }
+        let ci: u64 = 0
+        while ci < cont_page.entries.len() {
+            let fe = cont_page.entries[ci].clone()
+            if is_video_id(fe.id) && !seen.contains(fe.id) {
+                seen.insert(fe.id.clone())
+                collected.push(app.playlist.PlaylistEntry {
+                    id: fe.id.clone(),
+                    title: fe.title.clone(),
+                    upload_date: Option<u64>.None,
+                    duration: fe.duration,
+                    filesize: Option<u64>.None,
+                    view_count: fe.view_count,
+                    age_limit: Option<u64>.None,
+                    uploader: fe.uploader.clone(),
+                })
+            }
+            ci += 1
+        }
+        next_token = match cont_page.continuation {
+            .Some(t) => Option<str>.Some(t),
+            .None => find_first_continuation_token(cont_resp),
+        }
+        page_no += 1
+    }
+    if next_token is .Some(remaining) {
+        if !seen_tokens.contains(remaining) {
+            truncated = true
+        }
+    }
+    let total_count = collected.len()
+    let pl_opts = app.playlist.PlaylistOptions {
+        items: opts.playlist_items.clone(),
+        title_contains: opts.match_title.clone(),
+        title_excludes: opts.reject_title.clone(),
+        date_after: opts.date_after.clone(),
+        date_before: opts.date_before.clone(),
+        min_views: opts.min_views,
+        max_views: opts.max_views,
+        viewer_age_limit: Option<u64>.None,
+        min_filesize: Option<u64>.None,
+        max_filesize: Option<u64>.None,
+        min_duration: opts.min_duration,
+        max_duration: opts.max_duration,
+        sort_by: app.playlist.PlaylistSort.Original,
+        descending: false,
+        reverse: opts.playlist_reverse,
+        limit: opts.search_limit,
+        today: Option<u64>.None,
+    }
+    let selection = try {
+        app.playlist.select_playlist(collected, pl_opts)?
+    } catch {
+        e => fail app.errors.make(.Selection, e.message),
+    }
+    let items: Vec<PlaylistFlatItem> = []
+    let si: u64 = 0
+    while si < selection.entries.len() {
+        let se = selection.entries[si].clone()
+        items.push(PlaylistFlatItem {
+            index: se.index,
+            id: se.entry.id.clone(),
+            title: se.entry.title.clone(),
+            url: "https://www.youtube.com/watch?v=${se.entry.id}",
+            uploader: se.entry.uploader.clone(),
+            duration: se.entry.duration,
+            view_count: se.entry.view_count,
+        })
+        si += 1
+    }
+    let pl_title = parsed_pl.title ?? list_id.clone()
+    PlaylistFlatData {
+        id: list_id,
+        title: pl_title,
+        url: target.canonical.clone(),
+        total_count,
+        count: items.len(),
+        truncated,
+        entries: items,
+    }
+}
+
+pub fn format_playlist_human(data: PlaylistFlatData) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.entries.len() * 96 + 128)
+    out.push_str("Playlist ")
+    out.push_str(sanitize_terminal_text(data.id))
+    out.push_str(" — ")
+    out.push_str(sanitize_terminal_text(data.title))
+    out.push_str(" (")
+    out.push_str("${data.count}/${data.total_count}")
+    if data.truncated {
+        out.push_str("+ truncated at ${MAX_PLAYLIST_PAGES} pages")
+    }
+    out.push_str(")\n")
+    if data.entries.is_empty() {
+        out.push_str("no entries found\n")
+        return out.to_str() ?? ""
+    }
+    let i: u64 = 0
+    while i < data.entries.len() {
+        let item = data.entries[i]
+        out.push_str("${item.index}\t")
+        out.push_str(sanitize_terminal_text(item.id))
+        out.push_byte('\t')
+        out.push_str(sanitize_terminal_text(item.title))
+        out.push_byte('\t')
+        out.push_str(sanitize_terminal_text(item.url))
+        out.push_byte('\n')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_playlist_json(move data: PlaylistFlatData) -> str {
+    let is_empty = data.entries.is_empty()
+    let envelope = app.output.ResultEnvelope {
+        schema_version: app.output.SCHEMA_VERSION,
+        ok: true,
+        command: "playlist",
         empty: is_empty,
         data,
     }

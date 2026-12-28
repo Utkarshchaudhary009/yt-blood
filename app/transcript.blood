@@ -257,6 +257,7 @@ pub fn parse_input(raw: str) -> TranscriptInput fails { TranscriptSelectionError
             canonical_url: target.canonical.clone(),
         },
         .Playlist => fail selection_error(.UnsupportedTarget, "transcript input must reference a single YouTube video"),
+        .Channel => fail selection_error(.UnsupportedTarget, "transcript input must reference a single YouTube video"),
         .Url => fail selection_error(.UnsupportedTarget, "transcript input must reference a single YouTube video"),
     }
 }

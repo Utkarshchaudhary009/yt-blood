@@ -927,7 +927,7 @@ priv fn reverse_entries(entries: Vec<SelectedEntry>) -> Vec<SelectedEntry> {
     out
 }
 
-priv fn select_playlist(entries: Vec<PlaylistEntry>, options: PlaylistOptions) -> PlaylistSelection fails { PlaylistError } {
+pub fn select_playlist(entries: Vec<PlaylistEntry>, options: PlaylistOptions) -> PlaylistSelection fails { PlaylistError } {
     let resolved = resolve_options(options)?
     validate_entries(entries)?
     let count = entries.len()

@@ -4,6 +4,7 @@ namespace app.targets
 pub enum TargetKind {
     Video
     Playlist
+    Channel
     Url
 }
 
@@ -255,6 +256,39 @@ priv fn playlist_target(raw: str, id: str) -> Target {
     }
 }
 
+priv fn channel_target(raw: str, id: str, canonical: str) -> Target {
+    Target {
+        original: raw.clone(),
+        canonical: canonical.clone(),
+        kind: .Channel,
+        id: id.clone(),
+    }
+}
+
+priv fn is_channel_id(text: str) -> bool {
+    text.len() == 24 && text.starts_with("UC") && all_allowed_from(text, 2)
+}
+
+priv fn is_handle(text: str) -> bool {
+    if text.len() < 4 || text.len() > 64 || !text.starts_with("@") {
+        return false
+    }
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = is_allowed_id_byte(b) || b == '.'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_channel_tab(tab: str) -> bool {
+    tab == "videos" || tab == "shorts" || tab == "streams" || tab == "playlists" || tab == "featured"
+}
+
 priv fn url_target(raw: str, canonical: str) -> Target {
     Target {
         original: raw.clone(),
@@ -329,6 +363,31 @@ priv fn parse_youtube(parts: UrlParts, raw: str) -> Target fails { TargetError }
             fail .InvalidVideoId
         }
         return video_with_optional_list(raw, parts, id)?
+    }
+    if is_handle(head) {
+        if segments.len() == 1 {
+            return channel_target(raw, head, "https://www.youtube.com/${head}/videos")
+        }
+        if segments.len() == 2 && is_channel_tab(segments[1]) {
+            return channel_target(raw, head, "https://www.youtube.com/${head}/${segments[1]}")
+        }
+        fail .UnsupportedYoutubeUrl
+    }
+    if head == "channel" {
+        if segments.len() < 2 || segments.len() > 3 {
+            fail .UnsupportedYoutubeUrl
+        }
+        let id = segments[1]
+        if !is_channel_id(id) {
+            fail .UnsupportedYoutubeUrl
+        }
+        if segments.len() == 2 {
+            return channel_target(raw, id, "https://www.youtube.com/channel/${id}/videos")
+        }
+        if is_channel_tab(segments[2]) {
+            return channel_target(raw, id, "https://www.youtube.com/channel/${id}/${segments[2]}")
+        }
+        fail .UnsupportedYoutubeUrl
     }
     fail .UnsupportedYoutubeUrl
 }
