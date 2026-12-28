@@ -4574,13 +4574,16 @@ priv fn run_sponsorblock_post(
             .None => fail app.errors.make(.Postprocess, "ffprobe could not determine media duration for SponsorBlock removal"),
         }
         let coalesced = coalesce_intervals(raw_removes)
-        removed_intervals = coalesced.clone()
+        let clamped_removed: Vec<(u64, u64)> = []
         let keeps: Vec<(u64, u64)> = []
         let cursor: u64 = 0
         let ki: u64 = 0
         while ki < coalesced.len() {
             let s = if coalesced[ki].0 > total_ms { total_ms } else { coalesced[ki].0 }
             let e = if coalesced[ki].1 > total_ms { total_ms } else { coalesced[ki].1 }
+            if e > s {
+                clamped_removed.push((s, e))
+            }
             if s > cursor && (s - cursor) >= 200 {
                 keeps.push((cursor, s))
             }
@@ -4589,6 +4592,7 @@ priv fn run_sponsorblock_post(
             }
             ki += 1
         }
+        removed_intervals = clamped_removed
         if total_ms > cursor && (total_ms - cursor) >= 200 {
             keeps.push((cursor, total_ms))
         }
@@ -4967,7 +4971,7 @@ pub fn curl_parallel_fragment_batch(
         env: Option<Vec<str>>.None,
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: 180_000_000_000,
+        timeout_ns: (timeout_s + 30) * 1_000_000_000,
         raw_win_args: Option<str>.None,
     }
     let _ = try {
