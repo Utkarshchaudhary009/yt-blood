@@ -151,7 +151,11 @@ API and timedtext endpoints; P41 adds live YouTube search (`yt-blood search
 "<query>"`) over Innertube `/youtubei/v1/search` reusing P21 parsing; and P42
 wires live progressive video+audio YouTube downloads (`yt-blood <URL_OR_ID>`)
 over Innertube `/youtubei/v1/player` + P18 parsing + atomic temp-to-final
-`curl` download.
+`curl` download. The fresh 6-phase plan in [`TODO/plan.md`](TODO/plan.md)
+(with prior P00-P42 archived in [`docs/plan-archive-p00-p42.md`](docs/plan-archive-p00-p42.md))
+starts at Phase 1: live `-F`/`--list-formats`, `--list-subs`,
+`transcript --list`, `search --limit N`, and `ytsearchN:`/`ytsearchall:` with
+Innertube continuation pagination.
 Templates, format selection, playlist selection, P16 metadata-output
 helpers, P17 extractor helpers, P18-P22 YouTube helpers, P27-P30
 manifest/fragment/ffmpeg/media helpers, P31 sidecar/metadata

@@ -6,6 +6,9 @@ pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024
 pub const MAX_REQUEST_BODY_BYTES: u64 = 65536
 pub const MAX_SEARCH_QUERY_BYTES: u64 = 512
+pub const DEFAULT_SEARCH_LIMIT: u64 = 20
+pub const MAX_SEARCH_LIMIT: u64 = 100
+pub const MAX_SEARCH_PAGES: u64 = 10
 priv const MAX_URL_BYTES: u64 = 8192
 priv const MAX_HEADERS: u64 = 64
 priv const MAX_HEADER_BYTES: u64 = 8192
@@ -765,17 +768,53 @@ priv fn validate_search_query(raw: str) -> str fails { app.errors.AppError } {
     trimmed
 }
 
-pub fn search_youtube(
-    raw_query: str,
+pub fn parse_ytsearch_spec(raw: str) -> Option<(u64, str)> fails { app.errors.AppError } {
+    if !raw.starts_with("ytsearch") {
+        return .None
+    }
+    let colon = try {
+        raw.find(":")?
+    } catch {
+        NotFound => return .None,
+    }
+    let suffix = raw[8..colon]
+    let limit: u64 = if suffix.is_empty() {
+        1
+    } else if suffix == "all" {
+        MAX_SEARCH_LIMIT
+    } else {
+        let i: u64 = 0
+        while i < suffix.len() {
+            let b = suffix.byte(i)
+            if b < '0' || b > '9' {
+                return .None
+            }
+            i += 1
+        }
+        let parsed = try {
+            std.num.parse_u64(suffix)?
+        } catch {
+            std.Malformed { .. } => fail app.errors.usage("invalid ytsearch count"),
+            std.Overflow { .. } => fail app.errors.usage("ytsearch count exceeds maximum ${MAX_SEARCH_LIMIT}"),
+        }
+        if parsed == 0 {
+            fail app.errors.usage("ytsearch count must be between 1 and ${MAX_SEARCH_LIMIT}")
+        }
+        if parsed > MAX_SEARCH_LIMIT {
+            fail app.errors.usage("ytsearch count exceeds maximum ${MAX_SEARCH_LIMIT}")
+        }
+        parsed
+    }
+    let raw_query = raw[colon + 1..].clone()
+    let query = validate_search_query(raw_query)?
+    .Some((limit, query))
+}
+
+priv fn send_search_post(
+    body: str,
     opts: app.options.Options,
     send: TransportRequest -> app.http.ExchangeResult,
-) -> SearchJsonData fails { app.errors.AppError } {
-    if !opts.check_certificates {
-        fail app.errors.usage("TLS certificate verification cannot be disabled")
-    }
-    let query = validate_search_query(raw_query)?
-    let encoded_query = std.json.encode(query)
-    let body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"query\":${encoded_query}}"
+) -> str fails { app.errors.AppError } {
     let req = TransportRequest {
         url: YOUTUBE_SEARCH_URL,
         method: "POST",
@@ -785,39 +824,95 @@ pub fn search_youtube(
             ("X-YouTube-Client-Name", "1"),
             ("X-YouTube-Client-Version", "2.20250101.00.00"),
         ],
-        body: Option<str>.Some(body),
+        body: Option<str>.Some(body.clone()),
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
         max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
         max_body_bytes: clamp_max_body_bytes(opts.max_filesize, app.youtube.MAX_FEED_BYTES),
     }
     let outcome = send(req)
-    let response_body = match outcome {
+    match outcome {
         .Cancelled => fail app.errors.make(.Network, "request cancelled"),
         .Timeout => fail app.errors.make(.Network, "YouTube search request timed out"),
         .Network { message } => fail app.errors.make(.Network, app.errors.redact(message)),
-        .Response { status, body, .. } => {
+        .Response { status, body: resp_body, .. } => {
             if status == 429 {
                 fail app.errors.make(.Network, "YouTube search rate-limited (HTTP 429)")
             }
             if status < 200 || status >= 300 {
                 fail app.errors.make(.Extraction, "YouTube search returned HTTP ${status}")
             }
-            body
+            resp_body
         },
     }
-    let page = try {
-        app.youtube.parse_search_response(response_body)?
+}
+
+pub fn search_youtube_with_limit(
+    raw_query: str,
+    limit: u64,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> SearchJsonData fails { app.errors.AppError } {
+    if !opts.check_certificates {
+        fail app.errors.usage("TLS certificate verification cannot be disabled")
+    }
+    if limit == 0 || limit > MAX_SEARCH_LIMIT {
+        fail app.errors.usage("search --limit must be between 1 and ${MAX_SEARCH_LIMIT}")
+    }
+    let query = validate_search_query(raw_query)?
+    let pager = try {
+        app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions {
+            max_pages: MAX_SEARCH_PAGES,
+            max_entries: limit,
+            max_continuation_bytes: app.youtube.MAX_FEED_CONTINUATION_BYTES,
+        })?
     } catch {
         e => fail app.errors.make(.Extraction, e.message),
     }
-    if page.rate_limited {
+    let encoded_query = std.json.encode(query)
+    let first_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"query\":${encoded_query}}"
+    let first_resp = send_search_post(first_body, opts, send)?
+    let first_page = try {
+        app.youtube.parse_search_response(first_resp)?
+    } catch {
+        e => fail app.errors.make(.Extraction, e.message),
+    }
+    if first_page.rate_limited {
         fail app.errors.make(.Network, "YouTube search rate-limited")
     }
+    try {
+        app.youtube.feed_pager_accept(mut pager, first_page)?
+    } catch {
+        e => fail app.errors.make(.Extraction, e.message),
+    }
+
+    while pager.entries.len() < limit && app.youtube.feed_pager_has_next(pager) {
+        let token = match app.youtube.feed_pager_next_token(pager) {
+            .Some(value) => value,
+            .None => break,
+        }
+        let encoded_token = std.json.encode(token)
+        let cont_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"continuation\":${encoded_token}}"
+        let cont_resp = send_search_post(cont_body, opts, send)?
+        let cont_page = try {
+            app.youtube.parse_continuation_response(cont_resp)?
+        } catch {
+            e => fail app.errors.make(.Extraction, e.message),
+        }
+        if cont_page.rate_limited {
+            fail app.errors.make(.Network, "YouTube search rate-limited")
+        }
+        try {
+            app.youtube.feed_pager_accept(mut pager, cont_page)?
+        } catch {
+            e => fail app.errors.make(.Extraction, e.message),
+        }
+    }
+
     let results: Vec<SearchResultItem> = []
     let seen: std.Set<str> = std.Set.new()
     let i: u64 = 0
-    while i < page.entries.len() {
-        let entry = page.entries[i].clone()
+    while i < pager.entries.len() && results.len() < limit {
+        let entry = pager.entries[i].clone()
         if !is_safe_entry_id(entry.id) {
             i += 1
             continue
@@ -842,6 +937,15 @@ pub fn search_youtube(
         count: results.len(),
         results,
     }
+}
+
+pub fn search_youtube(
+    raw_query: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> SearchJsonData fails { app.errors.AppError } {
+    let limit = opts.search_limit ?? DEFAULT_SEARCH_LIMIT
+    search_youtube_with_limit(raw_query, limit, opts, send)?
 }
 
 pub fn format_search_human(data: SearchJsonData) -> str {
@@ -1351,6 +1455,370 @@ pub fn format_download_json(move data: DownloadResultData) -> str {
         ok: true,
         command: "download",
         empty: false,
+        data,
+    }
+    "${std.json.encode(envelope)}\n"
+}
+
+@derive(std.Json)
+pub struct FormatListItem {
+    pub format_id: str
+    pub itag: Option<u64>
+    pub ext: str
+    pub protocol: str
+    pub resolution: str
+    pub fps: Option<f64>
+    pub vcodec: str
+    pub acodec: str
+    pub tbr: Option<f64>
+    pub filesize: Option<u64>
+    pub note: Option<str>
+    pub progressive: bool
+    pub has_url: bool
+    pub needs_decipher: bool
+}
+
+@derive(std.Json)
+pub struct FormatListData {
+    pub id: str
+    pub title: str
+    pub count: u64
+    pub formats: Vec<FormatListItem>
+}
+
+@derive(std.Json)
+pub struct SubTrackItem {
+    pub language_code: str
+    pub name: Option<str>
+    pub kind: str
+    pub format: str
+    pub translatable: bool
+    pub available: bool
+}
+
+@derive(std.Json)
+pub struct TranslationLangItem {
+    pub code: str
+    pub name: Option<str>
+}
+
+@derive(std.Json)
+pub struct SubListData {
+    pub id: str
+    pub title: str
+    pub availability: str
+    pub count: u64
+    pub tracks: Vec<SubTrackItem>
+    pub translation_languages: Vec<TranslationLangItem>
+}
+
+priv fn transcript_kind_name(kind: app.transcript.TranscriptKind) -> str {
+    match kind {
+        .Manual => "manual",
+        .Auto => "auto",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn transcript_format_name(fmt: app.transcript.TranscriptFormat) -> str {
+    match fmt {
+        .Xml => "xml",
+        .Json3 => "json3",
+        .Srv1 => "srv1",
+        .Srv2 => "srv2",
+        .Srv3 => "srv3",
+        .Ttml => "ttml",
+        .Vtt => "vtt",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn transcript_availability_name(avail: app.transcript.TranscriptAvailability) -> str {
+    match avail {
+        .Available => "available",
+        .Empty => "empty",
+        .Disabled => "disabled",
+        .Missing => "missing",
+    }
+}
+
+priv fn format_resolution(fmt: app.youtube.YoutubeFormat) -> str {
+    if fmt.vcodec == "none" {
+        return "audio only"
+    }
+    match fmt.width {
+        .Some(w) => match fmt.height {
+            .Some(h) => "${w}x${h}",
+            .None => "${w}x?",
+        },
+        .None => match fmt.height {
+            .Some(h) => "?x${h}",
+            .None => "unknown",
+        },
+    }
+}
+
+priv fn format_human_bytes(bytes: Option<u64>) -> str {
+    match bytes {
+        .Some(n) => {
+            if n >= 1024 * 1024 {
+                let mib_10 = (n * 10) / (1024 * 1024)
+                "${mib_10 / 10}.${mib_10 % 10}MiB"
+            } else if n >= 1024 {
+                let kib_10 = (n * 10) / 1024
+                "${kib_10 / 10}.${kib_10 % 10}KiB"
+            } else {
+                "${n}B"
+            }
+        },
+        .None => "-",
+    }
+}
+
+priv fn resolve_video_id_for_inspect(raw_target: str) -> str fails { app.errors.AppError } {
+    let target = try {
+        app.targets.normalize(raw_target)?
+    } catch {
+        e => fail app.errors.usage(app.targets.error_message(e)),
+    }
+    if target.kind != .Video || !is_video_id(target.id) {
+        fail app.errors.usage("expected a YouTube video URL or 11-character video ID")
+    }
+    target.id
+}
+
+pub fn list_formats_youtube(
+    raw_target: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> FormatListData fails { app.errors.AppError } {
+    if !opts.check_certificates {
+        fail app.errors.usage("TLS certificate verification cannot be disabled")
+    }
+    let video_id = resolve_video_id_for_inspect(raw_target)?
+    let config = app.http.ClientConfig {
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_retries: opts.retries,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        backoff_base_ms: app.http.DEFAULT_BACKOFF_BASE_MS,
+        backoff_cap_ms: app.http.DEFAULT_BACKOFF_CAP_MS,
+        retry_after_cap_ms: app.http.DEFAULT_RETRY_AFTER_CAP_MS,
+    }
+    let (raw_player, _parsed) = fetch_youtube_player_with_raw(video_id, config, send)?
+    let video = try {
+        app.youtube.parse_player_response(raw_player)?
+    } catch {
+        e => fail app.errors.make(.Extraction, e.message),
+    }
+    let items: Vec<FormatListItem> = []
+    let i: u64 = 0
+    while i < video.formats.len() {
+        let fmt = video.formats[i].clone()
+        let has_url = match fmt.url {
+            .Some(u) => !u.is_empty(),
+            .None => false,
+        }
+        let needs_decipher = fmt.signature_cipher.is_some() || fmt.cipher.is_some()
+        let size = match fmt.filesize {
+            .Some(s) => Option<u64>.Some(s),
+            .None => fmt.filesize_approx,
+        }
+        items.push(FormatListItem {
+            format_id: fmt.format_id.clone(),
+            itag: fmt.itag,
+            ext: fmt.ext.clone(),
+            protocol: fmt.protocol.clone(),
+            resolution: format_resolution(fmt),
+            fps: fmt.fps,
+            vcodec: fmt.vcodec.clone(),
+            acodec: fmt.acodec.clone(),
+            tbr: fmt.tbr,
+            filesize: size,
+            note: fmt.format_note.clone(),
+            progressive: fmt.vcodec != "none" && fmt.acodec != "none",
+            has_url,
+            needs_decipher,
+        })
+        i += 1
+    }
+    FormatListData {
+        id: video.id.clone(),
+        title: video.title.clone(),
+        count: items.len(),
+        formats: items,
+    }
+}
+
+pub fn format_formats_human(data: FormatListData) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.formats.len() * 96 + 128)
+    out.push_str("Formats for ")
+    out.push_str(sanitize_terminal_text(data.id))
+    out.push_str(" — ")
+    out.push_str(sanitize_terminal_text(data.title))
+    out.push_byte('\n')
+    if data.formats.is_empty() {
+        out.push_str("no formats found\n")
+        return out.to_str() ?? ""
+    }
+    out.push_str("ID\tEXT\tRESOLUTION\tPROTO\tVCODEC\tACODEC\tSIZE\tMODE\tNOTE\n")
+    let i: u64 = 0
+    while i < data.formats.len() {
+        let item = data.formats[i]
+        out.push_str(sanitize_terminal_text(item.format_id))
+        out.push_byte('\t')
+        out.push_str(sanitize_terminal_text(item.ext))
+        out.push_byte('\t')
+        out.push_str(sanitize_terminal_text(item.resolution))
+        out.push_byte('\t')
+        out.push_str(sanitize_terminal_text(item.protocol))
+        out.push_byte('\t')
+        out.push_str(sanitize_terminal_text(item.vcodec))
+        out.push_byte('\t')
+        out.push_str(sanitize_terminal_text(item.acodec))
+        out.push_byte('\t')
+        out.push_str(format_human_bytes(item.filesize))
+        out.push_byte('\t')
+        if item.progressive {
+            out.push_str("video+audio")
+        } else if item.vcodec == "none" {
+            out.push_str("audio-only")
+        } else {
+            out.push_str("video-only")
+        }
+        out.push_byte('\t')
+        match item.note {
+            .Some(n) => out.push_str(sanitize_terminal_text(n)),
+            .None => out.push_str(if item.needs_decipher { "ciphered" } else { "-" }),
+        }
+        out.push_byte('\n')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_formats_json(move data: FormatListData) -> str {
+    let is_empty = data.formats.is_empty()
+    let envelope = app.output.ResultEnvelope {
+        schema_version: app.output.SCHEMA_VERSION,
+        ok: true,
+        command: "formats",
+        empty: is_empty,
+        data,
+    }
+    "${std.json.encode(envelope)}\n"
+}
+
+pub fn list_subs_youtube(
+    raw_target: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> SubListData fails { app.errors.AppError } {
+    if !opts.check_certificates {
+        fail app.errors.usage("TLS certificate verification cannot be disabled")
+    }
+    let video_id = resolve_video_id_for_inspect(raw_target)?
+    let config = app.http.ClientConfig {
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_retries: opts.retries,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        backoff_base_ms: app.http.DEFAULT_BACKOFF_BASE_MS,
+        backoff_cap_ms: app.http.DEFAULT_BACKOFF_CAP_MS,
+        retry_after_cap_ms: app.http.DEFAULT_RETRY_AFTER_CAP_MS,
+    }
+    let (raw_player, parsed) = fetch_youtube_player_with_raw(video_id, config, send)?
+    let title = match json_field(parsed, "videoDetails") {
+        .Some(vd) => json_str(vd, "title") ?? video_id.clone(),
+        .None => video_id.clone(),
+    }
+    let _ = raw_player
+    let source = try {
+        app.youtube.parse_transcript_source(parsed)?
+    } catch {
+        e => fail app.errors.make(.Extraction, e.message),
+    }
+    let tracks: Vec<SubTrackItem> = []
+    let i: u64 = 0
+    while i < source.tracks.len() {
+        let tr = source.tracks[i].clone()
+        tracks.push(SubTrackItem {
+            language_code: tr.language_code.clone(),
+            name: tr.language_name.clone(),
+            kind: transcript_kind_name(tr.kind),
+            format: transcript_format_name(tr.format),
+            translatable: tr.is_translatable,
+            available: tr.available,
+        })
+        i += 1
+    }
+    let langs: Vec<TranslationLangItem> = []
+    let j: u64 = 0
+    while j < source.translation_languages.len() {
+        let lang = source.translation_languages[j].clone()
+        langs.push(TranslationLangItem {
+            code: lang.code.clone(),
+            name: lang.name.clone(),
+        })
+        j += 1
+    }
+    SubListData {
+        id: video_id,
+        title,
+        availability: transcript_availability_name(source.availability),
+        count: tracks.len(),
+        tracks,
+        translation_languages: langs,
+    }
+}
+
+pub fn format_subs_human(data: SubListData) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.tracks.len() * 64 + 128)
+    out.push_str("Subtitles for ")
+    out.push_str(sanitize_terminal_text(data.id))
+    out.push_str(" — ")
+    out.push_str(sanitize_terminal_text(data.title))
+    out.push_str(" (")
+    out.push_str(sanitize_terminal_text(data.availability))
+    out.push_str(")\n")
+    if data.tracks.is_empty() {
+        out.push_str("no subtitle tracks found\n")
+        return out.to_str() ?? ""
+    }
+    out.push_str("LANG\tKIND\tFORMAT\tTRANSLATABLE\tNAME\n")
+    let i: u64 = 0
+    while i < data.tracks.len() {
+        let tr = data.tracks[i]
+        out.push_str(sanitize_terminal_text(tr.language_code))
+        out.push_byte('\t')
+        out.push_str(sanitize_terminal_text(tr.kind))
+        out.push_byte('\t')
+        out.push_str(sanitize_terminal_text(tr.format))
+        out.push_byte('\t')
+        out.push_str(if tr.translatable { "yes" } else { "no" })
+        out.push_byte('\t')
+        match tr.name {
+            .Some(n) => out.push_str(sanitize_terminal_text(n)),
+            .None => out.push_str("-"),
+        }
+        out.push_byte('\n')
+        i += 1
+    }
+    if !data.translation_languages.is_empty() {
+        out.push_str("translation languages: ")
+        out.push_str("${data.translation_languages.len()}")
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_subs_json(command_name: str, move data: SubListData) -> str {
+    let is_empty = data.tracks.is_empty()
+    let envelope = app.output.ResultEnvelope {
+        schema_version: app.output.SCHEMA_VERSION,
+        ok: true,
+        command: command_name.clone(),
+        empty: is_empty,
         data,
     }
     "${std.json.encode(envelope)}\n"

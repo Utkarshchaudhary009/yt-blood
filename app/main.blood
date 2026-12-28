@@ -77,8 +77,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P42",
-        status: "live-transcript-search-download",
+        phase: "P01",
+        status: "live-inspection-and-search",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: true },
@@ -111,6 +111,14 @@ priv fn capabilities_report() -> CapabilityReport {
             "--print",
             "--simulate",
             "--no-simulate",
+            "-F",
+            "--list-formats",
+            "--no-list-formats",
+            "--list-subs",
+            "--no-list-subs",
+            "--list",
+            "--no-list",
+            "--limit",
             "--download-archive",
             "-H",
             "--header",
@@ -238,6 +246,10 @@ Global options:
   -O, --print TEMPLATE       Print metadata with a template; repeatable
       --simulate             Simulate without writing files
       --no-simulate          Disable simulation (default)
+  -F, --list-formats         List available formats without downloading
+      --list-subs            List available subtitle/caption tracks without downloading
+      --list                 List available caption tracks in transcript mode
+      --limit N              Maximum search results (1-100, default 20)
       --download-archive FILE Record downloaded IDs and skip archived items
   -H, --header LINE          Add request header; repeatable
       --add-header LINE      Alias for --header
@@ -308,8 +320,11 @@ Configuration:
 
 Examples:
   yt-blood https://www.youtube.com/watch?v=example
-  yt-blood transcript https://youtu.be/example
-  yt-blood search "me at the zoo"
+  yt-blood -F https://www.youtube.com/watch?v=example
+  yt-blood --list-subs https://www.youtube.com/watch?v=example
+  yt-blood transcript --list https://youtu.be/example
+  yt-blood search "me at the zoo" --limit 25 --json
+  yt-blood ytsearch5:"me at the zoo"
   yt-blood capabilities --json
 "#
 }
@@ -332,6 +347,7 @@ Options:
   -h, --help                 Show transcript help
       --version              Show version
       --lang LIST            Preferred comma-separated language codes (case-insensitive)
+      --list                 List available manual/auto/translatable caption tracks
       --prefer-auto          Prefer auto-generated tracks before manual tracks
       --no-prefer-auto       Prefer manual tracks before auto-generated (default)
       --translate LANG       Request translation into LANG when track is translatable
@@ -385,6 +401,7 @@ Options:
   -h, --help                 Show search help
       --version              Show version
       --json, --no-json      Emit deterministic JSON envelope (schema_version 1)
+      --limit N              Maximum number of results (1-100, default 20)
       --timeout SECONDS      Connect/read timeout in seconds (default 30)
       --max-redirects N      Redirect limit (default 10)
       --max-filesize BYTES   Cap search response body size
@@ -643,6 +660,17 @@ pub fn run_with_live(
             if targets.len() > 1 {
                 return usage_error("transcript accepts one URL or video ID per invocation", opts.json)
             }
+            if opts.list_tracks || opts.list_subs {
+                let subs = try {
+                    app.live.list_subs_youtube(targets[0], opts, send)?
+                } catch {
+                    e => return emit_error(e, opts.json),
+                }
+                if opts.json {
+                    return write_stdout(app.live.format_subs_json("transcript", move subs))
+                }
+                return write_stdout(app.live.format_subs_human(subs))
+            }
             let formatted = try {
                 app.live.fetch_formatted_transcript(targets[0], opts, send)?
             } catch {
@@ -696,6 +724,31 @@ pub fn run_with_live(
             } catch {
                 e => return usage_error(e.message, opts.json),
             }
+            if opts.list_formats && opts.list_subs {
+                return usage_error("options --list-formats and --list-subs cannot be combined", opts.json)
+            }
+            if targets.len() == 1 {
+                let parsed_search = try {
+                    app.live.parse_ytsearch_spec(targets[0])?
+                } catch {
+                    e => return emit_error(e, opts.json),
+                }
+                if parsed_search is .Some((spec_limit, spec_query)) {
+                    if opts.list_formats || opts.list_subs {
+                        return usage_error("cannot combine --list-formats/--list-subs with ytsearch target", opts.json)
+                    }
+                    let limit = opts.search_limit ?? spec_limit
+                    let data = try {
+                        app.live.search_youtube_with_limit(spec_query, limit, opts, send)?
+                    } catch {
+                        e => return emit_error(e, opts.json),
+                    }
+                    if opts.json {
+                        return write_stdout(app.live.format_search_json(move data))
+                    }
+                    return write_stdout(app.live.format_search_human(data))
+                }
+            }
             try {
                 let _ = app.targets.normalize_all(targets)?
             } catch {
@@ -703,6 +756,28 @@ pub fn run_with_live(
             }
             if targets.len() > 1 {
                 return usage_error("download accepts one URL or video ID per invocation", opts.json)
+            }
+            if opts.list_formats {
+                let formats = try {
+                    app.live.list_formats_youtube(targets[0], opts, send)?
+                } catch {
+                    e => return emit_error(e, opts.json),
+                }
+                if opts.json {
+                    return write_stdout(app.live.format_formats_json(move formats))
+                }
+                return write_stdout(app.live.format_formats_human(formats))
+            }
+            if opts.list_subs {
+                let subs = try {
+                    app.live.list_subs_youtube(targets[0], opts, send)?
+                } catch {
+                    e => return emit_error(e, opts.json),
+                }
+                if opts.json {
+                    return write_stdout(app.live.format_subs_json("subtitles", move subs))
+                }
+                return write_stdout(app.live.format_subs_human(subs))
             }
             let result = try {
                 app.live.download_youtube_video(targets[0], opts, send, download)?

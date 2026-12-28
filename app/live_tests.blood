@@ -287,3 +287,112 @@ test "P42 download CLI writes atomically, supports simulate and json, and cleans
         assert traversal == app.EXIT_USAGE
     }
 }
+
+priv fn fake_inspect_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Inspect Demo","lengthSeconds":"10"},"streamingData":{"formats":[{"itag":18,"url":"https://example.invalid/v.mp4?sig=SECRET","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640,"height":360,"bitrate":500000,"contentLength":"1048576"}],"adaptiveFormats":[{"itag":137,"url":"https://example.invalid/1080.mp4?sig=SECRET2","mimeType":"video/mp4; codecs=\"avc1.640028\"","width":1920,"height":1080,"bitrate":2000000,"contentLength":"2097152"},{"itag":251,"url":"https://example.invalid/a.webm?sig=SECRET3","mimeType":"audio/webm; codecs=\"opus\"","bitrate":128000,"contentLength":"512000"}]},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&signature=SECRET4","languageCode":"en","name":{"simpleText":"English"},"isTranslatable":true},{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&kind=asr","languageCode":"en","kind":"asr","name":{"simpleText":"English (auto-generated)"},"isTranslatable":true}],"translationLanguages":[{"languageCode":"es","languageName":{"simpleText":"Spanish"}}]}}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_search_paged(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/search") {
+        let req_body = req.body ?? ""
+        if req_body.contains("\"continuation\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"onResponseReceivedCommands":[{"appendContinuationItemsAction":{"continuationItems":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"jNQXAC9IVRw","title":{"runs":[{"text":"Duplicate Zoo"}]},"ownerText":{"runs":[{"text":"jawed"}]}}},{"videoRenderer":{"videoId":"abc12345678","title":{"runs":[{"text":"Page Two Video"}]},"ownerText":{"runs":[{"text":"Two"}]}}}]}}]}}]}"#,
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"jNQXAC9IVRw","title":{"runs":[{"text":"Me at the zoo"}]},"ownerText":{"runs":[{"text":"jawed"}]}}},{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Rick"}]},"ownerText":{"runs":[{"text":"Rick"}]}}}]}},{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"TOKEN_PAGE_2"}}}}]}}}}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+test "Phase 1 list-formats, list-subs, transcript --list, and paginated search/ytsearch" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let f_human = app.run_with_transport(["-F", "dQw4w9WgXcQ"], fake_inspect_player)
+        assert f_human == app.EXIT_SUCCESS
+        let fout = std.sys.Stdio.Capture.stdout_text()?
+        assert fout.contains("18\tmp4\t640x360")
+        assert fout.contains("137\tmp4\t1920x1080")
+        assert fout.contains("251\twebm\taudio only")
+        assert !fout.contains("SECRET")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let f_json = app.run_with_transport(["--list-formats", "--json", "dQw4w9WgXcQ"], fake_inspect_player)
+        assert f_json == app.EXIT_SUCCESS
+        let fjout = std.sys.Stdio.Capture.stdout_text()?
+        assert !fjout.contains("SECRET")
+        let fenv = std.json.decode<app.output.ResultEnvelope<app.live.FormatListData>>(fjout)?
+        assert fenv.ok
+        assert fenv.command == "formats"
+        assert fenv.data.count == 3
+        assert fenv.data.formats[0].progressive
+        assert !fenv.data.formats[1].progressive
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let s_human = app.run_with_transport(["--list-subs", "dQw4w9WgXcQ"], fake_inspect_player)
+        assert s_human == app.EXIT_SUCCESS
+        let sout = std.sys.Stdio.Capture.stdout_text()?
+        assert sout.contains("en\tmanual\tsrv1\tyes\tEnglish")
+        assert sout.contains("en\tauto\tsrv1\tyes\tEnglish (auto-generated)")
+        assert !sout.contains("SECRET4")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let t_list = app.run_with_transport(["transcript", "--list", "--json", "dQw4w9WgXcQ"], fake_inspect_player)
+        assert t_list == app.EXIT_SUCCESS
+        let tjout = std.sys.Stdio.Capture.stdout_text()?
+        assert !tjout.contains("SECRET4")
+        let tenv = std.json.decode<app.output.ResultEnvelope<app.live.SubListData>>(tjout)?
+        assert tenv.ok
+        assert tenv.command == "transcript"
+        assert tenv.data.count == 2
+        assert tenv.data.translation_languages.len() == 1
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let paged = app.run_with_transport(["search", "zoo", "--limit", "3", "--json"], fake_search_paged)
+        assert paged == app.EXIT_SUCCESS
+        let penv = std.json.decode<app.output.ResultEnvelope<app.live.SearchJsonData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert penv.ok
+        assert penv.command == "search"
+        assert penv.data.count == 3
+        assert penv.data.results[0].id == "jNQXAC9IVRw"
+        assert penv.data.results[1].id == "dQw4w9WgXcQ"
+        assert penv.data.results[2].id == "abc12345678"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let yts = app.run_with_transport(["ytsearch2:me at the zoo", "--json"], fake_search_paged)
+        assert yts == app.EXIT_SUCCESS
+        let yenv = std.json.decode<app.output.ResultEnvelope<app.live.SearchJsonData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert yenv.data.count == 2
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_transport(["ytsearch0:zoo"], fake_search_paged) == app.EXIT_USAGE
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_transport(["-F", "--list-subs", "dQw4w9WgXcQ"], fake_inspect_player) == app.EXIT_USAGE
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_transport(["-F", "ytsearch5:zoo"], fake_inspect_player) == app.EXIT_USAGE
+    }
+}

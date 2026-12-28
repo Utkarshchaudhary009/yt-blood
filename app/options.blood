@@ -58,6 +58,10 @@ pub struct Options {
     pub max_filesize: Option<u64>
     pub dump_json: bool
     pub simulate: bool
+    pub list_formats: bool
+    pub list_subs: bool
+    pub list_tracks: bool
+    pub search_limit: Option<u64>
     pub download_archive: Option<str>
     pub print_templates: Vec<str>
     pub extractor_args: Vec<str>
@@ -98,8 +102,32 @@ priv fn is_youtube_id(text: str) -> bool {
     true
 }
 
+priv fn is_ytsearch_spec(text: str) -> bool {
+    if !text.starts_with("ytsearch") {
+        return false
+    }
+    let colon = try {
+        text.find(":")?
+    } catch {
+        NotFound => return false,
+    }
+    let suffix = text[8..colon]
+    if suffix.is_empty() || suffix == "all" {
+        return true
+    }
+    let i: u64 = 0
+    while i < suffix.len() {
+        let b = suffix.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 pub fn looks_like_target(text: str) -> bool {
-    text.contains("://") || text.contains(".") || is_youtube_id(text)
+    text.contains("://") || text.contains(".") || is_youtube_id(text) || is_ytsearch_spec(text)
 }
 
 priv fn parse_error(kind: ParseErrorKind, message: str) -> ParseError {
@@ -148,6 +176,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let max_filesize: Option<u64> = .None
     let dump_json = false
     let simulate = false
+    let list_formats = false
+    let list_subs = false
+    let list_tracks = false
+    let search_limit: Option<u64> = .None
     let download_archive: Option<str> = .None
     let print_templates: Vec<str> = []
     let extractor_args: Vec<str> = []
@@ -338,6 +370,48 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 simulate = false
                 continue
             }
+            if name == "-F" || name == "--list-formats" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
+                }
+                list_formats = true
+                continue
+            }
+            if name == "--no-list-formats" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-list-formats does not take a value")
+                }
+                list_formats = false
+                continue
+            }
+            if name == "--list-subs" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --list-subs does not take a value")
+                }
+                list_subs = true
+                continue
+            }
+            if name == "--no-list-subs" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-list-subs does not take a value")
+                }
+                list_subs = false
+                continue
+            }
+            if name == "--list" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --list does not take a value")
+                }
+                list_tracks = true
+                continue
+            }
+            if name == "--no-list" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-list does not take a value")
+                }
+                list_tracks = false
+                continue
+            }
             if name == "--prefer-auto" {
                 if has_value {
                     fail parse_error(.UnexpectedValue, "option --prefer-auto does not take a value")
@@ -504,6 +578,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 transcript_format = .Some(value)
                 continue
             }
+            if name == "--limit" {
+                search_limit = .Some(parse_u64_value(name, value)?)
+                continue
+            }
             if name == "-a" || name == "--batch-file" {
                 batch_files.push(value)
                 continue
@@ -568,6 +646,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         max_filesize,
         dump_json,
         simulate,
+        list_formats,
+        list_subs,
+        list_tracks,
+        search_limit,
         download_archive,
         print_templates,
         extractor_args,
