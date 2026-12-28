@@ -1,0 +1,92 @@
+namespace app.release_audit_tests
+
+test "P39 release audit documents completion, parity gaps, and decisions evidence" {
+    provide { std.sys.Host } {
+        let readme = std.sys.Fs.read_text("README.md")?
+        let plan = std.sys.Fs.read_text("TODO/plan.md")?
+        let audit = std.sys.Fs.read_text("docs/release-audit.md")?
+        let decisions = std.sys.Fs.read_text("decisions.tsv")?
+        let waves = std.sys.Fs.read_text("docs/extractor-waves.md")?
+
+        assert plan.contains("Status: P00-P39 are complete")
+        assert plan.contains("[x] P39 Final parity, security, docs, release audit")
+        assert readme.contains("P39 completes the final parity")
+        assert readme.contains("docs/release-audit.md")
+        assert readme.contains("## Parity gaps")
+        assert readme.contains("The download pipeline is not implemented")
+        assert readme.contains("Live network extraction remains a pipeline gap")
+        assert readme.contains("No Python or Node runtime is used")
+        assert waves.contains("Fixture provenance")
+        assert waves.contains("Known gaps")
+        assert audit.contains("# Release audit checklist")
+        assert audit.contains("P00-P39")
+        assert audit.contains("[x] `yt-blood --help`")
+        assert audit.contains("[x] `yt-blood transcript --help`")
+        assert audit.contains("[x] `yt-blood capabilities --help`")
+
+        assert decisions.starts_with("step\tdecision\twhy\tevidence\tverdict\n")
+        let phase: u64 = 0
+        while phase <= 39 {
+            let label = if phase < 10 {
+                "P0${phase}"
+            } else {
+                "P${phase}"
+            }
+            assert decisions.contains("\n${label}\t")
+            phase += 1
+        }
+        assert decisions.contains("\nP39\t")
+        assert decisions.contains("blood 0.0.22")
+    }
+}
+
+test "P39 every command exercises help in long and short form" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run(["--help"]) == app.EXIT_SUCCESS
+        let top_long = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert top_long.contains("Pipeline (both modes):")
+        assert top_long.contains("Exit codes:")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run(["-h"]) == app.EXIT_SUCCESS
+        let top_short = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert top_short == top_long
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run(["transcript", "--help"]) == app.EXIT_SUCCESS
+        let transcript_long = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert transcript_long.contains("yt-blood transcript - fetch captions and transcripts")
+        assert transcript_long.contains("Usage:")
+        assert transcript_long.contains("yt-blood transcript [OPTIONS] URL_OR_ID...")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run(["transcript", "-h"]) == app.EXIT_SUCCESS
+        let transcript_short = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert transcript_short == transcript_long
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run(["capabilities", "--help"]) == app.EXIT_SUCCESS
+        let capabilities_long = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert capabilities_long.contains("yt-blood capabilities - report machine-readable feature status")
+        assert capabilities_long.contains("yt-blood capabilities [--json]")
+        assert capabilities_long.contains("--json")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run(["capabilities", "-h"]) == app.EXIT_SUCCESS
+        let capabilities_short = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert capabilities_short == capabilities_long
+    }
+}
