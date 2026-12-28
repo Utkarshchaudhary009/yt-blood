@@ -77,8 +77,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P03",
-        status: "live-formats-ffmpeg-and-resume",
+        phase: "P04",
+        status: "live-sidecars-metadata-and-sections",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: true },
@@ -149,6 +149,27 @@ priv fn capabilities_report() -> CapabilityReport {
             "--no-prefer-auto",
             "--translate",
             "--transcript-format",
+            "--write-subs",
+            "--no-write-subs",
+            "--write-auto-subs",
+            "--no-write-auto-subs",
+            "--sub-langs",
+            "--sub-format",
+            "--embed-subs",
+            "--no-embed-subs",
+            "--write-thumbnail",
+            "--no-write-thumbnail",
+            "--embed-thumbnail",
+            "--no-embed-thumbnail",
+            "--write-info-json",
+            "--no-write-info-json",
+            "--write-description",
+            "--no-write-description",
+            "--embed-metadata",
+            "--no-embed-metadata",
+            "--embed-chapters",
+            "--no-embed-chapters",
+            "--download-sections",
             "--config-location",
             "--ignore-config",
             "--check-certificates",
@@ -297,6 +318,18 @@ Global options:
       --no-prefer-auto       Prefer manual transcript tracks (default)
       --translate LANG       Request transcript translation into LANG
       --transcript-format FMT  Transcript output: text, timestamps, json, srt, vtt
+      --write-subs             Write manual subtitle sidecars
+      --write-auto-subs        Write auto-generated subtitle sidecars
+      --sub-langs LIST         Subtitle languages (comma-separated, wildcards, -exclude)
+      --sub-format FMT         Subtitle sidecar format: vtt (default), srt, json, text
+      --embed-subs             Embed subtitle track into mp4/mkv/webm
+      --write-thumbnail        Write thumbnail sidecar image
+      --embed-thumbnail        Embed thumbnail into mp4/m4a/mp3
+      --write-info-json        Write .info.json metadata sidecar
+      --write-description      Write .description sidecar
+      --embed-metadata         Embed title/artist/date/comment tags via ffmpeg
+      --embed-chapters         Embed chapters parsed from description via ffmpeg
+      --download-sections RNG  Cut time range via ffmpeg (e.g. *0:10-0:20)
       --preset NAME          Apply a preset: agent, audio, best, metadata, transcript
   -a, --batch-file FILE      Read targets from FILE; repeatable (bounded UTF-8 lines, # comments)
   -U, --update               Request self-update; unsupported, fails without writes or network

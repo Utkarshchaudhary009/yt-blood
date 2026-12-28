@@ -84,6 +84,18 @@ pub struct Options {
     pub prefer_auto: bool
     pub translate: Option<str>
     pub transcript_format: Option<str>
+    pub write_subs: bool
+    pub write_auto_subs: bool
+    pub sub_langs: Option<str>
+    pub sub_format: Option<str>
+    pub embed_subs: bool
+    pub write_thumbnail: bool
+    pub embed_thumbnail: bool
+    pub write_info_json: bool
+    pub write_description: bool
+    pub embed_metadata: bool
+    pub embed_chapters: bool
+    pub download_sections: Option<str>
     pub batch_files: Vec<str>
     pub update: bool
     pub targets: Vec<str>
@@ -210,6 +222,18 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let prefer_auto = false
     let translate: Option<str> = .None
     let transcript_format: Option<str> = .None
+    let write_subs = false
+    let write_auto_subs = false
+    let sub_langs: Option<str> = .None
+    let sub_format: Option<str> = .None
+    let embed_subs = false
+    let write_thumbnail = false
+    let embed_thumbnail = false
+    let write_info_json = false
+    let write_description = false
+    let embed_metadata = false
+    let embed_chapters = false
+    let download_sections: Option<str> = .None
     let batch_files: Vec<str> = []
     let update = false
     let targets: Vec<str> = []
@@ -470,6 +494,132 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 resume = false
                 continue
             }
+            if name == "--write-subs" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --write-subs does not take a value")
+                }
+                write_subs = true
+                continue
+            }
+            if name == "--no-write-subs" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-write-subs does not take a value")
+                }
+                write_subs = false
+                continue
+            }
+            if name == "--write-auto-subs" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --write-auto-subs does not take a value")
+                }
+                write_auto_subs = true
+                continue
+            }
+            if name == "--no-write-auto-subs" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-write-auto-subs does not take a value")
+                }
+                write_auto_subs = false
+                continue
+            }
+            if name == "--embed-subs" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --embed-subs does not take a value")
+                }
+                embed_subs = true
+                continue
+            }
+            if name == "--no-embed-subs" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-embed-subs does not take a value")
+                }
+                embed_subs = false
+                continue
+            }
+            if name == "--write-thumbnail" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --write-thumbnail does not take a value")
+                }
+                write_thumbnail = true
+                continue
+            }
+            if name == "--no-write-thumbnail" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-write-thumbnail does not take a value")
+                }
+                write_thumbnail = false
+                continue
+            }
+            if name == "--embed-thumbnail" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --embed-thumbnail does not take a value")
+                }
+                embed_thumbnail = true
+                continue
+            }
+            if name == "--no-embed-thumbnail" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-embed-thumbnail does not take a value")
+                }
+                embed_thumbnail = false
+                continue
+            }
+            if name == "--write-info-json" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --write-info-json does not take a value")
+                }
+                write_info_json = true
+                continue
+            }
+            if name == "--no-write-info-json" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-write-info-json does not take a value")
+                }
+                write_info_json = false
+                continue
+            }
+            if name == "--write-description" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --write-description does not take a value")
+                }
+                write_description = true
+                continue
+            }
+            if name == "--no-write-description" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-write-description does not take a value")
+                }
+                write_description = false
+                continue
+            }
+            if name == "--embed-metadata" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --embed-metadata does not take a value")
+                }
+                embed_metadata = true
+                continue
+            }
+            if name == "--no-embed-metadata" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-embed-metadata does not take a value")
+                }
+                embed_metadata = false
+                continue
+            }
+            if name == "--embed-chapters" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --embed-chapters does not take a value")
+                }
+                embed_chapters = true
+                continue
+            }
+            if name == "--no-embed-chapters" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-embed-chapters does not take a value")
+                }
+                embed_chapters = false
+                continue
+            }
             if name == "-U" || name == "--update" {
                 if has_value {
                     fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
@@ -646,6 +796,18 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 transcript_format = .Some(value)
                 continue
             }
+            if name == "--sub-langs" {
+                sub_langs = .Some(value)
+                continue
+            }
+            if name == "--sub-format" {
+                sub_format = .Some(value)
+                continue
+            }
+            if name == "--download-sections" {
+                download_sections = .Some(value)
+                continue
+            }
             if name == "--limit" {
                 search_limit = .Some(parse_u64_value(name, value)?)
                 continue
@@ -740,6 +902,18 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         prefer_auto,
         translate,
         transcript_format,
+        write_subs,
+        write_auto_subs,
+        sub_langs,
+        sub_format,
+        embed_subs,
+        write_thumbnail,
+        embed_thumbnail,
+        write_info_json,
+        write_description,
+        embed_metadata,
+        embed_chapters,
+        download_sections,
         batch_files,
         update,
         targets,

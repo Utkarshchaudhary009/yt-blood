@@ -860,3 +860,82 @@ test "Phase 3 format selection, merge, extract-audio, remux, recode, and .part r
         assert app.run_with_live_tools(["--audio-quality", "999", "dQw4w9WgXcQ"], fake_adaptive_player, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
     }
 }
+
+priv fn fake_phase4_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Sidecar Demo","author":"Demo Channel","shortDescription":"0:00 Intro\n0:10 Main\nLine 3","lengthSeconds":"20","thumbnail":{"thumbnails":[{"url":"https://example.invalid/thumb.jpg","width":1280,"height":720}]}},"streamingData":{"formats":[{"itag":18,"url":"https://example.invalid/18.mp4","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640,"height":360,"bitrate":500000,"contentLength":"12"}]},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en","languageCode":"en","name":{"simpleText":"English"},"isTranslatable":true},{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=es","languageCode":"es","name":{"simpleText":"Spanish"},"isTranslatable":true}]}}}"#,
+        }
+    }
+    if req.url.contains("/api/timedtext") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: fake_timedtext_srv3(),
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+test "Phase 4 sidecars, sub-langs filtering, metadata/chapters embed, and download-sections" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-phase4")?
+        defer std.test.TempDir.close_quiet(move ws)
+
+        let out_path = std.path.join(ws.path(), "video.mp4")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = app.run_with_live_tools(
+            [
+                "--write-subs",
+                "--sub-langs", "en.*,-es",
+                "--sub-format", "srt",
+                "--write-thumbnail",
+                "--write-info-json",
+                "--write-description",
+                "--embed-metadata",
+                "--embed-chapters",
+                "--embed-subs",
+                "--embed-thumbnail",
+                "-o", out_path.clone(),
+                "--json",
+                "dQw4w9WgXcQ",
+            ],
+            fake_phase4_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert code == app.EXIT_SUCCESS
+        assert std.sys.Fs.exists(out_path)?
+        assert std.sys.Fs.exists(std.path.join(ws.path(), "video.description"))?
+        assert std.sys.Fs.exists(std.path.join(ws.path(), "video.info.json"))?
+        assert std.sys.Fs.exists(std.path.join(ws.path(), "video.en.srt"))?
+        assert !std.sys.Fs.exists(std.path.join(ws.path(), "video.es.srt"))?
+        assert std.sys.Fs.exists(std.path.join(ws.path(), "video.jpg"))?
+
+        // --download-sections cuts and removes uncut intermediate
+        let clip_out = std.path.join(ws.path(), "clip.mp4")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let scode = app.run_with_live_tools(
+            ["--download-sections", "*0:10-0:20", "-o", clip_out.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_phase4_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert scode == app.EXIT_SUCCESS
+        let senv = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert senv.ok
+        assert senv.data.path.contains("clip [10000-20000].mp4")
+        assert std.sys.Fs.exists(senv.data.path)?
+        assert !std.sys.Fs.exists(clip_out)?
+
+        // Invalid section range and subtitle format fail fast as usage error
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live_tools(["--download-sections", "bad-range", "dQw4w9WgXcQ"], fake_phase4_player, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
+        assert app.run_with_live_tools(["--sub-format", "bogus", "dQw4w9WgXcQ"], fake_phase4_player, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
+    }
+}
