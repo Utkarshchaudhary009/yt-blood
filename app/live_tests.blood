@@ -1241,3 +1241,256 @@ test "Phase 5 review fixes: reject date filters and non-videos tabs, inspect pla
         assert (std.sys.Stdio.Capture.stdout_text()?).contains("+ truncated at 20 pages")
     }
 }
+
+priv fn fake_phase6_transport(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url == "https://hls.example.invalid/playlist.m3u8" {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [("Content-Type", "application/vnd.apple.mpegurl")],
+            body: "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://hls.example.invalid/key.bin\",IV=0x00000000000000000000000000000001\n#EXTINF:2.0,\nhttps://hls.example.invalid/seg0.ts\n#EXTINF:2.0,\nhttps://hls.example.invalid/seg1.ts\n#EXT-X-ENDLIST\n",
+        }
+    }
+    if req.url == "https://hls.example.invalid/key.bin" {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "0123456789abcdef",
+        }
+    }
+    if req.url.contains("/youtubei/v1/player") {
+        let body = req.body ?? ""
+        if body.contains("CIPHERVID01") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"CIPHERVID01\",\"title\":\"Cipher Demo\",\"lengthSeconds\":\"10\"},\"streamingData\":{\"formats\":[{\"itag\":18,\"signatureCipher\":\"s=abcdef&sp=sig&url=https%3A%2F%2Fexample.invalid%2Fvideo.mp4%3Fitype%3D18%26n%3D12-34\",\"mimeType\":\"video/mp4; codecs=\\\"avc1.42001E, mp4a.40.2\\\"\",\"width\":640,\"height\":360,\"bitrate\":500000,\"contentLength\":\"12\"}]}}",
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"SB Demo\",\"lengthSeconds\":\"60\"},\"streamingData\":{\"formats\":[{\"itag\":18,\"url\":\"https://example.invalid/sb.mp4\",\"mimeType\":\"video/mp4; codecs=\\\"avc1.42001E, mp4a.40.2\\\"\",\"width\":640,\"height\":360,\"bitrate\":500000,\"contentLength\":\"12\"}]}}",
+        }
+    }
+    if req.url == "https://www.youtube.com/watch?v=CIPHERVID01" {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "<html><script>var ytcfg={\"jsUrl\":\"/s/player/test/base.js\"};</script></html>",
+        }
+    }
+    if req.url == "https://www.youtube.com/s/player/test/base.js" {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "function sig(a){var b=a.split(\"\");b.reverse();b.splice(0,2);b.push(\"X\");b.unshift(\"Z\");return b.join(\"\");} function n(a){var b=a.split(\"-\");b.reverse();var c=b.join(\":\");var d=c.slice(1);var e=d.substring(0,2);var code=String.fromCharCode(65,66);var out=e+\"-\"+code+\":\"+c.charAt(0);return decodeURIComponent(encodeURIComponent(out));}",
+        }
+    }
+    if req.url.contains("sponsor.ajay.app/api/skipSegments") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [("Content-Type", "application/json")],
+            body: "[{\"category\":\"intro\",\"actionType\":\"skip\",\"segment\":[0,10.0],\"UUID\":\"05bfff938785e59785ab10c8ea113253cabad513e92888c08850e541c4fd147e6\",\"videoDuration\":60,\"locked\":1,\"votes\":5,\"description\":\"\"},{\"category\":\"outro\",\"actionType\":\"skip\",\"segment\":[50.0,60.0],\"UUID\":\"f6703b03e3625ab509b17e40bb723445d34d48038bb0acdf1b1795c487130acb\",\"videoDuration\":60,\"locked\":1,\"votes\":4,\"description\":\"\"}]",
+        }
+    }
+    if req.url == "https://media.example.invalid/page.html" {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [("Content-Type", "text/html; charset=utf-8")],
+            body: "<html><head><title>Generic Clip</title></head><body><video><source src=\"https://media.example.invalid/clip.mp4\" type=\"video/mp4\"></video></body></html>",
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_aes128_cbc_encrypt_pkcs7(key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> fails { app.fragments.FragmentError } {
+    let pad = 16 - (plain.len() % 16)
+    let padded: Vec<u8> = []
+    let i: u64 = 0
+    while i < plain.len() {
+        padded.push(plain[i])
+        i += 1
+    }
+    let pi: u64 = 0
+    while pi < pad {
+        padded.push(pad.to_u8())
+        pi += 1
+    }
+    let out: Vec<u8> = []
+    let prev: [u8; 16] = [iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11], iv[12], iv[13], iv[14], iv[15]]
+    let off: u64 = 0
+    while off < padded.len() {
+        let block: [u8; 16] = [0; 16]
+        let bi: u64 = 0
+        while bi < 16 {
+            block[bi] = padded[off + bi] ^ prev[bi]
+            bi += 1
+        }
+        let ct = app.fragments.aes128_encrypt_block(key, block[0..16])?
+        let ci: u64 = 0
+        while ci < 16 {
+            out.push(ct[ci])
+            prev[ci] = ct[ci]
+            ci += 1
+        }
+        off += 16
+    }
+    out
+}
+
+priv fn fake_hls_aes128_batch(batch: app.live.FragmentBatchRequest) -> Vec<app.fragments.FragmentFetchOutcome> {
+    let key = std.bytes.of_str("0123456789abcdef")
+    let iv = try {
+        app.fragments.parse_iv_hex("0x00000000000000000000000000000001")?
+    } catch {
+        app.fragments.FragmentError { .. } => app.fragments.sequence_iv(1),
+    }
+    let outs: Vec<app.fragments.FragmentFetchOutcome> = []
+    let i: u64 = 0
+    while i < batch.requests.len() {
+        let plain = if batch.requests[i].url.contains("seg0") {
+            std.bytes.of_str("SEGMENT_ZERO_OK!")
+        } else {
+            std.bytes.of_str("SEGMENT_ONE_OK!!")
+        }
+        let ct = try {
+            fake_aes128_cbc_encrypt_pkcs7(key.view_of(), iv[0..16], plain.view_of())?
+        } catch {
+            e => {
+                outs.push(app.fragments.FragmentFetchOutcome.FatalError { message: e.message })
+                i += 1
+                continue
+            },
+        }
+        outs.push(app.fragments.FragmentFetchOutcome.Ok {
+            status: 200,
+            body: ct,
+            retry_after_ms: Option<u64>.None,
+        })
+        i += 1
+    }
+    outs
+}
+
+priv fn fake_phase6_hook_ok(req: app.postproc.HookProcessRequest) -> app.postproc.HookProcessOutcome {
+    if req.argv.is_empty() {
+        return app.postproc.HookProcessOutcome.Failed { message: "empty hook argv" }
+    }
+    for pair in req.env {
+        if pair.0.contains("TOKEN") || pair.0.contains("SECRET") {
+            return app.postproc.HookProcessOutcome.Failed { message: "secret env leaked to hook" }
+        }
+    }
+    app.postproc.HookProcessOutcome.Exited { status: 0 }
+}
+
+priv fn fake_sb_ffmpeg_runner(op: app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome needs { std.sys.Fs } {
+    match op {
+        .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+        .Run { req } => {
+            if req.program == "ffprobe" {
+                return app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "60.000\n", stderr: "" }
+            }
+            if req.args.len() >= 2 {
+                let out_path = req.args[req.args.len() - 1]
+                let _ = try {
+                    std.sys.Fs.write_atomic(out_path, std.bytes.of_str("SB_OUT_BYTES").view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+        },
+    }
+}
+
+test "Phase 6 HLS AES-128, JS decipher, SponsorBlock mark/remove, secret-safe hooks, and generic HTML extraction" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-phase6")?
+        defer std.test.TempDir.close_quiet(move ws)
+
+        // 1. HLS AES-128-CBC concurrent fragment download (-N 2)
+        let hls_out = "${ws.path()}/hls.%(ext)s"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let h_code = app.run_with_live_all(
+            ["-N", "2", "-o", hls_out, "--json", "https://hls.example.invalid/playlist.m3u8"],
+            fake_phase6_transport,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            fake_hls_aes128_batch,
+        )
+        assert h_code == app.EXIT_SUCCESS
+        let h_bytes = std.sys.Fs.read_regular_bounded("${ws.path()}/hls.ts", 1024)?
+        assert (h_bytes.to_str() ?? "") == "SEGMENT_ZERO_OK!SEGMENT_ONE_OK!!"
+
+        // 2. Ciphered YouTube format -> watch page jsUrl -> player JS decipher -> download
+        let c_out = "${ws.path()}/cipher.%(ext)s"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c_code = app.run_with_live_all(
+            ["-o", c_out, "--json", "CIPHERVID01"],
+            fake_phase6_transport,
+            fake_file_download_ok,
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert c_code == app.EXIT_SUCCESS
+        let c_env = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert c_env.ok
+        assert c_env.data.id == "CIPHERVID01"
+        assert c_env.data.bytes > 0
+
+        // 3. SponsorBlock --sponsorblock-mark and --sponsorblock-remove
+        let sbm_out = "${ws.path()}/sbm.%(ext)s"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let sbm_code = app.run_with_live_all(
+            ["--sponsorblock-mark", "intro,outro", "-o", sbm_out, "--json", "dQw4w9WgXcQ"],
+            fake_phase6_transport,
+            fake_file_download_ok,
+            fake_sb_ffmpeg_runner,
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert sbm_code == app.EXIT_SUCCESS
+        let sbm_txt = (std.sys.Fs.read_regular_bounded("${ws.path()}/sbm.mp4", 1024)?).to_str() ?? ""
+        assert sbm_txt == "SB_OUT_BYTES"
+
+        let sbr_out = "${ws.path()}/sbr.%(ext)s"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let sbr_code = app.run_with_live_all(
+            ["--sponsorblock-remove", "intro,outro", "-o", sbr_out, "--json", "dQw4w9WgXcQ"],
+            fake_phase6_transport,
+            fake_file_download_ok,
+            fake_sb_ffmpeg_runner,
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert sbr_code == app.EXIT_SUCCESS
+        let sbr_txt = (std.sys.Fs.read_regular_bounded("${ws.path()}/sbr.mp4", 1024)?).to_str() ?? ""
+        assert sbr_txt == "SB_OUT_BYTES"
+
+        // 4. Generic HTML extractor + --exec after_move: secret-safe hook
+        let g_out = "${ws.path()}/gen.%(ext)s"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let g_code = app.run_with_live_all(
+            ["-o", g_out, "--exec", "after_move:echo {filepath}", "--json", "https://media.example.invalid/page.html"],
+            fake_phase6_transport,
+            fake_file_download_ok,
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert g_code == app.EXIT_SUCCESS
+        let g_env = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert g_env.ok
+        assert g_env.data.title == "Generic Clip"
+        assert g_env.data.ext == "mp4"
+    }
+}
