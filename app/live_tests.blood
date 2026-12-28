@@ -200,3 +200,90 @@ test "P41 search CLI emits deduped human and json results, handles empty and mis
         assert std.sys.Stdio.Capture.stdout_text()?.contains("Me at the zoo")
     }
 }
+
+priv fn fake_download_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Sample: Video/Test","lengthSeconds":"10"},"streamingData":{"formats":[{"itag":18,"url":"https://example.invalid/video.mp4","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640,"height":360,"bitrate":500000,"contentLength":"12"}]}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_file_download_ok(req: app.live.FileDownloadRequest) -> app.live.FileDownloadOutcome needs { std.sys.Fs } {
+    let bytes: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    try {
+        std.sys.Fs.write(req.part_path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => return app.live.FileDownloadOutcome.Network { message: "write failed" },
+    }
+    app.live.FileDownloadOutcome.Ok { status: 200, bytes: 12 }
+}
+
+priv fn fake_file_download_fail(_req: app.live.FileDownloadRequest) -> app.live.FileDownloadOutcome {
+    app.live.FileDownloadOutcome.Network { message: "boom" }
+}
+
+test "P42 download CLI writes atomically, supports simulate and json, and cleans part on failure" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-p42-dl")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let out_path = std.path.join(ws.path(), "out.mp4")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let sim = app.run_with_live(
+            ["--simulate", "-o", out_path.clone(), "dQw4w9WgXcQ"],
+            fake_download_player,
+            fake_file_download_ok,
+        )
+        assert sim == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("simulated ")
+        assert !std.sys.Fs.exists(out_path)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = app.run_with_live(
+            ["-o", out_path.clone(), "--json", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
+            fake_download_player,
+            fake_file_download_ok,
+        )
+        assert code == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let env = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env.ok
+        assert env.command == "download"
+        assert env.data.id == "dQw4w9WgXcQ"
+        assert env.data.format_id == "18"
+        assert env.data.bytes == 12
+        assert !env.data.simulated
+        assert std.sys.Fs.exists(out_path)?
+        assert std.sys.Fs.stat(out_path)?.len == 12
+
+        let fail_path = std.path.join(ws.path(), "fail.mp4")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let failed = app.run_with_live(
+            ["-o", fail_path.clone(), "dQw4w9WgXcQ"],
+            fake_download_player,
+            fake_file_download_fail,
+        )
+        assert failed == app.EXIT_RUNTIME
+        assert !std.sys.Fs.exists(fail_path)?
+        let entries = std.sys.Fs.list(ws.path())?
+        for entry in entries {
+            assert !entry.name.ends_with(".part")
+        }
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let traversal = app.run_with_live(
+            ["-o", "../escape.mp4", "dQw4w9WgXcQ"],
+            fake_download_player,
+            fake_file_download_ok,
+        )
+        assert traversal == app.EXIT_USAGE
+    }
+}

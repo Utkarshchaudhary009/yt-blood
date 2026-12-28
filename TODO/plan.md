@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: P00-P41 are complete; P42 is planned for live YouTube video downloads.
+Status: P00-P42 are complete. Live YouTube transcript extraction (P40), search (P41), and progressive video+audio download (P42) work end-to-end.
 
 Every phase is one PR off up-to-date `main`, budgeted at 1 hour or less, and ticks its
 checkbox in the same PR. If a phase exceeds that budget, split it and update this file
@@ -123,4 +123,4 @@ Add packages only when a phase needs them; do not create empty stubs.
 | [x] P39 Final parity, security, docs, release audit | 1h | P01-P38 | Audit product and verification contracts, run the full gate, exercise help on every command, verify README parity gaps, scan for secrets, and confirm decisions log evidence. | All four Blood commands and `git diff --check "$BASE...$HEAD"` pass; parity table matches implemented behavior; no secrets or ignored artifacts are tracked. Done when the release candidate has an honest checklist and no unresolved red checks. |
 | [x] P40 Get transcription | 1h | P39 | Wire live YouTube transcript extraction end-to-end via shell-free `curl` transport (`app/live.blood`), YouTube Innertube player API, caption track selection, timedtext XML/JSON3 parsing (including `<timedtext format="3">`), and all P26 formatters. | `./yt-blood transcript <real URL or ID>` exits 0 and prints real transcript text; `--json` exits 0 with real transcript entries; live proof and evidence recorded in `decisions.tsv`. |
 | [x] P41 Get search done | 1h | P40 | Add and document `yt-blood search "<query>"` using live YouTube Innertube `/youtubei/v1/search`, returning real titles, video IDs, and URLs in human and `--json` modes with tests and help/capabilities/README updates. | `./yt-blood search "<real query>"` and `--json` exit 0 with real YouTube results; evidence recorded in `decisions.tsv`. |
-| [ ] P42 Download YT video | 1h | P41 | Wire default `./yt-blood <real public YouTube URL>` download flow to fetch a playable stream with video and audio via `app/live.blood` and `curl` with atomic temp-to-final output. | `./yt-blood <real URL>` exits 0 and produces a non-zero local media file with real video and audio streams verified by `ffprobe`/`ffmpeg` (or equivalent); evidence recorded in `decisions.tsv`. |
+| [x] P42 Download YT video | 1h | P41 | Wire default `./yt-blood <real public YouTube URL>` download flow to fetch a playable stream with video and audio via `app/live.blood` and `curl` with atomic temp-to-final output. | `./yt-blood <real URL>` exits 0 and produces a non-zero local media file with real video and audio streams verified by `ffprobe`/`ffmpeg` (or equivalent); evidence recorded in `decisions.tsv`. |
