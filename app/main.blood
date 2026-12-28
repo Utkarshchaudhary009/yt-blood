@@ -77,11 +77,11 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P41",
-        status: "live-transcript-search",
+        phase: "P42",
+        status: "live-transcript-search-download",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
-            ModeCapability { name: "download", default_mode: true, implemented: false },
+            ModeCapability { name: "download", default_mode: true, implemented: true },
             ModeCapability { name: "transcript", default_mode: false, implemented: true },
         ],
         commands: [
@@ -158,7 +158,7 @@ priv fn capabilities_report() -> CapabilityReport {
             ExitCodeInfo { code: 101, meaning: "internal invariant failure" },
         ],
         features: FeatureCapabilities {
-            download: false,
+            download: true,
             transcript: true,
             format_selection: false,
             playlist_selection: false,
@@ -184,7 +184,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript extraction (P40) and live search (P41); download pipeline is planned\nmodes: download (default, planned), transcript (available)\ncommands: capabilities (available), transcript (available), search (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript (P40), search (P41), and progressive video download (P42)\nmodes: download (default, available), transcript (available)\ncommands: capabilities (available), transcript (available), search (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -216,7 +216,7 @@ Commands:
 Global options:
   -h, --help                 Show this help
       --version              Show version
-      --json, --no-json      Emit deterministic JSON on stdout (capabilities, transcript, search)
+      --json, --no-json      Emit deterministic JSON on stdout (capabilities, transcript, search, download)
   -q, --quiet                Suppress non-error diagnostics
   -v, --verbose              Emit extra diagnostics
       --progress             Show progress on stderr (default)
@@ -231,7 +231,7 @@ Global options:
   -6, --force-ipv6           Resolve and connect using IPv6 only
       --config-location FILE Read options from FILE
       --ignore-config        Ignore default config files
-  -o, --output TEMPLATE      Output name template (planned P12-P13)
+  -o, --output PATH          Output file path (literal path in P42; template wiring planned)
   -f, --format SELECTOR      Format selector (planned P14)
       --dump-json            Emit selected metadata as JSON (requires extractor wiring)
       --no-dump-json         Disable JSON metadata output (default)
@@ -284,9 +284,10 @@ Current limits:
   output contract (P04), and metadata projection, print, simulate, and archive
   helpers (P16), and automation surfaces (P38: aliases, presets, batch files,
   library facade, explicit update refusal), live YouTube transcript
-  extraction (P40), and live YouTube search (P41, via curl and Innertube) are
-  implemented. Video downloads (P42) are planned; see README parity gaps.
-  Invoking download mode now fails clearly.
+  extraction (P40), live YouTube search (P41), and live progressive video+audio
+  YouTube downloads (P42, via curl and Innertube) are implemented. Adaptive
+  video+audio muxing, JS cipher deciphering, playlists, and non-YouTube live
+  extractors remain parity gaps; see README parity gaps.
 
 Configuration:
   File: --config-location FILE, else $YT_BLOOD_CONFIG_LOCATION, else
@@ -511,9 +512,10 @@ priv fn load_config_text(cli: app.options.Options, env: std.sys.EnvMap) -> Optio
     .None
 }
 
-pub fn run_with_transport(
+pub fn run_with_live(
     args: Vec<str>,
     send: app.live.TransportRequest -> app.http.ExchangeResult,
+    download: app.live.FileDownloadRequest -> app.live.FileDownloadOutcome,
 ) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let json_hint = args_json_hint(args)
     let cli = try {
@@ -699,18 +701,36 @@ pub fn run_with_transport(
             } catch {
                 e => return usage_error(app.targets.error_message(e), opts.json),
             }
-            gap_error("download pipeline is not implemented yet (planned P08-P34)", .Download, opts.json)
+            if targets.len() > 1 {
+                return usage_error("download accepts one URL or video ID per invocation", opts.json)
+            }
+            let result = try {
+                app.live.download_youtube_video(targets[0], opts, send, download)?
+            } catch {
+                e => return emit_error(e, opts.json),
+            }
+            if opts.json {
+                return write_stdout(app.live.format_download_json(move result))
+            }
+            write_stdout(app.live.format_download_human(result))
         },
     }
 }
 
+pub fn run_with_transport(
+    args: Vec<str>,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    run_with_live(args, send, app.live.offline_download_file)
+}
+
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    run_with_transport(args, app.live.offline_send)
+    run_with_live(args, app.live.offline_send, app.live.offline_download_file)
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     provide { std.sys.SystemProcess } {
-        run_with_transport(std.os.args(), app.live.curl_send)
+        run_with_live(std.os.args(), app.live.curl_send, app.live.curl_download_file)
     }
 }
 

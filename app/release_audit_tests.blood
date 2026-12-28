@@ -8,16 +8,16 @@ test "P39 release audit documents completion, parity gaps, and decisions evidenc
         let decisions = std.sys.Fs.read_text("decisions.tsv")?
         let waves = std.sys.Fs.read_text("docs/extractor-waves.md")?
 
-        assert plan.contains("Status: P00-P41 are complete")
+        assert plan.contains("Status: P00-P42 are complete")
         assert plan.contains("[x] P39 Final parity, security, docs, release audit")
         assert plan.contains("[x] P40 Get transcription")
         assert plan.contains("[x] P41 Get search done")
-        assert plan.contains("P42 Download YT video")
+        assert plan.contains("[x] P42 Download YT video")
         assert readme.contains("P39 completes the final parity")
         assert readme.contains("P40 wires live YouTube")
+        assert readme.contains("P42")
         assert readme.contains("docs/release-audit.md")
         assert readme.contains("## Parity gaps")
-        assert readme.contains("The download pipeline is not implemented")
         assert readme.contains("No Python or Node runtime is used")
         assert waves.contains("Fixture provenance")
         assert waves.contains("Known gaps")
@@ -41,6 +41,7 @@ test "P39 release audit documents completion, parity gaps, and decisions evidenc
         assert decisions.contains("\nP39\t")
         assert decisions.contains("\nP40\t")
         assert decisions.contains("\nP41\t")
+        assert decisions.contains("\nP42\t")
         assert decisions.contains("blood 0.0.22")
     }
 }
