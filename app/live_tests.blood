@@ -132,3 +132,71 @@ test "P40 detects srv1 root tag even when text mentions timedtext and clamps hug
         assert out == "literal <timedtext> tag\n"
     }
 }
+
+priv fn fake_search_transport(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/search") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"estimatedResults":"2","contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"jNQXAC9IVRw","title":{"runs":[{"text":"Me at the zoo"}]},"ownerText":{"runs":[{"text":"jawed"}]},"lengthText":{"simpleText":"0:19"},"viewCountText":{"simpleText":"300,000,000 views"}}},{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Never Gonna Give You Up"}]},"ownerText":{"runs":[{"text":"Rick Astley"}]}}},{"videoRenderer":{"videoId":"jNQXAC9IVRw","title":{"runs":[{"text":"Me at the zoo"}]}}}]}}]}}}}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_search_empty(_req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    app.http.ExchangeResult.Response {
+        status: 200,
+        headers: [],
+        body: r#"{"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[]}}]}}}}}"#,
+    }
+}
+
+test "P41 search CLI emits deduped human and json results, handles empty and missing query" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = app.run_with_transport(["search", "me at the zoo"], fake_search_transport)
+        assert code == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("jNQXAC9IVRw  Me at the zoo  (jawed)  https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        assert out.contains("dQw4w9WgXcQ  Never Gonna Give You Up  (Rick Astley)  https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let jcode = app.run_with_transport(["search", "me", "at", "the", "zoo", "--json"], fake_search_transport)
+        assert jcode == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let jout = std.sys.Stdio.Capture.stdout_text()?
+        let env = std.json.decode<app.output.ResultEnvelope<app.live.SearchJsonData>>(jout)?
+        assert env.ok
+        assert env.command == "search"
+        assert !env.empty
+        assert env.data.query == "me at the zoo"
+        assert env.data.count == 2
+        assert env.data.results[0].id == "jNQXAC9IVRw"
+        assert env.data.results[0].url == "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ecode = app.run_with_transport(["search", "zzz-none", "--json"], fake_search_empty)
+        assert ecode == app.EXIT_SUCCESS
+        let eout = std.sys.Stdio.Capture.stdout_text()?
+        let eenv = std.json.decode<app.output.ResultEnvelope<app.live.SearchJsonData>>(eout)?
+        assert eenv.empty
+        assert eenv.data.count == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let missing = app.run_with_transport(["search"], fake_search_transport)
+        assert missing == app.EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("search requires a query")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let override_preset = app.run_with_transport(["--preset", "transcript", "search", "zoo"], fake_search_transport)
+        assert override_preset == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Me at the zoo")
+    }
+}

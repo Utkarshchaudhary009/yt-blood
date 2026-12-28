@@ -77,8 +77,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P40",
-        status: "live-transcript",
+        phase: "P41",
+        status: "live-transcript-search",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: false },
@@ -87,6 +87,7 @@ priv fn capabilities_report() -> CapabilityReport {
         commands: [
             CommandCapability { name: "capabilities", implemented: true },
             CommandCapability { name: "transcript", implemented: true },
+            CommandCapability { name: "search", implemented: true },
         ],
         global_flags: [
             "-h",
@@ -183,7 +184,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript extraction (P40); download and search pipelines are planned\nmodes: download (default, planned), transcript (available)\ncommands: capabilities (available), transcript (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript extraction (P40) and live search (P41); download pipeline is planned\nmodes: download (default, planned), transcript (available)\ncommands: capabilities (available), transcript (available), search (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -204,16 +205,18 @@ Pipeline (both modes):
 Usage:
   yt-blood [OPTIONS] URL...
   yt-blood transcript [OPTIONS] URL_OR_ID...
+  yt-blood search [OPTIONS] QUERY...
   yt-blood capabilities [--json]
 
 Commands:
   transcript      Fetch captions and transcripts instead of media
+  search          Search YouTube live and print titles, IDs, and URLs
   capabilities    Report version, modes, flags, exits, and feature status
 
 Global options:
   -h, --help                 Show this help
       --version              Show version
-      --json, --no-json      Emit deterministic JSON on stdout (capabilities, transcript)
+      --json, --no-json      Emit deterministic JSON on stdout (capabilities, transcript, search)
   -q, --quiet                Suppress non-error diagnostics
   -v, --verbose              Emit extra diagnostics
       --progress             Show progress on stderr (default)
@@ -280,10 +283,10 @@ Current limits:
   normalization (P07), option parsing (P02), the error model (P03), the
   output contract (P04), and metadata projection, print, simulate, and archive
   helpers (P16), and automation surfaces (P38: aliases, presets, batch files,
-  library facade, explicit update refusal), and live YouTube transcript
-  extraction (P40, via curl and Innertube) are implemented. Search (P41) and
-  video downloads (P42) are planned; see README parity gaps. Invoking download
-  mode now fails clearly.
+  library facade, explicit update refusal), live YouTube transcript
+  extraction (P40), and live YouTube search (P41, via curl and Innertube) are
+  implemented. Video downloads (P42) are planned; see README parity gaps.
+  Invoking download mode now fails clearly.
 
 Configuration:
   File: --config-location FILE, else $YT_BLOOD_CONFIG_LOCATION, else
@@ -305,6 +308,7 @@ Configuration:
 Examples:
   yt-blood https://www.youtube.com/watch?v=example
   yt-blood transcript https://youtu.be/example
+  yt-blood search "me at the zoo"
   yt-blood capabilities --json
 "#
 }
@@ -360,6 +364,42 @@ Current limits:
   Innertube player API; language preferences, --prefer-auto, --translate, and
   text/timestamps/json/srt/vtt formatters are wired. Multiple targets per
   invocation and videos blocked by YouTube bot checks return clear exit errors.
+  See README parity gaps.
+"#
+}
+
+priv fn search_help_text() -> str {
+    r#"yt-blood search - search YouTube live
+
+Usage:
+  yt-blood search [OPTIONS] QUERY...
+
+Pipeline:
+  1. Validate query      non-empty UTF-8 query without control bytes
+  2. Fetch               POST to YouTube Innertube /youtubei/v1/search via curl
+  3. Parse               reuse P21 feed/search parser with duplicate suppression
+  4. Render result       titles, IDs, and URLs on stdout (or JSON envelope)
+
+Options:
+  -h, --help                 Show search help
+      --version              Show version
+      --json, --no-json      Emit deterministic JSON envelope (schema_version 1)
+      --timeout SECONDS      Connect/read timeout in seconds (default 30)
+      --max-redirects N      Redirect limit (default 10)
+      --max-filesize BYTES   Cap search response body size
+  -q, --quiet                Suppress non-error diagnostics
+  -v, --verbose              Emit extra diagnostics
+      --config-location FILE Read options from FILE
+      --ignore-config        Ignore default config files
+
+Streams and exit codes:
+  stdout          Search results (text lines or one JSON envelope with --json)
+  stderr          Progress, diagnostics, and human-mode errors
+  exit codes      0 success, 1 runtime or network/extraction failure, 2 usage/configuration error, 101 internal error
+
+Current limits:
+  Returns the first page of live YouTube search results (requires curl on PATH).
+  Search filters, sorting, and multi-page continuation traversal are planned.
   See README parity gaps.
 "#
 }
@@ -432,6 +472,7 @@ priv fn usage_error(message: str, json: bool) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(app.errors.render_human(err))
     std.sys.Stdio.eprintln("Usage: yt-blood [OPTIONS] URL...")
     std.sys.Stdio.eprintln("       yt-blood transcript [OPTIONS] URL_OR_ID...")
+    std.sys.Stdio.eprintln("       yt-blood search [OPTIONS] QUERY...")
     std.sys.Stdio.eprintln("       yt-blood capabilities [--json]")
     std.sys.Stdio.eprintln("Run 'yt-blood --help' for the pipeline and options.")
     app.errors.exit_code(err)
@@ -483,6 +524,7 @@ pub fn run_with_transport(
     if cli.help {
         let text = match cli.command {
             .Transcript => transcript_help_text(),
+            .Search => search_help_text(),
             .Capabilities => capabilities_help_text(),
             .Download => help_text(),
         }
@@ -605,6 +647,21 @@ pub fn run_with_transport(
                 e => return emit_error(e, opts.json),
             }
             write_stdout(formatted)
+        },
+        .Search => {
+            if targets.is_empty() {
+                return usage_error("search requires a query", opts.json)
+            }
+            let query = std.text.join(targets, " ")
+            let data = try {
+                app.live.search_youtube(query, opts, send)?
+            } catch {
+                e => return emit_error(e, opts.json),
+            }
+            if opts.json {
+                return write_stdout(app.live.format_search_json(move data))
+            }
+            write_stdout(app.live.format_search_human(data))
         },
         .Download => {
             if targets.is_empty() {
