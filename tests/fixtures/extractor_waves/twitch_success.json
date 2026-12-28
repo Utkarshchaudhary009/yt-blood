@@ -1,0 +1,30 @@
+{
+  "data": {
+    "clip": {
+      "id": "DemoClipId",
+      "slug": "DemoClipSlug",
+      "url": "https://www.twitch.tv/demo/clip/DemoClipSlug",
+      "title": "Demo Twitch clip",
+      "durationSeconds": 21,
+      "thumbnailURL": "https://cdn.example/twitch/thumb.jpg",
+      "broadcaster": {
+        "id": "123",
+        "login": "demo",
+        "displayName": "Demo Streamer"
+      },
+      "curator": {
+        "id": "456",
+        "login": "curator",
+        "displayName": "Demo Curator"
+      },
+      "assets": [
+        {
+          "videoQualities": [
+            {"sourceURL": "https://cdn.example/twitch/1080.mp4"},
+            {"sourceURL": "https://cdn.example/twitch/720.mp4"}
+          ]
+        }
+      ]
+    }
+  }
+}

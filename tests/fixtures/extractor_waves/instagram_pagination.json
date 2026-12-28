@@ -1,0 +1,31 @@
+{
+  "data": {
+    "user": {
+      "edge_owner_to_timeline_media": {
+        "edges": [
+          {
+            "node": {
+              "id": "32109876543210987",
+              "shortcode": "DemoP1",
+              "__typename": "GraphVideo",
+              "edge_media_to_caption": {
+                "edges": [{"node": {"text": "Demo Instagram pagination one"}}]
+              }
+            }
+          },
+          {
+            "node": {
+              "id": "32109876543210988",
+              "shortcode": "DemoP2",
+              "__typename": "GraphVideo"
+            }
+          }
+        ],
+        "page_info": {
+          "has_next_page": true,
+          "end_cursor": "cursor-instagram-2"
+        }
+      }
+    }
+  }
+}

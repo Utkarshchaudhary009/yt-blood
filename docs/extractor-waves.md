@@ -19,10 +19,15 @@ explicit unsupported-path coverage before it is registered in
    behaviors that the parser does not exercise. Mark the source as synthetic in the
    table rather than implying upstream capture.
 3. **One fixture family per pilot.** Files live at
-   `tests/fixtures/extractor_waves/<site>_<case>.html`:
+   `tests/fixtures/extractor_waves/<site>_<case>.html` for HTML-embedded payloads,
+   or `<site>_<case>.json` for API/GraphQL response shapes when the site does not
+   expose media data in HTML and the wave documents that provenance:
    - `success`: complete metadata and at least two playable formats.
-   - `empty`: valid markup and payload shape with no playable media.
+   - `empty`: valid markup or API payload with no playable media, or an explicit
+     unavailable payload for sites whose empty response is an error/null state.
    - `malformed`: truncated or invalid embedded JSON.
+   - `pagination` (when the site uses cursor pagination): a bounded API/GraphQL
+     response with entries and next-page metadata.
 4. **Unsupported paths have assertions.** Each pilot test calls routing and parsing
    with host-matching but unsupported paths and expects `UnsupportedUrl`.
 5. **Tests are offline and deterministic.** Tests read local fixtures only; they
@@ -34,6 +39,11 @@ explicit unsupported-path coverage before it is registered in
 7. **Validation stays bounded.** Site payloads use the existing bounded input path:
    HTML content type, `MAX_HTML_BYTES`, a single embedded JSON value scanner, and
    existing URL/MIME/interval validation through `ExtractedMedia` validation.
+8. **Pagination stays an API boundary.** `ExtractedPage`, `ExtractedPageEntry`, and
+   `extract_page_list(extractor_key, content_type, body)` parse one offline
+   JSON/GraphQL page with at most `MAX_PAGE_ENTRIES` entries and an opaque cursor of
+   at most `MAX_CURSOR_BYTES` bytes. Pagination parsing never fetches a next page and
+   returns `has_more` plus `next_cursor` for a later caller to request.
 
 ## Wave 1 pilots
 
@@ -59,6 +69,47 @@ placeholder URLs and contains no cookies, tokens, or session data.
 - Format IDs are sequential within one extracted media item (`progressive-1`,
   `hls-2`, `http-1`, and so on) so each returned format remains uniquely addressable.
 - Wave 1 tests live in `app/extractor_waves_tests.blood` and are selected with
+  `blood test -k "extractor wave"`.
+
+## Wave 2 pilots
+
+Fixture provenance: the committed Wave 2 fixtures are **synthetic** minimal
+documents modeling public embedded JSON and GraphQL response shapes. They are not
+raw upstream captures. TikTok and Instagram use HTML fixtures with script JSON;
+Twitch uses a JSON fixture because clip media is read from a GraphQL response, while
+its HTML clip page is explicitly rejected as unsupported offline input. Pagination
+fixtures are synthetic JSON/GraphQL page documents with placeholder CDN URLs and no
+cookies, tokens, or session data.
+
+| Pilot | URL routing | Embedded payload | Extracted data | Unsupported examples | Known gaps |
+| --- | --- | --- | --- | --- | --- |
+| TikTok | `tiktok.com`, `www.tiktok.com`, `m.tiktok.com`; `/@user/video/<numeric-id>` anywhere in the path, plus `m.tiktok.com/v/<numeric-id>.html` | JSON script with id `__UNIVERSAL_DATA_FOR_REHYDRATION__`; `__DEFAULT_SCOPE__` -> `webapp.video-detail` -> `itemInfo.itemStruct` | Video ID/description/author nickname or unique ID/duration/thumbnail/video URL; `bitrateInfo[].PlayAddr.UrlList` formats with dimensions, then `downloadAddr`/`playAddr` fallbacks; unavailable status codes report `NoMedia` | Profiles, `/foryou`, nonnumeric IDs, short-link hosts | No redirect following for `vm.tiktok.com`/`vt.tiktok.com`, no web API or signed-URL refresh, no live/photo posts, no music/audio formats, no subtitle extraction, and no cookie/login or region-gated handling. |
+| Instagram | `instagram.com`, `www.instagram.com`, `m.instagram.com`; `/p/`, `/reel/`, `/reels/`, or `/tv/` shortcode path | Every `data-sjs` JSON script scanned for `xig_polaris_media` objects | Media `pk` or `code`/caption/username/duration/thumbnail; `video_versions` HTTP/HTTPS formats with dimensions and MIME by extension; image-only posts report `NoMedia` | Profiles, stories, `/explore`, non-shortcode paths, `/share` URLs | No login/cookie/session handling, no shortcode redirect or `share` URL resolution, no image/carousel/photo extraction, no audio, no DASH, no subtitle/caption tracks, and no GraphQL/API fallback. |
+| Twitch | `twitch.tv`, `www.twitch.tv`, `m.twitch.tv` clip paths and `clips.twitch.tv/<slug>`; numeric `/videos/<id>` is recognized only to report the VOD access-token gap | Offline JSON GraphQL response with `data.clip`, `assets[].videoQualities[].sourceURL`, or top-level `videoQualities[].sourceURL` | Clip ID/slug/title/broadcaster/duration/thumbnail; MP4 quality URLs (HTTP/HTTPS); unavailable/null clip reports `NoMedia`; raw HTML clip pages report `NoMedia` requiring a GraphQL response | Channels, `/directory`, VOD playback without access token, HTML clip pages | No Twitch GraphQL request construction, client ID, playback access token or signature exchange, no live streams, no VOD/HLS/DASH playback, no clips listing, and no chat/subtitles. |
+
+## Wave 2 implementation notes
+
+- The three extractors are registered with priority `10` above the generic
+  extractor. Their host matchers route supported hosts to the site parser and return
+  typed `UnsupportedUrl` errors for unsupported paths instead of falling back to
+  generic HTML guessing.
+- TikTok and Instagram accept HTML `text/html`/`application/xhtml+xml` content types
+  and reuse the bounded embedded JSON scanner. Twitch accepts JSON content types
+  only for clip media; HTML clip pages and VOD URLs fail as documented `NoMedia`
+  gaps because the needed GraphQL/request context is not available offline.
+- Pagination is an offline one-page API boundary exposed as
+  `extract_page_list(extractor_key, content_type, body) -> ExtractedPage`. Each
+  parser reads one API/GraphQL page and returns bounded `entries`, `has_more`, and
+  an opaque `next_cursor`; it never fetches the next page.
+  - TikTok page: `itemList`, `cursor`, `hasMore`.
+  - Instagram page: `data.user.edge_owner_to_timeline_media.edges` and
+    `page_info`.
+  - Twitch page: `data.user.videos.edges` and `pageInfo`.
+- Entry IDs, URLs, titles, cursors, and page sizes are validated at the boundary:
+  more than `MAX_PAGE_ENTRIES` entries or a cursor longer than `MAX_CURSOR_BYTES`
+  fails as `InvalidMetadata`; `has_more` with no entries also fails as
+  `InvalidMetadata`.
+- Wave 2 tests live in `app/extractor_waves_tests.blood` and are selected with
   `blood test -k "extractor wave"`.
 
 ## Next waves
