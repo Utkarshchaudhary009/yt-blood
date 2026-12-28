@@ -623,6 +623,15 @@ test "extractor wave twitch pilot extracts clip formats and pagination offline" 
         )?
         assert videos_without_url.entries.len() == 1
         assert videos_without_url.entries[0].url == .Some("https://www.twitch.tv/videos/222")
+
+        let invalid_vod_id = extract_page_list(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[{\"node\":{\"id\":\"123/456\",\"title\":\"Demo bad VOD id\"}}],\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"\"}}}}}",
+        )?
+        assert invalid_vod_id.entries.len() == 1
+        assert invalid_vod_id.entries[0].id == "123/456"
+        assert invalid_vod_id.entries[0].url == Option<str>.None
     }
 }
 

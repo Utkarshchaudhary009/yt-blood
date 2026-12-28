@@ -4039,7 +4039,7 @@ priv fn parse_twitch_page(root: std.json.Value) -> ExtractedPage fails { Extract
             } else {
                 Option<str>.Some(found)
             },
-            .None => if connection_is_videos {
+            .None => if connection_is_videos && all_digits(id) && id.len() <= MAX_ID_BYTES {
                 Option<str>.Some("https://www.twitch.tv/videos/${id}")
             } else {
                 Option<str>.None
