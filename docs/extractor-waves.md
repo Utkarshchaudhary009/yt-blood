@@ -84,8 +84,8 @@ cookies, tokens, or session data.
 | Pilot | URL routing | Embedded payload | Extracted data | Unsupported examples | Known gaps |
 | --- | --- | --- | --- | --- | --- |
 | TikTok | `tiktok.com`, `www.tiktok.com`, `m.tiktok.com`; `/@user/video/<numeric-id>` anywhere in the path, plus `m.tiktok.com/v/<numeric-id>.html` | JSON script with id `__UNIVERSAL_DATA_FOR_REHYDRATION__`; `__DEFAULT_SCOPE__` -> `webapp.video-detail` -> `itemInfo.itemStruct` | Video ID/description/author nickname or unique ID/duration/thumbnail/video URL; `bitrateInfo[].PlayAddr.UrlList` formats with dimensions, then `downloadAddr`/`playAddr` fallbacks; unavailable status codes report `NoMedia` | Profiles, `/foryou`, nonnumeric IDs, short-link hosts | No redirect following for `vm.tiktok.com`/`vt.tiktok.com`, no web API or signed-URL refresh, no live/photo posts, no music/audio formats, no subtitle extraction, and no cookie/login or region-gated handling. |
-| Instagram | `instagram.com`, `www.instagram.com`, `m.instagram.com`; `/p/`, `/reel/`, `/reels/`, or `/tv/` shortcode path | Every `data-sjs` JSON script scanned for `xig_polaris_media` objects | Media `pk` or `code`/caption/username/duration/thumbnail; `video_versions` HTTP/HTTPS formats with dimensions and MIME by extension; image-only posts report `NoMedia` | Profiles, stories, `/explore`, non-shortcode paths, `/share` URLs | No login/cookie/session handling, no shortcode redirect or `share` URL resolution, no image/carousel/photo extraction, no audio, no DASH, no subtitle/caption tracks, and no GraphQL/API fallback. |
-| Twitch | `twitch.tv`, `www.twitch.tv`, `m.twitch.tv` clip paths and `clips.twitch.tv/<slug>`; numeric `/videos/<id>` is recognized only to report the VOD access-token gap | Offline JSON GraphQL response with `data.clip`, `assets[].videoQualities[].sourceURL`, or top-level `videoQualities[].sourceURL` | Clip ID/slug/title/broadcaster/duration/thumbnail; MP4 quality URLs (HTTP/HTTPS); unavailable/null clip reports `NoMedia`; raw HTML clip pages report `NoMedia` requiring a GraphQL response | Channels, `/directory`, VOD playback without access token, HTML clip pages | No Twitch GraphQL request construction, client ID, playback access token or signature exchange, no live streams, no VOD/HLS/DASH playback, no clips listing, and no chat/subtitles. |
+| Instagram | `instagram.com`, `www.instagram.com`, `m.instagram.com`; `/p/`, `/reel/`, `/reels/`, or `/tv/` shortcode path | Every `data-sjs` JSON script scanned for `xig_polaris_media` objects; current `if_not_gated_logged_out` wrapper is unwrapped when it contains the media object | Media `pk` or `code`/caption/username/duration/thumbnail; `video_versions` HTTP/HTTPS formats with dimensions and MIME by extension; image-only posts report `NoMedia` | Profiles, stories, `/explore`, non-shortcode paths, `/share` URLs | No login/cookie/session handling, no shortcode redirect or `share` URL resolution, no image/carousel/photo extraction, no audio, no DASH, no subtitle/caption tracks, and no GraphQL/API fallback. |
+| Twitch | `twitch.tv`, `www.twitch.tv`, `m.twitch.tv` clip paths and `clips.twitch.tv/<slug>`; numeric `/videos/<id>` is recognized only to report the VOD access-token gap | Offline JSON GraphQL response with `data.clip`, `assets[].videoQualities[].sourceURL`, or top-level `videoQualities[].sourceURL`; missing content type is treated as JSON input for library callers | Clip ID/slug/title/broadcaster/duration/thumbnail; MP4 quality URLs (HTTP/HTTPS); unavailable/null clip reports `NoMedia`; raw HTML clip pages report `NoMedia` requiring a GraphQL response | Channels, `/directory`, VOD playback without access token, HTML clip pages | No Twitch GraphQL request construction, client ID, playback access token or signature exchange, no live streams, no VOD/HLS/DASH playback, no clips listing, and no chat/subtitles. |
 
 ## Wave 2 implementation notes
 
@@ -94,9 +94,11 @@ cookies, tokens, or session data.
   typed `UnsupportedUrl` errors for unsupported paths instead of falling back to
   generic HTML guessing.
 - TikTok and Instagram accept HTML `text/html`/`application/xhtml+xml` content types
-  and reuse the bounded embedded JSON scanner. Twitch accepts JSON content types
-  only for clip media; HTML clip pages and VOD URLs fail as documented `NoMedia`
-  gaps because the needed GraphQL/request context is not available offline.
+  and reuse the bounded embedded JSON scanner. Instagram unwraps the current
+  `if_not_gated_logged_out` media object when present. Twitch accepts JSON content
+  types or a missing content type for clip media; HTML clip pages and VOD URLs fail
+  as documented `NoMedia` gaps because the needed GraphQL/request context is not
+  available offline.
 - Pagination is an offline one-page API boundary exposed as
   `extract_page_list(extractor_key, content_type, body) -> ExtractedPage`. Each
   parser reads one API/GraphQL page and returns bounded `entries`, `has_more`, and
@@ -108,7 +110,9 @@ cookies, tokens, or session data.
 - Entry IDs, URLs, titles, cursors, and page sizes are validated at the boundary:
   more than `MAX_PAGE_ENTRIES` entries or a cursor longer than `MAX_CURSOR_BYTES`
   fails as `InvalidMetadata`; `has_more` with no entries also fails as
-  `InvalidMetadata`.
+  `InvalidMetadata`. Present but malformed `page_info`/`pageInfo` objects, cursor
+  types, and boolean flags fail as `InvalidMetadata` instead of silently ending
+  pagination. TikTok page URLs are emitted only for validated handle characters.
 - Wave 2 tests live in `app/extractor_waves_tests.blood` and are selected with
   `blood test -k "extractor wave"`.
 

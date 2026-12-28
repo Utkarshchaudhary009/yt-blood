@@ -374,6 +374,14 @@ test "extractor wave tiktok pilot extracts formats and pagination offline" {
         assert page.entries[1].id == "7123456789012345679"
         assert page.next_cursor == .Some("cursor-tiktok-2")
         assert page.has_more
+
+        let bad_handle_page = extract_page_list(
+            "tiktok",
+            .Some("application/json"),
+            "{\"itemList\":[{\"id\":\"1\",\"desc\":\"x\",\"author\":{\"uniqueId\":\"bad/handle\"}}],\"hasMore\":false}",
+        )?
+        assert bad_handle_page.entries.len() == 1
+        assert bad_handle_page.entries[0].url == Option<str>.None
     }
 }
 
@@ -422,6 +430,13 @@ test "extractor wave tiktok pilot reports unavailable, malformed, unsupported, a
         let missing_page_list = wave_require_error(wave_page_error("tiktok", .Some("application/json"), "{\"hasMore\":false}"))
         assert missing_page_list.kind == .InvalidMetadata
         assert missing_page_list.message.contains("itemList")
+        let wrong_has_more = wave_require_error(wave_page_error(
+            "tiktok",
+            .Some("application/json"),
+            "{\"itemList\":[],\"hasMore\":\"yes\"}",
+        ))
+        assert wrong_has_more.kind == .InvalidMetadata
+        assert wrong_has_more.message.contains("hasMore")
     }
 }
 
@@ -515,6 +530,27 @@ test "extractor wave instagram pilot reports unavailable, malformed, unsupported
         let missing_edges = wave_require_error(wave_page_error("instagram", .Some("application/json"), "{\"data\":{}}"))
         assert missing_edges.kind == .InvalidMetadata
         assert missing_edges.message.contains("timeline edges")
+        let bad_page_info = wave_require_error(wave_page_error(
+            "instagram",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"edge_owner_to_timeline_media\":{\"edges\":[],\"page_info\":[]}}}}",
+        ))
+        assert bad_page_info.kind == .InvalidMetadata
+        assert bad_page_info.message.contains("page_info")
+        let bad_cursor = wave_require_error(wave_page_error(
+            "instagram",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"edge_owner_to_timeline_media\":{\"edges\":[],\"page_info\":{\"end_cursor\":123,\"has_next_page\":true}}}}}",
+        ))
+        assert bad_cursor.kind == .InvalidMetadata
+        assert bad_cursor.message.contains("end_cursor")
+        let bad_more = wave_require_error(wave_page_error(
+            "instagram",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"edge_owner_to_timeline_media\":{\"edges\":[],\"page_info\":{\"end_cursor\":\"c\",\"has_next_page\":\"yes\"}}}}}",
+        ))
+        assert bad_more.kind == .InvalidMetadata
+        assert bad_more.message.contains("has_next_page")
     }
 }
 
@@ -542,6 +578,14 @@ test "extractor wave twitch pilot extracts clip formats and pagination offline" 
         assert media.formats[0].mime_type == .Some("video/mp4")
         assert media.formats[1].format_id == "quality-2"
         assert media.formats[1].url == "https://cdn.example/twitch/720.mp4"
+
+        let media_no_type = wave_extract_media(
+            "https://www.twitch.tv/demo/clip/DemoClipSlug",
+            Option<str>.None,
+            body,
+        )?
+        assert media_no_type.id == "DemoClipId"
+        assert media_no_type.formats.len() == 2
 
         let page_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/twitch_pagination.json")?
         let page = extract_page_list("twitch", .Some("application/json"), page_body)?
@@ -587,6 +631,13 @@ test "extractor wave twitch pilot reports unavailable, malformed, unsupported, a
         assert html_page.kind == .NoMedia
         assert html_page.message.contains("GraphQL")
 
+        let bad_content_type = wave_require_error(wave_extract_error(
+            "https://www.twitch.tv/demo/clip/DemoClipSlug",
+            .Some("text/plain"),
+            "{\"data\":{}}",
+        ))
+        assert bad_content_type.kind == .InvalidContentType
+
         let unsupported = wave_require_error(wave_extract_error(
             "https://www.twitch.tv/directory",
             .Some("application/json"),
@@ -612,5 +663,26 @@ test "extractor wave twitch pilot reports unavailable, malformed, unsupported, a
         let missing_connection = wave_require_error(wave_page_error("twitch", .Some("application/json"), "{\"data\":{\"user\":{}}}"))
         assert missing_connection.kind == .InvalidMetadata
         assert missing_connection.message.contains("user videos")
+        let bad_page_info = wave_require_error(wave_page_error(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[],\"pageInfo\":\"bad\"}}}}",
+        ))
+        assert bad_page_info.kind == .InvalidMetadata
+        assert bad_page_info.message.contains("pageInfo")
+        let bad_cursor = wave_require_error(wave_page_error(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[],\"pageInfo\":{\"endCursor\":5,\"hasNextPage\":true}}}}}",
+        ))
+        assert bad_cursor.kind == .InvalidMetadata
+        assert bad_cursor.message.contains("endCursor")
+        let bad_more = wave_require_error(wave_page_error(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[],\"pageInfo\":{\"endCursor\":\"c\",\"hasNextPage\":\"yes\"}}}}}",
+        ))
+        assert bad_more.kind == .InvalidMetadata
+        assert bad_more.message.contains("hasNextPage")
     }
 }

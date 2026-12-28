@@ -2913,13 +2913,6 @@ pub struct ExtractedPage {
 pub const MAX_PAGE_ENTRIES: u64 = 100
 pub const MAX_CURSOR_BYTES: u64 = 512
 
-priv fn json_bool_field(value: std.json.Value, key: str) -> Option<bool> {
-    match json_field(value, key) {
-        .Some(.Bool { value: found }) => .Some(found),
-        _ => .None,
-    }
-}
-
 priv fn json_field3(value: std.json.Value, a: str, b: str, c: str) -> Option<std.json.Value> {
     match json_field2(value, a, b) {
         .Some(found) => json_field(found, c),
@@ -3005,8 +2998,11 @@ priv fn require_json_input(input: ExtractionInput, label: str) -> () fails { Ext
     if input.body.len() > MAX_HTML_BYTES {
         fail extract_error(.ContentTooLarge, "${label} response exceeds ${MAX_HTML_BYTES} bytes")
     }
-    if !is_json_content_type(input.content_type) {
-        fail extract_error(.InvalidContentType, "${label} response content type is not JSON")
+    match input.content_type {
+        .Some(_) => if !is_json_content_type(input.content_type) {
+            fail extract_error(.InvalidContentType, "${label} response content type is not JSON")
+        },
+        .None => {},
     }
     if input.body.trim().is_empty() {
         fail extract_error(.InvalidHtml, "${label} response body is empty")
@@ -3108,6 +3104,21 @@ priv fn tiktok_url_id(url: str) -> str fails { ExtractError } {
         i += 1
     }
     fail extract_error(.UnsupportedUrl, "TikTok URLs must be https://www.tiktok.com/@<user>/video/<numeric-id>")
+}
+
+priv fn tiktok_handle_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.') {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 priv fn tiktok_format(
@@ -3392,12 +3403,16 @@ priv fn instagram_caption(media: std.json.Value) -> Option<str> {
 priv fn parse_instagram(input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
     require_html_input(input, "Instagram")?
     let url_code = instagram_shortcode(input.url)?
-    let media = match embedded_sjs_media(input.body, "Instagram page data")? {
+    let raw_media = match embedded_sjs_media(input.body, "Instagram page data")? {
         .Some(found) => found,
         .None => fail extract_error(.NoMedia, "Instagram page has no media data"),
     }
-    if !media.is_object() {
+    if !raw_media.is_object() {
         fail extract_error(.InvalidMetadata, "Instagram media data must be a JSON object")
+    }
+    let media = match json_field(raw_media, "if_not_gated_logged_out") {
+        .Some(found) => if found.is_object() { found.clone() } else { raw_media.clone() },
+        .None => raw_media.clone(),
     }
     let payload_code = json_string(media, "code")
     match payload_code.clone() {
@@ -3630,8 +3645,11 @@ priv fn parse_twitch(input: ExtractionInput) -> ExtractedMedia fails { ExtractEr
             fail extract_error(.NoMedia, "Twitch VOD ${url_id} requires a playback access token and adaptive stream resolution")
         },
     }
-    if input.content_type is .None || is_html_content_type(input.content_type) {
-        fail extract_error(.NoMedia, "Twitch clip page does not include media; provide a Twitch GraphQL response")
+    match input.content_type {
+        .Some(_) => if is_html_content_type(input.content_type) {
+            fail extract_error(.NoMedia, "Twitch clip page does not include media; provide a Twitch GraphQL response")
+        },
+        .None => {},
     }
     require_json_input(input, "Twitch GraphQL")?
     let root = parse_json_payload(input.body, "Twitch GraphQL")?
@@ -3815,6 +3833,26 @@ priv fn validate_page(page: ExtractedPage, expected_key: str, expected_name: str
     }
 }
 
+priv fn page_cursor_field(page_info: std.json.Value, key: str, label: str) -> Option<str> fails { ExtractError } {
+    match json_field(page_info, key) {
+        .Some(.Str { value: found }) => if found.trim().is_empty() {
+            Option<str>.None
+        } else {
+            Option<str>.Some(found.clone())
+        },
+        .Some(_) => fail extract_error(.InvalidMetadata, "${label} ${key} must be a string"),
+        .None => Option<str>.None,
+    }
+}
+
+priv fn page_bool_field(page_info: std.json.Value, key: str, label: str) -> bool fails { ExtractError } {
+    match json_field(page_info, key) {
+        .Some(.Bool { value: found }) => found,
+        .Some(_) => fail extract_error(.InvalidMetadata, "${label} ${key} must be a boolean"),
+        .None => false,
+    }
+}
+
 priv fn parse_tiktok_page(root: std.json.Value) -> ExtractedPage fails { ExtractError } {
     let items = match json_field(root, "itemList") {
         .Some(.List { items }) => items,
@@ -3838,13 +3876,19 @@ priv fn parse_tiktok_page(root: std.json.Value) -> ExtractedPage fails { Extract
             .Some(found) => found,
             .None => std.json.Value.Null,
         }
-        let unique_id = json_string(author, "uniqueId")
-        let url: Option<str> = match unique_id {
-            .Some(name) => if name.trim().is_empty() {
-                Option<str>.None
-            } else {
-                Option<str>.Some("https://www.tiktok.com/@${name.trim()}/video/${id}")
+        let unique_id = match json_string(author, "uniqueId") {
+            .Some(found) => {
+                let trimmed = found.trim().clone()
+                if tiktok_handle_valid(trimmed) {
+                    Option<str>.Some(trimmed)
+                } else {
+                    Option<str>.None
+                }
             },
+            .None => Option<str>.None,
+        }
+        let url: Option<str> = match unique_id {
+            .Some(name) => Option<str>.Some("https://www.tiktok.com/@${name}/video/${id}"),
             .None => Option<str>.None,
         }
         entries.push(ExtractedPageEntry {
@@ -3858,7 +3902,7 @@ priv fn parse_tiktok_page(root: std.json.Value) -> ExtractedPage fails { Extract
         .Some(found) => if found.trim().is_empty() { Option<str>.None } else { Option<str>.Some(found) },
         .None => Option<str>.None,
     }
-    let has_more = json_bool_field(root, "hasMore") ?? false
+    let has_more = page_bool_field(root, "hasMore", "TikTok page")?
     ExtractedPage {
         extractor_key: "tiktok",
         extractor: "TikTok",
@@ -3927,17 +3971,16 @@ priv fn parse_instagram_page(root: std.json.Value) -> ExtractedPage fails { Extr
         })
         i += 1
     }
-    let next_cursor: Option<str> = match json_field(connection, "page_info") {
-        .Some(page_info) => match json_string(page_info, "end_cursor") {
-            .Some(found) => if found.trim().is_empty() { Option<str>.None } else { Option<str>.Some(found) },
-            .None => Option<str>.None,
+    let page_info = match json_field(connection, "page_info") {
+        .Some(found) => if !found.is_object() {
+            fail extract_error(.InvalidMetadata, "Instagram page_info must be an object")
+        } else {
+            found.clone()
         },
-        .None => Option<str>.None,
+        .None => std.json.Value.Null,
     }
-    let has_more: bool = match json_field(connection, "page_info") {
-        .Some(page_info) => json_bool_field(page_info, "has_next_page") ?? false,
-        .None => false,
-    }
+    let next_cursor = page_cursor_field(page_info, "end_cursor", "Instagram page_info")?
+    let has_more = page_bool_field(page_info, "has_next_page", "Instagram page_info")?
     ExtractedPage {
         extractor_key: "instagram",
         extractor: "Instagram",
@@ -3998,17 +4041,16 @@ priv fn parse_twitch_page(root: std.json.Value) -> ExtractedPage fails { Extract
         })
         i += 1
     }
-    let next_cursor: Option<str> = match json_field(connection, "pageInfo") {
-        .Some(page_info) => match json_string(page_info, "endCursor") {
-            .Some(found) => if found.trim().is_empty() { Option<str>.None } else { Option<str>.Some(found) },
-            .None => Option<str>.None,
+    let page_info = match json_field(connection, "pageInfo") {
+        .Some(found) => if !found.is_object() {
+            fail extract_error(.InvalidMetadata, "Twitch pageInfo must be an object")
+        } else {
+            found.clone()
         },
-        .None => Option<str>.None,
+        .None => std.json.Value.Null,
     }
-    let has_more: bool = match json_field(connection, "pageInfo") {
-        .Some(page_info) => json_bool_field(page_info, "hasNextPage") ?? false,
-        .None => false,
-    }
+    let next_cursor = page_cursor_field(page_info, "endCursor", "Twitch pageInfo")?
+    let has_more = page_bool_field(page_info, "hasNextPage", "Twitch pageInfo")?
     ExtractedPage {
         extractor_key: "twitch",
         extractor: "Twitch",
