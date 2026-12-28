@@ -96,6 +96,10 @@ priv fn push_bool(mut out: Vec<str>, key: str, value: bool) {
         out.push(if value { "--embed-metadata" } else { "--no-embed-metadata" })
     } else if key == "embed-chapters" {
         out.push(if value { "--embed-chapters" } else { "--no-embed-chapters" })
+    } else if key == "flat-playlist" {
+        out.push(if value { "--flat-playlist" } else { "--no-flat-playlist" })
+    } else if key == "playlist-reverse" {
+        out.push(if value { "--playlist-reverse" } else { "--no-playlist-reverse" })
     }
 }
 
@@ -218,6 +222,26 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("--download-sections=${value}")
         return
     }
+    if key == "playlist-items" {
+        out.push("--playlist-items=${value}")
+        return
+    }
+    if key == "match-title" {
+        out.push("--match-title=${value}")
+        return
+    }
+    if key == "reject-title" {
+        out.push("--reject-title=${value}")
+        return
+    }
+    if key == "dateafter" {
+        out.push("--dateafter=${value}")
+        return
+    }
+    if key == "datebefore" {
+        out.push("--datebefore=${value}")
+        return
+    }
     if key == "preset" {
         out.push("--preset=${value}")
         return
@@ -242,7 +266,8 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         fail config_error("config line ${line_no}: invalid value for 'force-ip'; expected any, ipv4, or ipv6")
     }
     if key == "retries" || key == "timeout" || key == "max-redirects" || key == "max-filesize"
-        || key == "concurrent-fragments" || key == "audio-quality" {
+        || key == "concurrent-fragments" || key == "audio-quality"
+        || key == "min-views" || key == "max-views" || key == "min-duration" || key == "max-duration" {
         if !parse_number(value) {
             fail config_error("config line ${line_no}: invalid value for '${key}'; expected a non-negative integer")
         }
@@ -256,6 +281,14 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
             "--max-filesize"
         } else if key == "audio-quality" {
             "--audio-quality"
+        } else if key == "min-views" {
+            "--min-views"
+        } else if key == "max-views" {
+            "--max-views"
+        } else if key == "min-duration" {
+            "--min-duration"
+        } else if key == "max-duration" {
+            "--max-duration"
         } else {
             "--concurrent-fragments"
         }
@@ -268,7 +301,8 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         || key == "write-subs" || key == "write-auto-subs" || key == "embed-subs"
         || key == "write-thumbnail" || key == "embed-thumbnail"
         || key == "write-info-json" || key == "write-description"
-        || key == "embed-metadata" || key == "embed-chapters" {
+        || key == "embed-metadata" || key == "embed-chapters"
+        || key == "flat-playlist" || key == "playlist-reverse" {
         if parse_bool(value) is .Some(flag_value) {
             push_bool(mut out, key, flag_value)
             return
@@ -349,6 +383,11 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     push_env_string(env, "YT_BLOOD_SUB_LANGS", "--sub-langs", mut out)?
     push_env_string(env, "YT_BLOOD_SUB_FORMAT", "--sub-format", mut out)?
     push_env_string(env, "YT_BLOOD_DOWNLOAD_SECTIONS", "--download-sections", mut out)?
+    push_env_string(env, "YT_BLOOD_PLAYLIST_ITEMS", "--playlist-items", mut out)?
+    push_env_string(env, "YT_BLOOD_MATCH_TITLE", "--match-title", mut out)?
+    push_env_string(env, "YT_BLOOD_REJECT_TITLE", "--reject-title", mut out)?
+    push_env_string(env, "YT_BLOOD_DATEAFTER", "--dateafter", mut out)?
+    push_env_string(env, "YT_BLOOD_DATEBEFORE", "--datebefore", mut out)?
     push_env_string(env, "YT_BLOOD_PRESET", "--preset", mut out)?
     push_env_string(env, "YT_BLOOD_BATCH_FILE", "--batch-file", mut out)?
     let ints = [
@@ -358,6 +397,10 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
         ("YT_BLOOD_MAX_FILESIZE", "--max-filesize"),
         ("YT_BLOOD_CONCURRENT_FRAGMENTS", "--concurrent-fragments"),
         ("YT_BLOOD_AUDIO_QUALITY", "--audio-quality"),
+        ("YT_BLOOD_MIN_VIEWS", "--min-views"),
+        ("YT_BLOOD_MAX_VIEWS", "--max-views"),
+        ("YT_BLOOD_MIN_DURATION", "--min-duration"),
+        ("YT_BLOOD_MAX_DURATION", "--max-duration"),
     ]
     for (var, flag) in ints {
         if env.get(var) is .Some(value) {
@@ -389,6 +432,8 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     env_bool(env, "YT_BLOOD_WRITE_DESCRIPTION", "write-description", mut out)?
     env_bool(env, "YT_BLOOD_EMBED_METADATA", "embed-metadata", mut out)?
     env_bool(env, "YT_BLOOD_EMBED_CHAPTERS", "embed-chapters", mut out)?
+    env_bool(env, "YT_BLOOD_FLAT_PLAYLIST", "flat-playlist", mut out)?
+    env_bool(env, "YT_BLOOD_PLAYLIST_REVERSE", "playlist-reverse", mut out)?
     if env.get("YT_BLOOD_FORCE_IP") is .Some(raw) {
         let value = lower_text(raw.trim())
         if value == "any" {

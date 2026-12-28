@@ -85,7 +85,7 @@ test "rejects malformed targets with specific errors" {
         ("https://www.youtube.com/playlist", .InvalidPlaylistId),
         ("https://www.youtube.com/playlist?list=PLshort", .InvalidPlaylistId),
         ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=bad", .InvalidPlaylistId),
-        ("https://www.youtube.com/channel/UC1234567890123456789012", .UnsupportedYoutubeUrl),
+        ("https://www.youtube.com/channel/UC123", .UnsupportedYoutubeUrl),
         ("https://www.youtube.com/", .UnsupportedYoutubeUrl),
         ("https://youtu.be/", .UnsupportedYoutubeUrl),
     ]

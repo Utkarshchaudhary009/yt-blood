@@ -77,8 +77,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P04",
-        status: "live-sidecars-metadata-and-sections",
+        phase: "P05",
+        status: "live-playlists-channels-and-filters",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: true },
@@ -170,6 +170,20 @@ priv fn capabilities_report() -> CapabilityReport {
             "--embed-chapters",
             "--no-embed-chapters",
             "--download-sections",
+            "--flat-playlist",
+            "--no-flat-playlist",
+            "-I",
+            "--playlist-items",
+            "--playlist-reverse",
+            "--no-playlist-reverse",
+            "--match-title",
+            "--reject-title",
+            "--min-views",
+            "--max-views",
+            "--min-duration",
+            "--max-duration",
+            "--dateafter",
+            "--datebefore",
             "--config-location",
             "--ignore-config",
             "--check-certificates",
@@ -202,7 +216,7 @@ priv fn capabilities_report() -> CapabilityReport {
             download: true,
             transcript: true,
             format_selection: true,
-            playlist_selection: false,
+            playlist_selection: true,
             networking: true,
             cookies: false,
             javascript_challenges: false,
@@ -330,6 +344,17 @@ Global options:
       --embed-metadata         Embed title/artist/date/comment tags via ffmpeg
       --embed-chapters         Embed chapters parsed from description via ffmpeg
       --download-sections RNG  Cut time range via ffmpeg (e.g. *0:10-0:20)
+      --flat-playlist          List playlist/channel entries without downloading
+  -I, --playlist-items SPEC    Playlist item ranges (e.g. 1-5, 1,3,5, 2:6:2)
+      --playlist-reverse       Reverse selected playlist order
+      --match-title TEXT       Keep entries whose title contains TEXT
+      --reject-title TEXT      Skip entries whose title contains TEXT
+      --min-views N            Minimum view count filter
+      --max-views N            Maximum view count filter
+      --min-duration SECS      Minimum duration filter in seconds
+      --max-duration SECS      Maximum duration filter in seconds
+      --dateafter DATE         Keep entries uploaded on/after DATE
+      --datebefore DATE        Keep entries uploaded on/before DATE
       --preset NAME          Apply a preset: agent, audio, best, metadata, transcript
   -a, --batch-file FILE      Read targets from FILE; repeatable (bounded UTF-8 lines, # comments)
   -U, --update               Request self-update; unsupported, fails without writes or network
@@ -963,10 +988,94 @@ pub fn run_with_live_tools(
                     }
                     return write_stdout(app.live.format_search_human(data))
                 }
-                try {
-                    let _ = app.targets.normalize(targets[0])?
+                let single_target = try {
+                    app.targets.normalize(targets[0])?
                 } catch {
                     e => return usage_error(app.targets.error_message(e), opts.json),
+                }
+                if single_target.kind == .Playlist || single_target.kind == .Channel {
+                    let pl_data = try {
+                        app.live.fetch_youtube_playlist(targets[0], opts, send)?
+                    } catch {
+                        e => return emit_error(e, opts.json),
+                    }
+                    if opts.flat_playlist {
+                        if opts.json {
+                            return write_stdout(app.live.format_playlist_json(move pl_data))
+                        }
+                        return write_stdout(app.live.format_playlist_human(pl_data))
+                    }
+                    let items: Vec<app.live.DownloadBatchItem> = []
+                    let out_buf = std.bytes.Bytes.with_capacity(pl_data.entries.len() * 96)
+                    let succeeded: u64 = 0
+                    let skipped: u64 = 0
+                    let failed: u64 = 0
+                    let pi: u64 = 0
+                    while pi < pl_data.entries.len() {
+                        let vid = pl_data.entries[pi].id.clone()
+                        let res: std.Result<app.live.DownloadResultData, app.errors.AppError> = try {
+                            .Ok { value: app.live.download_youtube_video_with_runner(vid, opts, send, download, runner)? }
+                        } catch {
+                            e => .Err { error: e },
+                        }
+                        match res {
+                            .Ok { value: dl } => {
+                                let was_skipped = dl.skipped
+                                if was_skipped {
+                                    skipped += 1
+                                } else {
+                                    succeeded += 1
+                                }
+                                if opts.json {
+                                    items.push(app.live.DownloadBatchItem {
+                                        target: vid,
+                                        ok: true,
+                                        skipped: was_skipped,
+                                        error: Option<str>.None,
+                                        data: Option<app.live.DownloadResultData>.Some(move dl),
+                                    })
+                                } else {
+                                    out_buf.push_str(app.live.format_download_human(dl))
+                                }
+                            },
+                            .Err { error: err } => {
+                                failed += 1
+                                if opts.json {
+                                    items.push(app.live.DownloadBatchItem {
+                                        target: vid,
+                                        ok: false,
+                                        skipped: false,
+                                        error: Option<str>.Some(app.errors.redact(err.message)),
+                                        data: Option<app.live.DownloadResultData>.None,
+                                    })
+                                } else {
+                                    std.sys.Stdio.eprintln("${vid}: ${app.errors.render_human(err)}")
+                                }
+                            },
+                        }
+                        pi += 1
+                    }
+                    if opts.json {
+                        let data = app.live.DownloadBatchData {
+                            count: pl_data.entries.len(),
+                            succeeded,
+                            skipped,
+                            failed,
+                            results: items,
+                        }
+                        let code = write_stdout(app.live.format_download_batch_json(move data))
+                        if code != EXIT_SUCCESS {
+                            return code
+                        }
+                        return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
+                    }
+                    if out_buf.len() > 0 {
+                        let code = write_stdout(out_buf.to_str() ?? "")
+                        if code != EXIT_SUCCESS {
+                            return code
+                        }
+                    }
+                    return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
                 }
                 if opts.list_formats {
                     let formats = try {
