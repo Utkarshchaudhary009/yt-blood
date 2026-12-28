@@ -1,0 +1,144 @@
+namespace app.batch
+
+@derive(Copy, Eq, Show)
+pub enum BatchErrorKind {
+    TooManyFiles
+    FileTooLarge
+    LineTooLong
+    TooManyEntries
+    InvalidEntry
+    UnsupportedStdin
+    FileRead
+    NotUtf8
+}
+
+@derive(Eq, Show)
+pub struct BatchError {
+    pub kind: BatchErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct BatchEntry {
+    pub target: str
+    pub file_index: u64
+    pub line: u64
+}
+
+pub const MAX_BATCH_FILES: u64 = 32
+pub const MAX_BATCH_BYTES: u64 = 1048576
+pub const MAX_BATCH_LINE_BYTES: u64 = 2048
+pub const MAX_BATCH_ENTRIES: u64 = 10000
+
+priv fn batch_error(kind: BatchErrorKind, message: str) -> BatchError {
+    BatchError { kind, message: app.errors.redact(message) }
+}
+
+pub fn parse_batch_text(file_index: u64, text: str) -> Vec<BatchEntry> fails { BatchError } {
+    if text.len() > MAX_BATCH_BYTES {
+        fail batch_error(.FileTooLarge, "batch file ${file_index} exceeds ${MAX_BATCH_BYTES} bytes")
+    }
+    let entries: Vec<BatchEntry> = []
+    let line_no: u64 = 0
+    let lines = text.split("\n")
+    for raw in lines {
+        line_no += 1
+        if raw.len() > MAX_BATCH_LINE_BYTES {
+            fail batch_error(.LineTooLong, "batch file ${file_index} line ${line_no} exceeds ${MAX_BATCH_LINE_BYTES} bytes")
+        }
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if entries.len() >= MAX_BATCH_ENTRIES {
+            fail batch_error(.TooManyEntries, "batch input exceeds ${MAX_BATCH_ENTRIES} entries")
+        }
+        try {
+            let _ = app.targets.normalize(line)?
+        } catch {
+            e => fail batch_error(.InvalidEntry, "batch file ${file_index} line ${line_no}: ${app.targets.error_message(e)}"),
+        }
+        entries.push(BatchEntry {
+            target: line,
+            file_index,
+            line: line_no,
+        })
+    }
+    entries
+}
+
+pub fn parse_batch_texts(texts: Vec<str>) -> Vec<BatchEntry> fails { BatchError } {
+    if texts.len() > MAX_BATCH_FILES {
+        fail batch_error(.TooManyFiles, "too many batch files; maximum is ${MAX_BATCH_FILES}")
+    }
+    let entries: Vec<BatchEntry> = []
+    let file_index: u64 = 0
+    for text in texts {
+        file_index += 1
+        let parsed = parse_batch_text(file_index, text)?
+        for entry in parsed {
+            if entries.len() >= MAX_BATCH_ENTRIES {
+                fail batch_error(.TooManyEntries, "batch input exceeds ${MAX_BATCH_ENTRIES} entries")
+            }
+            entries.push(BatchEntry {
+                target: entry.target.clone(),
+                file_index: entry.file_index,
+                line: entry.line,
+            })
+        }
+    }
+    entries
+}
+
+pub fn load_batch_texts(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { BatchError } {
+    if paths.len() > MAX_BATCH_FILES {
+        fail batch_error(.TooManyFiles, "too many batch files; maximum is ${MAX_BATCH_FILES}")
+    }
+    let texts: Vec<str> = []
+    let file_index: u64 = 0
+    for path in paths {
+        file_index += 1
+        if path == "-" {
+            fail batch_error(.UnsupportedStdin, "batch input from stdin is not supported")
+        }
+        let exists = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => fail batch_error(.FileRead, "batch file ${file_index} could not be inspected"),
+        }
+        if !exists {
+            fail batch_error(.FileRead, "batch file ${file_index} could not be read")
+        }
+        let size = try {
+            std.sys.Fs.stat(path)?.len
+        } catch {
+            std.sys.IoError { .. } => fail batch_error(.FileRead, "batch file ${file_index} could not be inspected"),
+        }
+        if size > MAX_BATCH_BYTES {
+            fail batch_error(.FileTooLarge, "batch file ${file_index} exceeds ${MAX_BATCH_BYTES} bytes")
+        }
+        let bytes = try {
+            std.sys.Fs.read_regular_bounded(path, MAX_BATCH_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => fail batch_error(.FileRead, "batch file ${file_index} could not be read"),
+        }
+        let text = try {
+            bytes.into_str()?
+        } catch {
+            std.Malformed { .. } => fail batch_error(.NotUtf8, "batch file ${file_index} is not valid UTF-8"),
+        }
+        texts.push(text)
+    }
+    texts
+}
+
+pub fn collect_targets(cli_targets: Vec<str>, entries: Vec<BatchEntry>) -> Vec<str> {
+    let targets: Vec<str> = []
+    for target in cli_targets {
+        targets.push(target.clone())
+    }
+    for entry in entries {
+        targets.push(entry.target.clone())
+    }
+    targets
+}

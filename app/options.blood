@@ -71,6 +71,8 @@ pub struct Options {
     pub prefer_auto: bool
     pub translate: Option<str>
     pub transcript_format: Option<str>
+    pub batch_files: Vec<str>
+    pub update: bool
     pub targets: Vec<str>
 }
 
@@ -114,6 +116,11 @@ priv fn parse_u64_value(name: str, value: str) -> u64 fails { ParseError } {
 }
 
 pub fn parse(args: [str]) -> Options fails { ParseError } {
+    let expanded = try {
+        app.compat.expand(args)?
+    } catch {
+        e => fail parse_error(.InvalidValue, e.message.clone()),
+    }
     let command = Command.Download
     let json = false
     let help = false
@@ -154,12 +161,14 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let prefer_auto = false
     let translate: Option<str> = .None
     let transcript_format: Option<str> = .None
+    let batch_files: Vec<str> = []
+    let update = false
     let targets: Vec<str> = []
     let saw_command = false
     let after_separator = false
     let i: u64 = 0
-    while i < args.len() {
-        let token = args[i].clone()
+    while i < expanded.len() {
+        let token = expanded[i].clone()
         i += 1
         if after_separator {
             targets.push(token)
@@ -342,6 +351,20 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 prefer_auto = false
                 continue
             }
+            if name == "-U" || name == "--update" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
+                }
+                update = true
+                continue
+            }
+            if name == "--no-update" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-update does not take a value")
+                }
+                update = false
+                continue
+            }
 
             let is_value_option = name == "-o" || name == "--output" || name == "-f" || name == "--format"
                 || name == "-H" || name == "--header" || name == "--add-header"
@@ -356,6 +379,7 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 || name == "--downloader" || name == "--downloader-args"
                 || name == "--http-chunk-size" || name == "-N" || name == "--concurrent-fragments"
                 || name == "--lang" || name == "--translate" || name == "--transcript-format"
+                || name == "-a" || name == "--batch-file"
             if !is_value_option {
                 fail parse_error(.UnknownOption, "unknown option")
             }
@@ -366,17 +390,17 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 }
                 raw_value
             } else {
-                if i >= args.len() {
+                if i >= expanded.len() {
                     fail parse_error(.MissingValue, "option ${name} requires a value")
                 }
-                let candidate = args[i]
+                let candidate = expanded[i]
                 let is_negative_number = candidate.starts_with("-") && candidate.len() > 1
                     && candidate.byte(1) >= '0' && candidate.byte(1) <= '9'
                 let looks_like_flag = candidate.starts_with("-") && candidate != "-" && !is_negative_number
                 if looks_like_flag {
                     fail parse_error(.MissingValue, "option ${name} requires a value")
                 }
-                let next = args[i].clone()
+                let next = expanded[i].clone()
                 i += 1
                 if next.is_empty() {
                     fail parse_error(.InvalidValue, "option ${name} requires a non-empty value")
@@ -492,6 +516,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 transcript_format = .Some(value)
                 continue
             }
+            if name == "-a" || name == "--batch-file" {
+                batch_files.push(value)
+                continue
+            }
             fail parse_error(.UnknownOption, "unknown option")
         }
 
@@ -561,6 +589,8 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         prefer_auto,
         translate,
         transcript_format,
+        batch_files,
+        update,
         targets,
     }
 }

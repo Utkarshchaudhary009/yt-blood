@@ -1,0 +1,118 @@
+namespace app.library
+
+@derive(Copy, Eq, Show)
+pub enum LibraryErrorKind {
+    InvalidArguments
+    Batch
+    Update
+    Extraction
+}
+
+@derive(Eq, Show)
+pub struct LibraryError {
+    pub kind: LibraryErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct RequestPlan {
+    pub command: app.options.Command
+    pub targets: Vec<str>
+    pub json: bool
+    pub simulate: bool
+}
+
+@derive(Eq, std.Json)
+pub struct LibraryInfo {
+    pub name: str
+    pub version: str
+    pub commands: Vec<str>
+    pub presets: Vec<str>
+    pub self_update: bool
+}
+
+pub const PACKAGE_NAME: str = "yt-blood"
+pub const PACKAGE_VERSION: str = "0.1.0"
+
+pub fn info() -> LibraryInfo {
+    let commands: Vec<str> = []
+    commands.push("capabilities")
+    commands.push("download")
+    commands.push("transcript")
+    LibraryInfo {
+        name: PACKAGE_NAME.clone(),
+        version: PACKAGE_VERSION.clone(),
+        commands,
+        presets: app.compat.preset_names(),
+        self_update: app.update.self_update_supported(),
+    }
+}
+
+pub fn plan_request(args: Vec<str>, batch_texts: Vec<str>) -> RequestPlan fails { LibraryError } {
+    let opts = try {
+        app.options.parse(args)?
+    } catch {
+        e => fail LibraryError { kind: .InvalidArguments, message: e.message.clone() },
+    }
+    let has_inputs = !opts.targets.is_empty() || !batch_texts.is_empty()
+    try {
+        app.update.check_self_update(app.update.UpdateRequest { requested: opts.update, has_inputs })?
+    } catch {
+        e => fail LibraryError { kind: .Update, message: e.message.clone() },
+    }
+    let entries = try {
+        app.batch.parse_batch_texts(batch_texts)?
+    } catch {
+        e => fail LibraryError { kind: .Batch, message: e.message.clone() },
+    }
+    let raw_targets = app.batch.collect_targets(opts.targets, entries)
+    let targets: Vec<str> = []
+    for raw in raw_targets {
+        let target = try {
+            app.targets.normalize(raw)?
+        } catch {
+            e => fail LibraryError { kind: .InvalidArguments, message: app.targets.error_message(e) },
+        }
+        targets.push(target.canonical.clone())
+    }
+    RequestPlan {
+        command: opts.command,
+        targets,
+        json: opts.json,
+        simulate: opts.simulate,
+    }
+}
+
+pub fn extract_offline(url: str, content_type: Option<str>, body: str) -> app.extractors.ExtractedMedia fails { LibraryError } {
+    let target = try {
+        app.targets.normalize(url)?
+    } catch {
+        e => fail LibraryError { kind: .InvalidArguments, message: app.targets.error_message(e) },
+    }
+    let registry = app.extractors.builtin_registry()
+    let extractor = try {
+        app.extractors.route(registry, target)?
+    } catch {
+        e => fail LibraryError { kind: .Extraction, message: e.message.clone() },
+    }
+    let input = app.extractors.ExtractionInput {
+        url: target.canonical.clone(),
+        content_type: content_type.clone(),
+        body: body.clone(),
+    }
+    let media = try {
+        app.extractors.extract_page(extractor, input)?
+    } catch {
+        e => fail LibraryError { kind: .Extraction, message: e.message.clone() },
+    }
+    media
+}
+
+pub fn extract_page_offline(extractor_key: str, content_type: Option<str>, body: str) -> app.extractors.ExtractedPage fails { LibraryError } {
+    let page = try {
+        app.extractors.extract_page_list(extractor_key, content_type, body)?
+    } catch {
+        e => fail LibraryError { kind: .Extraction, message: e.message.clone() },
+    }
+    page
+}

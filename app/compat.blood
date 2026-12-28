@@ -1,0 +1,183 @@
+namespace app.compat
+
+@derive(Copy, Eq, Show)
+pub enum CompatErrorKind {
+    UnknownPreset
+    MissingPreset
+    TooManyPresets
+    TooManyArguments
+}
+
+@derive(Eq, Show)
+pub struct CompatError {
+    pub kind: CompatErrorKind
+    pub message: str
+}
+
+pub const MAX_PRESETS: u64 = 8
+pub const MAX_EXPANDED_ARGS: u64 = 256
+
+priv fn compat_error(kind: CompatErrorKind, message: str) -> CompatError {
+    CompatError { kind, message: message.clone() }
+}
+
+pub fn canonical_name(name: str) -> str {
+    if name == "--skip-download" {
+        "--simulate"
+    } else if name == "-j" {
+        "--dump-json"
+    } else if name == "--no-check-certificate" {
+        "--no-check-certificates"
+    } else {
+        name.clone()
+    }
+}
+
+pub fn preset_names() -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("agent")
+    names.push("audio")
+    names.push("best")
+    names.push("metadata")
+    names.push("transcript")
+    names
+}
+
+priv fn preset_args(name: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if name == "agent" {
+        out.push("--json")
+        out.push("--no-progress")
+        return .Some(out)
+    }
+    if name == "audio" {
+        out.push("--format")
+        out.push("bestaudio/best")
+        return .Some(out)
+    }
+    if name == "best" {
+        out.push("--format")
+        out.push("best")
+        return .Some(out)
+    }
+    if name == "metadata" {
+        out.push("--dump-json")
+        out.push("--simulate")
+        return .Some(out)
+    }
+    if name == "transcript" {
+        out.push("transcript")
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn expand_presets(args: [str]) -> Vec<str> fails { CompatError } {
+    let out: Vec<str> = []
+    let after_separator = false
+    let preset_count: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let token = args[i].clone()
+        i += 1
+        if after_separator {
+            if out.len() + 1 > MAX_EXPANDED_ARGS {
+                fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
+            }
+            out.push(token)
+            continue
+        }
+        if token == "--" {
+            after_separator = true
+            if out.len() + 1 > MAX_EXPANDED_ARGS {
+                fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
+            }
+            out.push(token)
+            continue
+        }
+        let eq = token.find("=") ?? token.len()
+        let name = token[..eq]
+        if name != "--preset" {
+            if out.len() + 1 > MAX_EXPANDED_ARGS {
+                fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
+            }
+            out.push(token)
+            continue
+        }
+        let selected = if eq < token.len() {
+            let raw = token[eq + 1..].trim().clone()
+            if raw.is_empty() {
+                fail compat_error(.MissingPreset, "option --preset requires a non-empty value")
+            }
+            raw
+        } else {
+            if i >= args.len() {
+                fail compat_error(.MissingPreset, "option --preset requires a value")
+            }
+            let candidate = args[i]
+            if candidate.starts_with("-") {
+                fail compat_error(.MissingPreset, "option --preset requires a value")
+            }
+            let raw = candidate.trim().clone()
+            i += 1
+            if raw.is_empty() {
+                fail compat_error(.MissingPreset, "option --preset requires a non-empty value")
+            }
+            raw
+        }
+        preset_count += 1
+        if preset_count > MAX_PRESETS {
+            fail compat_error(.TooManyPresets, "too many presets; maximum is ${MAX_PRESETS}")
+        }
+        let expanded = match preset_args(selected) {
+            .Some(value) => value,
+            .None => fail compat_error(.UnknownPreset, "unknown preset; expected agent, audio, best, metadata, or transcript"),
+        }
+        for arg in expanded {
+            if out.len() + 1 > MAX_EXPANDED_ARGS {
+                fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
+            }
+            out.push(arg.clone())
+        }
+    }
+    out
+}
+
+pub fn canonicalize_aliases(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let after_separator = false
+    for token in args {
+        if after_separator {
+            out.push(token.clone())
+            continue
+        }
+        if token == "--" {
+            after_separator = true
+            out.push(token.clone())
+            continue
+        }
+        if !token.starts_with("-") {
+            out.push(token.clone())
+            continue
+        }
+        let eq = token.find("=") ?? token.len()
+        let name = token[..eq].clone()
+        let canonical = canonical_name(name)
+        if canonical == name {
+            out.push(token.clone())
+            continue
+        }
+        if eq < token.len() {
+            let value = token[eq + 1..]
+            out.push("${canonical}=${value}")
+        } else {
+            out.push(canonical)
+        }
+    }
+    out
+}
+
+pub fn expand(args: [str]) -> Vec<str> fails { CompatError } {
+    let with_presets = expand_presets(args)?
+    canonicalize_aliases(with_presets)
+}

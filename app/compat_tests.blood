@@ -1,0 +1,102 @@
+namespace app.compat_tests
+
+priv fn compat_error_kind(args: [str]) -> Option<app.compat.CompatErrorKind> {
+    try {
+        let _ = app.compat.expand(args)?
+        Option<app.compat.CompatErrorKind>.None
+    } catch {
+        e => Option<app.compat.CompatErrorKind>.Some(e.kind),
+    }
+}
+
+test "P38 compatibility aliases canonicalize to supported flags" {
+    assert app.compat.canonical_name("--skip-download") == "--simulate"
+    assert app.compat.canonical_name("-j") == "--dump-json"
+    assert app.compat.canonical_name("--no-check-certificate") == "--no-check-certificates"
+    assert app.compat.canonical_name("--format") == "--format"
+    let canonical = app.compat.canonicalize_aliases([
+        "--skip-download",
+        "-j",
+        "--no-check-certificate",
+        "--format=best",
+        "--",
+        "--skip-download",
+    ])
+    assert canonical.len() == 6
+    assert canonical[0] == "--simulate"
+    assert canonical[1] == "--dump-json"
+    assert canonical[2] == "--no-check-certificates"
+    assert canonical[3] == "--format=best"
+    assert canonical[4] == "--"
+    assert canonical[5] == "--skip-download"
+    let opts = app.options.parse(["--skip-download", "-j", "--no-check-certificate"])?
+    assert opts.simulate && opts.dump_json && !opts.check_certificates
+}
+
+test "P38 presets expand deterministically and keep command tokens" {
+    let names = app.compat.preset_names()
+    assert names.len() == 5
+    assert names[0] == "agent"
+    assert names[4] == "transcript"
+    let agent = app.compat.expand(["--preset", "agent", "https://example.com/v"])?
+    assert agent.len() == 3
+    assert agent[0] == "--json"
+    assert agent[1] == "--no-progress"
+    assert agent[2] == "https://example.com/v"
+    let metadata = app.compat.expand(["--preset=metadata", "https://example.com/v"])?
+    assert metadata[0] == "--dump-json"
+    assert metadata[1] == "--simulate"
+    assert metadata[2] == "https://example.com/v"
+    let transcript = app.compat.expand(["--preset", "transcript", "dQw4w9WgXcQ"])?
+    assert transcript[0] == "transcript"
+    assert transcript[1] == "dQw4w9WgXcQ"
+    let audio = app.compat.expand(["--preset", "audio", "--preset", "best", "https://example.com/v"])?
+    assert audio[0] == "--format"
+    assert audio[1] == "bestaudio/best"
+    assert audio[2] == "--format"
+    assert audio[3] == "best"
+    assert audio[4] == "https://example.com/v"
+    let after_separator = app.compat.expand(["--", "--preset", "agent"])?
+    assert after_separator.len() == 3
+    assert after_separator[1] == "--preset"
+    assert after_separator[2] == "agent"
+}
+
+test "P38 preset parsing integrates with options and rejects bad input" {
+    let opts = app.options.parse(["--preset", "agent", "--preset", "best", "https://example.com/v"])?
+    assert opts.json
+    assert !opts.progress
+    assert (opts.format ?? "") == "best"
+    assert opts.targets.len() == 1
+    assert compat_error_kind(["--preset"]) == .Some(.MissingPreset)
+    assert compat_error_kind(["--preset="]) == .Some(.MissingPreset)
+    assert compat_error_kind(["--preset", "--json"]) == .Some(.MissingPreset)
+    assert compat_error_kind(["--preset", "bogus"]) == .Some(.UnknownPreset)
+    let bad = try {
+        let _ = app.options.parse(["--preset", "bogus"])?
+        app.options.ParseError { kind: .UnknownCommand, message: "expected failure" }
+    } catch {
+        e => e
+    }
+    assert bad.kind == .InvalidValue
+    assert bad.message.contains("unknown preset")
+    assert !bad.message.contains("bogus")
+}
+
+test "P38 compatibility caps preset and argument expansion" {
+    let many_presets: Vec<str> = []
+    let i: u64 = 0
+    while i < 9 {
+        many_presets.push("--preset")
+        many_presets.push("agent")
+        i += 1
+    }
+    assert compat_error_kind(many_presets) == .Some(.TooManyPresets)
+    let many_args: Vec<str> = []
+    let j: u64 = 0
+    while j < 257 {
+        many_args.push("--json")
+        j += 1
+    }
+    assert compat_error_kind(many_args) == .Some(.TooManyArguments)
+}
