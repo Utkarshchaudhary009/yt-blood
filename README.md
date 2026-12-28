@@ -142,7 +142,9 @@ deterministic presets (`--preset agent|audio|best|metadata|transcript`, with the
 last preset winning and explicit commands overriding ambient transcript presets),
 bounded `-a`/`--batch-file` target input, an explicit `--update` refusal boundary
 with no writes or network, and a stable `app.library` facade for request planning
-and offline extraction.
+and offline extraction. P39 completes the final parity, security, documentation,
+and release audit; the release-candidate checklist is in
+[`docs/release-audit.md`](docs/release-audit.md).
 Templates, format selection, playlist selection, P16 metadata-output
 helpers, P17 extractor helpers, P18-P24 YouTube helpers, P25-P26 transcript
 helpers, P27-P30 manifest/fragment/ffmpeg/media helpers, P31 sidecar/metadata
