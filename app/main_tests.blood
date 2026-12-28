@@ -835,3 +835,203 @@ test "P34 browser cookie flags validate before gaps and never echo values" {
         assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
     }
 }
+
+test "P38 help and capabilities document automation surfaces" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--help"]) == EXIT_SUCCESS
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("--preset NAME")
+        assert help.contains("--batch-file FILE")
+        assert help.contains("--update")
+        assert help.contains("Compatibility aliases:")
+        assert help.contains("--skip-download")
+        assert help.contains("batch-file, update")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["capabilities", "--json"]) == EXIT_SUCCESS
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let envelope = std.json.decode<app.output.ResultEnvelope<CapabilityReport>>(out)?
+        let report = envelope.data
+        assert report.global_flags.contains("--preset")
+        assert report.global_flags.contains("--batch-file")
+        assert report.global_flags.contains("--update")
+        assert report.global_flags.contains("--skip-download")
+        assert report.automation.aliases
+        assert report.automation.presets
+        assert report.automation.batch_files
+        assert report.automation.library
+        assert !report.automation.self_update
+    }
+}
+
+test "P38 self-update refuses deterministically without side effects" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--update"])
+        assert code == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("self-update is not supported")
+        assert err.contains("no files were written")
+        assert err.contains("no network request was made")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let json_code = run(["--json", "--update"])
+        assert json_code == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"update_error\"")
+        assert out.contains("\"category\":\"update\"")
+        assert out.contains("\"exit_code\":1")
+        assert out.contains("no files were written")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let combined = run(["-U", "https://example.com/v"])
+        assert combined == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be combined with download or batch inputs")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let combined_batch = run(["--update", "-a", "/missing-batch.txt"])
+        assert combined_batch == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be combined")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let combined_json = run(["--json", "-U", "https://example.com/v"])
+        assert combined_json == EXIT_USAGE
+        let combined_out = std.sys.Stdio.Capture.stdout_text()?
+        assert combined_out.contains("\"code\":\"usage_error\"")
+        assert combined_out.contains("\"exit_code\":2")
+    }
+}
+
+test "P38 presets select compatible CLI modes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["--preset", "agent", "capabilities"])
+        assert code == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"schema_version\":1,\"ok\":true")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let transcript = run(["--preset", "transcript", "dQw4w9WgXcQ"])
+        assert transcript == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let explicit_transcript = run(["transcript", "--preset", "transcript", "dQw4w9WgXcQ"])
+        assert explicit_transcript == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let alias = run(["--skip-download", "-j", "dQw4w9WgXcQ"])
+        assert alias == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
+    }
+}
+
+test "P38 transcript preset stays idempotent with config env and explicit command" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = config_workspace("yt-blood-transcript-preset")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = ws.path().clone()
+        write_config(root, "preset.conf", "preset = transcript\n")?
+        let cfg = std.path.join(root, "preset.conf")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let from_file = run(["--config-location", cfg.clone(), "transcript", "dQw4w9WgXcQ"])
+        assert from_file == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let config_capabilities = run(["--config-location", cfg.clone(), "capabilities"])
+        assert config_capabilities == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("yt-blood 0.1.0 capabilities")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let config_cli_override = run(["--config-location", cfg.clone(), "--preset", "agent", "capabilities"])
+        assert config_cli_override == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"schema_version\":1,\"ok\":true")
+
+        std.sys.Env.Test.set("YT_BLOOD_PRESET", "transcript")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let from_env = run(["--ignore-config", "transcript", "dQw4w9WgXcQ"])
+        assert from_env == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let env_capabilities = run(["--ignore-config", "capabilities"])
+        assert env_capabilities == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("yt-blood 0.1.0 capabilities")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let env_cli_override = run(["--ignore-config", "--preset", "agent", "capabilities"])
+        assert env_cli_override == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"schema_version\":1,\"ok\":true")
+    }
+}
+
+test "P38 batch file flags drive CLI targets and report line errors" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = config_workspace("yt-blood-batch-cli")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = ws.path().clone()
+        let batch = std.path.join(root, "targets.txt")
+        write_config(root, "targets.txt", "# comment\n\nhttps://example.com/v\n")?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run(["-a", batch.clone()])
+        assert code == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let missing = run(["--batch-file", std.path.join(root, "missing.txt")])
+        assert missing == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("batch file 1 could not be read")
+
+        write_config(root, "bad.txt", "\ndQw4w9WgXcQ\nnot-a-url\n")?
+        let bad_path = std.path.join(root, "bad.txt")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad = run(["-a", bad_path])
+        assert bad == EXIT_USAGE
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("batch file 1 line 3")
+        assert err.contains("target must be an http(s) URL or YouTube ID")
+        assert !err.contains("not-a-url")
+
+        write_config(root, "empty.txt", "# empty\n\n")?
+        let empty_path = std.path.join(root, "empty.txt")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let empty = run(["-a", empty_path])
+        assert empty == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no URL provided")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let stdin = run(["-a", "-"])
+        assert stdin == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("batch input from stdin is not supported")
+    }
+}

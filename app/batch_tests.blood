@@ -1,0 +1,104 @@
+namespace app.batch_tests
+
+priv fn batch_error_from_text(file_index: u64, text: str) -> app.batch.BatchError {
+    try {
+        let _ = app.batch.parse_batch_text(file_index, text)?
+        app.batch.BatchError { kind: .FileRead, message: "expected failure" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn batch_error_from_load(paths: Vec<str>) -> app.batch.BatchError needs { std.sys.Fs } {
+    try {
+        let _ = app.batch.load_batch_texts(paths)?
+        app.batch.BatchError { kind: .FileRead, message: "expected failure" }
+    } catch {
+        e => e,
+    }
+}
+
+test "P38 batch parser skips blanks and comments with line numbers" {
+    let text = "  dQw4w9WgXcQ  \r\n# comment\r\n\r\nhttps://example.com/a\r\n"
+    let entries = app.batch.parse_batch_text(2, text)?
+    assert entries.len() == 2
+    assert entries[0].target == "dQw4w9WgXcQ"
+    assert entries[0].file_index == 2
+    assert entries[0].line == 1
+    assert entries[1].target == "https://example.com/a"
+    assert entries[1].file_index == 2
+    assert entries[1].line == 4
+    let empty = app.batch.parse_batch_text(1, "\n# only comments\n  \n")?
+    assert empty.is_empty()
+}
+
+test "P38 batch parser reports invalid and oversized lines without echoing input" {
+    let invalid = batch_error_from_text(3, "ok-id-12345\n# skip\nnot-a-url SECRET_VALUE\n")
+    assert invalid.kind == .InvalidEntry
+    assert invalid.message.contains("batch file 3 line 3")
+    assert !invalid.message.contains("SECRET_VALUE")
+    assert !invalid.message.contains("not-a-url")
+    let long_line = "a".repeat(app.batch.MAX_BATCH_LINE_BYTES + 1)
+    let too_long = batch_error_from_text(1, long_line)
+    assert too_long.kind == .LineTooLong
+    assert too_long.message.contains("batch file 1 line 1")
+    let too_large = batch_error_from_text(1, "a".repeat(app.batch.MAX_BATCH_BYTES + 1))
+    assert too_large.kind == .FileTooLarge
+}
+
+test "P38 batch parser enforces entry and file bounds" {
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < app.batch.MAX_BATCH_ENTRIES + 1 {
+        lines.push("dQw4w9WgXcQ")
+        i += 1
+    }
+    let text = std.text.join(lines, "\n")
+    let too_many = batch_error_from_text(1, text)
+    assert too_many.kind == .TooManyEntries
+    let texts: Vec<str> = []
+    let j: u64 = 0
+    while j < app.batch.MAX_BATCH_FILES + 1 {
+        texts.push("")
+        j += 1
+    }
+    let too_many_files = try {
+        let _ = app.batch.parse_batch_texts(texts)?
+        app.batch.BatchError { kind: .FileRead, message: "expected failure" }
+    } catch {
+        e => e,
+    }
+    assert too_many_files.kind == .TooManyFiles
+}
+
+test "P38 batch files load bounded text and reject stdin or missing files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/batch-a.txt", std.bytes.of_str("# comment\n\ndQw4w9WgXcQ\n"))?
+        std.sys.Fs.write("/batch-b.txt", std.bytes.of_str("https://example.com/b\n"))?
+        let texts = app.batch.load_batch_texts(["/batch-a.txt", "/batch-b.txt"])?
+        assert texts.len() == 2
+        assert texts[0].contains("dQw4w9WgXcQ")
+        let entries = app.batch.parse_batch_texts(texts)?
+        assert entries.len() == 2
+        assert entries[0].file_index == 1
+        assert entries[1].file_index == 2
+
+        let stdin = batch_error_from_load(["-"])
+        assert stdin.kind == .UnsupportedStdin
+        let missing = batch_error_from_load(["/missing-batch.txt"])
+        assert missing.kind == .FileRead
+        assert missing.message.contains("batch file 1 could not be read")
+        assert !missing.message.contains("missing-batch")
+    }
+}
+
+test "P38 batch targets keep CLI order before file entries" {
+    let cli: Vec<str> = []
+    cli.push("https://example.com/cli")
+    let entries = app.batch.parse_batch_text(1, "dQw4w9WgXcQ\nhttps://example.com/file\n")?
+    let targets = app.batch.collect_targets(cli, entries)
+    assert targets.len() == 3
+    assert targets[0] == "https://example.com/cli"
+    assert targets[1] == "dQw4w9WgXcQ"
+    assert targets[2] == "https://example.com/file"
+}

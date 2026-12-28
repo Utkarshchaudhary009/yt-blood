@@ -1,0 +1,41 @@
+namespace app.update
+
+@derive(Copy, Eq, Show)
+pub enum UpdateErrorKind {
+    UnexpectedInputs
+    Unsupported
+}
+
+@derive(Eq, Show)
+pub struct UpdateError {
+    pub kind: UpdateErrorKind
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct UpdateRequest {
+    pub requested: bool
+    pub has_inputs: bool
+}
+
+pub const UPDATE_REFUSAL: str = "self-update is not supported; install a newer yt-blood build through your package manager (no files were written and no network request was made)"
+
+pub fn self_update_supported() -> bool {
+    false
+}
+
+pub fn check_self_update(request: UpdateRequest) -> () fails { UpdateError } {
+    if !request.requested {
+        return
+    }
+    if request.has_inputs {
+        fail UpdateError {
+            kind: .UnexpectedInputs,
+            message: "--update cannot be combined with download or batch inputs",
+        }
+    }
+    fail UpdateError {
+        kind: .Unsupported,
+        message: UPDATE_REFUSAL.clone(),
+    }
+}

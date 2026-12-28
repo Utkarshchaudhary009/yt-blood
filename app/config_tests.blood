@@ -329,3 +329,28 @@ test "P34 browser cookie config and env keys map" {
     let from_env = app.options.parse(app.config.env_args(map)?)?
     assert (from_env.cookies_from_browser ?? "") == "firefox+basic:Work::Personal"
 }
+
+test "P38 config and env map preset batch-file and update keys" {
+    let args = app.config.parse_text("preset = agent\nbatch-file = targets.txt\nupdate = true\n")?
+    assert args.len() == 3
+    assert args[0] == "--preset=agent"
+    assert args[1] == "--batch-file=targets.txt"
+    assert args[2] == "--update"
+    let opts = app.options.parse(args)?
+    assert opts.json && !opts.progress && opts.update
+    assert opts.batch_files.len() == 1
+    assert opts.batch_files[0] == "targets.txt"
+    let disabled = app.options.parse(app.config.parse_text("update = false\n")?)?
+    assert !disabled.update
+    let env = env([
+        ("YT_BLOOD_PRESET", "best"),
+        ("YT_BLOOD_BATCH_FILE", "list.txt"),
+        ("YT_BLOOD_UPDATE", "true"),
+    ])
+    let env_args = app.config.env_args(env)?
+    let env_opts = app.options.parse(env_args)?
+    assert (env_opts.format ?? "") == "best"
+    assert env_opts.update
+    assert env_opts.batch_files.len() == 1
+    assert env_opts.batch_files[0] == "list.txt"
+}

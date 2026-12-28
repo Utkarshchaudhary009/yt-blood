@@ -72,6 +72,8 @@ priv fn push_bool(mut out: Vec<str>, key: str, value: bool) {
         out.push(if value { "--simulate" } else { "--no-simulate" })
     } else if key == "prefer-auto" {
         out.push(if value { "--prefer-auto" } else { "--no-prefer-auto" })
+    } else if key == "update" {
+        out.push(if value { "--update" } else { "--no-update" })
     }
 }
 
@@ -162,6 +164,14 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("--transcript-format=${value}")
         return
     }
+    if key == "preset" {
+        out.push("--preset=${value}")
+        return
+    }
+    if key == "batch-file" {
+        out.push("--batch-file=${value}")
+        return
+    }
     if key == "force-ip" {
         let family = lower_text(value)
         if family == "any" {
@@ -197,7 +207,7 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         return
     }
     if key == "progress" || key == "check-certificates" || key == "json" || key == "quiet" || key == "verbose" || key == "geo-bypass"
-        || key == "dump-json" || key == "simulate" || key == "prefer-auto" {
+        || key == "dump-json" || key == "simulate" || key == "prefer-auto" || key == "update" {
         if parse_bool(value) is .Some(flag_value) {
             push_bool(mut out, key, flag_value)
             return
@@ -270,6 +280,8 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     push_env_string(env, "YT_BLOOD_LANG", "--lang", mut out)?
     push_env_string(env, "YT_BLOOD_TRANSLATE", "--translate", mut out)?
     push_env_string(env, "YT_BLOOD_TRANSCRIPT_FORMAT", "--transcript-format", mut out)?
+    push_env_string(env, "YT_BLOOD_PRESET", "--preset", mut out)?
+    push_env_string(env, "YT_BLOOD_BATCH_FILE", "--batch-file", mut out)?
     let ints = [
         ("YT_BLOOD_RETRIES", "--retries"),
         ("YT_BLOOD_TIMEOUT", "--timeout"),
@@ -295,6 +307,7 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     env_bool(env, "YT_BLOOD_DUMP_JSON", "dump-json", mut out)?
     env_bool(env, "YT_BLOOD_SIMULATE", "simulate", mut out)?
     env_bool(env, "YT_BLOOD_PREFER_AUTO", "prefer-auto", mut out)?
+    env_bool(env, "YT_BLOOD_UPDATE", "update", mut out)?
     if env.get("YT_BLOOD_FORCE_IP") is .Some(raw) {
         let value = lower_text(raw.trim())
         if value == "any" {

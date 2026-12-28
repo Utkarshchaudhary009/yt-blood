@@ -10,6 +10,7 @@ pub enum Category {
     Download
     Transcript
     Postprocess
+    Update
     Internal
 }
 
@@ -44,6 +45,7 @@ pub fn code_name(category: Category) -> str {
         .Download => "download_error",
         .Transcript => "transcript_error",
         .Postprocess => "postprocess_error",
+        .Update => "update_error",
         .Internal => "internal_error",
     }
 }
@@ -58,6 +60,7 @@ pub fn category_name(category: Category) -> str {
         .Download => "download",
         .Transcript => "transcript",
         .Postprocess => "postprocess",
+        .Update => "update",
         .Internal => "internal",
     }
 }
@@ -73,6 +76,7 @@ pub fn exit_code(err: AppError) -> u8 {
         .Download => 1,
         .Transcript => 1,
         .Postprocess => 1,
+        .Update => 1,
     }
 }
 

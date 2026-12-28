@@ -1,0 +1,34 @@
+namespace app.update_tests
+
+priv fn update_error(requested: bool, has_inputs: bool) -> Option<app.update.UpdateErrorKind> {
+    try {
+        app.update.check_self_update(app.update.UpdateRequest { requested, has_inputs })?
+        Option<app.update.UpdateErrorKind>.None
+    } catch {
+        e => Option<app.update.UpdateErrorKind>.Some(e.kind),
+    }
+}
+
+test "P38 update boundary reports refusal without side effects" {
+    assert !app.update.self_update_supported()
+    assert update_error(false, false).is_none()
+    assert update_error(false, true).is_none()
+    assert update_error(true, false) == .Some(.Unsupported)
+    assert update_error(true, true) == .Some(.UnexpectedInputs)
+    let message = try {
+        app.update.check_self_update(app.update.UpdateRequest { requested: true, has_inputs: false })?
+        ""
+    } catch {
+        e => e.message,
+    }
+    assert message == app.update.UPDATE_REFUSAL
+    assert message.contains("no files were written")
+    assert message.contains("no network request was made")
+    let combined = try {
+        app.update.check_self_update(app.update.UpdateRequest { requested: true, has_inputs: true })?
+        ""
+    } catch {
+        e => e.message,
+    }
+    assert combined.contains("cannot be combined")
+}

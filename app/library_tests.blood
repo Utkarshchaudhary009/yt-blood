@@ -1,0 +1,150 @@
+namespace app.library_tests
+
+priv fn library_error_kind(args: Vec<str>, batch_texts: Vec<str>) -> Option<app.library.LibraryErrorKind> needs { std.sys.Fs } {
+    try {
+        let _ = app.library.plan_request(args, batch_texts)?
+        Option<app.library.LibraryErrorKind>.None
+    } catch {
+        e => Option<app.library.LibraryErrorKind>.Some(e.kind),
+    }
+}
+
+test "P38 library info exposes stable package and automation surface" {
+    let info = app.library.info()
+    assert info.name == "yt-blood"
+    assert info.version == "0.1.0"
+    assert info.commands.len() == 3
+    assert info.commands[0] == "capabilities"
+    assert info.commands[1] == "download"
+    assert info.commands[2] == "transcript"
+    assert info.presets.len() == 5
+    assert info.presets.contains("agent")
+    assert !info.self_update
+    let json = std.json.encode(info)
+    assert json.contains("\"name\":\"yt-blood\"")
+    assert json.contains("\"self_update\":false")
+}
+
+test "P38 library plan normalizes args presets and batch inputs" {
+    provide { std.sys.MemFs } {
+        let batch: Vec<str> = []
+        batch.push("# comment\n\nhttps://example.com/b\n")
+        let cli: Vec<str> = []
+        cli.push("--preset")
+        cli.push("agent")
+        cli.push("dQw4w9WgXcQ")
+        let plan = app.library.plan_request(cli, batch)?
+        assert plan.command == app.options.Command.Download
+        assert plan.json
+        assert !plan.simulate
+        assert plan.targets.len() == 2
+        assert plan.targets[0] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        assert plan.targets[1] == "https://example.com/b"
+
+        let transcript_args: Vec<str> = []
+        transcript_args.push("transcript")
+        transcript_args.push("--simulate")
+        let plan2 = app.library.plan_request(transcript_args, [])?
+        assert plan2.command == app.options.Command.Transcript
+        assert plan2.simulate
+        assert !plan2.json
+        assert plan2.targets.is_empty()
+    }
+}
+
+test "P38 library plan reports argument batch and update errors" {
+    provide { std.sys.MemFs } {
+        let bad_args: Vec<str> = []
+        bad_args.push("--retries=SECRET")
+        let invalid = library_error_kind(bad_args, [])
+        assert invalid == .Some(.InvalidArguments)
+        let update_args: Vec<str> = []
+        update_args.push("--update")
+        assert library_error_kind(update_args, []) == .Some(.Update)
+        let input_args: Vec<str> = []
+        input_args.push("https://example.com/v")
+        assert library_error_kind(input_args, []).is_none()
+        let bad_batch: Vec<str> = []
+        bad_batch.push("not-a-url\n")
+        assert library_error_kind([], bad_batch) == .Some(.Batch)
+        let update_cli: Vec<str> = []
+        update_cli.push("--update")
+        let batch: Vec<str> = []
+        batch.push("https://example.com/v\n")
+        assert library_error_kind(update_cli, batch) == .Some(.InvalidArguments)
+    }
+}
+
+test "P38 library plan loads batch-file args and conflicts with update" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/lib-batch.txt", std.bytes.of_str("# comment\nhttps://example.com/file\n"))?
+        let args: Vec<str> = []
+        args.push("-a")
+        args.push("/lib-batch.txt")
+        args.push("dQw4w9WgXcQ")
+        let extra: Vec<str> = []
+        extra.push("https://example.com/caller\n")
+        let plan = app.library.plan_request(args, extra)?
+        assert plan.targets.len() == 3
+        assert plan.targets[0] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        assert plan.targets[1] == "https://example.com/file"
+        assert plan.targets[2] == "https://example.com/caller"
+
+        let missing: Vec<str> = []
+        missing.push("--batch-file")
+        missing.push("/missing-batch.txt")
+        assert library_error_kind(missing, []) == .Some(.Batch)
+
+        let update_missing: Vec<str> = []
+        update_missing.push("--update")
+        update_missing.push("-a")
+        update_missing.push("/missing-batch.txt")
+        assert library_error_kind(update_missing, []) == .Some(.InvalidArguments)
+    }
+}
+
+test "P38 library offline extraction uses the builtin registry" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/vimeo_success.html")?
+        let media = app.library.extract_offline(
+            "https://vimeo.com/123456789",
+            .Some("text/html"),
+            body,
+        )?
+        assert media.extractor_key == "vimeo"
+        assert media.id == "123456789"
+        assert media.formats.len() >= 1
+
+        let page_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/tiktok_pagination.json")?
+        let page = app.library.extract_page_offline("tiktok", .Some("application/json"), page_body)?
+        assert page.extractor_key == "tiktok"
+        assert page.entries.len() == 2
+        assert page.has_more
+
+        let bad_url = try {
+            let _ = app.library.extract_offline("not-a-url", .None, "")?
+            Option<app.library.LibraryErrorKind>.None
+        } catch {
+            e => Option<app.library.LibraryErrorKind>.Some(e.kind),
+        }
+        assert bad_url == .Some(.InvalidArguments)
+        let bad_extraction = try {
+            let _ = app.library.extract_offline(
+                "https://vimeo.com/123456789",
+                .Some("text/html"),
+                "<html></html>",
+            )?
+            Option<app.library.LibraryErrorKind>.None
+        } catch {
+            e => Option<app.library.LibraryErrorKind>.Some(e.kind),
+        }
+        assert bad_extraction == .Some(.Extraction)
+        let bad_page = try {
+            let _ = app.library.extract_page_offline("unknown", .Some("application/json"), "{}")?
+            Option<app.library.LibraryErrorKind>.None
+        } catch {
+            e => Option<app.library.LibraryErrorKind>.Some(e.kind),
+        }
+        assert bad_page == .Some(.Extraction)
+    }
+}

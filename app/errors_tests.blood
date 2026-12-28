@@ -10,6 +10,7 @@ test "categories map to stable codes exits and names" {
         (.Download, "download_error", "download", 1),
         (.Transcript, "transcript_error", "transcript", 1),
         (.Postprocess, "postprocess_error", "postprocess", 1),
+        (.Update, "update_error", "update", 1),
         (.Internal, "internal_error", "internal", 101),
     ]
     for (cat, code, name, exit) in cases {
@@ -32,6 +33,7 @@ test "make covers each category" {
     assert app.errors.make(.Download, "x").category == .Download
     assert app.errors.make(.Transcript, "x").category == .Transcript
     assert app.errors.make(.Postprocess, "x").category == .Postprocess
+    assert app.errors.make(.Update, "x").category == .Update
     assert app.errors.make(.Internal, "x").category == .Internal
 }
 

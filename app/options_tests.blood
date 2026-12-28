@@ -331,3 +331,38 @@ test "P34 cookies-from-browser option parses explicitly" {
     let missing = expect_error(["--cookies-from-browser"])
     assert missing.kind == .MissingValue
 }
+
+test "P38 batch update aliases and presets parse into typed options" {
+    let defaults = app.options.parse([])?
+    assert defaults.batch_files.is_empty()
+    assert !defaults.update
+    let opts = app.options.parse([
+        "-a", "one.txt",
+        "--batch-file=two.txt",
+        "-U",
+        "--skip-download",
+        "-j",
+        "--no-check-certificate",
+    ])?
+    assert opts.batch_files.len() == 2
+    assert opts.batch_files[0] == "one.txt"
+    assert opts.batch_files[1] == "two.txt"
+    assert opts.update
+    assert opts.simulate && opts.dump_json && !opts.check_certificates
+    let disabled = app.options.parse(["--update", "--no-update"])?
+    assert !disabled.update
+    let preset = app.options.parse(["--preset", "metadata", "dQw4w9WgXcQ"])?
+    assert preset.dump_json && preset.simulate
+    assert preset.targets.len() == 1
+    let duplicate_command = app.options.parse(["transcript", "--preset", "transcript", "dQw4w9WgXcQ"])?
+    assert duplicate_command.command == .Transcript
+    assert duplicate_command.targets.len() == 1
+    assert duplicate_command.targets[0] == "dQw4w9WgXcQ"
+    let duplicate_preset = app.options.parse(["--preset", "transcript", "--preset", "transcript", "dQw4w9WgXcQ"])?
+    assert duplicate_preset.command == .Transcript
+    assert duplicate_preset.targets.len() == 1
+    let bad = expect_error(["--preset", "nope"])
+    assert bad.kind == .InvalidValue
+    assert bad.message.contains("unknown preset")
+    assert !bad.message.contains("nope")
+}

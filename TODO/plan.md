@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: P00-P37 are complete; P38-P39 are pending.
+Status: P00-P38 are complete; P39 is pending.
 
 Every phase is one PR off up-to-date `main`, budgeted at 1 hour or less, and ticks its
 checkbox in the same PR. If a phase exceeds that budget, split it and update this file
@@ -119,5 +119,5 @@ Add packages only when a phase needs them; do not create empty stubs.
 | [x] P35 Plugin and custom extractor boundary | 1h | P17 | Define the Blood-native plugin extension boundary, registration validation, ordering, and failure isolation without adding Python or Node loading. | Tests cover registration, duplicate names, invalid plugin output, and isolated failure. Done when extensions cannot bypass boundary limits or leak secrets. |
 | [x] P36 Extractor wave protocol and wave 1 | 1h | P35 | Define fixture/captured-parity protocol for site extractors and add pilot fixtures for Vimeo, SoundCloud, and Twitter/X, including honest unsupported cases. | Each pilot has success, empty, and malformed fixtures; protocol doc lists capture source and gaps. Done when all pilots pass offline and unsupported paths error clearly. |
 | [x] P37 Extractor wave 2 | 1h | P36 | Add next extractor batch fixtures and implementations for TikTok, Instagram, and Twitch following the wave protocol, with unsupported-path coverage. | Fixture tests cover each site's success, unavailable, malformed, and pagination cases. Done when wave documentation records coverage and remaining gaps. |
-| [ ] P38 Compatibility, batch, library, update | 1h | P01 P17 | Add compatibility aliases/presets, batch input handling, stable library facade with example usage, and explicit self-update behavior/boundaries. | Tests cover alias mapping, batch empty/error lines, library call behavior, and update refusal/error paths. Done when automation surfaces are documented and deterministic. |
+| [x] P38 Compatibility, batch, library, update | 1h | P01 P17 | Add compatibility aliases/presets, batch input handling, stable library facade with example usage, and explicit self-update behavior/boundaries. | Tests cover alias mapping, batch empty/error lines, library call behavior, and update refusal/error paths. Done when automation surfaces are documented and deterministic. |
 | [ ] P39 Final parity, security, docs, release audit | 1h | P01-P38 | Audit product and verification contracts, run the full gate, exercise help on every command, verify README parity gaps, scan for secrets, and confirm decisions log evidence. | All four Blood commands and `git diff --check "$BASE...$HEAD"` pass; parity table matches implemented behavior; no secrets or ignored artifacts are tracked. Done when the release candidate has an honest checklist and no unresolved red checks. |

@@ -6,7 +6,7 @@ pub const EXIT_USAGE: u8 = 2
 pub const EXIT_INTERNAL: u8 = 101
 
 pub fn version() -> str {
-    "0.1.0"
+    app.library.PACKAGE_VERSION.clone()
 }
 
 @derive(Copy, Eq)
@@ -49,6 +49,15 @@ priv struct FeatureCapabilities {
     plugins: bool
 }
 
+@derive(Copy, std.Json)
+priv struct AutomationCapabilities {
+    aliases: bool
+    presets: bool
+    batch_files: bool
+    library: bool
+    self_update: bool
+}
+
 @derive(std.Json)
 priv struct CapabilityReport {
     name: str
@@ -61,6 +70,7 @@ priv struct CapabilityReport {
     global_flags: Vec<str>
     exit_codes: Vec<ExitCodeInfo>
     features: FeatureCapabilities
+    automation: AutomationCapabilities
 }
 
 priv fn capabilities_report() -> CapabilityReport {
@@ -130,6 +140,15 @@ priv fn capabilities_report() -> CapabilityReport {
             "--force-ipv4",
             "-6",
             "--force-ipv6",
+            "--preset",
+            "-a",
+            "--batch-file",
+            "-U",
+            "--update",
+            "--no-update",
+            "--skip-download",
+            "-j",
+            "--no-check-certificate",
         ],
         exit_codes: [
             ExitCodeInfo { code: 0, meaning: "success" },
@@ -149,6 +168,13 @@ priv fn capabilities_report() -> CapabilityReport {
             media_postprocessing: false,
             plugins: false,
         },
+        automation: AutomationCapabilities {
+            aliases: true,
+            presets: true,
+            batch_files: true,
+            library: true,
+            self_update: false,
+        },
     }
 }
 
@@ -157,7 +183,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: metadata projection, print, simulate, and archive helpers (P16); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: metadata projection, print, simulate, and archive helpers (P16); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -234,6 +260,13 @@ Global options:
       --no-prefer-auto       Prefer manual transcript tracks (default)
       --translate LANG       Request transcript translation into LANG
       --transcript-format FMT  Transcript output: text, timestamps, json, srt, vtt
+      --preset NAME          Apply a preset: agent, audio, best, metadata, transcript
+  -a, --batch-file FILE      Read targets from FILE; repeatable (bounded UTF-8 lines, # comments)
+  -U, --update               Request self-update; unsupported, fails without writes or network
+      --no-update            Disable any update request (default)
+
+Compatibility aliases:
+  --skip-download -> --simulate, -j -> --dump-json, --no-check-certificate -> --no-check-certificates
 
 Streams:
   stdout          Single result document, or one JSON error envelope with --json
@@ -246,9 +279,10 @@ Current limits:
   HTTP request options (P10), the bounded HTTP client (P09), browser cookie source parsing (P34), config loading and precedence (P08), target
   normalization (P07), option parsing (P02), the error model (P03), the
   output contract (P04), and metadata projection, print, simulate, and archive
-  helpers (P16) are implemented. Download and transcript pipelines, including
-  extractor wiring for those helpers, are planned phases; see README parity gaps.
-  Invoking them now fails clearly.
+  helpers (P16), and automation surfaces (P38: aliases, presets, batch files,
+  library facade, explicit update refusal) are implemented. Download and
+  transcript pipelines, including extractor wiring for those helpers, are planned
+  phases; see README parity gaps. Invoking them now fails clearly.
 
 Configuration:
   File: --config-location FILE, else $YT_BLOOD_CONFIG_LOCATION, else
@@ -261,7 +295,8 @@ Configuration:
         downloader-args (repeatable), http-chunk-size, concurrent-fragments, cookies, cookies-from-browser, proxy,
         retries, timeout, max-redirects, max-filesize, progress, check-certificates, geo-bypass,
         geo-bypass-country, geo-bypass-ip-block, force-ip, json, dump-json,
-        simulate, quiet, verbose, lang, prefer-auto, translate, transcript-format.
+        simulate, quiet, verbose, lang, prefer-auto, translate, transcript-format,
+        preset, batch-file, update.
         Booleans accept true/false.
   Env:   YT_BLOOD_<KEY> (for example YT_BLOOD_RETRIES or YT_BLOOD_HEADER)
         overrides the file; CLI flags override both. Secrets are redacted.
@@ -353,9 +388,14 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn args_json_hint(args: Vec<str>) -> bool {
+    let scan: Vec<str> = try {
+        app.compat.expand(args)?
+    } catch {
+        app.compat.CompatError { .. } => args.clone(),
+    }
     let json = false
     let after_separator = false
-    for arg in args {
+    for arg in scan {
         if after_separator {
             continue
         }
@@ -469,6 +509,15 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
     } catch {
         app.options.ParseError { message, .. } => return config_error(message, cli.json),
     }
+    let update_inputs = !opts.targets.is_empty() || !opts.batch_files.is_empty()
+    try {
+        app.update.check_self_update(app.update.UpdateRequest { requested: opts.update, has_inputs: update_inputs })?
+    } catch {
+        e => match e.kind {
+            .UnexpectedInputs => return usage_error(e.message, opts.json),
+            .Unsupported => return emit_error(app.errors.make(.Update, e.message), opts.json),
+        },
+    }
     let print_index: u64 = 0
     while print_index < opts.print_templates.len() {
         try {
@@ -487,9 +536,21 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
         }
     }
 
+    let batch_texts = try {
+        app.batch.load_batch_texts(opts.batch_files)?
+    } catch {
+        e => return usage_error(e.message, opts.json),
+    }
+    let batch_entries = try {
+        app.batch.parse_batch_texts(batch_texts)?
+    } catch {
+        e => return usage_error(e.message, opts.json),
+    }
+    let targets = app.batch.collect_targets(opts.targets, batch_entries)
+
     match opts.command {
         .Capabilities => {
-            if !opts.targets.is_empty() {
+            if !targets.is_empty() {
                 return usage_error("unexpected argument for capabilities", opts.json)
             }
             if opts.json {
@@ -498,7 +559,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
             write_stdout(capabilities_human())
         },
         .Transcript => {
-            if opts.targets.is_empty() {
+            if targets.is_empty() {
                 return usage_error("transcript requires at least one URL or ID", opts.json)
             }
             try {
@@ -526,14 +587,14 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
                 e => return usage_error(e.message, opts.json),
             }
             try {
-                let _ = app.targets.normalize_all(opts.targets)?
+                let _ = app.targets.normalize_all(targets)?
             } catch {
                 e => return usage_error(app.targets.error_message(e), opts.json),
             }
             gap_error("transcript live extraction is not wired yet (P23-P26 library complete)", .Transcript, opts.json)
         },
         .Download => {
-            if opts.targets.is_empty() {
+            if targets.is_empty() {
                 return usage_error("no URL provided", opts.json)
             }
             try {
@@ -564,7 +625,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
                 e => return usage_error(e.message, opts.json),
             }
             try {
-                let _ = app.targets.normalize_all(opts.targets)?
+                let _ = app.targets.normalize_all(targets)?
             } catch {
                 e => return usage_error(app.targets.error_message(e), opts.json),
             }
