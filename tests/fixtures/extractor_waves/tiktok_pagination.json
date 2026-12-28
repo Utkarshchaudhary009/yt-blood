@@ -1,0 +1,18 @@
+{
+  "itemList": [
+    {
+      "id": "7123456789012345678",
+      "desc": "Demo TikTok pagination one",
+      "author": {"uniqueId": "demo"},
+      "video": {"playAddr": "https://cdn.example/tiktok/page-one.mp4"}
+    },
+    {
+      "id": "7123456789012345679",
+      "desc": "Demo TikTok pagination two",
+      "author": {"uniqueId": "demo"},
+      "video": {"playAddr": "https://cdn.example/tiktok/page-two.mp4"}
+    }
+  ],
+  "cursor": "cursor-tiktok-2",
+  "hasMore": true
+}

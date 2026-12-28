@@ -47,12 +47,24 @@ priv fn wave_extract_error(url: str, content_type: Option<str>, body: str) -> Op
     }
 }
 
+priv fn wave_page_error(key: str, content_type: Option<str>, body: str) -> Option<WaveError> {
+    try {
+        let _ = extract_page_list(key, content_type, body)?
+        Option<WaveError>.None
+    } catch {
+        e => Option<WaveError>.Some(WaveError { kind: e.kind, message: e.message.clone() }),
+    }
+}
+
 test "extractor wave registers site extractors ahead of generic routing" {
     let registry = builtin_registry()
-    assert registry.extractors.len() == 4
+    assert registry.extractors.len() == 7
     let has_vimeo = false
     let has_soundcloud = false
     let has_twitter = false
+    let has_tiktok = false
+    let has_instagram = false
+    let has_twitch = false
     let i: u64 = 0
     while i < registry.extractors.len() {
         let key = registry.extractors[i].key
@@ -65,17 +77,32 @@ test "extractor wave registers site extractors ahead of generic routing" {
         } else if key == "twitter" {
             has_twitter = true
             assert registry.extractors[i].priority == 10
+        } else if key == "tiktok" {
+            has_tiktok = true
+            assert registry.extractors[i].priority == 10
+        } else if key == "instagram" {
+            has_instagram = true
+            assert registry.extractors[i].priority == 10
+        } else if key == "twitch" {
+            has_twitch = true
+            assert registry.extractors[i].priority == 10
         }
         i += 1
     }
     assert has_vimeo
     assert has_soundcloud
     assert has_twitter
+    assert has_tiktok
+    assert has_instagram
+    assert has_twitch
     assert route(registry, wave_target("https://vimeo.com/123456789"))?.key == "vimeo"
     assert route(registry, wave_target("https://player.vimeo.com/video/123456789"))?.key == "vimeo"
     assert route(registry, wave_target("https://soundcloud.com/demo-artist/demo-track"))?.key == "soundcloud"
     assert route(registry, wave_target("https://x.com/demo/status/1234567890123456789"))?.key == "twitter"
     assert route(registry, wave_target("https://twitter.com/demo/status/1234567890123456789"))?.key == "twitter"
+    assert route(registry, wave_target("https://www.tiktok.com/@demo/video/7123456789012345678"))?.key == "tiktok"
+    assert route(registry, wave_target("https://www.instagram.com/reel/DemoCode1/"))?.key == "instagram"
+    assert route(registry, wave_target("https://www.twitch.tv/demo/clip/DemoClipSlug"))?.key == "twitch"
     assert route(registry, wave_target("https://example.com/watch/demo.mp4"))?.key == "generic"
 }
 
@@ -301,5 +328,415 @@ test "extractor wave twitter pilot reports empty, malformed, and unsupported fix
             empty_body,
         ))
         assert unsupported_id.kind == .UnsupportedUrl
+    }
+}
+
+test "extractor wave tiktok pilot extracts formats and pagination offline" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/tiktok_success.html")?
+        let media = wave_extract_media(
+            "https://www.tiktok.com/@demo/video/7123456789012345678",
+            .Some("text/html; charset=utf-8"),
+            body,
+        )?
+        assert media.extractor_key == "tiktok"
+        assert media.extractor == "TikTok"
+        assert media.id == "7123456789012345678"
+        assert media.title == .Some("Demo TikTok clip")
+        assert media.uploader == .Some("Demo Creator")
+        assert media.duration == .Some(21)
+        assert media.description == .Some("Demo TikTok clip")
+        assert media.thumbnail_url == .Some("https://cdn.example/tiktok/thumb.jpg")
+        assert media.webpage_url == "https://www.tiktok.com/@demo/video/7123456789012345678"
+        assert media.formats.len() == 3
+        assert media.formats[0].format_id == "bitrate-1"
+        assert media.formats[0].url == "https://cdn.example/tiktok/1080.mp4"
+        assert media.formats[0].ext == .Some("mp4")
+        assert media.formats[0].protocol == "https"
+        assert media.formats[0].mime_type == .Some("video/mp4")
+        assert media.formats[0].width == .Some(1080)
+        assert media.formats[0].height == .Some(1920)
+        assert media.formats[1].format_id == "bitrate-2"
+        assert media.formats[1].url == "https://cdn.example/tiktok/720.mp4"
+        assert media.formats[1].width == .Some(720)
+        assert media.formats[1].height == .Some(1280)
+        assert media.formats[2].format_id == "fallback-3"
+        assert media.formats[2].url == "https://cdn.example/tiktok/play.mp4"
+
+        let page_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/tiktok_pagination.json")?
+        let page = extract_page_list("tiktok", .Some("application/json"), page_body)?
+        assert page.extractor_key == "tiktok"
+        assert page.extractor == "TikTok"
+        assert page.entries.len() == 2
+        assert page.entries[0].id == "7123456789012345678"
+        assert page.entries[0].url == .Some("https://www.tiktok.com/@demo/video/7123456789012345678")
+        assert page.entries[0].title == .Some("Demo TikTok pagination one")
+        assert page.entries[1].id == "7123456789012345679"
+        assert page.next_cursor == .Some("cursor-tiktok-2")
+        assert page.has_more
+
+        let bad_handle_page = extract_page_list(
+            "tiktok",
+            .Some("application/json"),
+            "{\"itemList\":[{\"id\":\"1\",\"desc\":\"x\",\"author\":{\"uniqueId\":\"bad/handle\"}}],\"hasMore\":false}",
+        )?
+        assert bad_handle_page.entries.len() == 1
+        assert bad_handle_page.entries[0].url == Option<str>.None
+    }
+}
+
+test "extractor wave tiktok pilot reports unavailable, malformed, unsupported, and pagination errors" {
+    provide { std.sys.Host } {
+        let success_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/tiktok_success.html")?
+        let empty_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/tiktok_empty.html")?
+        let empty = wave_require_error(wave_extract_error(
+            "https://www.tiktok.com/@demo/video/7123456789012345678",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert empty.kind == .NoMedia
+        assert empty.message.contains("TikTok video is unavailable")
+
+        let malformed_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/tiktok_malformed.html")?
+        let malformed = wave_require_error(wave_extract_error(
+            "https://www.tiktok.com/@demo/video/7123456789012345678",
+            .Some("text/html"),
+            malformed_body,
+        ))
+        assert malformed.kind == .InvalidHtml
+        assert malformed.message.contains("TikTok page data")
+
+        let unsupported = wave_require_error(wave_extract_error(
+            "https://www.tiktok.com/@demo",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert unsupported.kind == .UnsupportedUrl
+        assert unsupported.message.contains("video")
+
+        let bad_type = wave_require_error(wave_extract_error(
+            "https://www.tiktok.com/@demo/video/7123456789012345678",
+            .Some("application/json"),
+            success_body,
+        ))
+        assert bad_type.kind == .InvalidContentType
+
+        let page_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/tiktok_pagination.json")?
+        let bad_page_type = wave_require_error(wave_page_error("tiktok", .Some("text/html"), page_body))
+        assert bad_page_type.kind == .InvalidContentType
+        let malformed_page = wave_require_error(wave_page_error("tiktok", .Some("application/json"), "{\"itemList\":"))
+        assert malformed_page.kind == .InvalidHtml
+        assert malformed_page.message.contains("TikTok API")
+        let missing_page_list = wave_require_error(wave_page_error("tiktok", .Some("application/json"), "{\"hasMore\":false}"))
+        assert missing_page_list.kind == .InvalidMetadata
+        assert missing_page_list.message.contains("itemList")
+        let wrong_has_more = wave_require_error(wave_page_error(
+            "tiktok",
+            .Some("application/json"),
+            "{\"itemList\":[],\"hasMore\":\"yes\"}",
+        ))
+        assert wrong_has_more.kind == .InvalidMetadata
+        assert wrong_has_more.message.contains("hasMore")
+        let bad_id = wave_require_error(wave_page_error(
+            "tiktok",
+            .Some("application/json"),
+            "{\"itemList\":[{\"id\":\"1/2\",\"desc\":\"x\"}],\"hasMore\":false}",
+        ))
+        assert bad_id.kind == .InvalidMetadata
+        assert bad_id.message.contains("numeric")
+        let missing_cursor = wave_require_error(wave_page_error(
+            "tiktok",
+            .Some("application/json"),
+            "{\"itemList\":[{\"id\":\"1\",\"desc\":\"x\"}],\"hasMore\":true}",
+        ))
+        assert missing_cursor.kind == .InvalidMetadata
+        assert missing_cursor.message.contains("next_cursor")
+    }
+}
+
+test "extractor wave instagram pilot extracts formats and pagination offline" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/instagram_success.html")?
+        let media = wave_extract_media(
+            "https://www.instagram.com/reel/DemoCode1/",
+            .Some("text/html; charset=utf-8"),
+            body,
+        )?
+        assert media.extractor_key == "instagram"
+        assert media.extractor == "Instagram"
+        assert media.id == "32109876543210987"
+        assert media.title == .Some("Demo Instagram clip")
+        assert media.uploader == .Some("demo.creator")
+        assert media.duration == .Some(21)
+        assert media.description == .Some("Demo Instagram clip")
+        assert media.thumbnail_url == .Some("https://cdn.example/instagram/thumb.jpg")
+        assert media.webpage_url == "https://www.instagram.com/reel/DemoCode1/"
+        assert media.formats.len() == 2
+        assert media.formats[0].format_id == "video-1"
+        assert media.formats[0].url == "https://cdn.example/instagram/1080.mp4"
+        assert media.formats[0].ext == .Some("mp4")
+        assert media.formats[0].protocol == "https"
+        assert media.formats[0].mime_type == .Some("video/mp4")
+        assert media.formats[0].width == .Some(1080)
+        assert media.formats[0].height == .Some(1920)
+        assert media.formats[1].format_id == "video-2"
+        assert media.formats[1].url == "https://cdn.example/instagram/720.mp4"
+        assert media.formats[1].width == .Some(720)
+        assert media.formats[1].height == .Some(1280)
+
+        let page_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/instagram_pagination.json")?
+        let page = extract_page_list("instagram", .Some("application/json"), page_body)?
+        assert page.extractor_key == "instagram"
+        assert page.extractor == "Instagram"
+        assert page.entries.len() == 2
+        assert page.entries[0].id == "32109876543210987"
+        assert page.entries[0].url == .Some("https://www.instagram.com/p/DemoP1/")
+        assert page.entries[0].title == .Some("Demo Instagram pagination one")
+        assert page.entries[1].id == "32109876543210988"
+        assert page.entries[1].url == .Some("https://www.instagram.com/p/DemoP2/")
+        assert page.next_cursor == .Some("cursor-instagram-2")
+        assert page.has_more
+    }
+}
+
+test "extractor wave instagram pilot reports unavailable, malformed, unsupported, and pagination errors" {
+    provide { std.sys.Host } {
+        let success_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/instagram_success.html")?
+        let empty_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/instagram_empty.html")?
+        let empty = wave_require_error(wave_extract_error(
+            "https://www.instagram.com/p/EmptyCode1/",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert empty.kind == .NoMedia
+        assert empty.message.contains("Instagram post has no video media")
+
+        let malformed_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/instagram_malformed.html")?
+        let malformed = wave_require_error(wave_extract_error(
+            "https://www.instagram.com/p/DemoCode1/",
+            .Some("text/html"),
+            malformed_body,
+        ))
+        assert malformed.kind == .InvalidHtml
+        assert malformed.message.contains("Instagram page data")
+
+        let unsupported = wave_require_error(wave_extract_error(
+            "https://www.instagram.com/demo.creator/",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert unsupported.kind == .UnsupportedUrl
+        assert unsupported.message.contains("shortcode")
+
+        let bad_type = wave_require_error(wave_extract_error(
+            "https://www.instagram.com/p/DemoCode1/",
+            .Some("application/json"),
+            success_body,
+        ))
+        assert bad_type.kind == .InvalidContentType
+
+        let page_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/instagram_pagination.json")?
+        let bad_page_type = wave_require_error(wave_page_error("instagram", .Some("text/html"), page_body))
+        assert bad_page_type.kind == .InvalidContentType
+        let malformed_page = wave_require_error(wave_page_error("instagram", .Some("application/json"), "{\"data\":"))
+        assert malformed_page.kind == .InvalidHtml
+        assert malformed_page.message.contains("Instagram API")
+        let missing_edges = wave_require_error(wave_page_error("instagram", .Some("application/json"), "{\"data\":{}}"))
+        assert missing_edges.kind == .InvalidMetadata
+        assert missing_edges.message.contains("timeline edges")
+        let bad_page_info = wave_require_error(wave_page_error(
+            "instagram",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"edge_owner_to_timeline_media\":{\"edges\":[],\"page_info\":[]}}}}",
+        ))
+        assert bad_page_info.kind == .InvalidMetadata
+        assert bad_page_info.message.contains("page_info")
+        let bad_cursor = wave_require_error(wave_page_error(
+            "instagram",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"edge_owner_to_timeline_media\":{\"edges\":[],\"page_info\":{\"end_cursor\":123,\"has_next_page\":true}}}}}",
+        ))
+        assert bad_cursor.kind == .InvalidMetadata
+        assert bad_cursor.message.contains("end_cursor")
+        let bad_more = wave_require_error(wave_page_error(
+            "instagram",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"edge_owner_to_timeline_media\":{\"edges\":[],\"page_info\":{\"end_cursor\":\"c\",\"has_next_page\":\"yes\"}}}}}",
+        ))
+        assert bad_more.kind == .InvalidMetadata
+        assert bad_more.message.contains("has_next_page")
+        let missing_cursor = wave_require_error(wave_page_error(
+            "instagram",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"edge_owner_to_timeline_media\":{\"edges\":[{\"node\":{\"id\":\"1\",\"shortcode\":\"abc\"}}],\"page_info\":{\"has_next_page\":true}}}}}",
+        ))
+        assert missing_cursor.kind == .InvalidMetadata
+        assert missing_cursor.message.contains("next_cursor")
+    }
+}
+
+test "extractor wave twitch pilot extracts clip formats and pagination offline" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/twitch_success.json")?
+        let media = wave_extract_media(
+            "https://www.twitch.tv/demo/clip/DemoClipSlug",
+            .Some("application/json"),
+            body,
+        )?
+        assert media.extractor_key == "twitch"
+        assert media.extractor == "Twitch"
+        assert media.id == "DemoClipId"
+        assert media.title == .Some("Demo Twitch clip")
+        assert media.uploader == .Some("Demo Streamer")
+        assert media.duration == .Some(21)
+        assert media.thumbnail_url == .Some("https://cdn.example/twitch/thumb.jpg")
+        assert media.webpage_url == "https://www.twitch.tv/demo/clip/DemoClipSlug"
+        assert media.formats.len() == 2
+        assert media.formats[0].format_id == "quality-1"
+        assert media.formats[0].url == "https://cdn.example/twitch/1080.mp4"
+        assert media.formats[0].ext == .Some("mp4")
+        assert media.formats[0].protocol == "https"
+        assert media.formats[0].mime_type == .Some("video/mp4")
+        assert media.formats[1].format_id == "quality-2"
+        assert media.formats[1].url == "https://cdn.example/twitch/720.mp4"
+
+        let media_no_type = wave_extract_media(
+            "https://www.twitch.tv/demo/clip/DemoClipSlug",
+            Option<str>.None,
+            body,
+        )?
+        assert media_no_type.id == "DemoClipId"
+        assert media_no_type.formats.len() == 2
+
+        let page_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/twitch_pagination.json")?
+        let page = extract_page_list("twitch", .Some("application/json"), page_body)?
+        assert page.extractor_key == "twitch"
+        assert page.extractor == "Twitch"
+        assert page.entries.len() == 2
+        assert page.entries[0].id == "111"
+        assert page.entries[0].url == .Some("https://www.twitch.tv/videos/111")
+        assert page.entries[0].title == .Some("Demo Twitch VOD one")
+        assert page.entries[1].id == "112"
+        assert page.entries[1].title == .Some("Demo Twitch VOD two")
+        assert page.next_cursor == .Some("cursor-twitch-2")
+        assert page.has_more
+
+        let clips_page = extract_page_list(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"clips\":{\"edges\":[{\"node\":{\"id\":\"ClipId1\",\"title\":\"Demo clip page\"}}],\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"\"}}}}}",
+        )?
+        assert clips_page.entries.len() == 1
+        assert clips_page.entries[0].id == "ClipId1"
+        assert clips_page.entries[0].url == Option<str>.None
+
+        let videos_without_url = extract_page_list(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[{\"node\":{\"id\":\"222\",\"title\":\"Demo VOD without url\"}}],\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"\"}}}}}",
+        )?
+        assert videos_without_url.entries.len() == 1
+        assert videos_without_url.entries[0].url == .Some("https://www.twitch.tv/videos/222")
+
+        let invalid_vod_id = extract_page_list(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[{\"node\":{\"id\":\"123/456\",\"title\":\"Demo bad VOD id\"}}],\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"\"}}}}}",
+        )?
+        assert invalid_vod_id.entries.len() == 1
+        assert invalid_vod_id.entries[0].id == "123/456"
+        assert invalid_vod_id.entries[0].url == Option<str>.None
+    }
+}
+
+test "extractor wave twitch pilot reports unavailable, malformed, unsupported, and pagination errors" {
+    provide { std.sys.Host } {
+        let success_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/twitch_success.json")?
+        let empty_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/twitch_empty.json")?
+        let empty = wave_require_error(wave_extract_error(
+            "https://www.twitch.tv/demo/clip/DemoClipSlug",
+            .Some("application/json"),
+            empty_body,
+        ))
+        assert empty.kind == .NoMedia
+        assert empty.message.contains("Twitch clip is unavailable")
+
+        let malformed_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/twitch_malformed.json")?
+        let malformed = wave_require_error(wave_extract_error(
+            "https://www.twitch.tv/demo/clip/DemoClipSlug",
+            .Some("application/json"),
+            malformed_body,
+        ))
+        assert malformed.kind == .InvalidHtml
+        assert malformed.message.contains("Twitch GraphQL")
+
+        let html_page = wave_require_error(wave_extract_error(
+            "https://www.twitch.tv/demo/clip/DemoClipSlug",
+            .Some("text/html"),
+            success_body,
+        ))
+        assert html_page.kind == .NoMedia
+        assert html_page.message.contains("GraphQL")
+
+        let bad_content_type = wave_require_error(wave_extract_error(
+            "https://www.twitch.tv/demo/clip/DemoClipSlug",
+            .Some("text/plain"),
+            "{\"data\":{}}",
+        ))
+        assert bad_content_type.kind == .InvalidContentType
+
+        let unsupported = wave_require_error(wave_extract_error(
+            "https://www.twitch.tv/directory",
+            .Some("application/json"),
+            empty_body,
+        ))
+        assert unsupported.kind == .UnsupportedUrl
+        assert unsupported.message.contains("clip")
+
+        let vod_gap = wave_require_error(wave_extract_error(
+            "https://www.twitch.tv/videos/123456789",
+            .Some("application/json"),
+            success_body,
+        ))
+        assert vod_gap.kind == .NoMedia
+        assert vod_gap.message.contains("VOD")
+
+        let page_body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/twitch_pagination.json")?
+        let bad_page_type = wave_require_error(wave_page_error("twitch", .Some("text/html"), page_body))
+        assert bad_page_type.kind == .InvalidContentType
+        let malformed_page = wave_require_error(wave_page_error("twitch", .Some("application/json"), "{\"data\":"))
+        assert malformed_page.kind == .InvalidHtml
+        assert malformed_page.message.contains("Twitch API")
+        let missing_connection = wave_require_error(wave_page_error("twitch", .Some("application/json"), "{\"data\":{\"user\":{}}}"))
+        assert missing_connection.kind == .InvalidMetadata
+        assert missing_connection.message.contains("user videos")
+        let bad_page_info = wave_require_error(wave_page_error(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[],\"pageInfo\":\"bad\"}}}}",
+        ))
+        assert bad_page_info.kind == .InvalidMetadata
+        assert bad_page_info.message.contains("pageInfo")
+        let bad_cursor = wave_require_error(wave_page_error(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[],\"pageInfo\":{\"endCursor\":5,\"hasNextPage\":true}}}}}",
+        ))
+        assert bad_cursor.kind == .InvalidMetadata
+        assert bad_cursor.message.contains("endCursor")
+        let bad_more = wave_require_error(wave_page_error(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[],\"pageInfo\":{\"endCursor\":\"c\",\"hasNextPage\":\"yes\"}}}}}",
+        ))
+        assert bad_more.kind == .InvalidMetadata
+        assert bad_more.message.contains("hasNextPage")
+        let missing_cursor = wave_require_error(wave_page_error(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[{\"node\":{\"id\":\"333\"}}],\"pageInfo\":{\"hasNextPage\":true}}}}}",
+        ))
+        assert missing_cursor.kind == .InvalidMetadata
+        assert missing_cursor.message.contains("next_cursor")
     }
 }

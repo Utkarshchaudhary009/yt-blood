@@ -1,0 +1,35 @@
+{
+  "data": {
+    "user": {
+      "id": "123",
+      "videos": {
+        "edges": [
+          {
+            "cursor": "c1",
+            "node": {
+              "id": "111",
+              "title": "Demo Twitch VOD one",
+              "lengthSeconds": 120,
+              "publishedAt": "2023-11-14T22:13:20Z",
+              "url": "https://www.twitch.tv/videos/111"
+            }
+          },
+          {
+            "cursor": "c2",
+            "node": {
+              "id": "112",
+              "title": "Demo Twitch VOD two",
+              "lengthSeconds": 60,
+              "publishedAt": "2023-11-15T22:13:20Z",
+              "url": "https://www.twitch.tv/videos/112"
+            }
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": true,
+          "endCursor": "cursor-twitch-2"
+        }
+      }
+    }
+  }
+}

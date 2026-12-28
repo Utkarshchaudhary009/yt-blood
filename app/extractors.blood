@@ -2894,12 +2894,1230 @@ priv fn twitter_extractor() -> Extractor {
     }
 }
 
+@derive(Eq, Show)
+pub struct ExtractedPageEntry {
+    pub id: str
+    pub url: Option<str> = .None
+    pub title: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ExtractedPage {
+    pub extractor_key: str
+    pub extractor: str
+    pub entries: Vec<ExtractedPageEntry>
+    pub next_cursor: Option<str> = .None
+    pub has_more: bool = false
+}
+
+pub const MAX_PAGE_ENTRIES: u64 = 100
+pub const MAX_CURSOR_BYTES: u64 = 512
+
+priv fn json_field3(value: std.json.Value, a: str, b: str, c: str) -> Option<std.json.Value> {
+    match json_field2(value, a, b) {
+        .Some(found) => json_field(found, c),
+        .None => .None,
+    }
+}
+
+priv fn json_find_key(value: std.json.Value, key: str, depth: u64) -> Option<std.json.Value> {
+    if depth == 0 {
+        return .None
+    }
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1
+            }
+            let j: u64 = 0
+            while j < values.len() {
+                let found = json_find_key(values[j].clone(), key, depth - 1)
+                if found is .Some(node) {
+                    return .Some(node.clone())
+                }
+                j += 1
+            }
+            Option<std.json.Value>.None
+        },
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let found = json_find_key(items[i].clone(), key, depth - 1)
+                if found is .Some(node) {
+                    return .Some(node.clone())
+                }
+                i += 1
+            }
+            Option<std.json.Value>.None
+        },
+        _ => Option<std.json.Value>.None,
+    }
+}
+
+priv fn contains_text(values: Vec<str>, needle: str) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn positive_dimension(value: Option<u64>) -> Option<u64> {
+    match value {
+        .Some(found) => if found > 0 && found <= MAX_DIMENSION {
+            Option<u64>.Some(found)
+        } else {
+            Option<u64>.None
+        },
+        .None => Option<u64>.None,
+    }
+}
+
+priv fn is_json_content_type(value: Option<str>) -> bool {
+    if value is .None {
+        return false
+    }
+    let raw = (value ?? "").trim().clone()
+    if raw.is_empty() {
+        return false
+    }
+    let end = match find_byte_from(raw, 0, ';') {
+        .Some(found) => found,
+        .None => raw.len(),
+    }
+    let base = ascii_lower(raw[..end].trim())
+    base == "application/json" || base == "text/json" || base.ends_with("+json")
+}
+
+priv fn require_json_input(input: ExtractionInput, label: str) -> () fails { ExtractError } {
+    if input.body.len() > MAX_HTML_BYTES {
+        fail extract_error(.ContentTooLarge, "${label} response exceeds ${MAX_HTML_BYTES} bytes")
+    }
+    match input.content_type {
+        .Some(_) => if !is_json_content_type(input.content_type) {
+            fail extract_error(.InvalidContentType, "${label} response content type is not JSON")
+        },
+        .None => {},
+    }
+    if input.body.trim().is_empty() {
+        fail extract_error(.InvalidHtml, "${label} response body is empty")
+    }
+}
+
+priv fn embedded_script_json_by_id(body: str, script_id: str, label: str) -> Option<str> fails { ExtractError } {
+    let marker = "id=\"${script_id}\""
+    let pos = match find_literal(body, 0, marker) {
+        .Some(found) => found,
+        .None => return Option<str>.None,
+    }
+    let open = match find_byte_from(body, pos + marker.len(), '>') {
+        .Some(found) => found,
+        .None => fail extract_error(.InvalidHtml, "malformed ${label} script tag"),
+    }
+    let close = match find_literal(body, open + 1, "</script>") {
+        .Some(found) => found,
+        .None => fail extract_error(.InvalidHtml, "malformed ${label} script tag"),
+    }
+    let raw = body[open + 1..close].trim().clone()
+    if raw.is_empty() {
+        fail extract_error(.InvalidHtml, "empty ${label} script payload")
+    }
+    Option<str>.Some(raw)
+}
+
+priv fn embedded_sjs_media(body: str, label: str) -> Option<std.json.Value> fails { ExtractError } {
+    let found: Option<std.json.Value> = .None
+    let cursor: u64 = 0
+    while cursor < body.len() {
+        let tag = match find_literal(body, cursor, "<script") {
+            .Some(found) => found,
+            .None => return found,
+        }
+        let tag_end = match find_byte_from(body, tag, '>') {
+            .Some(found) => found,
+            .None => fail extract_error(.InvalidHtml, "malformed ${label} script tag"),
+        }
+        let header = body[tag..tag_end + 1]
+        let is_sjs = ascii_lower(header).contains("data-sjs")
+        let close = match find_literal(body, tag_end + 1, "</script>") {
+            .Some(found) => found,
+            .None => {
+                if is_sjs {
+                    fail extract_error(.InvalidHtml, "malformed ${label} script tag")
+                }
+                return found
+            },
+        }
+        if is_sjs {
+            let content = body[tag_end + 1..close].trim().clone()
+            if content.starts_with("{") || content.starts_with("[") {
+                let parsed = parse_json_payload(content, label)?
+                match json_find_key(parsed, "xig_polaris_media", 16) {
+                    .Some(media) => {
+                        found = .Some(media)
+                        return found
+                    },
+                    .None => {},
+                }
+            } else if content.contains("xig_polaris_media") {
+                fail extract_error(.InvalidHtml, "malformed ${label} payload")
+            }
+        }
+        cursor = close + 9
+    }
+    found
+}
+
+priv fn tiktok_matches(target: app.targets.Target) -> bool {
+    if target.kind != .Url {
+        return false
+    }
+    let host = host_of(target.canonical)
+    host == "tiktok.com" || host == "www.tiktok.com" || host == "m.tiktok.com"
+}
+
+priv fn tiktok_url_id(url: str) -> str fails { ExtractError } {
+    let host = host_of(url)
+    if host != "tiktok.com" && host != "www.tiktok.com" && host != "m.tiktok.com" {
+        fail extract_error(.UnsupportedUrl, "TikTok URLs must use tiktok.com")
+    }
+    let segs = path_segments(path_of(url))
+    let i: u64 = 0
+    while i < segs.len() {
+        if segs[i] == "video" && i + 1 < segs.len() && all_digits(segs[i + 1]) {
+            return segs[i + 1].clone()
+        }
+        if host == "m.tiktok.com" && segs[i] == "v" && i + 1 < segs.len() {
+            let tail = segs[i + 1].clone()
+            if tail.ends_with(".html") && tail.len() > 5 {
+                let candidate = tail[..tail.len() - 5].clone()
+                if all_digits(candidate) {
+                    return candidate
+                }
+            }
+        }
+        i += 1
+    }
+    fail extract_error(.UnsupportedUrl, "TikTok URLs must be https://www.tiktok.com/@<user>/video/<numeric-id>")
+}
+
+priv fn tiktok_handle_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn tiktok_format(
+    base_url: str,
+    raw_url: str,
+    width: Option<u64>,
+    height: Option<u64>,
+    format_id: str,
+) -> Option<ExtractedFormat> fails { ExtractError } {
+    let url = match choose_url(base_url, .Some(raw_url.trim().clone()), "TikTok format URL")? {
+        .Some(found) => found,
+        .None => return Option<ExtractedFormat>.None,
+    }
+    let ext = "mp4"
+    let protocol = format_protocol(url, .Some(ext.clone()))
+    Option<ExtractedFormat>.Some(ExtractedFormat {
+        format_id: format_id.clone(),
+        url,
+        ext: .Some(ext),
+        protocol,
+        mime_type: .Some("video/mp4"),
+        width,
+        height,
+    })
+}
+
+priv fn parse_tiktok(input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
+    require_html_input(input, "TikTok")?
+    let url_id = tiktok_url_id(input.url)?
+    let raw = match embedded_script_json_by_id(input.body, "__UNIVERSAL_DATA_FOR_REHYDRATION__", "TikTok page data")? {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "TikTok page did not contain rehydration data"),
+    }
+    let root = parse_json_payload(raw, "TikTok page data")?
+    let scope = match json_field(root, "__DEFAULT_SCOPE__") {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "TikTok page has no video data"),
+    }
+    let detail = match json_field(scope, "webapp.video-detail") {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "TikTok page has no video data"),
+    }
+    match json_u64_num(detail, "statusCode") {
+        .Some(code) => if code != 0 {
+            let status_message = json_string(detail, "statusMsg") ?? ""
+            if status_message.trim().is_empty() {
+                fail extract_error(.NoMedia, "TikTok video is unavailable")
+            }
+            fail extract_error(.NoMedia, "TikTok video is unavailable: ${status_message.trim()}")
+        },
+        .None => {},
+    }
+    let item_info = match json_field(detail, "itemInfo") {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "TikTok page has no video data"),
+    }
+    let item = match json_field(item_info, "itemStruct") {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "TikTok page has no video data"),
+    }
+    if !item.is_object() {
+        fail extract_error(.InvalidMetadata, "TikTok video data must be a JSON object")
+    }
+    let id = match json_string_or_num(item, "id") {
+        .Some(found) => found,
+        .None => fail extract_error(.InvalidMetadata, "TikTok video id is missing"),
+    }
+    if id != url_id {
+        fail extract_error(.InvalidMetadata, "TikTok video id does not match the URL")
+    }
+    let raw_description = json_string(item, "desc") ?? ""
+    let title = match collapse_text(raw_description, "TikTok title")? {
+        .Some(found) => found,
+        .None => "TikTok video ${url_id}",
+    }
+    let description = collapse_text(raw_description, "TikTok description")?
+    let author = match json_field(item, "author") {
+        .Some(found) => found,
+        .None => std.json.Value.Null,
+    }
+    let uploader: Option<str> = match json_string(author, "nickname") {
+        .Some(raw_name) => match collapse_text(raw_name, "TikTok uploader")? {
+            .Some(found) => .Some(found),
+            .None => match json_string(author, "uniqueId") {
+                .Some(raw_id) => collapse_text(raw_id, "TikTok uploader")?,
+                .None => Option<str>.None,
+            },
+        },
+        .None => match json_string(author, "uniqueId") {
+            .Some(raw_id) => collapse_text(raw_id, "TikTok uploader")?,
+            .None => Option<str>.None,
+        },
+    }
+    let video = match json_field(item, "video") {
+        .Some(found) => found,
+        .None => std.json.Value.Null,
+    }
+    let duration = match json_u64_num(video, "duration") {
+        .Some(found) => if found > 0 && found <= MAX_DURATION_SECONDS {
+            Option<u64>.Some(found)
+        } else {
+            Option<u64>.None
+        },
+        .None => Option<u64>.None,
+    }
+    let thumbnail_url: Option<str> = match json_string(video, "cover") {
+        .Some(raw_thumb) => if raw_thumb.trim().is_empty() {
+            Option<str>.None
+        } else {
+            choose_url(input.url, .Some(raw_thumb.trim().clone()), "TikTok thumbnail URL")?
+        },
+        .None => Option<str>.None,
+    }
+    let video_width = positive_dimension(json_u64_num(video, "width"))
+    let video_height = positive_dimension(json_u64_num(video, "height"))
+    let formats: Vec<ExtractedFormat> = []
+    let seen: Vec<str> = []
+    let bitrates = json_list_field(video, "bitrateInfo")
+    let b: u64 = 0
+    while b < bitrates.len() {
+        let entry = bitrates[b].clone()
+        if entry.is_object() {
+            let play = match json_field(entry, "PlayAddr") {
+                .Some(found) => found,
+                .None => std.json.Value.Null,
+            }
+            let width = match positive_dimension(json_u64_num(play, "Width")) {
+                .Some(found) => Option<u64>.Some(found),
+                .None => video_width,
+            }
+            let height = match positive_dimension(json_u64_num(play, "Height")) {
+                .Some(found) => Option<u64>.Some(found),
+                .None => video_height,
+            }
+            let urls = json_list_field(play, "UrlList")
+            let u: u64 = 0
+            while u < urls.len() {
+                let node = urls[u].clone()
+                match node {
+                    .Str { value: raw_url } => {
+                        if !raw_url.trim().is_empty() {
+                            let format_id = "bitrate-${formats.len() + 1}"
+                            let maybe = tiktok_format(input.url, raw_url, width, height, format_id)?
+                            match maybe {
+                                .Some(format) => {
+                                    if !contains_text(seen, format.url) {
+                                        seen.push(format.url.clone())
+                                        formats.push(format)
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                u += 1
+            }
+        }
+        b += 1
+    }
+    let fallbacks = ["playAddr", "downloadAddr"]
+    for key in fallbacks {
+        match json_string(video, key) {
+            .Some(raw_url) => {
+                if !raw_url.trim().is_empty() {
+                    let format_id = "fallback-${formats.len() + 1}"
+                    let maybe = tiktok_format(input.url, raw_url, video_width, video_height, format_id)?
+                    match maybe {
+                        .Some(format) => {
+                            if !contains_text(seen, format.url) {
+                                seen.push(format.url.clone())
+                                formats.push(format)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if formats.is_empty() {
+        fail extract_error(.NoMedia, "TikTok video has no playable formats")
+    }
+    ExtractedMedia {
+        extractor_key: "tiktok",
+        extractor: "TikTok",
+        id: url_id,
+        title: .Some(title),
+        uploader,
+        duration,
+        description,
+        thumbnail_url,
+        webpage_url: input.url.clone(),
+        formats,
+    }
+}
+
+priv fn tiktok_extract(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    let result: std.Result<ExtractedMedia, ExtractError> = try {
+        .Ok { value: parse_tiktok(input)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    result
+}
+
+priv fn tiktok_extractor() -> Extractor {
+    Extractor {
+        key: "tiktok",
+        name: "TikTok",
+        priority: 10,
+        matches: tiktok_matches,
+        extract: tiktok_extract,
+    }
+}
+
+priv fn instagram_matches(target: app.targets.Target) -> bool {
+    if target.kind != .Url {
+        return false
+    }
+    let host = host_of(target.canonical)
+    host == "instagram.com" || host == "www.instagram.com" || host == "m.instagram.com"
+}
+
+priv fn instagram_shortcode_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn instagram_shortcode(url: str) -> str fails { ExtractError } {
+    let host = host_of(url)
+    if host != "instagram.com" && host != "www.instagram.com" && host != "m.instagram.com" {
+        fail extract_error(.UnsupportedUrl, "Instagram URLs must use instagram.com")
+    }
+    let segs = path_segments(path_of(url))
+    let i: u64 = 0
+    while i < segs.len() {
+        let is_kind = segs[i] == "p" || segs[i] == "reel" || segs[i] == "reels" || segs[i] == "tv"
+        if is_kind && i + 1 < segs.len() && instagram_shortcode_valid(segs[i + 1]) {
+            return segs[i + 1].clone()
+        }
+        i += 1
+    }
+    fail extract_error(.UnsupportedUrl, "Instagram URLs must be https://www.instagram.com/p/<shortcode>/ or /reel/<shortcode>/")
+}
+
+priv fn instagram_caption(media: std.json.Value) -> Option<str> {
+    let caption = match json_field(media, "caption") {
+        .Some(found) => found,
+        .None => return Option<str>.None,
+    }
+    match caption.clone() {
+        .Str { value } => if value.trim().is_empty() {
+            Option<str>.None
+        } else {
+            Option<str>.Some(value.clone())
+        },
+        .Object { .. } => match json_string(caption, "text") {
+            .Some(value) => if value.trim().is_empty() {
+                Option<str>.None
+            } else {
+                Option<str>.Some(value)
+            },
+            .None => Option<str>.None,
+        },
+        _ => Option<str>.None,
+    }
+}
+
+priv fn parse_instagram(input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
+    require_html_input(input, "Instagram")?
+    let url_code = instagram_shortcode(input.url)?
+    let raw_media = match embedded_sjs_media(input.body, "Instagram page data")? {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "Instagram page has no media data"),
+    }
+    if !raw_media.is_object() {
+        fail extract_error(.InvalidMetadata, "Instagram media data must be a JSON object")
+    }
+    let media = match json_field(raw_media, "if_not_gated_logged_out") {
+        .Some(found) => if found.is_object() { found.clone() } else { raw_media.clone() },
+        .None => raw_media.clone(),
+    }
+    let payload_code = json_string(media, "code")
+    match payload_code.clone() {
+        .Some(code) => if !code.is_empty() && code != url_code {
+            fail extract_error(.InvalidMetadata, "Instagram media code does not match the URL")
+        },
+        .None => {},
+    }
+    let id = match json_string_or_num(media, "pk") {
+        .Some(found) => found,
+        .None => match payload_code {
+            .Some(found) => found,
+            .None => url_code.clone(),
+        },
+    }
+    let raw_caption = instagram_caption(media) ?? ""
+    let title = match collapse_text(raw_caption, "Instagram title")? {
+        .Some(found) => found,
+        .None => "Instagram video ${url_code}",
+    }
+    let description = collapse_text(raw_caption, "Instagram description")?
+    let user = match json_field(media, "user") {
+        .Some(found) => found,
+        .None => std.json.Value.Null,
+    }
+    let uploader: Option<str> = match json_string(user, "username") {
+        .Some(raw_name) => collapse_text(raw_name, "Instagram uploader")?,
+        .None => Option<str>.None,
+    }
+    let duration = match json_u64_num(media, "video_duration") {
+        .Some(found) => if found > 0 && found <= MAX_DURATION_SECONDS {
+            Option<u64>.Some(found)
+        } else {
+            Option<u64>.None
+        },
+        .None => Option<u64>.None,
+    }
+    let thumbnail_url: Option<str> = match json_field(media, "image_versions2") {
+        .Some(images) => {
+            let candidates = json_list_field(images, "candidates")
+            if candidates.is_empty() {
+                Option<str>.None
+            } else {
+                let first = candidates[0].clone()
+                match json_string(first, "url") {
+                    .Some(raw_thumb) => if raw_thumb.trim().is_empty() {
+                        Option<str>.None
+                    } else {
+                        choose_url(input.url, .Some(raw_thumb.trim().clone()), "Instagram thumbnail URL")?
+                    },
+                    .None => Option<str>.None,
+                }
+            }
+        },
+        .None => Option<str>.None,
+    }
+    let formats: Vec<ExtractedFormat> = []
+    let seen: Vec<str> = []
+    let versions = json_list_field(media, "video_versions")
+    let v: u64 = 0
+    while v < versions.len() {
+        let node = versions[v].clone()
+        if !node.is_object() {
+            fail extract_error(.InvalidMetadata, "Instagram video version must be an object")
+        }
+        let raw_url = match json_string(node, "url") {
+            .Some(found) => found,
+            .None => fail extract_error(.InvalidMetadata, "Instagram video version URL is missing"),
+        }
+        if !raw_url.trim().is_empty() {
+            let url = match choose_url(input.url, .Some(raw_url.trim().clone()), "Instagram video URL")? {
+                .Some(found) => found,
+                .None => fail extract_error(.InvalidMetadata, "Instagram video URL is invalid"),
+            }
+            if !contains_text(seen, url) {
+                let width = positive_dimension(json_u64_num(node, "width"))
+                let height = positive_dimension(json_u64_num(node, "height"))
+                let ext = "mp4"
+                let protocol = format_protocol(url, .Some(ext.clone()))
+                let format_id = "video-${formats.len() + 1}"
+                seen.push(url.clone())
+                formats.push(ExtractedFormat {
+                    format_id,
+                    url,
+                    ext: .Some(ext),
+                    protocol,
+                    mime_type: .Some("video/mp4"),
+                    width,
+                    height,
+                })
+            }
+        }
+        v += 1
+    }
+    if formats.is_empty() {
+        fail extract_error(.NoMedia, "Instagram post has no video media")
+    }
+    ExtractedMedia {
+        extractor_key: "instagram",
+        extractor: "Instagram",
+        id,
+        title: .Some(title),
+        uploader,
+        duration,
+        description,
+        thumbnail_url,
+        webpage_url: input.url.clone(),
+        formats,
+    }
+}
+
+priv fn instagram_extract(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    let result: std.Result<ExtractedMedia, ExtractError> = try {
+        .Ok { value: parse_instagram(input)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    result
+}
+
+priv fn instagram_extractor() -> Extractor {
+    Extractor {
+        key: "instagram",
+        name: "Instagram",
+        priority: 10,
+        matches: instagram_matches,
+        extract: instagram_extract,
+    }
+}
+
+priv fn twitch_matches(target: app.targets.Target) -> bool {
+    if target.kind != .Url {
+        return false
+    }
+    let host = host_of(target.canonical)
+    host == "twitch.tv" || host == "www.twitch.tv" || host == "m.twitch.tv" || host == "clips.twitch.tv"
+}
+
+priv fn twitch_slug_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 128 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn twitch_clip_slug(url: str) -> Option<str> {
+    let host = host_of(url)
+    let segs = path_segments(path_of(url))
+    if host == "clips.twitch.tv" {
+        if segs.len() >= 1 && twitch_slug_valid(segs[0]) {
+            return Option<str>.Some(segs[0].clone())
+        }
+        return Option<str>.None
+    }
+    if host != "twitch.tv" && host != "www.twitch.tv" && host != "m.twitch.tv" {
+        return Option<str>.None
+    }
+    let i: u64 = 0
+    while i < segs.len() {
+        if segs[i] == "clip" && i + 1 < segs.len() && twitch_slug_valid(segs[i + 1]) {
+            return Option<str>.Some(segs[i + 1].clone())
+        }
+        i += 1
+    }
+    Option<str>.None
+}
+
+priv fn twitch_video_id(url: str) -> Option<str> {
+    let segs = path_segments(path_of(url))
+    let i: u64 = 0
+    while i < segs.len() {
+        if segs[i] == "videos" && i + 1 < segs.len() && all_digits(segs[i + 1]) {
+            return Option<str>.Some(segs[i + 1].clone())
+        }
+        i += 1
+    }
+    Option<str>.None
+}
+
+priv fn twitch_url_id(url: str) -> str fails { ExtractError } {
+    match twitch_clip_slug(url) {
+        .Some(found) => return found,
+        .None => {},
+    }
+    match twitch_video_id(url) {
+        .Some(found) => return found,
+        .None => {},
+    }
+    fail extract_error(.UnsupportedUrl, "Twitch URLs must be https://www.twitch.tv/<channel>/clip/<slug> or /videos/<numeric-id>")
+}
+
+priv fn twitch_quality_format(base_url: str, node: std.json.Value, format_id: str) -> Option<ExtractedFormat> fails { ExtractError } {
+    let raw_url = match json_string(node, "sourceURL") {
+        .Some(found) => found,
+        .None => return Option<ExtractedFormat>.None,
+    }
+    if raw_url.trim().is_empty() {
+        return Option<ExtractedFormat>.None
+    }
+    let url = match choose_url(base_url, .Some(raw_url.trim().clone()), "Twitch clip URL")? {
+        .Some(found) => found,
+        .None => return Option<ExtractedFormat>.None,
+    }
+    let ext = "mp4"
+    let protocol = format_protocol(url, .Some(ext.clone()))
+    Option<ExtractedFormat>.Some(ExtractedFormat {
+        format_id: format_id.clone(),
+        url,
+        ext: .Some(ext),
+        protocol,
+        mime_type: .Some("video/mp4"),
+        width: Option<u64>.None,
+        height: Option<u64>.None,
+    })
+}
+
+priv fn parse_twitch(input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
+    let url_id = twitch_url_id(input.url)?
+    let slug = match twitch_clip_slug(input.url) {
+        .Some(found) => found,
+        .None => {
+            fail extract_error(.NoMedia, "Twitch VOD ${url_id} requires a playback access token and adaptive stream resolution")
+        },
+    }
+    match input.content_type {
+        .Some(_) => if is_html_content_type(input.content_type) {
+            fail extract_error(.NoMedia, "Twitch clip page does not include media; provide a Twitch GraphQL response")
+        },
+        .None => {},
+    }
+    require_json_input(input, "Twitch GraphQL")?
+    let root = parse_json_payload(input.body, "Twitch GraphQL")?
+    let data = match json_field(root, "data") {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "Twitch clip is unavailable"),
+    }
+    let clip = match json_field(data, "clip") {
+        .Some(found) => found,
+        .None => fail extract_error(.NoMedia, "Twitch clip is unavailable"),
+    }
+    if !clip.is_object() {
+        fail extract_error(.NoMedia, "Twitch clip is unavailable")
+    }
+    let payload_slug = json_string(clip, "slug")
+    match payload_slug.clone() {
+        .Some(found) => if !found.is_empty() && found != slug {
+            fail extract_error(.InvalidMetadata, "Twitch clip slug does not match the URL")
+        },
+        .None => {},
+    }
+    let id = match json_string_or_num(clip, "id") {
+        .Some(found) => found,
+        .None => slug.clone(),
+    }
+    let title = match json_string(clip, "title") {
+        .Some(raw_title) => match collapse_text(raw_title, "Twitch title")? {
+            .Some(found) => found,
+            .None => "Twitch clip ${slug}",
+        },
+        .None => "Twitch clip ${slug}",
+    }
+    let broadcaster = match json_field(clip, "broadcaster") {
+        .Some(found) => found,
+        .None => std.json.Value.Null,
+    }
+    let uploader: Option<str> = match json_string(broadcaster, "displayName") {
+        .Some(raw_name) => match collapse_text(raw_name, "Twitch uploader")? {
+            .Some(found) => .Some(found),
+            .None => match json_string(broadcaster, "login") {
+                .Some(raw_login) => collapse_text(raw_login, "Twitch uploader")?,
+                .None => Option<str>.None,
+            },
+        },
+        .None => match json_string(broadcaster, "login") {
+            .Some(raw_login) => collapse_text(raw_login, "Twitch uploader")?,
+            .None => Option<str>.None,
+        },
+    }
+    let duration = match json_u64_num(clip, "durationSeconds") {
+        .Some(found) => if found > 0 && found <= MAX_DURATION_SECONDS {
+            Option<u64>.Some(found)
+        } else {
+            Option<u64>.None
+        },
+        .None => Option<u64>.None,
+    }
+    let thumbnail_url: Option<str> = match json_string(clip, "thumbnailURL") {
+        .Some(raw_thumb) => if raw_thumb.trim().is_empty() {
+            Option<str>.None
+        } else {
+            choose_url(input.url, .Some(raw_thumb.trim().clone()), "Twitch thumbnail URL")?
+        },
+        .None => Option<str>.None,
+    }
+    let formats: Vec<ExtractedFormat> = []
+    let seen: Vec<str> = []
+    let assets = json_list_field(clip, "assets")
+    let a: u64 = 0
+    while a < assets.len() {
+        let asset = assets[a].clone()
+        if asset.is_object() {
+            let qualities = json_list_field(asset, "videoQualities")
+            let q: u64 = 0
+            while q < qualities.len() {
+                let node = qualities[q].clone()
+                let format_id = "quality-${formats.len() + 1}"
+                let maybe = twitch_quality_format(input.url, node, format_id)?
+                match maybe {
+                    .Some(format) => {
+                        if !contains_text(seen, format.url) {
+                            seen.push(format.url.clone())
+                            formats.push(format)
+                        }
+                    },
+                    .None => {},
+                }
+                q += 1
+            }
+        }
+        a += 1
+    }
+    let qualities = json_list_field(clip, "videoQualities")
+    let q: u64 = 0
+    while q < qualities.len() {
+        let node = qualities[q].clone()
+        let format_id = "quality-${formats.len() + 1}"
+        let maybe = twitch_quality_format(input.url, node, format_id)?
+        match maybe {
+            .Some(format) => {
+                if !contains_text(seen, format.url) {
+                    seen.push(format.url.clone())
+                    formats.push(format)
+                }
+            },
+            .None => {},
+        }
+        q += 1
+    }
+    if formats.is_empty() {
+        fail extract_error(.NoMedia, "Twitch clip has no playable video qualities")
+    }
+    ExtractedMedia {
+        extractor_key: "twitch",
+        extractor: "Twitch",
+        id,
+        title: .Some(title),
+        uploader,
+        duration,
+        description: Option<str>.None,
+        thumbnail_url,
+        webpage_url: input.url.clone(),
+        formats,
+    }
+}
+
+priv fn twitch_extract(input: ExtractionInput) -> std.Result<ExtractedMedia, ExtractError> {
+    let result: std.Result<ExtractedMedia, ExtractError> = try {
+        .Ok { value: parse_twitch(input)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    result
+}
+
+priv fn twitch_extractor() -> Extractor {
+    Extractor {
+        key: "twitch",
+        name: "Twitch",
+        priority: 10,
+        matches: twitch_matches,
+        extract: twitch_extract,
+    }
+}
+
+priv fn validate_page(page: ExtractedPage, expected_key: str, expected_name: str) -> () fails { ExtractError } {
+    if page.extractor_key != expected_key {
+        fail extract_error(.InvalidMetadata, "paginated extractor returned mismatched extractor key")
+    }
+    if page.extractor != expected_name {
+        fail extract_error(.InvalidMetadata, "paginated extractor returned mismatched extractor name")
+    }
+    if page.entries.len() > MAX_PAGE_ENTRIES {
+        fail extract_error(.InvalidMetadata, "page entry count exceeds ${MAX_PAGE_ENTRIES}")
+    }
+    if page.entries.is_empty() && page.has_more {
+        fail extract_error(.InvalidMetadata, "page has no entries but has_more is true")
+    }
+    let i: u64 = 0
+    while i < page.entries.len() {
+        let entry = page.entries[i]
+        if entry.id.is_empty() || entry.id.len() > MAX_ID_BYTES {
+            fail extract_error(.InvalidMetadata, "page entry id must be non-empty and at most ${MAX_ID_BYTES} bytes")
+        }
+        if has_space_or_control(entry.id) {
+            fail extract_error(.InvalidMetadata, "page entry id contains whitespace or control bytes")
+        }
+        validate_optional_text(entry.title, MAX_TEXT_BYTES, "page entry title")?
+        if entry.url is .Some(url) {
+            validate_url_field(url, "page entry URL")?
+        }
+        i += 1
+    }
+    if page.next_cursor is .Some(cursor) {
+        if cursor.len() > MAX_CURSOR_BYTES {
+            fail extract_error(.InvalidMetadata, "page cursor exceeds ${MAX_CURSOR_BYTES} bytes")
+        }
+        if has_space_or_control(cursor) {
+            fail extract_error(.InvalidMetadata, "page cursor contains whitespace or control bytes")
+        }
+    }
+    if page.has_more && page.next_cursor is .None {
+        fail extract_error(.InvalidMetadata, "page has_more is true but next_cursor is missing")
+    }
+}
+
+priv fn page_cursor_field(page_info: std.json.Value, key: str, label: str) -> Option<str> fails { ExtractError } {
+    match json_field(page_info, key) {
+        .Some(.Str { value: found }) => if found.trim().is_empty() {
+            Option<str>.None
+        } else {
+            Option<str>.Some(found.clone())
+        },
+        .Some(_) => fail extract_error(.InvalidMetadata, "${label} ${key} must be a string"),
+        .None => Option<str>.None,
+    }
+}
+
+priv fn page_bool_field(page_info: std.json.Value, key: str, label: str) -> bool fails { ExtractError } {
+    match json_field(page_info, key) {
+        .Some(.Bool { value: found }) => found,
+        .Some(_) => fail extract_error(.InvalidMetadata, "${label} ${key} must be a boolean"),
+        .None => false,
+    }
+}
+
+priv fn parse_tiktok_page(root: std.json.Value) -> ExtractedPage fails { ExtractError } {
+    let items = match json_field(root, "itemList") {
+        .Some(.List { items }) => items,
+        .Some(_) => fail extract_error(.InvalidMetadata, "TikTok itemList must be a list"),
+        .None => fail extract_error(.InvalidMetadata, "TikTok API response is missing itemList"),
+    }
+    let entries: Vec<ExtractedPageEntry> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        if !item.is_object() {
+            fail extract_error(.InvalidMetadata, "TikTok itemList entry must be an object")
+        }
+        let id = match json_string_or_num(item, "id") {
+            .Some(found) => found,
+            .None => fail extract_error(.InvalidMetadata, "TikTok itemList entry id is missing"),
+        }
+        if !all_digits(id) || id.len() > MAX_ID_BYTES {
+            fail extract_error(.InvalidMetadata, "TikTok itemList entry id must be numeric")
+        }
+        let raw_title = json_string(item, "desc") ?? ""
+        let title = collapse_text(raw_title, "TikTok page title")?
+        let author = match json_field(item, "author") {
+            .Some(found) => found,
+            .None => std.json.Value.Null,
+        }
+        let unique_id = match json_string(author, "uniqueId") {
+            .Some(found) => {
+                let trimmed = found.trim().clone()
+                if tiktok_handle_valid(trimmed) {
+                    Option<str>.Some(trimmed)
+                } else {
+                    Option<str>.None
+                }
+            },
+            .None => Option<str>.None,
+        }
+        let url: Option<str> = match unique_id {
+            .Some(name) => Option<str>.Some("https://www.tiktok.com/@${name}/video/${id}"),
+            .None => Option<str>.None,
+        }
+        entries.push(ExtractedPageEntry {
+            id,
+            url,
+            title,
+        })
+        i += 1
+    }
+    let next_cursor = match json_string_or_num(root, "cursor") {
+        .Some(found) => if found.trim().is_empty() { Option<str>.None } else { Option<str>.Some(found) },
+        .None => Option<str>.None,
+    }
+    let has_more = page_bool_field(root, "hasMore", "TikTok page")?
+    ExtractedPage {
+        extractor_key: "tiktok",
+        extractor: "TikTok",
+        entries,
+        next_cursor,
+        has_more,
+    }
+}
+
+priv fn instagram_page_caption(node: std.json.Value) -> Option<str> {
+    let container = match json_field(node, "edge_media_to_caption") {
+        .Some(found) => found,
+        .None => return Option<str>.None,
+    }
+    let edges = json_list_field(container, "edges")
+    if edges.is_empty() {
+        return Option<str>.None
+    }
+    let first = edges[0].clone()
+    let caption_node = match json_field(first, "node") {
+        .Some(found) => found,
+        .None => return Option<str>.None,
+    }
+    json_string(caption_node, "text")
+}
+
+priv fn parse_instagram_page(root: std.json.Value) -> ExtractedPage fails { ExtractError } {
+    let connection = match json_field3(root, "data", "user", "edge_owner_to_timeline_media") {
+        .Some(found) => found,
+        .None => fail extract_error(.InvalidMetadata, "Instagram API response is missing timeline edges"),
+    }
+    let edges = match json_field(connection, "edges") {
+        .Some(.List { items }) => items,
+        .Some(_) => fail extract_error(.InvalidMetadata, "Instagram timeline edges must be a list"),
+        .None => fail extract_error(.InvalidMetadata, "Instagram API response is missing timeline edges"),
+    }
+    let entries: Vec<ExtractedPageEntry> = []
+    let i: u64 = 0
+    while i < edges.len() {
+        let edge = edges[i].clone()
+        if !edge.is_object() {
+            fail extract_error(.InvalidMetadata, "Instagram timeline edge must be an object")
+        }
+        let node = match json_field(edge, "node") {
+            .Some(found) => found,
+            .None => fail extract_error(.InvalidMetadata, "Instagram timeline edge is missing node"),
+        }
+        let id = match json_string_or_num(node, "id") {
+            .Some(found) => found,
+            .None => fail extract_error(.InvalidMetadata, "Instagram timeline node id is missing"),
+        }
+        let shortcode = match json_string(node, "shortcode") {
+            .Some(found) => found,
+            .None => fail extract_error(.InvalidMetadata, "Instagram timeline node shortcode is missing"),
+        }
+        if !instagram_shortcode_valid(shortcode) {
+            fail extract_error(.InvalidMetadata, "Instagram timeline node shortcode is invalid")
+        }
+        let raw_caption = instagram_page_caption(node) ?? ""
+        let title = collapse_text(raw_caption, "Instagram page title")?
+        let url = "https://www.instagram.com/p/${shortcode}/"
+        entries.push(ExtractedPageEntry {
+            id,
+            url: .Some(url),
+            title,
+        })
+        i += 1
+    }
+    let page_info = match json_field(connection, "page_info") {
+        .Some(found) => if !found.is_object() {
+            fail extract_error(.InvalidMetadata, "Instagram page_info must be an object")
+        } else {
+            found.clone()
+        },
+        .None => std.json.Value.Null,
+    }
+    let next_cursor = page_cursor_field(page_info, "end_cursor", "Instagram page_info")?
+    let has_more = page_bool_field(page_info, "has_next_page", "Instagram page_info")?
+    ExtractedPage {
+        extractor_key: "instagram",
+        extractor: "Instagram",
+        entries,
+        next_cursor,
+        has_more,
+    }
+}
+
+priv fn parse_twitch_page(root: std.json.Value) -> ExtractedPage fails { ExtractError } {
+    let user = match json_field2(root, "data", "user") {
+        .Some(found) => found,
+        .None => fail extract_error(.InvalidMetadata, "Twitch API response is missing user data"),
+    }
+    let connection_is_videos = match json_field(user, "videos") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let connection = match json_field(user, "videos") {
+        .Some(found) => found,
+        .None => match json_field(user, "clips") {
+            .Some(found) => found,
+            .None => fail extract_error(.InvalidMetadata, "Twitch API response is missing user videos"),
+        },
+    }
+    let edges = match json_field(connection, "edges") {
+        .Some(.List { items }) => items,
+        .Some(_) => fail extract_error(.InvalidMetadata, "Twitch pagination edges must be a list"),
+        .None => fail extract_error(.InvalidMetadata, "Twitch API response is missing pagination edges"),
+    }
+    let entries: Vec<ExtractedPageEntry> = []
+    let i: u64 = 0
+    while i < edges.len() {
+        let edge = edges[i].clone()
+        if !edge.is_object() {
+            fail extract_error(.InvalidMetadata, "Twitch pagination edge must be an object")
+        }
+        let node = match json_field(edge, "node") {
+            .Some(found) => found,
+            .None => edge.clone(),
+        }
+        let id = match json_string_or_num(node, "id") {
+            .Some(found) => found,
+            .None => fail extract_error(.InvalidMetadata, "Twitch pagination node id is missing"),
+        }
+        let title: Option<str> = match json_string(node, "title") {
+            .Some(raw_title) => collapse_text(raw_title, "Twitch page title")?,
+            .None => Option<str>.None,
+        }
+        let url: Option<str> = match json_string(node, "url") {
+            .Some(found) => if found.trim().is_empty() {
+                Option<str>.None
+            } else {
+                Option<str>.Some(found)
+            },
+            .None => if connection_is_videos && all_digits(id) && id.len() <= MAX_ID_BYTES {
+                Option<str>.Some("https://www.twitch.tv/videos/${id}")
+            } else {
+                Option<str>.None
+            },
+        }
+        entries.push(ExtractedPageEntry {
+            id,
+            url,
+            title,
+        })
+        i += 1
+    }
+    let page_info = match json_field(connection, "pageInfo") {
+        .Some(found) => if !found.is_object() {
+            fail extract_error(.InvalidMetadata, "Twitch pageInfo must be an object")
+        } else {
+            found.clone()
+        },
+        .None => std.json.Value.Null,
+    }
+    let next_cursor = page_cursor_field(page_info, "endCursor", "Twitch pageInfo")?
+    let has_more = page_bool_field(page_info, "hasNextPage", "Twitch pageInfo")?
+    ExtractedPage {
+        extractor_key: "twitch",
+        extractor: "Twitch",
+        entries,
+        next_cursor,
+        has_more,
+    }
+}
+
+pub fn extract_page_list(extractor_key: str, content_type: Option<str>, body: str) -> ExtractedPage fails { ExtractError } {
+    let key = ascii_lower(extractor_key)
+    let name = if key == "tiktok" {
+        "TikTok"
+    } else if key == "instagram" {
+        "Instagram"
+    } else if key == "twitch" {
+        "Twitch"
+    } else {
+        fail extract_error(.InvalidExtractor, "unknown paginated extractor '${key}'")
+    }
+    if body.len() > MAX_HTML_BYTES {
+        fail extract_error(.ContentTooLarge, "${name} API response exceeds ${MAX_HTML_BYTES} bytes")
+    }
+    if !is_json_content_type(content_type) {
+        fail extract_error(.InvalidContentType, "${name} API response content type is not JSON")
+    }
+    if body.trim().is_empty() {
+        fail extract_error(.InvalidHtml, "${name} API response body is empty")
+    }
+    let root = parse_json_payload(body, "${name} API")?
+    if !root.is_object() {
+        fail extract_error(.InvalidMetadata, "${name} API response must be a JSON object")
+    }
+    let page = if key == "tiktok" {
+        parse_tiktok_page(root)?
+    } else if key == "instagram" {
+        parse_instagram_page(root)?
+    } else {
+        parse_twitch_page(root)?
+    }
+    validate_page(page, key, name)?
+    page
+}
+
 pub fn builtin_registry() -> ExtractorRegistry {
     let extractors: Vec<Extractor> = Vec.new()
     extractors.push(generic_extractor())
     extractors.push(vimeo_extractor())
     extractors.push(soundcloud_extractor())
     extractors.push(twitter_extractor())
+    extractors.push(tiktok_extractor())
+    extractors.push(instagram_extractor())
+    extractors.push(twitch_extractor())
     ExtractorRegistry { extractors }
 }
 
