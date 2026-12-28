@@ -77,16 +77,16 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P16",
-        status: "metadata-output",
+        phase: "P40",
+        status: "live-transcript",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: false },
-            ModeCapability { name: "transcript", default_mode: false, implemented: false },
+            ModeCapability { name: "transcript", default_mode: false, implemented: true },
         ],
         commands: [
             CommandCapability { name: "capabilities", implemented: true },
-            CommandCapability { name: "transcript", implemented: false },
+            CommandCapability { name: "transcript", implemented: true },
         ],
         global_flags: [
             "-h",
@@ -158,11 +158,11 @@ priv fn capabilities_report() -> CapabilityReport {
         ],
         features: FeatureCapabilities {
             download: false,
-            transcript: false,
+            transcript: true,
             format_selection: false,
             playlist_selection: false,
-            networking: false,
-            cookies: false,
+            networking: true,
+            cookies: true,
             javascript_challenges: false,
             hls_dash: false,
             media_postprocessing: false,
@@ -183,7 +183,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: metadata projection, print, simulate, and archive helpers (P16); download and transcript pipelines are planned\nmodes: download (default, planned), transcript (planned)\ncommands: capabilities (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript extraction (P40); search (P41) and download (P42) are next\nmodes: download (default, planned), transcript (available)\ncommands: capabilities (available), transcript (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -355,9 +355,9 @@ Configuration:
   See 'yt-blood --help' for config discovery and redaction rules.
 
 Current limits:
-  Transcript source mapping (P23), selection (P24), fetch/parse/translate (P25),
-  and formatters (P26) are implemented. Live network extractor wiring is still
-  planned; invoking transcript mode now validates options and fails with exit 1.
+  Transcript extraction (P40) uses live InnerTube and watch-page requests via
+  curl with TLS verification, retries, cookies, headers, and proxy support.
+  Download pipeline wiring (P42) and search command (P41) are next.
   See README parity gaps.
 "#
 }
@@ -468,7 +468,219 @@ priv fn load_config_text(cli: app.options.Options, env: std.sys.EnvMap) -> Optio
     .None
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+priv fn http_config_from_options(opts: app.options.Options) -> app.http.ClientConfig {
+    let max_body = match opts.max_filesize {
+        .Some(bytes) => bytes,
+        .None => app.http.DEFAULT_MAX_BODY_BYTES,
+    }
+    let timeout_ms = if opts.timeout_secs == 0 || opts.timeout_secs > 18446744073709551 {
+        30_000
+    } else {
+        opts.timeout_secs * 1000
+    }
+    app.http.ClientConfig {
+        timeout_ms,
+        max_redirects: opts.max_redirects,
+        max_retries: opts.retries,
+        max_body_bytes: max_body,
+        backoff_base_ms: app.http.DEFAULT_BACKOFF_BASE_MS,
+        backoff_cap_ms: app.http.DEFAULT_BACKOFF_CAP_MS,
+        retry_after_cap_ms: app.http.DEFAULT_RETRY_AFTER_CAP_MS,
+    }
+}
+
+priv fn live_youtube_error_category(kind: app.live_youtube.LiveYoutubeErrorKind) -> app.errors.Category {
+    match kind {
+        .InvalidVideoId => .Usage,
+        .Network => .Network,
+        .PayloadMissing => .Extraction,
+        .ParseFailed => .Extraction,
+        .Unavailable => .Extraction,
+        .LoginRequired => .Extraction,
+        .AgeRestricted => .Extraction,
+        .RegionBlocked => .Extraction,
+        .LiveNotStarted => .Extraction,
+    }
+}
+
+@derive(std.Json)
+priv struct TranscriptBatchJson {
+    count: u64
+    items: Vec<app.transcript.TranscriptJsonData>
+}
+
+priv fn transcript_doc_to_json_data(
+    doc: app.transcript.TranscriptDocument,
+    output_format: app.transcript.TranscriptOutputFormat,
+) -> app.transcript.TranscriptJsonData {
+    let segments: Vec<app.transcript.TranscriptJsonSegment> = []
+    for seg in doc.segments {
+        segments.push(app.transcript.TranscriptJsonSegment {
+            start_ms: seg.start_ms,
+            duration_ms: seg.duration_ms,
+            end_ms: seg.start_ms + seg.duration_ms,
+            text: seg.text.clone(),
+        })
+    }
+    app.transcript.TranscriptJsonData {
+        language_code: doc.language_code.clone(),
+        translation_language: doc.translation_language.clone(),
+        format: app.transcript.output_format_name(output_format),
+        segments,
+    }
+}
+
+priv fn fetch_transcript_for_target(
+    target: app.targets.Target,
+    opts: app.options.Options,
+    config: app.http.ClientConfig,
+    translation_language: Option<str>,
+    send_request: (app.http.Request, Option<str>) -> app.http.ExchangeResult,
+) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    if target.kind != .Video {
+        fail app.errors.usage("transcript requires a YouTube video URL or 11-character video ID")
+    }
+    let languages: Vec<str> = match opts.transcript_languages {
+        .Some(raw) => try {
+            app.transcript.parse_language_preferences(raw)?
+        } catch {
+            e => fail app.errors.usage(e.message),
+        },
+        .None => [],
+    }
+    let video = try {
+        app.live_youtube.fetch_video_for_transcript_with_exchange(target.id, config, send_request)?
+    } catch {
+        e => fail app.errors.make(live_youtube_error_category(e.kind), app.errors.redact(e.message)),
+    }
+    let selection = try {
+        app.transcript.select_track(
+            video.transcript,
+            app.transcript.TranscriptSelectionOptions {
+                languages,
+                prefer_auto: opts.prefer_auto,
+            },
+        )?
+    } catch {
+        e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+    }
+    let doc = try {
+        app.transcript.fetch_transcript(
+            video.transcript,
+            selection,
+            app.transcript.TranscriptFetchOptions {
+                translation_language: translation_language.clone(),
+            },
+            |req: app.http.Request| -> std.Result<app.http.Response, app.http.HttpError> {
+                try {
+                    .Ok(app.http.fetch(
+                        config,
+                        req,
+                        |attempt: app.http.Request| -> app.http.ExchangeResult {
+                            send_request(attempt, .None)
+                        },
+                        |_ms: u64| -> () {},
+                        || -> bool { false },
+                    )?)
+                } catch {
+                    err => return .Err(err),
+                }
+            },
+        )?
+    } catch {
+        e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+    }
+    doc
+}
+
+priv fn run_transcript_mode(
+    opts: app.options.Options,
+    targets: Vec<str>,
+    send_request: (app.http.Request, Option<str>) -> app.http.ExchangeResult,
+) -> u8 needs { std.sys.Stdio } {
+    if targets.is_empty() {
+        return usage_error("transcript requires at least one URL or ID", opts.json)
+    }
+    let output_format = try {
+        app.transcript.resolve_output_format(opts.transcript_format, opts.json)?
+    } catch {
+        e => return usage_error(e.message, opts.json),
+    }
+    if opts.transcript_languages is .Some(raw_langs) {
+        try {
+            let _ = app.transcript.parse_language_preferences(raw_langs)?
+        } catch {
+            e => return usage_error(e.message, opts.json),
+        }
+    }
+    let translation_language: Option<str> = match opts.translate {
+        .Some(raw_translate) => try {
+            .Some(app.transcript.validate_translation_language(raw_translate)?)
+        } catch {
+            e => return usage_error(e.message, opts.json),
+        },
+        .None => .None,
+    }
+    try {
+        let _ = app.extractors.parse_extractor_args(opts.extractor_args)?
+    } catch {
+        e => return usage_error(e.message, opts.json),
+    }
+    try {
+        let _ = app.request.resolve_options(opts, .None, .None)?
+    } catch {
+        e => return usage_error(app.errors.redact(e.message), opts.json),
+    }
+    let normalized = try {
+        app.targets.normalize_all(targets)?
+    } catch {
+        e => return usage_error(app.targets.error_message(e), opts.json),
+    }
+    let http_config = http_config_from_options(opts)
+    let docs: Vec<app.transcript.TranscriptDocument> = []
+    for target in normalized {
+        let doc = try {
+            fetch_transcript_for_target(
+                target,
+                opts,
+                http_config,
+                translation_language,
+                send_request,
+            )?
+        } catch {
+            err => return emit_error(err, opts.json),
+        }
+        docs.push(doc)
+    }
+    if docs.len() == 1 {
+        return write_stdout(app.transcript.format_transcript(docs[0], output_format))
+    }
+    if output_format == .Json {
+        let items: Vec<app.transcript.TranscriptJsonData> = []
+        for doc in docs {
+            items.push(transcript_doc_to_json_data(doc, output_format))
+        }
+        return write_stdout(app.output.result_document("transcript", TranscriptBatchJson {
+            count: items.len(),
+            items,
+        }))
+    }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let i: u64 = 0
+    while i < docs.len() {
+        if i > 0 {
+            out.push_str("\n---\n\n")
+        }
+        out.push_str(app.transcript.format_transcript(docs[i], output_format))
+        i += 1
+    }
+    write_stdout(out.to_str() ?? "")
+}
+
+pub fn run_with_exchange(
+    args: Vec<str>,
+    send_request: (app.http.Request, Option<str>) -> app.http.ExchangeResult,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let json_hint = args_json_hint(args)
     let cli = try {
         app.options.parse(args)?
@@ -559,39 +771,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
             write_stdout(capabilities_human())
         },
         .Transcript => {
-            if targets.is_empty() {
-                return usage_error("transcript requires at least one URL or ID", opts.json)
-            }
-            try {
-                let _ = app.transcript.resolve_output_format(opts.transcript_format, opts.json)?
-            } catch {
-                e => return usage_error(e.message, opts.json),
-            }
-            if opts.transcript_languages is .Some(raw_langs) {
-                try {
-                    let _ = app.transcript.parse_language_preferences(raw_langs)?
-                } catch {
-                    e => return usage_error(e.message, opts.json),
-                }
-            }
-            if opts.translate is .Some(raw_translate) {
-                try {
-                    let _ = app.transcript.validate_translation_language(raw_translate)?
-                } catch {
-                    e => return usage_error(e.message, opts.json),
-                }
-            }
-            try {
-                let _ = app.extractors.parse_extractor_args(opts.extractor_args)?
-            } catch {
-                e => return usage_error(e.message, opts.json),
-            }
-            try {
-                let _ = app.targets.normalize_all(targets)?
-            } catch {
-                e => return usage_error(app.targets.error_message(e), opts.json),
-            }
-            gap_error("transcript live extraction is not wired yet (P23-P26 library complete)", .Transcript, opts.json)
+            run_transcript_mode(opts, targets, send_request)
         },
         .Download => {
             if targets.is_empty() {
@@ -634,7 +814,55 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+priv fn fallback_exchange(_req: app.http.Request, _body: Option<str>) -> app.http.ExchangeResult {
+    .Network { message: "network unavailable before options parsed" }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let json_hint = args_json_hint(args)
+    let cli = try {
+        app.options.parse(args)?
+    } catch {
+        app.options.ParseError { message, .. } => return usage_error(message, json_hint),
+    }
+    if cli.help || cli.version {
+        return run_with_exchange(args, fallback_exchange)
+    }
+    let env = std.sys.Env.snapshot()
+    let file_text = try {
+        load_config_text(cli, env)?
+    } catch {
+        e => return config_error(e.message, cli.json),
+    }
+    let quiet_mode = if cli.quiet {
+        app.config.QuietMode.Quiet
+    } else if cli.verbose {
+        app.config.QuietMode.Verbose
+    } else {
+        app.config.QuietMode.Default
+    }
+    let merged = try {
+        app.config.merged_argv(file_text, env, args, quiet_mode)?
+    } catch {
+        e => return config_error(e.message, cli.json),
+    }
+    let opts = try {
+        app.options.parse(merged)?
+    } catch {
+        app.options.ParseError { message, .. } => return config_error(message, cli.json),
+    }
+    let req_opts = try {
+        app.request.resolve_options(opts, .None, .None)?
+    } catch {
+        e => return usage_error(app.errors.redact(e.message), opts.json),
+    }
+    let live_opts = app.live_http.options_from_cli(opts, req_opts)
+    run_with_exchange(args, |req: app.http.Request, body: Option<str>| -> app.http.ExchangeResult {
+        app.live_http.exchange_with_body(live_opts, req, body)
+    })
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     run(std.os.args())
 }
 

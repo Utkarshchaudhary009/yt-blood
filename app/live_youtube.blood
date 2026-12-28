@@ -1,0 +1,383 @@
+namespace app.live_youtube
+
+@derive(Copy, Eq, Show)
+pub enum LiveYoutubeErrorKind {
+    InvalidVideoId
+    Network
+    PayloadMissing
+    ParseFailed
+    Unavailable
+    LoginRequired
+    AgeRestricted
+    RegionBlocked
+    LiveNotStarted
+}
+
+@derive(Eq, Show)
+pub struct LiveYoutubeError {
+    pub kind: LiveYoutubeErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct InnertubeClient {
+    pub name: str
+    pub version: str
+    pub user_agent: str
+    pub client_id_header: str
+}
+
+pub const PLAYER_ENDPOINT: str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+pub const SEARCH_ENDPOINT: str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+pub const ANDROID_CLIENT_VERSION: str = "20.10.38"
+pub const ANDROID_USER_AGENT: str = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
+pub const IOS_CLIENT_VERSION: str = "20.10.4"
+pub const IOS_USER_AGENT: str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+pub const WEB_CLIENT_VERSION: str = "2.20250101.00.00"
+pub const WEB_USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+priv fn live_yt_error(kind: LiveYoutubeErrorKind, message: str) -> LiveYoutubeError {
+    LiveYoutubeError { kind, message: message.clone() }
+}
+
+pub fn android_client() -> InnertubeClient {
+    InnertubeClient {
+        name: "ANDROID",
+        version: ANDROID_CLIENT_VERSION,
+        user_agent: ANDROID_USER_AGENT,
+        client_id_header: "3",
+    }
+}
+
+pub fn ios_client() -> InnertubeClient {
+    InnertubeClient {
+        name: "IOS",
+        version: IOS_CLIENT_VERSION,
+        user_agent: IOS_USER_AGENT,
+        client_id_header: "5",
+    }
+}
+
+pub fn web_client() -> InnertubeClient {
+    InnertubeClient {
+        name: "WEB",
+        version: WEB_CLIENT_VERSION,
+        user_agent: WEB_USER_AGENT,
+        client_id_header: "1",
+    }
+}
+
+pub fn is_valid_video_id(video_id: str) -> bool {
+    if video_id.len() != 11 {
+        return false
+    }
+    let i: u64 = 0
+    while i < video_id.len() {
+        let b = video_id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn json_escape(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8)
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn build_player_request_body(client: InnertubeClient, video_id: str) -> str fails { LiveYoutubeError } {
+    if !is_valid_video_id(video_id) {
+        fail live_yt_error(.InvalidVideoId, "invalid YouTube video ID")
+    }
+    let body = std.bytes.Bytes.with_capacity(256)
+    body.push_str("{\"context\":{\"client\":{\"clientName\":\"")
+    body.push_str(json_escape(client.name))
+    body.push_str("\",\"clientVersion\":\"")
+    body.push_str(json_escape(client.version))
+    body.push_str("\",\"hl\":\"en\",\"gl\":\"US\"")
+    if client.name == "IOS" {
+        body.push_str(",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\"")
+    }
+    body.push_str("}},\"videoId\":\"")
+    body.push_str(json_escape(video_id))
+    body.push_str("\"}")
+    body.to_str() ?? ""
+}
+
+pub fn build_client_headers(client: InnertubeClient) -> Vec<(str, str)> {
+    [
+        ("User-Agent", client.user_agent.clone()),
+        ("Content-Type", "application/json"),
+        ("X-YouTube-Client-Name", client.client_id_header.clone()),
+        ("X-YouTube-Client-Version", client.version.clone()),
+        ("Accept-Language", "en-US,en;q=0.9"),
+    ]
+}
+
+priv fn skip_ws(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn extract_json_object_at(text: str, open_pos: u64) -> str fails { LiveYoutubeError } {
+    if open_pos >= text.len() || text.byte(open_pos) != '{' {
+        fail live_yt_error(.PayloadMissing, "expected JSON object start")
+    }
+    let i = open_pos
+    let depth: u64 = 0
+    let in_string = false
+    let escaped = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else {
+            if b == '"' {
+                in_string = true
+            } else if b == '{' {
+                depth += 1
+            } else if b == '}' {
+                if depth == 0 {
+                    fail live_yt_error(.PayloadMissing, "unbalanced JSON object in HTML")
+                }
+                depth -= 1
+                if depth == 0 {
+                    return text[open_pos..i + 1].clone()
+                }
+            }
+        }
+        i += 1
+    }
+    fail live_yt_error(.PayloadMissing, "unterminated JSON object in watch page HTML")
+}
+
+pub fn extract_initial_player_response(html: str) -> str fails { LiveYoutubeError } {
+    let markers = [
+        "var ytInitialPlayerResponse =",
+        "window[\"ytInitialPlayerResponse\"] =",
+        "ytInitialPlayerResponse =",
+    ]
+    for marker in markers {
+        let found = try {
+            html.find(marker)?
+        } catch {
+            NotFound => continue,
+        }
+        let pos = skip_ws(html, found + marker.len())
+        if pos < html.len() && html.byte(pos) == '{' {
+            return extract_json_object_at(html, pos)?
+        }
+    }
+    fail live_yt_error(.PayloadMissing, "watch page did not contain ytInitialPlayerResponse")
+}
+
+priv fn map_youtube_error(err: app.youtube.YoutubeError) -> LiveYoutubeError {
+    match err.kind {
+        .LoginRequired => {
+            let reason = match err.reason {
+                .Some(r) => r,
+                .None => err.message,
+            }
+            live_yt_error(
+                .LoginRequired,
+                "YouTube requires sign-in (${reason}); pass --cookies FILE with authenticated YouTube cookies or retry from a non-datacenter IP",
+            )
+        },
+        .AgeRestricted => live_yt_error(.AgeRestricted, err.message),
+        .RegionBlocked => live_yt_error(.RegionBlocked, err.message),
+        .Unavailable => live_yt_error(.Unavailable, err.message),
+        .LiveNotStarted => live_yt_error(.LiveNotStarted, err.message),
+        _ => live_yt_error(.ParseFailed, err.message),
+    }
+}
+
+priv fn is_retryable_with_fallback(err: LiveYoutubeError) -> bool {
+    match err.kind {
+        .PayloadMissing => true,
+        .ParseFailed => true,
+        .Network => true,
+        .LoginRequired => true,
+        _ => false,
+    }
+}
+
+priv fn fetch_once(
+    config: app.http.ClientConfig,
+    req: app.http.Request,
+    body: Option<str>,
+    send_request: (app.http.Request, Option<str>) -> app.http.ExchangeResult,
+) -> app.http.Response fails { app.http.HttpError } {
+    app.http.fetch(
+        config,
+        req,
+        |attempt: app.http.Request| -> app.http.ExchangeResult {
+            send_request(attempt, body.clone())
+        },
+        |_ms: u64| -> () {},
+        || -> bool { false },
+    )?
+}
+
+pub fn fetch_video_with_exchange(
+    video_id: str,
+    config: app.http.ClientConfig,
+    send_request: (app.http.Request, Option<str>) -> app.http.ExchangeResult,
+) -> app.youtube.YoutubeVideo fails { LiveYoutubeError } {
+    fetch_video_mode(video_id, config, true, send_request)?
+}
+
+pub fn fetch_video_for_transcript_with_exchange(
+    video_id: str,
+    config: app.http.ClientConfig,
+    send_request: (app.http.Request, Option<str>) -> app.http.ExchangeResult,
+) -> app.youtube.YoutubeVideo fails { LiveYoutubeError } {
+    fetch_video_mode(video_id, config, false, send_request)?
+}
+
+priv fn fetch_video_mode(
+    video_id: str,
+    config: app.http.ClientConfig,
+    require_formats: bool,
+    send_request: (app.http.Request, Option<str>) -> app.http.ExchangeResult,
+) -> app.youtube.YoutubeVideo fails { LiveYoutubeError } {
+    if !is_valid_video_id(video_id) {
+        fail live_yt_error(.InvalidVideoId, "invalid YouTube video ID")
+    }
+    let clients = [android_client(), ios_client()]
+    let last_error = live_yt_error(.Network, "failed to fetch YouTube player response")
+    let saw_login_required = false
+    for client in clients {
+        let body = build_player_request_body(client, video_id)?
+        let headers = build_client_headers(client)
+        let req = app.http.Request {
+            url: PLAYER_ENDPOINT,
+            method: "POST",
+            headers,
+            range: .None,
+            timeout_ms: config.timeout_ms,
+        }
+        let resp_res = try {
+            fetch_once(config, req, .Some(body), send_request)?
+        } catch {
+            e => {
+                last_error = live_yt_error(.Network, app.errors.redact(e.message))
+                continue
+            },
+        }
+        let video_res = try {
+            if require_formats {
+                app.youtube.parse_player_response(resp_res.body)?
+            } else {
+                app.youtube.parse_player_response_for_transcript(resp_res.body)?
+            }
+        } catch {
+            e => {
+                let mapped = map_youtube_error(e)
+                if mapped.kind == .LoginRequired {
+                    saw_login_required = true
+                }
+                if !is_retryable_with_fallback(mapped) {
+                    fail mapped
+                }
+                last_error = mapped
+                continue
+            },
+        }
+        return video_res
+    }
+
+    // Fallback to WEB watch page HTML (ytInitialPlayerResponse)
+    let watch_url = "https://www.youtube.com/watch?v=${video_id}&hl=en"
+    let watch_req = app.http.Request {
+        url: watch_url,
+        method: "GET",
+        headers: [
+            ("User-Agent", WEB_USER_AGENT),
+            ("Accept-Language", "en-US,en;q=0.9"),
+        ],
+        range: .None,
+        timeout_ms: config.timeout_ms,
+    }
+    let html_resp = try {
+        fetch_once(config, watch_req, .None, send_request)?
+    } catch {
+        e => {
+            if saw_login_required {
+                fail last_error
+            }
+            fail live_yt_error(.Network, app.errors.redact(e.message))
+        },
+    }
+    let player_json = try {
+        extract_initial_player_response(html_resp.body)?
+    } catch {
+        e => {
+            if saw_login_required {
+                fail last_error
+            }
+            fail e
+        },
+    }
+    try {
+        if require_formats {
+            app.youtube.parse_player_response(player_json)?
+        } else {
+            app.youtube.parse_player_response_for_transcript(player_json)?
+        }
+    } catch {
+        e => fail map_youtube_error(e),
+    }
+}
+
+pub fn fetch_video(
+    http_opts: app.live_http.LiveHttpOptions,
+    video_id: str,
+) -> app.youtube.YoutubeVideo needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LiveYoutubeError } {
+    let config = app.live_http.client_config_from_live(http_opts)
+    fetch_video_with_exchange(
+        video_id,
+        config,
+        |req: app.http.Request, body: Option<str>| -> app.http.ExchangeResult {
+            app.live_http.exchange_with_body(http_opts, req, body)
+        },
+    )?
+}

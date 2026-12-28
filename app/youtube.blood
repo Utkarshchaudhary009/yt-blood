@@ -1432,6 +1432,14 @@ priv fn check_playability(root: std.json.Value) -> () fails { YoutubeError } {
 }
 
 pub fn parse_player_response(text: str) -> YoutubeVideo fails { YoutubeError } {
+    parse_player_response_mode(text, true)?
+}
+
+pub fn parse_player_response_for_transcript(text: str) -> YoutubeVideo fails { YoutubeError } {
+    parse_player_response_mode(text, false)?
+}
+
+priv fn parse_player_response_mode(text: str, require_formats: bool) -> YoutubeVideo fails { YoutubeError } {
     if text.len() > MAX_PLAYER_BYTES {
         fail youtube_error(.PayloadTooLarge, "player response exceeds ${MAX_PLAYER_BYTES} bytes")
     }
@@ -1551,7 +1559,7 @@ pub fn parse_player_response(text: str) -> YoutubeVideo fails { YoutubeError } {
         append_formats(field(root, "adaptiveFormats"), mut formats)?
     }
     let transcript = parse_transcript_source(root)?
-    if formats.is_empty() && hls_manifest_url is .None && dash_manifest_url is .None {
+    if require_formats && formats.is_empty() && hls_manifest_url is .None && dash_manifest_url is .None {
         fail youtube_error(.NoFormats, "player response has no formats")
     }
     let is_live = match json_bool_opt(field(details, "isLiveContent")) {

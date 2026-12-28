@@ -1,0 +1,768 @@
+namespace app.live_http
+
+@derive(Copy, Eq, Show)
+pub enum LiveHttpErrorKind {
+    InvalidRequest
+    MissingCurl
+    TempFile
+    UnsupportedScheme
+}
+
+@derive(Eq, Show)
+pub struct LiveHttpError {
+    pub kind: LiveHttpErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct LiveHttpOptions {
+    pub timeout_ms: u64 = 30_000
+    pub max_redirects: u64 = 10
+    pub max_retries: u64 = 3
+    pub max_body_bytes: u64 = 67_108_864
+    pub headers: Vec<(str, str)> = []
+    pub cookies_file: Option<str> = .None
+    pub proxy: Option<str> = .None
+    pub force_ip: app.options.ForceIp = .Any
+    pub curl_path: str = "curl"
+}
+
+@derive(Eq, Show)
+pub struct DownloadFileOutcome {
+    pub status: u16
+    pub bytes_written: u64
+    pub headers: Vec<(str, str)>
+    pub effective_url: str
+}
+
+pub const DEFAULT_CURL_PATH: str = "curl"
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 67_108_864
+pub const MAX_HEADER_FILE_BYTES: u64 = 262_144
+pub const MAX_CONFIG_BYTES: u64 = 131_072
+priv const MODE_DIR_PRIVATE: u32 = 448
+priv const MODE_FILE_PRIVATE: u32 = 384
+priv const NS_PER_MS: u64 = 1_000_000
+
+priv fn live_error(kind: LiveHttpErrorKind, message: str) -> LiveHttpError {
+    LiveHttpError { kind, message: message.clone() }
+}
+
+pub fn default_options() -> LiveHttpOptions {
+    LiveHttpOptions {
+        timeout_ms: 30_000,
+        max_redirects: 10,
+        max_retries: 3,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        headers: [],
+        cookies_file: .None,
+        proxy: .None,
+        force_ip: .Any,
+        curl_path: DEFAULT_CURL_PATH,
+    }
+}
+
+pub fn options_from_cli(
+    opts: app.options.Options,
+    request_opts: app.request.RequestOptions,
+) -> LiveHttpOptions {
+    let max_body = match opts.max_filesize {
+        .Some(bytes) => bytes,
+        .None => DEFAULT_MAX_BODY_BYTES,
+    }
+    let headers: Vec<(str, str)> = []
+    for pair in request_opts.headers {
+        headers.push((pair.0.clone(), pair.1.clone()))
+    }
+    let timeout_ms = if opts.timeout_secs > 18446744073709551 {
+        30_000
+    } else if opts.timeout_secs == 0 {
+        30_000
+    } else {
+        opts.timeout_secs * 1000
+    }
+    LiveHttpOptions {
+        timeout_ms,
+        max_redirects: opts.max_redirects,
+        max_retries: opts.retries,
+        max_body_bytes: max_body,
+        headers,
+        cookies_file: opts.cookies.clone(),
+        proxy: request_opts.proxy.clone(),
+        force_ip: request_opts.force_ip,
+        curl_path: DEFAULT_CURL_PATH,
+    }
+}
+
+pub fn client_config_from_live(opts: LiveHttpOptions) -> app.http.ClientConfig {
+    app.http.ClientConfig {
+        timeout_ms: opts.timeout_ms,
+        max_redirects: opts.max_redirects,
+        max_retries: opts.max_retries,
+        max_body_bytes: opts.max_body_bytes,
+        backoff_base_ms: app.http.DEFAULT_BACKOFF_BASE_MS,
+        backoff_cap_ms: app.http.DEFAULT_BACKOFF_CAP_MS,
+        retry_after_cap_ms: app.http.DEFAULT_RETRY_AFTER_CAP_MS,
+    }
+}
+
+pub fn has_control_byte(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn is_http_url(url: str) -> bool {
+    if has_control_byte(url) {
+        return false
+    }
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+pub fn escape_curl_config_value(value: str) -> str fails { LiveHttpError } {
+    if has_control_byte(value) {
+        fail live_error(.InvalidRequest, "request parameter contains control characters")
+    }
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8)
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_config_kv(mut out: std.bytes.Bytes, key: str, value: str) fails { LiveHttpError } {
+    let escaped = escape_curl_config_value(value)?
+    out.push_str(key)
+    out.push_str(" = \"")
+    out.push_str(escaped)
+    out.push_str("\"\n")
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_header_name(headers: Vec<(str, str)>, name: str) -> bool {
+    let wanted = ascii_lower(name)
+    for pair in headers {
+        if ascii_lower(pair.0) == wanted {
+            return true
+        }
+    }
+    false
+}
+
+pub fn merge_headers(
+    base: Vec<(str, str)>,
+    override_headers: Vec<(str, str)>,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in base {
+        if !has_header_name(override_headers, pair.0) {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    for pair in override_headers {
+        out.push((pair.0.clone(), pair.1.clone()))
+    }
+    out
+}
+
+priv fn timeout_secs_string(timeout_ms: u64) -> str {
+    if timeout_ms == 0 {
+        return "30"
+    }
+    let secs = (timeout_ms + 999) / 1000
+    if secs == 0 {
+        "1"
+    } else {
+        "${secs}"
+    }
+}
+
+priv fn format_method(method: str) -> str fails { LiveHttpError } {
+    if method.is_empty() || has_control_byte(method) {
+        fail live_error(.InvalidRequest, "invalid HTTP method")
+    }
+    let i: u64 = 0
+    while i < method.len() {
+        let b = method.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        if !ok {
+            fail live_error(.InvalidRequest, "invalid HTTP method")
+        }
+        i += 1
+    }
+    method.clone()
+}
+
+pub fn build_curl_config(
+    opts: LiveHttpOptions,
+    request: app.http.Request,
+    headers_path: str,
+    body_path: str,
+    post_body_path: Option<str>,
+    follow_redirects: bool,
+) -> str fails { LiveHttpError } {
+    if !is_http_url(request.url) {
+        fail live_error(.UnsupportedScheme, "only http:// and https:// URLs are supported")
+    }
+    let method = format_method(request.method)?
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("silent\n")
+    out.push_str("show-error\n")
+    out.push_str("compressed\n")
+    push_config_kv(mut out, "proto", "=http,https")?
+    if follow_redirects {
+        out.push_str("location\n")
+        push_config_kv(mut out, "proto-redir", "=http,https")?
+        push_config_kv(mut out, "max-redirs", "${opts.max_redirects}")?
+    } else {
+        push_config_kv(mut out, "max-redirs", "0")?
+    }
+    let secs = timeout_secs_string(if request.timeout_ms > 0 { request.timeout_ms } else { opts.timeout_ms })
+    push_config_kv(mut out, "connect-timeout", secs)?
+    push_config_kv(mut out, "max-time", secs)?
+    if opts.max_body_bytes > 0 {
+        push_config_kv(mut out, "max-filesize", "${opts.max_body_bytes}")?
+    }
+    match opts.force_ip {
+        .Any => {},
+        .V4 => out.push_str("ipv4\n"),
+        .V6 => out.push_str("ipv6\n"),
+    }
+    if opts.proxy is .Some(proxy_url) {
+        if !proxy_url.is_empty() {
+            push_config_kv(mut out, "proxy", proxy_url)?
+        }
+    }
+    if opts.cookies_file is .Some(cookie_path) {
+        if !cookie_path.is_empty() {
+            push_config_kv(mut out, "cookie", cookie_path)?
+        }
+    }
+    push_config_kv(mut out, "request", method)?
+    let merged = merge_headers(opts.headers, request.headers)
+    for pair in merged {
+        let name = pair.0.trim()
+        if name.is_empty() || has_control_byte(name) || has_control_byte(pair.1) {
+            fail live_error(.InvalidRequest, "header contains invalid characters")
+        }
+        push_config_kv(mut out, "header", "${name}: ${pair.1}")?
+    }
+    if request.range is .Some(range) {
+        if !has_header_name(merged, "range") {
+            let range_val = match range.end {
+                .Some(end) => "bytes=${range.start}-${end}",
+                .None => "bytes=${range.start}-",
+            }
+            push_config_kv(mut out, "header", "Range: ${range_val}")?
+        }
+    }
+    if post_body_path is .Some(data_path) {
+        push_config_kv(mut out, "data-binary", "@${data_path}")?
+    }
+    push_config_kv(mut out, "dump-header", headers_path)?
+    push_config_kv(mut out, "output", body_path)?
+    push_config_kv(mut out, "write-out", "%{http_code}\\n%{url_effective}")?
+    push_config_kv(mut out, "url", request.url)?
+    if out.len() > MAX_CONFIG_BYTES {
+        fail live_error(.InvalidRequest, "curl request configuration exceeds size limit")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_response_headers(raw: str) -> Vec<(str, str)> {
+    let lines = raw.lines()
+    let headers: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            i += 1
+            continue
+        }
+        if line.starts_with("HTTP/") {
+            headers.clear()
+            i += 1
+            continue
+        }
+        let colon = try {
+            line.find(":")?
+        } catch {
+            NotFound => {
+                i += 1
+                continue
+            },
+        }
+        let name = line[..colon].trim()
+        let value = if colon + 1 < line.len() {
+            line[colon + 1..].trim()
+        } else {
+            ""
+        }
+        if !name.is_empty() {
+            headers.push((name.clone(), value.clone()))
+        }
+        i += 1
+    }
+    headers
+}
+
+pub fn parse_write_out(stdout: str) -> (u16, str) {
+    let lines = stdout.lines()
+    if lines.is_empty() {
+        return (0, "")
+    }
+    let code_text = lines[0].trim()
+    let status: u16 = try {
+        let n = std.num.parse_u64(code_text)?
+        if n > 999 { 0 } else { n.to_u16() }
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    let eff = if lines.len() > 1 { lines[1].trim().clone() } else { "" }
+    (status, eff)
+}
+
+priv fn temp_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(dir) => {
+            let trimmed = dir.trim()
+            if !trimmed.is_empty() { trimmed.clone() } else { "/tmp" }
+        },
+        .None => "/tmp",
+    }
+}
+
+priv fn write_private_file(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        .ReadWriteCreateNew,
+        MODE_FILE_PRIVATE,
+    )?
+    let wrote = try {
+        std.sys.Fs.write_all(fd, contents)?
+        true
+    } catch {
+        e => {
+            let _closed = try {
+                std.sys.Fs.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            fail e
+        },
+    }
+    let _ = wrote
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn make_temp_dir(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LiveHttpError } {
+    let base = temp_root()
+    let pid = std.sys.Process.pid()
+    let seed = std.sys.Fs.temp_seed(prefix)
+    let attempt: u64 = 0
+    while attempt < 16 {
+        let candidate = std.path.join(base, "${prefix}-${pid}-${seed.0}-${seed.1}-${attempt}")
+        let ok = try {
+            std.sys.Fs.create_dir_mode(candidate, MODE_DIR_PRIVATE)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            return candidate
+        }
+        attempt += 1
+    }
+    fail live_error(.TempFile, "failed to create private temporary directory")
+}
+
+priv fn cleanup_dir(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_text_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { LiveHttpError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail live_error(.TempFile, "failed to inspect HTTP response file"),
+    }
+    if !exists {
+        return ""
+    }
+    let stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail live_error(.TempFile, "failed to stat HTTP response file"),
+    }
+    if max_bytes > 0 && stat.len > max_bytes {
+        fail live_error(.InvalidRequest, "response body exceeds configured limit")
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail live_error(.TempFile, "failed to read HTTP response file"),
+        std.Malformed { .. } => fail live_error(.InvalidRequest, "response body is not valid UTF-8"),
+    }
+    text
+}
+
+priv fn curl_exit_message(code: u8, stderr: str) -> str {
+    let snippet = stderr.trim()
+    let clean = app.errors.redact(snippet)
+    if clean.len() > 240 {
+        let cut = clean.floor_char_boundary(240)
+        return "curl exited with code ${code}: ${clean[..cut]}"
+    }
+    if clean.is_empty() {
+        return "curl exited with code ${code}"
+    }
+    "curl exited with code ${code}: ${clean}"
+}
+
+pub fn exchange_with_body(
+    opts: LiveHttpOptions,
+    request: app.http.Request,
+    post_body: Option<str>,
+) -> app.http.ExchangeResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tmp_dir = try {
+        make_temp_dir("ytb-http")?
+    } catch {
+        e => return .Network { message: e.message },
+    }
+    defer cleanup_dir(tmp_dir)
+
+    let config_path = std.path.join(tmp_dir, "req.cfg")
+    let headers_path = std.path.join(tmp_dir, "resp.hdr")
+    let body_path = std.path.join(tmp_dir, "resp.body")
+    let post_path: Option<str> = match post_body {
+        .Some(payload) => {
+            let p = std.path.join(tmp_dir, "req.body")
+            try {
+                write_private_file(p, payload)?
+            } catch {
+                std.sys.IoError { .. } => return .Network { message: "failed to write request body temp file" },
+            }
+            .Some(p)
+        },
+        .None => .None,
+    }
+
+    let config_text = try {
+        build_curl_config(opts, request, headers_path, body_path, post_path, false)?
+    } catch {
+        e => return .Network { message: app.errors.redact(e.message) },
+    }
+    try {
+        write_private_file(config_path, config_text)?
+    } catch {
+        std.sys.IoError { .. } => return .Network { message: "failed to write HTTP config temp file" },
+    }
+
+    let timeout_ms = if request.timeout_ms > 0 { request.timeout_ms } else { opts.timeout_ms }
+    let budget_ms = if timeout_ms == 0 { 35_000 } else { timeout_ms + 5_000 }
+    let cmd = std.sys.Command {
+        program: opts.curl_path.clone(),
+        args: ["--config", config_path],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: budget_ms * NS_PER_MS,
+        raw_win_args: .None,
+    }
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Network { message: "failed to execute curl; ensure curl is installed and on PATH" },
+    }
+    if output.timed_out {
+        return .Timeout
+    }
+    match output.status {
+        .Code { code } => {
+            if code == 28 {
+                return .Timeout
+            }
+            if code == 63 {
+                return .Network { message: "response body exceeds configured limit" }
+            }
+            if code != 0 {
+                return .Network { message: curl_exit_message(code, output.stderr) }
+            }
+        },
+        .Signal { number } => return .Network { message: "curl terminated by signal ${number}" },
+        .Unknown => return .Network { message: "curl exited with unknown status" },
+    }
+
+    let (status, _eff) = parse_write_out(output.stdout)
+    if status == 0 {
+        return .Network { message: "curl returned an invalid HTTP status code" }
+    }
+    let raw_headers = try {
+        read_text_bounded(headers_path, MAX_HEADER_FILE_BYTES)?
+    } catch {
+        e => return .Network { message: e.message },
+    }
+    let headers = parse_response_headers(raw_headers)
+    let body = try {
+        read_text_bounded(body_path, opts.max_body_bytes)?
+    } catch {
+        e => return .Network { message: e.message },
+    }
+    .Response { status, headers, body }
+}
+
+pub fn exchange(
+    opts: LiveHttpOptions,
+    request: app.http.Request,
+) -> app.http.ExchangeResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    exchange_with_body(opts, request, .None)
+}
+
+pub fn fetch_get(
+    opts: LiveHttpOptions,
+    url: str,
+    headers: Vec<(str, str)>,
+) -> app.http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { app.http.HttpError } {
+    let config = client_config_from_live(opts)
+    let req = app.http.Request {
+        url: url.clone(),
+        method: "GET",
+        headers: headers.clone(),
+        range: .None,
+        timeout_ms: opts.timeout_ms,
+    }
+    app.http.fetch(
+        config,
+        req,
+        |attempt: app.http.Request| -> app.http.ExchangeResult {
+            exchange(opts, attempt)
+        },
+        |_ms: u64| -> () {},
+        || -> bool { false },
+    )?
+}
+
+pub fn fetch_post_json(
+    opts: LiveHttpOptions,
+    url: str,
+    headers: Vec<(str, str)>,
+    json_body: str,
+) -> app.http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { app.http.HttpError } {
+    let config = client_config_from_live(opts)
+    let merged: Vec<(str, str)> = []
+    for pair in headers {
+        merged.push((pair.0.clone(), pair.1.clone()))
+    }
+    if !has_header_name(merged, "content-type") {
+        merged.push(("Content-Type", "application/json"))
+    }
+    let req = app.http.Request {
+        url: url.clone(),
+        method: "POST",
+        headers: merged,
+        range: .None,
+        timeout_ms: opts.timeout_ms,
+    }
+    app.http.fetch(
+        config,
+        req,
+        |attempt: app.http.Request| -> app.http.ExchangeResult {
+            exchange_with_body(opts, attempt, .Some(json_body.clone()))
+        },
+        |_ms: u64| -> () {},
+        || -> bool { false },
+    )?
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn download_file(
+    opts: LiveHttpOptions,
+    url: str,
+    part_path: str,
+    headers: Vec<(str, str)>,
+    range: Option<app.http.ByteRange>,
+) -> DownloadFileOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { app.http.HttpError } {
+    if !is_http_url(url) {
+        fail app.http.HttpError {
+            kind: .InvalidRequest,
+            status: 0,
+            message: "download URL must use http or https",
+        }
+    }
+    let tmp_dir = try {
+        make_temp_dir("ytb-dl")?
+    } catch {
+        e => fail app.http.HttpError { kind: .Network, status: 0, message: e.message },
+    }
+    defer cleanup_dir(tmp_dir)
+
+    let config_path = std.path.join(tmp_dir, "dl.cfg")
+    let headers_path = std.path.join(tmp_dir, "dl.hdr")
+    let req = app.http.Request {
+        url: url.clone(),
+        method: "GET",
+        headers: headers.clone(),
+        range,
+        timeout_ms: opts.timeout_ms,
+    }
+    let config_text = try {
+        build_curl_config(opts, req, headers_path, part_path, .None, true)?
+    } catch {
+        e => fail app.http.HttpError { kind: .InvalidRequest, status: 0, message: app.errors.redact(e.message) },
+    }
+    try {
+        write_private_file(config_path, config_text)?
+    } catch {
+        std.sys.IoError { .. } => fail app.http.HttpError {
+            kind: .Network,
+            status: 0,
+            message: "failed to write download config temp file",
+        },
+    }
+
+    let budget_ms = if opts.timeout_ms == 0 { 65_000 } else { opts.timeout_ms + 5_000 }
+    let cmd = std.sys.Command {
+        program: opts.curl_path.clone(),
+        args: ["--config", config_path],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: budget_ms * NS_PER_MS,
+        raw_win_args: .None,
+    }
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_file_quiet(part_path)
+            fail app.http.HttpError {
+                kind: .Network,
+                status: 0,
+                message: "failed to execute curl; ensure curl is installed and on PATH",
+            }
+        },
+    }
+    if output.timed_out {
+        remove_file_quiet(part_path)
+        fail app.http.HttpError { kind: .Timeout, status: 0, message: "download timed out" }
+    }
+    match output.status {
+        .Code { code } => {
+            if code == 28 {
+                remove_file_quiet(part_path)
+                fail app.http.HttpError { kind: .Timeout, status: 0, message: "download timed out" }
+            }
+            if code == 63 {
+                remove_file_quiet(part_path)
+                fail app.http.HttpError {
+                    kind: .ResponseTooLarge,
+                    status: 0,
+                    message: "download exceeds configured --max-filesize limit",
+                }
+            }
+            if code != 0 {
+                remove_file_quiet(part_path)
+                fail app.http.HttpError {
+                    kind: .Network,
+                    status: 0,
+                    message: curl_exit_message(code, output.stderr),
+                }
+            }
+        },
+        .Signal { number } => {
+            remove_file_quiet(part_path)
+            fail app.http.HttpError {
+                kind: .Network,
+                status: 0,
+                message: "curl terminated by signal ${number}",
+            }
+        },
+        .Unknown => {
+            remove_file_quiet(part_path)
+            fail app.http.HttpError { kind: .Network, status: 0, message: "curl exited with unknown status" }
+        },
+    }
+    let (status, effective_url) = parse_write_out(output.stdout)
+    if status < 200 || status >= 300 {
+        remove_file_quiet(part_path)
+        fail app.http.HttpError {
+            kind: .HttpStatus,
+            status,
+            message: "HTTP status ${status}",
+        }
+    }
+    let stat = try {
+        std.sys.Fs.stat(part_path)?
+    } catch {
+        std.sys.IoError { .. } => fail app.http.HttpError {
+            kind: .Network,
+            status,
+            message: "downloaded file could not be stat'd",
+        },
+    }
+    if opts.max_body_bytes > 0 && stat.len > opts.max_body_bytes {
+        remove_file_quiet(part_path)
+        fail app.http.HttpError {
+            kind: .ResponseTooLarge,
+            status,
+            message: "download exceeds configured --max-filesize limit",
+        }
+    }
+    let raw_headers = try {
+        read_text_bounded(headers_path, MAX_HEADER_FILE_BYTES)?
+    } catch {
+        e => fail app.http.HttpError { kind: .Network, status, message: e.message },
+    }
+    let resp_headers = parse_response_headers(raw_headers)
+    DownloadFileOutcome {
+        status,
+        bytes_written: stat.len,
+        headers: resp_headers,
+        effective_url,
+    }
+}

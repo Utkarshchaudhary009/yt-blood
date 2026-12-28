@@ -1,0 +1,107 @@
+namespace app.live_youtube
+
+test "build_player_request_body validates video id and formats client payload" {
+    let body = build_player_request_body(android_client(), "jNQXAC9IVRw")?
+    assert body.contains("\"clientName\":\"ANDROID\"")
+    assert body.contains("\"videoId\":\"jNQXAC9IVRw\"")
+
+    let ios_body = build_player_request_body(ios_client(), "dQw4w9WgXcQ")?
+    assert ios_body.contains("\"clientName\":\"IOS\"")
+    assert ios_body.contains("\"deviceModel\":\"iPhone16,2\"")
+
+    let rejected = try {
+        let _ = build_player_request_body(android_client(), "short")?
+        false
+    } catch {
+        LiveYoutubeError { kind, .. } => kind == .InvalidVideoId,
+    }
+    assert rejected
+}
+
+test "extract_initial_player_response extracts balanced JSON object ignoring braces in strings" {
+    let html = "<html><script>var ytInitialPlayerResponse = {\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"title\":\"a } { \\\"b\\\"\"}};var ytInitialData = {};</script></html>"
+    let json = extract_initial_player_response(html)?
+    assert json == "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"title\":\"a } { \\\"b\\\"\"}}"
+
+    let missing = try {
+        let _ = extract_initial_player_response("<html>nothing here</html>")?
+        false
+    } catch {
+        LiveYoutubeError { kind, .. } => kind == .PayloadMissing,
+    }
+    assert missing
+}
+
+test "fetch_video_with_exchange falls back from ANDROID to IOS and watch HTML" {
+    let cfg = app.http.ClientConfig {
+        timeout_ms: 5_000,
+        max_redirects: 3,
+        max_retries: 0,
+        max_body_bytes: 1_048_576,
+        backoff_base_ms: 0,
+        backoff_cap_ms: 0,
+        retry_after_cap_ms: 0,
+    }
+    let video = fetch_video_for_transcript_with_exchange(
+        "jNQXAC9IVRw",
+        cfg,
+        |req: app.http.Request, body: Option<str>| -> app.http.ExchangeResult {
+            if req.url.contains("youtubei/v1/player") {
+                if (body ?? "").contains("\"ANDROID\"") {
+                    return .Response {
+                        status: 200,
+                        headers: [],
+                        body: "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm you're not a bot\"}}",
+                    }
+                }
+                return .Response {
+                    status: 200,
+                    headers: [],
+                    body: "{\"playabilityStatus\":{\"status\":\"OK\"}}",
+                }
+            }
+            if req.url.contains("/watch?v=jNQXAC9IVRw") {
+                return .Response {
+                    status: 200,
+                    headers: [],
+                    body: "<script>var ytInitialPlayerResponse = {\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"jNQXAC9IVRw\",\"title\":\"Me at the zoo\",\"lengthSeconds\":\"19\"},\"streamingData\":{\"formats\":[]}};</script>",
+                }
+            }
+            .Response { status: 404, headers: [], body: "" }
+        },
+    )?
+    assert video.id == "jNQXAC9IVRw"
+    assert video.title == "Me at the zoo"
+}
+
+test "fetch_video_with_exchange surfaces actionable login-required message when all clients blocked" {
+    let cfg = app.http.ClientConfig {
+        timeout_ms: 5_000,
+        max_redirects: 3,
+        max_retries: 0,
+        max_body_bytes: 1_048_576,
+        backoff_base_ms: 0,
+        backoff_cap_ms: 0,
+        retry_after_cap_ms: 0,
+    }
+    let msg = try {
+        let _ = fetch_video_with_exchange(
+            "jNQXAC9IVRw",
+            cfg,
+            |_req: app.http.Request, _body: Option<str>| -> app.http.ExchangeResult {
+                .Response {
+                    status: 200,
+                    headers: [],
+                    body: "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm you're not a bot\"}}",
+                }
+            },
+        )?
+        ""
+    } catch {
+        e => {
+            assert e.kind == .LoginRequired
+            e.message
+        },
+    }
+    assert msg.contains("--cookies FILE")
+}

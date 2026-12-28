@@ -1,0 +1,103 @@
+namespace app.live_http
+
+test "escape_curl_config_value escapes quotes and backslashes and rejects controls" {
+    assert escape_curl_config_value("plain")? == "plain"
+    assert escape_curl_config_value("a\"b\\c")? == "a\\\"b\\\\c"
+    let bad = try {
+        let _ = escape_curl_config_value("bad\nvalue")?
+        false
+    } catch {
+        LiveHttpError { kind, .. } => kind == .InvalidRequest,
+    }
+    assert bad
+}
+
+test "build_curl_config enforces https proto, no insecure flag, and redirect policy" {
+    let opts = LiveHttpOptions {
+        timeout_ms: 15_000,
+        max_redirects: 5,
+        max_retries: 2,
+        max_body_bytes: 1024,
+        headers: [("Authorization", "Bearer SECRET"), ("User-Agent", "base-ua")],
+        cookies_file: .Some("/tmp/cookies.txt"),
+        proxy: .Some("http://127.0.0.1:8080"),
+        force_ip: .V4,
+        curl_path: "curl",
+    }
+    let req = app.http.Request {
+        url: "https://www.youtube.com/youtubei/v1/player",
+        method: "POST",
+        headers: [("User-Agent", "override-ua")],
+        range: .None,
+        timeout_ms: 10_000,
+    }
+    let cfg = build_curl_config(opts, req, "/tmp/h", "/tmp/b", .Some("/tmp/p"), false)?
+    assert cfg.contains("proto = \"=http,https\"")
+    assert cfg.contains("max-redirs = \"0\"")
+    assert cfg.contains("connect-timeout = \"10\"")
+    assert cfg.contains("max-filesize = \"1024\"")
+    assert cfg.contains("ipv4")
+    assert cfg.contains("proxy = \"http://127.0.0.1:8080\"")
+    assert cfg.contains("cookie = \"/tmp/cookies.txt\"")
+    assert cfg.contains("data-binary = \"@/tmp/p\"")
+    assert cfg.contains("User-Agent: override-ua")
+    assert !cfg.contains("User-Agent: base-ua")
+    assert !cfg.contains("insecure")
+
+    let dl_cfg = build_curl_config(opts, req, "/tmp/h", "/tmp/b", .None, true)?
+    assert dl_cfg.contains("location")
+    assert dl_cfg.contains("proto-redir = \"=http,https\"")
+    assert dl_cfg.contains("max-redirs = \"5\"")
+}
+
+test "build_curl_config rejects non-http schemes and invalid methods" {
+    let opts = default_options()
+    let file_req = app.http.Request {
+        url: "file:///etc/passwd",
+        method: "GET",
+        headers: [],
+        range: .None,
+        timeout_ms: 1000,
+    }
+    let rejected_scheme = try {
+        let _ = build_curl_config(opts, file_req, "/tmp/h", "/tmp/b", .None, false)?
+        false
+    } catch {
+        LiveHttpError { kind, .. } => kind == .UnsupportedScheme,
+    }
+    assert rejected_scheme
+
+    let bad_method = app.http.Request {
+        url: "https://example.com/",
+        method: "GET;rm",
+        headers: [],
+        range: .None,
+        timeout_ms: 1000,
+    }
+    let rejected_method = try {
+        let _ = build_curl_config(opts, bad_method, "/tmp/h", "/tmp/b", .None, false)?
+        false
+    } catch {
+        LiveHttpError { kind, .. } => kind == .InvalidRequest,
+    }
+    assert rejected_method
+}
+
+test "parse_response_headers keeps final status block and trims values" {
+    let raw = "HTTP/1.1 100 Continue\r\nX-Temp: old\r\n\r\nHTTP/2 200\r\ncontent-type: application/json; charset=utf-8\r\nX-Empty:\r\n"
+    let headers = parse_response_headers(raw)
+    assert headers.len() == 2
+    assert headers[0].0 == "content-type"
+    assert headers[0].1 == "application/json; charset=utf-8"
+    assert headers[1].0 == "X-Empty"
+    assert headers[1].1 == ""
+}
+
+test "parse_write_out extracts status code and effective URL" {
+    let (status, eff) = parse_write_out("200\nhttps://example.com/final\n")
+    assert status == 200
+    assert eff == "https://example.com/final"
+    let (bad_status, bad_eff) = parse_write_out("not-a-code\n")
+    assert bad_status == 0
+    assert bad_eff == ""
+}
