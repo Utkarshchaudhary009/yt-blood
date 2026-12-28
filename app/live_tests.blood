@@ -270,7 +270,9 @@ test "P42 download CLI writes atomically, supports simulate and json, and cleans
             fake_file_download_ok,
         )
         assert code == app.EXIT_SUCCESS
-        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let dl_stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert dl_stderr.contains("[download] Downloading format 18")
+        assert dl_stderr.contains("[download] Finished")
         let env = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
         assert env.ok
         assert env.command == "download"
@@ -664,4 +666,197 @@ test "Phase 2 youtube_mn_fallback_url rewrites valid mn cache host and rejects b
     assert app.live.youtube_mn_fallback_url("https://rr1---sn-uphho-hqae.googlevideo.com/videoplayback?mn=sn-uphho-hqae,evil.com") == Option<str>.None
     assert app.live.youtube_mn_fallback_url("https://example.com/videoplayback?mn=a,b") == Option<str>.None
     assert app.live.youtube_mn_fallback_url("http://rr1---sn-a.googlevideo.com/videoplayback?mn=sn-a,sn-b") == Option<str>.None
+}
+
+priv fn fake_adaptive_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Adaptive Demo","lengthSeconds":"10"},"streamingData":{"formats":[{"itag":18,"url":"https://example.invalid/18.mp4","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640,"height":360,"bitrate":500000,"contentLength":"12"}],"adaptiveFormats":[{"itag":137,"url":"https://example.invalid/137.mp4","mimeType":"video/mp4; codecs=\"avc1.640028\"","width":1920,"height":1080,"fps":30,"bitrate":2000000,"contentLength":"20"},{"itag":136,"url":"https://example.invalid/136.mp4","mimeType":"video/mp4; codecs=\"avc1.4d401f\"","width":1280,"height":720,"fps":30,"bitrate":1000000,"contentLength":"16"},{"itag":394,"url":"https://example.invalid/394.mp4","mimeType":"video/mp4; codecs=\"av01.0.00M.08\"","width":256,"height":144,"fps":30,"bitrate":100000,"contentLength":"8"},{"itag":140,"url":"https://example.invalid/140.m4a","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000,"contentLength":"10"}]}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_resume_download(req: app.live.FileDownloadRequest) -> app.live.FileDownloadOutcome needs { std.sys.Fs } {
+    if req.url.contains("fail-partial") {
+        let partial: Vec<u8> = [1, 2, 3, 4]
+        try {
+            std.sys.Fs.write(req.part_path, partial)?
+        } catch {
+            std.sys.IoError { .. } => return app.live.FileDownloadOutcome.Network { message: "partial write failed" },
+        }
+        return app.live.FileDownloadOutcome.Timeout
+    }
+    let prefix: Vec<u8> = if req.resume_offset > 0 {
+        try {
+            let b = std.sys.Fs.read_regular_bounded(req.part_path, 1024)?
+            let copied: Vec<u8> = []
+            let bi: u64 = 0
+            while bi < b.len() {
+                copied.push(b.byte(bi))
+                bi += 1
+            }
+            copied
+        } catch {
+            std.sys.IoError { .. } => [],
+        }
+    } else {
+        []
+    }
+    let tail: Vec<u8> = [10, 11, 12, 13, 14, 15, 16, 17]
+    let out: Vec<u8> = prefix
+    let i: u64 = 0
+    while i < tail.len() {
+        out.push(tail[i])
+        i += 1
+    }
+    try {
+        std.sys.Fs.write(req.part_path, out)?
+    } catch {
+        std.sys.IoError { .. } => return app.live.FileDownloadOutcome.Network { message: "write failed" },
+    }
+    let status: u16 = if req.resume_offset > 0 { 206 } else { 200 }
+    app.live.FileDownloadOutcome.Ok { status, bytes: out.len() }
+}
+
+priv fn fake_ffmpeg_writer(op: app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome needs { std.sys.Fs } {
+    match op {
+        .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+        .Run { req } => {
+            if req.args.is_empty() {
+                return app.ffmpeg.ProcessOutcome.Exited { status: 1, stdout: "", stderr: "missing args" }
+            }
+            let out_path = req.args[req.args.len() - 1]
+            let payload: Vec<u8> = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            try {
+                std.sys.Fs.write(out_path, payload)?
+            } catch {
+                std.sys.IoError { .. } => return app.ffmpeg.ProcessOutcome.Exited { status: 1, stdout: "", stderr: "write failed" },
+            }
+            app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+        },
+    }
+}
+
+priv fn fake_fail_partial_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Partial Demo","lengthSeconds":"10"},"streamingData":{"formats":[{"itag":18,"url":"https://example.invalid/fail-partial.mp4","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640,"height":360,"bitrate":500000,"contentLength":"12"}]}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+test "Phase 3 format selection, merge, extract-audio, remux, recode, and .part resume" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-phase3")?
+        defer std.test.TempDir.close_quiet(move ws)
+
+        // bestvideo[height<=720]+bestaudio/best chooses 136+140 (NOT 394 or 137) and merges
+        let merge_out = std.path.join(ws.path(), "merged.%(ext)s")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let mcode = app.run_with_live_tools(
+            ["-f", "bestvideo[height<=720]+bestaudio/best", "-o", merge_out, "--json", "dQw4w9WgXcQ"],
+            fake_adaptive_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert mcode == app.EXIT_SUCCESS
+        let menv = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert menv.ok
+        assert menv.data.format_id == "136+140"
+        assert menv.data.ext == "mp4"
+        assert std.sys.Fs.exists(menv.data.path)?
+        let merr = std.sys.Stdio.Capture.stderr_text()?
+        assert merr.contains("Merging formats 136+140")
+
+        // -x --audio-format mp3 --audio-quality 192 selects 140 and produces .mp3
+        let audio_out = std.path.join(ws.path(), "audio.%(ext)s")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let acode = app.run_with_live_tools(
+            ["-x", "--audio-format", "mp3", "--audio-quality", "192", "-o", audio_out, "--json", "dQw4w9WgXcQ"],
+            fake_adaptive_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert acode == app.EXIT_SUCCESS
+        let aenv = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert aenv.ok
+        assert aenv.data.format_id == "140"
+        assert aenv.data.ext == "mp3"
+        assert std.sys.Fs.exists(aenv.data.path)?
+
+        // --remux-video mkv -f 18 produces .mkv
+        let remux_out = std.path.join(ws.path(), "remux.%(ext)s")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rcode = app.run_with_live_tools(
+            ["--remux-video", "mkv", "-f", "18", "-o", remux_out, "--json", "dQw4w9WgXcQ"],
+            fake_adaptive_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert rcode == app.EXIT_SUCCESS
+        let renv = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert renv.ok
+        assert renv.data.ext == "mkv"
+        assert std.sys.Fs.exists(renv.data.path)?
+
+        // Truncated .part file is resumed via Range offset and finalized cleanly
+        let resume_out = std.path.join(ws.path(), "resumed.mp4")
+        let resume_part = "${resume_out}.part"
+        let seed: Vec<u8> = [1, 2, 3, 4]
+        std.sys.Fs.write(resume_part, seed)?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let scode = app.run_with_live_tools(
+            ["-f", "18", "-o", resume_out.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_adaptive_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert scode == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Resuming")
+        assert std.sys.Fs.stat(resume_out)?.len == 12
+        assert !std.sys.Fs.exists(resume_part)?
+
+        // Non-empty .part preserved on timeout when resume is enabled
+        let keep_out = std.path.join(ws.path(), "keep.mp4")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let kcode = app.run_with_live_tools(
+            ["-f", "18", "-o", keep_out.clone(), "dQw4w9WgXcQ"],
+            fake_fail_partial_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert kcode == app.EXIT_RUNTIME
+        assert std.sys.Fs.exists("${keep_out}.part")?
+
+        // --no-continue removes .part on timeout
+        let drop_out = std.path.join(ws.path(), "drop.mp4")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let dcode = app.run_with_live_tools(
+            ["--no-continue", "-f", "18", "-o", drop_out.clone(), "dQw4w9WgXcQ"],
+            fake_fail_partial_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert dcode == app.EXIT_RUNTIME
+        assert !std.sys.Fs.exists("${drop_out}.part")?
+
+        // Conflicting / invalid media options fail fast as usage error
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live_tools(["-x", "--remux-video", "mkv", "dQw4w9WgXcQ"], fake_adaptive_player, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
+        assert app.run_with_live_tools(["--audio-format", "wav", "dQw4w9WgXcQ"], fake_adaptive_player, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
+        assert app.run_with_live_tools(["--audio-quality", "999", "dQw4w9WgXcQ"], fake_adaptive_player, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
+    }
 }

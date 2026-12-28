@@ -370,7 +370,7 @@ priv fn resolve_concat_list_content(input_paths: [str]) -> str needs { std.sys.F
     concat_list_content(resolved_inputs)
 }
 
-priv fn build_plan(
+pub fn build_plan(
     operation: MediaOperation,
     input_paths: [str],
     output_path: str,

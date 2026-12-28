@@ -77,8 +77,8 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P02",
-        status: "live-metadata-batch-and-network",
+        phase: "P03",
+        status: "live-formats-ffmpeg-and-resume",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: true },
@@ -105,6 +105,18 @@ priv fn capabilities_report() -> CapabilityReport {
             "--output",
             "-f",
             "--format",
+            "-x",
+            "--extract-audio",
+            "--no-extract-audio",
+            "--audio-format",
+            "--audio-quality",
+            "--remux-video",
+            "--recode-video",
+            "--merge-output-format",
+            "--ffmpeg-location",
+            "-c",
+            "--continue",
+            "--no-continue",
             "--dump-json",
             "--no-dump-json",
             "-O",
@@ -168,13 +180,13 @@ priv fn capabilities_report() -> CapabilityReport {
         features: FeatureCapabilities {
             download: true,
             transcript: true,
-            format_selection: false,
+            format_selection: true,
             playlist_selection: false,
             networking: true,
             cookies: false,
             javascript_challenges: false,
             hls_dash: false,
-            media_postprocessing: false,
+            media_postprocessing: true,
             plugins: false,
         },
         automation: AutomationCapabilities {
@@ -192,7 +204,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript (P40), search (P41), progressive download (P42), inspection/paging (1), and metadata/templates/archive/batch/network (2)\nmodes: download (default, available), transcript (available)\ncommands: capabilities (available), transcript (available), search (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript, search, inspection/paging, metadata/templates/archive/batch/network, and format selection/ffmpeg merge/remux/recode/extract-audio/resume\nmodes: download (default, available), transcript (available)\ncommands: capabilities (available), transcript (available), search (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -240,7 +252,17 @@ Global options:
       --config-location FILE Read options from FILE
       --ignore-config        Ignore default config files
   -o, --output PATH          Output path or template (e.g. "%(uploader)s - %(title)s [%(id)s].%(ext)s")
-  -f, --format SELECTOR      Format selector (planned Phase 3)
+  -f, --format SELECTOR      Format selector (e.g. bestvideo[height<=720]+bestaudio/best)
+  -x, --extract-audio        Extract audio track using ffmpeg
+      --no-extract-audio     Disable audio extraction (default)
+      --audio-format FMT     Audio format: best, mp3, m4a, aac, opus
+      --audio-quality KBPS   Audio bitrate in kbps (8-512)
+      --remux-video EXT      Remux video container without re-encoding (e.g. mkv, mp4)
+      --recode-video EXT     Re-encode video to H.264/AAC in container EXT
+      --merge-output-format EXT  Container extension when merging video+audio
+      --ffmpeg-location PATH Explicit path to ffmpeg executable
+  -c, --continue             Resume partially downloaded .part files (default)
+      --no-continue          Restart downloads without resuming .part files
       --dump-json            Emit selected metadata as JSON without downloading
       --no-dump-json         Disable JSON metadata output (default)
   -O, --print TEMPLATE       Print metadata with a template; repeatable
@@ -533,6 +555,15 @@ pub fn run_with_live(
     args: Vec<str>,
     send: app.live.TransportRequest -> app.http.ExchangeResult,
     download: app.live.FileDownloadRequest -> app.live.FileDownloadOutcome,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    run_with_live_tools(args, send, download, app.live.offline_process_runner)
+}
+
+pub fn run_with_live_tools(
+    args: Vec<str>,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+    download: app.live.FileDownloadRequest -> app.live.FileDownloadOutcome,
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
 ) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let json_hint = args_json_hint(args)
     let cli = try {
@@ -961,7 +992,7 @@ pub fn run_with_live(
                     return EXIT_SUCCESS
                 }
                 let result = try {
-                    app.live.download_youtube_video(targets[0], opts, send, download)?
+                    app.live.download_youtube_video_with_runner(targets[0], opts, send, download, runner)?
                 } catch {
                     e => return emit_error(e, opts.json),
                 }
@@ -1064,7 +1095,7 @@ pub fn run_with_live(
             while ti < targets.len() {
                 let tgt = targets[ti].clone()
                 let res: std.Result<app.live.DownloadResultData, app.errors.AppError> = try {
-                    .Ok { value: app.live.download_youtube_video(tgt, opts, send, download)? }
+                    .Ok { value: app.live.download_youtube_video_with_runner(tgt, opts, send, download, runner)? }
                 } catch {
                     e => .Err { error: e },
                 }
@@ -1143,7 +1174,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     provide { std.sys.SystemProcess } {
-        run_with_live(std.os.args(), app.live.curl_send, app.live.curl_download_file)
+        run_with_live_tools(std.os.args(), app.live.curl_send, app.live.curl_download_file, app.live.system_process_runner)
     }
 }
 

@@ -48,6 +48,14 @@ pub struct Options {
     pub config_location: Option<str>
     pub output: Option<str>
     pub format: Option<str>
+    pub extract_audio: bool
+    pub audio_format: Option<str>
+    pub audio_quality: Option<u64>
+    pub remux_video: Option<str>
+    pub recode_video: Option<str>
+    pub merge_output_format: Option<str>
+    pub ffmpeg_location: Option<str>
+    pub resume: bool
     pub headers: Vec<str>
     pub cookies: Option<str>
     pub cookies_from_browser: Option<str>
@@ -166,6 +174,14 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let config_location: Option<str> = .None
     let output: Option<str> = .None
     let format: Option<str> = .None
+    let extract_audio = false
+    let audio_format: Option<str> = .None
+    let audio_quality: Option<u64> = .None
+    let remux_video: Option<str> = .None
+    let recode_video: Option<str> = .None
+    let merge_output_format: Option<str> = .None
+    let ffmpeg_location: Option<str> = .None
+    let resume = true
     let headers: Vec<str> = []
     let cookies: Option<str> = .None
     let cookies_from_browser: Option<str> = .None
@@ -426,6 +442,34 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 prefer_auto = false
                 continue
             }
+            if name == "-x" || name == "--extract-audio" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
+                }
+                extract_audio = true
+                continue
+            }
+            if name == "--no-extract-audio" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-extract-audio does not take a value")
+                }
+                extract_audio = false
+                continue
+            }
+            if name == "-c" || name == "--continue" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
+                }
+                resume = true
+                continue
+            }
+            if name == "--no-continue" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-continue does not take a value")
+                }
+                resume = false
+                continue
+            }
             if name == "-U" || name == "--update" {
                 if has_value {
                     fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
@@ -476,6 +520,30 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
             }
             if name == "-f" || name == "--format" {
                 format = .Some(value)
+                continue
+            }
+            if name == "--audio-format" {
+                audio_format = .Some(value)
+                continue
+            }
+            if name == "--audio-quality" {
+                audio_quality = .Some(parse_u64_value(name, value)?)
+                continue
+            }
+            if name == "--remux-video" {
+                remux_video = .Some(value)
+                continue
+            }
+            if name == "--recode-video" {
+                recode_video = .Some(value)
+                continue
+            }
+            if name == "--merge-output-format" {
+                merge_output_format = .Some(value)
+                continue
+            }
+            if name == "--ffmpeg-location" {
+                ffmpeg_location = .Some(value)
                 continue
             }
             if name == "-H" || name == "--header" || name == "--add-header" {
@@ -636,6 +704,14 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         config_location,
         output,
         format,
+        extract_audio,
+        audio_format,
+        audio_quality,
+        remux_video,
+        recode_video,
+        merge_output_format,
+        ffmpeg_location,
+        resume,
         headers,
         cookies,
         cookies_from_browser,
