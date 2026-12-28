@@ -3,11 +3,14 @@ namespace app.release_audit_tests
 test "P39 release audit documents completion, parity gaps, and decisions evidence" {
     provide { std.sys.Host } {
         let readme = std.sys.Fs.read_text("README.md")?
-        let plan = std.sys.Fs.read_text("TODO/plan.md")?
+        let plan = std.sys.Fs.read_text("docs/plan-archive-p00-p42.md")?
+        let current_plan = std.sys.Fs.read_text("TODO/plan.md")?
         let audit = std.sys.Fs.read_text("docs/release-audit.md")?
         let decisions = std.sys.Fs.read_text("decisions.tsv")?
         let waves = std.sys.Fs.read_text("docs/extractor-waves.md")?
 
+        assert current_plan.contains("1. Live inspection & paginated search")
+        assert current_plan.contains("6. Live HLS/DASH, JS decipher, SponsorBlock, hooks & non-YouTube sites")
         assert plan.contains("Status: P00-P42 are complete")
         assert plan.contains("[x] P39 Final parity, security, docs, release audit")
         assert plan.contains("[x] P40 Get transcription")
