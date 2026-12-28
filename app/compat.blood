@@ -36,6 +36,9 @@ pub fn canonical_name(name: str) -> str {
 pub fn option_takes_value(name: str) -> bool {
     name == "-o" || name == "--output"
         || name == "-f" || name == "--format"
+        || name == "--audio-format" || name == "--audio-quality"
+        || name == "--remux-video" || name == "--recode-video"
+        || name == "--merge-output-format" || name == "--ffmpeg-location"
         || name == "-H" || name == "--header" || name == "--add-header"
         || name == "--cookies" || name == "--cookie" || name == "--cookies-from-browser"
         || name == "--proxy" || name == "--retries" || name == "--timeout"

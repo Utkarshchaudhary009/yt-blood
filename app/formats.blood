@@ -1281,7 +1281,7 @@ priv fn format_ids_summary(formats: Vec<Format>) -> str {
     }
 }
 
-priv fn select_formats(selector: str, formats: Vec<Format>) -> Vec<SelectedFormat> fails { FormatError } {
+pub fn select_formats(selector: str, formats: Vec<Format>) -> Vec<SelectedFormat> fails { FormatError } {
     let nodes = parse_selector(selector)?
     let has_merged = has_merged_formats(formats)
     let incomplete = incomplete_formats(formats)
