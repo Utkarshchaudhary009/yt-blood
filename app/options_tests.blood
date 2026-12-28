@@ -354,6 +354,13 @@ test "P38 batch update aliases and presets parse into typed options" {
     let preset = app.options.parse(["--preset", "metadata", "dQw4w9WgXcQ"])?
     assert preset.dump_json && preset.simulate
     assert preset.targets.len() == 1
+    let duplicate_command = app.options.parse(["transcript", "--preset", "transcript", "dQw4w9WgXcQ"])?
+    assert duplicate_command.command == .Transcript
+    assert duplicate_command.targets.len() == 1
+    assert duplicate_command.targets[0] == "dQw4w9WgXcQ"
+    let duplicate_preset = app.options.parse(["--preset", "transcript", "--preset", "transcript", "dQw4w9WgXcQ"])?
+    assert duplicate_preset.command == .Transcript
+    assert duplicate_preset.targets.len() == 1
     let bad = expect_error(["--preset", "nope"])
     assert bad.kind == .InvalidValue
     assert bad.message.contains("unknown preset")

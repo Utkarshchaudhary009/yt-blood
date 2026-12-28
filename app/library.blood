@@ -58,7 +58,10 @@ pub fn plan_request(args: Vec<str>, batch_texts: Vec<str>) -> RequestPlan fails 
     try {
         app.update.check_self_update(app.update.UpdateRequest { requested: opts.update, has_inputs })?
     } catch {
-        e => fail LibraryError { kind: .Update, message: e.message.clone() },
+        e => fail LibraryError {
+            kind: if e.kind == .UnexpectedInputs { .InvalidArguments } else { .Update },
+            message: e.message.clone(),
+        },
     }
     let entries = try {
         app.batch.parse_batch_texts(batch_texts)?

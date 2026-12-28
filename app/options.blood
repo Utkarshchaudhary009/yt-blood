@@ -538,6 +538,9 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 fail parse_error(.UnknownCommand, "unknown command")
             }
         }
+        if saw_command && command == .Transcript && targets.is_empty() && token == "transcript" {
+            continue
+        }
         targets.push(token)
     }
 

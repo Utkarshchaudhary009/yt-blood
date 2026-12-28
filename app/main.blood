@@ -513,7 +513,10 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs 
     try {
         app.update.check_self_update(app.update.UpdateRequest { requested: opts.update, has_inputs: update_inputs })?
     } catch {
-        e => return emit_error(app.errors.make(.Update, e.message), opts.json),
+        e => match e.kind {
+            .UnexpectedInputs => return usage_error(e.message, opts.json),
+            .Unsupported => return emit_error(app.errors.make(.Update, e.message), opts.json),
+        },
     }
     let print_index: u64 = 0
     while print_index < opts.print_templates.len() {

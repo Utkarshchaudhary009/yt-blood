@@ -75,6 +75,7 @@ priv fn preset_args(name: str) -> Option<Vec<str>> {
 pub fn expand_presets(args: [str]) -> Vec<str> fails { CompatError } {
     let out: Vec<str> = []
     let after_separator = false
+    let transcript_mode = false
     let preset_count: u64 = 0
     let i: u64 = 0
     while i < args.len() {
@@ -133,12 +134,27 @@ pub fn expand_presets(args: [str]) -> Vec<str> fails { CompatError } {
             .Some(value) => value,
             .None => fail compat_error(.UnknownPreset, "unknown preset; expected agent, audio, best, metadata, or transcript"),
         }
+        if selected == "transcript" {
+            transcript_mode = true
+            continue
+        }
         for arg in expanded {
             if out.len() + 1 > MAX_EXPANDED_ARGS {
                 fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
             }
             out.push(arg.clone())
         }
+    }
+    if transcript_mode {
+        if out.len() + 1 > MAX_EXPANDED_ARGS {
+            fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
+        }
+        let prefixed: Vec<str> = []
+        prefixed.push("transcript")
+        for arg in out {
+            prefixed.push(arg.clone())
+        }
+        return prefixed
     }
     out
 }

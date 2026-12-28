@@ -50,6 +50,9 @@ test "P38 presets expand deterministically and keep command tokens" {
     let transcript = app.compat.expand(["--preset", "transcript", "dQw4w9WgXcQ"])?
     assert transcript[0] == "transcript"
     assert transcript[1] == "dQw4w9WgXcQ"
+    let trailing = app.compat.expand(["https://example.com/v", "--preset", "transcript"])?
+    assert trailing[0] == "transcript"
+    assert trailing[1] == "https://example.com/v"
     let audio = app.compat.expand(["--preset", "audio", "--preset", "best", "https://example.com/v"])?
     assert audio[0] == "--format"
     assert audio[1] == "bestaudio/best"

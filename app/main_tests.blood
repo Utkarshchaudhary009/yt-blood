@@ -893,14 +893,22 @@ test "P38 self-update refuses deterministically without side effects" {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let combined = run(["-U", "https://example.com/v"])
-        assert combined == EXIT_RUNTIME
+        assert combined == EXIT_USAGE
         assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be combined with download or batch inputs")
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let combined_batch = run(["--update", "-a", "/missing-batch.txt"])
-        assert combined_batch == EXIT_RUNTIME
+        assert combined_batch == EXIT_USAGE
         assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be combined")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let combined_json = run(["--json", "-U", "https://example.com/v"])
+        assert combined_json == EXIT_USAGE
+        let combined_out = std.sys.Stdio.Capture.stdout_text()?
+        assert combined_out.contains("\"code\":\"usage_error\"")
+        assert combined_out.contains("\"exit_code\":2")
     }
 }
 
@@ -921,9 +929,38 @@ test "P38 presets select compatible CLI modes" {
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
+        let explicit_transcript = run(["transcript", "--preset", "transcript", "dQw4w9WgXcQ"])
+        assert explicit_transcript == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
         let alias = run(["--skip-download", "-j", "dQw4w9WgXcQ"])
         assert alias == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stderr_text()?.contains("download pipeline is not implemented yet")
+    }
+}
+
+test "P38 transcript preset stays idempotent with config env and explicit command" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = config_workspace("yt-blood-transcript-preset")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = ws.path().clone()
+        write_config(root, "preset.conf", "preset = transcript\n")?
+        let cfg = std.path.join(root, "preset.conf")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let from_file = run(["--config-location", cfg, "transcript", "dQw4w9WgXcQ"])
+        assert from_file == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+
+        std.sys.Env.Test.set("YT_BLOOD_PRESET", "transcript")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let from_env = run(["--ignore-config", "transcript", "dQw4w9WgXcQ"])
+        assert from_env == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
     }
 }
 

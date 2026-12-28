@@ -68,7 +68,7 @@ test "P38 library plan reports argument batch and update errors" {
     update_cli.push("--update")
     let batch: Vec<str> = []
     batch.push("https://example.com/v\n")
-    assert library_error_kind(update_cli, batch) == .Some(.Update)
+    assert library_error_kind(update_cli, batch) == .Some(.InvalidArguments)
 }
 
 test "P38 library offline extraction uses the builtin registry" {
