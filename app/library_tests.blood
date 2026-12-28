@@ -1,6 +1,6 @@
 namespace app.library_tests
 
-priv fn library_error_kind(args: Vec<str>, batch_texts: Vec<str>) -> Option<app.library.LibraryErrorKind> {
+priv fn library_error_kind(args: Vec<str>, batch_texts: Vec<str>) -> Option<app.library.LibraryErrorKind> needs { std.sys.Fs } {
     try {
         let _ = app.library.plan_request(args, batch_texts)?
         Option<app.library.LibraryErrorKind>.None
@@ -26,49 +26,81 @@ test "P38 library info exposes stable package and automation surface" {
 }
 
 test "P38 library plan normalizes args presets and batch inputs" {
-    let batch: Vec<str> = []
-    batch.push("# comment\n\nhttps://example.com/b\n")
-    let cli: Vec<str> = []
-    cli.push("--preset")
-    cli.push("agent")
-    cli.push("dQw4w9WgXcQ")
-    let plan = app.library.plan_request(cli, batch)?
-    assert plan.command == app.options.Command.Download
-    assert plan.json
-    assert !plan.simulate
-    assert plan.targets.len() == 2
-    assert plan.targets[0] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-    assert plan.targets[1] == "https://example.com/b"
+    provide { std.sys.MemFs } {
+        let batch: Vec<str> = []
+        batch.push("# comment\n\nhttps://example.com/b\n")
+        let cli: Vec<str> = []
+        cli.push("--preset")
+        cli.push("agent")
+        cli.push("dQw4w9WgXcQ")
+        let plan = app.library.plan_request(cli, batch)?
+        assert plan.command == app.options.Command.Download
+        assert plan.json
+        assert !plan.simulate
+        assert plan.targets.len() == 2
+        assert plan.targets[0] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        assert plan.targets[1] == "https://example.com/b"
 
-    let transcript_args: Vec<str> = []
-    transcript_args.push("transcript")
-    transcript_args.push("--simulate")
-    let plan2 = app.library.plan_request(transcript_args, [])?
-    assert plan2.command == app.options.Command.Transcript
-    assert plan2.simulate
-    assert !plan2.json
-    assert plan2.targets.is_empty()
+        let transcript_args: Vec<str> = []
+        transcript_args.push("transcript")
+        transcript_args.push("--simulate")
+        let plan2 = app.library.plan_request(transcript_args, [])?
+        assert plan2.command == app.options.Command.Transcript
+        assert plan2.simulate
+        assert !plan2.json
+        assert plan2.targets.is_empty()
+    }
 }
 
 test "P38 library plan reports argument batch and update errors" {
-    let bad_args: Vec<str> = []
-    bad_args.push("--retries=SECRET")
-    let invalid = library_error_kind(bad_args, [])
-    assert invalid == .Some(.InvalidArguments)
-    let update_args: Vec<str> = []
-    update_args.push("--update")
-    assert library_error_kind(update_args, []) == .Some(.Update)
-    let input_args: Vec<str> = []
-    input_args.push("https://example.com/v")
-    assert library_error_kind(input_args, []).is_none()
-    let bad_batch: Vec<str> = []
-    bad_batch.push("not-a-url\n")
-    assert library_error_kind([], bad_batch) == .Some(.Batch)
-    let update_cli: Vec<str> = []
-    update_cli.push("--update")
-    let batch: Vec<str> = []
-    batch.push("https://example.com/v\n")
-    assert library_error_kind(update_cli, batch) == .Some(.InvalidArguments)
+    provide { std.sys.MemFs } {
+        let bad_args: Vec<str> = []
+        bad_args.push("--retries=SECRET")
+        let invalid = library_error_kind(bad_args, [])
+        assert invalid == .Some(.InvalidArguments)
+        let update_args: Vec<str> = []
+        update_args.push("--update")
+        assert library_error_kind(update_args, []) == .Some(.Update)
+        let input_args: Vec<str> = []
+        input_args.push("https://example.com/v")
+        assert library_error_kind(input_args, []).is_none()
+        let bad_batch: Vec<str> = []
+        bad_batch.push("not-a-url\n")
+        assert library_error_kind([], bad_batch) == .Some(.Batch)
+        let update_cli: Vec<str> = []
+        update_cli.push("--update")
+        let batch: Vec<str> = []
+        batch.push("https://example.com/v\n")
+        assert library_error_kind(update_cli, batch) == .Some(.InvalidArguments)
+    }
+}
+
+test "P38 library plan loads batch-file args and conflicts with update" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/lib-batch.txt", std.bytes.of_str("# comment\nhttps://example.com/file\n"))?
+        let args: Vec<str> = []
+        args.push("-a")
+        args.push("/lib-batch.txt")
+        args.push("dQw4w9WgXcQ")
+        let extra: Vec<str> = []
+        extra.push("https://example.com/caller\n")
+        let plan = app.library.plan_request(args, extra)?
+        assert plan.targets.len() == 3
+        assert plan.targets[0] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        assert plan.targets[1] == "https://example.com/file"
+        assert plan.targets[2] == "https://example.com/caller"
+
+        let missing: Vec<str> = []
+        missing.push("--batch-file")
+        missing.push("/missing-batch.txt")
+        assert library_error_kind(missing, []) == .Some(.Batch)
+
+        let update_missing: Vec<str> = []
+        update_missing.push("--update")
+        update_missing.push("-a")
+        update_missing.push("/missing-batch.txt")
+        assert library_error_kind(update_missing, []) == .Some(.InvalidArguments)
+    }
 }
 
 test "P38 library offline extraction uses the builtin registry" {

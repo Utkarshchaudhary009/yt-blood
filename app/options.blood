@@ -366,20 +366,7 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 continue
             }
 
-            let is_value_option = name == "-o" || name == "--output" || name == "-f" || name == "--format"
-                || name == "-H" || name == "--header" || name == "--add-header"
-                || name == "--cookies" || name == "--cookie" || name == "--cookies-from-browser"
-                || name == "--proxy" || name == "--retries" || name == "--timeout"
-                || name == "--max-redirects" || name == "--max-filesize" || name == "--config-location"
-                || name == "--geo-bypass-country" || name == "--geo-bypass-ip-block"
-                || name == "-O" || name == "--print" || name == "--download-archive"
-                || name == "--extractor-args"
-                || name == "--sponsorblock-mark" || name == "--sponsorblock-remove"
-                || name == "--exec" || name == "--exec-before-download"
-                || name == "--downloader" || name == "--downloader-args"
-                || name == "--http-chunk-size" || name == "-N" || name == "--concurrent-fragments"
-                || name == "--lang" || name == "--translate" || name == "--transcript-format"
-                || name == "-a" || name == "--batch-file"
+            let is_value_option = app.compat.option_takes_value(name)
             if !is_value_option {
                 fail parse_error(.UnknownOption, "unknown option")
             }
@@ -537,9 +524,6 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
             if !looks_like_target(token) {
                 fail parse_error(.UnknownCommand, "unknown command")
             }
-        }
-        if saw_command && command == .Transcript && targets.is_empty() && token == "transcript" {
-            continue
         }
         targets.push(token)
     }

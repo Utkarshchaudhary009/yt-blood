@@ -54,23 +54,63 @@ test "P38 presets expand deterministically and keep command tokens" {
     assert trailing[0] == "transcript"
     assert trailing[1] == "https://example.com/v"
     let audio = app.compat.expand(["--preset", "audio", "--preset", "best", "https://example.com/v"])?
+    assert audio.len() == 3
     assert audio[0] == "--format"
-    assert audio[1] == "bestaudio/best"
-    assert audio[2] == "--format"
-    assert audio[3] == "best"
-    assert audio[4] == "https://example.com/v"
+    assert audio[1] == "best"
+    assert audio[2] == "https://example.com/v"
     let after_separator = app.compat.expand(["--", "--preset", "agent"])?
     assert after_separator.len() == 3
     assert after_separator[1] == "--preset"
     assert after_separator[2] == "agent"
 }
 
+test "P38 presets use the last preset and explicit commands win" {
+    let cli_override = app.compat.expand(["--preset=transcript", "--preset=agent", "https://example.com/v"])?
+    assert cli_override.len() == 3
+    assert cli_override[0] == "--json"
+    assert cli_override[1] == "--no-progress"
+    assert cli_override[2] == "https://example.com/v"
+    let transcript_override = app.compat.expand(["--preset=agent", "--preset=transcript", "dQw4w9WgXcQ"])?
+    assert transcript_override.len() == 2
+    assert transcript_override[0] == "transcript"
+    assert transcript_override[1] == "dQw4w9WgXcQ"
+    let capabilities_first = app.compat.expand(["capabilities", "--preset", "transcript"])?
+    assert capabilities_first.len() == 1
+    assert capabilities_first[0] == "capabilities"
+    let capabilities_later = app.compat.expand(["--preset", "transcript", "capabilities"])?
+    assert capabilities_later.len() == 1
+    assert capabilities_later[0] == "capabilities"
+    let explicit_transcript = app.compat.expand(["--preset", "transcript", "transcript", "dQw4w9WgXcQ"])?
+    assert explicit_transcript.len() == 2
+    assert explicit_transcript[0] == "transcript"
+    assert explicit_transcript[1] == "dQw4w9WgXcQ"
+    let value_position = app.compat.expand(["-o", "--preset=agent", "https://example.com/v"])?
+    assert value_position.len() == 3
+    assert value_position[0] == "-o"
+    assert value_position[1] == "--preset=agent"
+    assert value_position[2] == "https://example.com/v"
+    let alias_value = app.compat.canonicalize_aliases(["--header", "-j", "--skip-download"])
+    assert alias_value.len() == 3
+    assert alias_value[0] == "--header"
+    assert alias_value[1] == "-j"
+    assert alias_value[2] == "--simulate"
+    let literal_target = app.options.parse(["transcript", "transcript"])?
+    assert literal_target.command == .Transcript
+    assert literal_target.targets.len() == 1
+    assert literal_target.targets[0] == "transcript"
+}
+
 test "P38 preset parsing integrates with options and rejects bad input" {
     let opts = app.options.parse(["--preset", "agent", "--preset", "best", "https://example.com/v"])?
-    assert opts.json
-    assert !opts.progress
+    assert !opts.json
+    assert opts.progress
     assert (opts.format ?? "") == "best"
     assert opts.targets.len() == 1
+    let reversed = app.options.parse(["--preset", "best", "--preset", "agent", "https://example.com/v"])?
+    assert reversed.json
+    assert !reversed.progress
+    assert reversed.format.is_none()
+    assert reversed.targets.len() == 1
     assert compat_error_kind(["--preset"]) == .Some(.MissingPreset)
     assert compat_error_kind(["--preset="]) == .Some(.MissingPreset)
     assert compat_error_kind(["--preset", "--json"]) == .Some(.MissingPreset)

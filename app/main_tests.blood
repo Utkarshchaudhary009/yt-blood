@@ -951,9 +951,21 @@ test "P38 transcript preset stays idempotent with config env and explicit comman
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        let from_file = run(["--config-location", cfg, "transcript", "dQw4w9WgXcQ"])
+        let from_file = run(["--config-location", cfg.clone(), "transcript", "dQw4w9WgXcQ"])
         assert from_file == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let config_capabilities = run(["--config-location", cfg.clone(), "capabilities"])
+        assert config_capabilities == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("yt-blood 0.1.0 capabilities")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let config_cli_override = run(["--config-location", cfg.clone(), "--preset", "agent", "capabilities"])
+        assert config_cli_override == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"schema_version\":1,\"ok\":true")
 
         std.sys.Env.Test.set("YT_BLOOD_PRESET", "transcript")
         std.sys.Stdio.Capture.clear_stdout()
@@ -961,6 +973,18 @@ test "P38 transcript preset stays idempotent with config env and explicit comman
         let from_env = run(["--ignore-config", "transcript", "dQw4w9WgXcQ"])
         assert from_env == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let env_capabilities = run(["--ignore-config", "capabilities"])
+        assert env_capabilities == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("yt-blood 0.1.0 capabilities")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let env_cli_override = run(["--ignore-config", "--preset", "agent", "capabilities"])
+        assert env_cli_override == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"schema_version\":1,\"ok\":true")
     }
 }
 

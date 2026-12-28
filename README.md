@@ -138,10 +138,11 @@ P37 adds the second wave with offline TikTok, Instagram, and Twitch extractors,
 paginated API/GraphQL page parsing through `extract_page_list`, and synthetic
 success, unavailable/empty, malformed, pagination, and unsupported-path fixtures.
 P38 adds compatibility aliases (`--skip-download`, `-j`, `--no-check-certificate`),
-deterministic presets (`--preset agent|audio|best|metadata|transcript`), bounded
-`-a`/`--batch-file` target input, an explicit `--update` refusal boundary with no
-writes or network, and a stable `app.library` facade for request planning and
-offline extraction.
+deterministic presets (`--preset agent|audio|best|metadata|transcript`, with the
+last preset winning and explicit commands overriding ambient transcript presets),
+bounded `-a`/`--batch-file` target input, an explicit `--update` refusal boundary
+with no writes or network, and a stable `app.library` facade for request planning
+and offline extraction.
 Templates, format selection, playlist selection, P16 metadata-output
 helpers, P17 extractor helpers, P18-P24 YouTube helpers, P25-P26 transcript
 helpers, P27-P30 manifest/fragment/ffmpeg/media helpers, P31 sidecar/metadata
@@ -204,7 +205,8 @@ let media = app.library.extract_offline("https://vimeo.com/123456789", .Some("te
 let page = app.library.extract_page_offline("tiktok", .Some("application/json"), body)?
 ```
 
-`plan_request` applies aliases/presets, validates batch text, refuses update
+`plan_request` applies aliases/presets, loads `-a`/`--batch-file` paths in
+addition to supplied batch text, validates batch content, refuses update
 requests, and returns canonical targets. Batch files are bounded UTF-8 line
 lists; blank lines and `#` comments are skipped, stdin (`-`) is rejected, and
 errors report file index and line number without echoing target text. `--update`

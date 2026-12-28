@@ -33,6 +33,24 @@ pub fn canonical_name(name: str) -> str {
     }
 }
 
+pub fn option_takes_value(name: str) -> bool {
+    name == "-o" || name == "--output"
+        || name == "-f" || name == "--format"
+        || name == "-H" || name == "--header" || name == "--add-header"
+        || name == "--cookies" || name == "--cookie" || name == "--cookies-from-browser"
+        || name == "--proxy" || name == "--retries" || name == "--timeout"
+        || name == "--max-redirects" || name == "--max-filesize" || name == "--config-location"
+        || name == "--geo-bypass-country" || name == "--geo-bypass-ip-block"
+        || name == "-O" || name == "--print" || name == "--download-archive"
+        || name == "--extractor-args"
+        || name == "--sponsorblock-mark" || name == "--sponsorblock-remove"
+        || name == "--exec" || name == "--exec-before-download"
+        || name == "--downloader" || name == "--downloader-args"
+        || name == "--http-chunk-size" || name == "-N" || name == "--concurrent-fragments"
+        || name == "--lang" || name == "--translate" || name == "--transcript-format"
+        || name == "-a" || name == "--batch-file"
+}
+
 pub fn preset_names() -> Vec<str> {
     let names: Vec<str> = []
     names.push("agent")
@@ -73,88 +91,138 @@ priv fn preset_args(name: str) -> Option<Vec<str>> {
 }
 
 pub fn expand_presets(args: [str]) -> Vec<str> fails { CompatError } {
-    let out: Vec<str> = []
     let after_separator = false
-    let transcript_mode = false
+    let command_slot_open = true
+    let explicit_transcript = false
+    let explicit_capabilities = false
+    let last_selected = ""
+    let last_start: u64 = 0
     let preset_count: u64 = 0
     let i: u64 = 0
     while i < args.len() {
+        let token_index = i
         let token = args[i].clone()
         i += 1
         if after_separator {
-            if out.len() + 1 > MAX_EXPANDED_ARGS {
-                fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
+            continue
+        }
+        if token == "--" {
+            after_separator = true
+            command_slot_open = false
+            continue
+        }
+        if token.starts_with("-") {
+            let eq = token.find("=") ?? token.len()
+            let name = token[..eq].clone()
+            if name == "--preset" {
+                let selected = if eq < token.len() {
+                    let raw = token[eq + 1..].trim().clone()
+                    if raw.is_empty() {
+                        fail compat_error(.MissingPreset, "option --preset requires a non-empty value")
+                    }
+                    raw
+                } else {
+                    if i >= args.len() {
+                        fail compat_error(.MissingPreset, "option --preset requires a value")
+                    }
+                    let candidate = args[i]
+                    if candidate.starts_with("-") {
+                        fail compat_error(.MissingPreset, "option --preset requires a value")
+                    }
+                    let raw = candidate.trim().clone()
+                    i += 1
+                    if raw.is_empty() {
+                        fail compat_error(.MissingPreset, "option --preset requires a non-empty value")
+                    }
+                    raw
+                }
+                preset_count += 1
+                if preset_count > MAX_PRESETS {
+                    fail compat_error(.TooManyPresets, "too many presets; maximum is ${MAX_PRESETS}")
+                }
+                match preset_args(selected) {
+                    .Some(_) => {}
+                    .None => fail compat_error(.UnknownPreset, "unknown preset; expected agent, audio, best, metadata, or transcript"),
+                }
+                last_selected = selected.clone()
+                last_start = token_index
+                continue
             }
+            if option_takes_value(name) && eq == token.len() && i < args.len() {
+                i += 1
+            }
+            continue
+        }
+        if command_slot_open {
+            if token == "transcript" {
+                explicit_transcript = true
+                command_slot_open = false
+            } else if token == "capabilities" {
+                explicit_capabilities = true
+                command_slot_open = false
+            } else {
+                command_slot_open = false
+            }
+        }
+    }
+
+    let out: Vec<str> = []
+    let after_separator = false
+    let i: u64 = 0
+    while i < args.len() {
+        let token_index = i
+        let token = args[i].clone()
+        i += 1
+        if after_separator {
             out.push(token)
             continue
         }
         if token == "--" {
             after_separator = true
-            if out.len() + 1 > MAX_EXPANDED_ARGS {
-                fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
-            }
             out.push(token)
             continue
         }
-        let eq = token.find("=") ?? token.len()
-        let name = token[..eq]
-        if name != "--preset" {
-            if out.len() + 1 > MAX_EXPANDED_ARGS {
-                fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
+        if token.starts_with("-") {
+            let eq = token.find("=") ?? token.len()
+            let name = token[..eq].clone()
+            if name == "--preset" {
+                if eq == token.len() && i < args.len() {
+                    i += 1
+                }
+                if token_index == last_start && last_selected != "transcript" {
+                    let expanded = match preset_args(last_selected) {
+                        .Some(value) => value,
+                        .None => fail compat_error(.UnknownPreset, "unknown preset; expected agent, audio, best, metadata, or transcript"),
+                    }
+                    for arg in expanded {
+                        out.push(arg.clone())
+                    }
+                }
+                continue
             }
-            out.push(token)
+            out.push(token.clone())
+            if option_takes_value(name) && eq == token.len() && i < args.len() {
+                out.push(args[i].clone())
+                i += 1
+            }
             continue
         }
-        let selected = if eq < token.len() {
-            let raw = token[eq + 1..].trim().clone()
-            if raw.is_empty() {
-                fail compat_error(.MissingPreset, "option --preset requires a non-empty value")
-            }
-            raw
-        } else {
-            if i >= args.len() {
-                fail compat_error(.MissingPreset, "option --preset requires a value")
-            }
-            let candidate = args[i]
-            if candidate.starts_with("-") {
-                fail compat_error(.MissingPreset, "option --preset requires a value")
-            }
-            let raw = candidate.trim().clone()
-            i += 1
-            if raw.is_empty() {
-                fail compat_error(.MissingPreset, "option --preset requires a non-empty value")
-            }
-            raw
-        }
-        preset_count += 1
-        if preset_count > MAX_PRESETS {
-            fail compat_error(.TooManyPresets, "too many presets; maximum is ${MAX_PRESETS}")
-        }
-        let expanded = match preset_args(selected) {
-            .Some(value) => value,
-            .None => fail compat_error(.UnknownPreset, "unknown preset; expected agent, audio, best, metadata, or transcript"),
-        }
-        if selected == "transcript" {
-            transcript_mode = true
-            continue
-        }
-        for arg in expanded {
-            if out.len() + 1 > MAX_EXPANDED_ARGS {
-                fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
-            }
-            out.push(arg.clone())
-        }
+        out.push(token)
     }
-    if transcript_mode {
-        if out.len() + 1 > MAX_EXPANDED_ARGS {
-            fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
-        }
+
+    if last_selected == "transcript" && !explicit_transcript && !explicit_capabilities {
         let prefixed: Vec<str> = []
         prefixed.push("transcript")
         for arg in out {
             prefixed.push(arg.clone())
         }
+        if prefixed.len() > MAX_EXPANDED_ARGS {
+            fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
+        }
         return prefixed
+    }
+    if out.len() > MAX_EXPANDED_ARGS {
+        fail compat_error(.TooManyArguments, "expanded arguments exceed ${MAX_EXPANDED_ARGS}")
     }
     out
 }
@@ -162,18 +230,21 @@ pub fn expand_presets(args: [str]) -> Vec<str> fails { CompatError } {
 pub fn canonicalize_aliases(args: [str]) -> Vec<str> {
     let out: Vec<str> = []
     let after_separator = false
-    for token in args {
+    let i: u64 = 0
+    while i < args.len() {
+        let token = args[i].clone()
+        i += 1
         if after_separator {
-            out.push(token.clone())
+            out.push(token)
             continue
         }
         if token == "--" {
             after_separator = true
-            out.push(token.clone())
+            out.push(token)
             continue
         }
         if !token.starts_with("-") {
-            out.push(token.clone())
+            out.push(token)
             continue
         }
         let eq = token.find("=") ?? token.len()
@@ -181,6 +252,10 @@ pub fn canonicalize_aliases(args: [str]) -> Vec<str> {
         let canonical = canonical_name(name)
         if canonical == name {
             out.push(token.clone())
+            if option_takes_value(name) && eq == token.len() && i < args.len() {
+                out.push(args[i].clone())
+                i += 1
+            }
             continue
         }
         if eq < token.len() {

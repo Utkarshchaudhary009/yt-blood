@@ -48,13 +48,13 @@ pub fn info() -> LibraryInfo {
     }
 }
 
-pub fn plan_request(args: Vec<str>, batch_texts: Vec<str>) -> RequestPlan fails { LibraryError } {
+pub fn plan_request(args: Vec<str>, batch_texts: Vec<str>) -> RequestPlan needs { std.sys.Fs } fails { LibraryError } {
     let opts = try {
         app.options.parse(args)?
     } catch {
         e => fail LibraryError { kind: .InvalidArguments, message: e.message.clone() },
     }
-    let has_inputs = !opts.targets.is_empty() || !batch_texts.is_empty()
+    let has_inputs = !opts.targets.is_empty() || !opts.batch_files.is_empty() || !batch_texts.is_empty()
     try {
         app.update.check_self_update(app.update.UpdateRequest { requested: opts.update, has_inputs })?
     } catch {
@@ -63,8 +63,20 @@ pub fn plan_request(args: Vec<str>, batch_texts: Vec<str>) -> RequestPlan fails 
             message: e.message.clone(),
         },
     }
+    let file_texts = try {
+        app.batch.load_batch_texts(opts.batch_files)?
+    } catch {
+        e => fail LibraryError { kind: .Batch, message: e.message.clone() },
+    }
+    let all_texts: Vec<str> = []
+    for text in file_texts {
+        all_texts.push(text.clone())
+    }
+    for text in batch_texts {
+        all_texts.push(text.clone())
+    }
     let entries = try {
-        app.batch.parse_batch_texts(batch_texts)?
+        app.batch.parse_batch_texts(all_texts)?
     } catch {
         e => fail LibraryError { kind: .Batch, message: e.message.clone() },
     }
