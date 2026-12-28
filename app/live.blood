@@ -3534,6 +3534,7 @@ pub struct PlaylistFlatData {
     pub url: str
     pub total_count: u64
     pub count: u64
+    pub truncated: bool
     pub entries: Vec<PlaylistFlatItem>
 }
 
@@ -3617,12 +3618,33 @@ priv fn extract_channel_id_from_html(html: str) -> Option<str> {
     Option<str>.None
 }
 
+priv fn channel_tab_from_canonical(canonical: str) -> str {
+    let last_slash: u64 = 0
+    let pos: u64 = 0
+    while pos < canonical.len() {
+        let found = canonical.find_from("/", pos) ?? canonical.len()
+        if found >= canonical.len() {
+            break
+        }
+        last_slash = found
+        pos = found + 1
+    }
+    if last_slash + 1 < canonical.len() {
+        return canonical[last_slash + 1..].clone()
+    }
+    ""
+}
+
 priv fn resolve_channel_uploads_list_id(
     target: app.targets.Target,
     opts: app.options.Options,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> str fails { app.errors.AppError } {
+    if !target.canonical.ends_with("/videos") {
+        let tab = channel_tab_from_canonical(target.canonical)
+        fail app.errors.usage("channel tab '/${tab}' is not supported yet; only '/videos' uploads are supported")
+    }
     if is_valid_uc_channel_id(target.id) {
         return "UU${target.id[2..]}"
     }
@@ -3684,6 +3706,9 @@ pub fn fetch_youtube_playlist(
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
+    if opts.date_after.is_some() || opts.date_before.is_some() {
+        fail app.errors.usage("--dateafter/--datebefore are not supported for live YouTube playlist browse (entries omit upload dates)")
+    }
     let net = network_context_from_options(opts)?
     let target = try {
         app.targets.normalize(raw_target)?
@@ -3717,6 +3742,7 @@ pub fn fetch_youtube_playlist(
     }
     let seen_tokens: std.Set<str> = std.Set.new()
     let next_token = find_first_continuation_token(first_resp)
+    let truncated = false
     let page_no: u64 = 1
     while page_no < MAX_PLAYLIST_PAGES {
         let tok = match next_token {
@@ -3724,6 +3750,7 @@ pub fn fetch_youtube_playlist(
             .None => break,
         }
         if seen_tokens.contains(tok) {
+            next_token = Option<str>.None
             break
         }
         seen_tokens.insert(tok.clone())
@@ -3758,6 +3785,11 @@ pub fn fetch_youtube_playlist(
             .None => find_first_continuation_token(cont_resp),
         }
         page_no += 1
+    }
+    if next_token is .Some(remaining) {
+        if !seen_tokens.contains(remaining) {
+            truncated = true
+        }
     }
     let total_count = collected.len()
     let pl_opts = app.playlist.PlaylistOptions {
@@ -3806,6 +3838,7 @@ pub fn fetch_youtube_playlist(
         url: target.canonical.clone(),
         total_count,
         count: items.len(),
+        truncated,
         entries: items,
     }
 }
@@ -3818,6 +3851,9 @@ pub fn format_playlist_human(data: PlaylistFlatData) -> str {
     out.push_str(sanitize_terminal_text(data.title))
     out.push_str(" (")
     out.push_str("${data.count}/${data.total_count}")
+    if data.truncated {
+        out.push_str("+ truncated at ${MAX_PLAYLIST_PAGES} pages")
+    }
     out.push_str(")\n")
     if data.entries.is_empty() {
         out.push_str("no entries found\n")

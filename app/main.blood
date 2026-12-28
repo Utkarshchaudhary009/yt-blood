@@ -994,16 +994,34 @@ pub fn run_with_live_tools(
                     e => return usage_error(app.targets.error_message(e), opts.json),
                 }
                 if single_target.kind == .Playlist || single_target.kind == .Channel {
+                    if opts.list_formats || opts.list_subs {
+                        return usage_error("options --list-formats and --list-subs accept one video URL or ID; use --flat-playlist to inspect playlists", opts.json)
+                    }
                     let pl_data = try {
                         app.live.fetch_youtube_playlist(targets[0], opts, send)?
                     } catch {
                         e => return emit_error(e, opts.json),
                     }
                     if opts.flat_playlist {
-                        if opts.json {
+                        if !print_specs.is_empty() {
+                            return usage_error("option -O/--print cannot be combined with --flat-playlist", opts.json)
+                        }
+                        if opts.json || opts.dump_json {
                             return write_stdout(app.live.format_playlist_json(move pl_data))
                         }
                         return write_stdout(app.live.format_playlist_human(pl_data))
+                    }
+                    if pl_data.truncated && !opts.quiet && !opts.json {
+                        std.sys.Stdio.eprintln("warning: playlist truncated at ${app.live.MAX_PLAYLIST_PAGES} pages (${pl_data.total_count} entries fetched)")
+                    }
+                    if opts.dump_json || !print_specs.is_empty() {
+                        let pl_ids: Vec<str> = []
+                        let ii: u64 = 0
+                        while ii < pl_data.entries.len() {
+                            pl_ids.push(pl_data.entries[ii].id.clone())
+                            ii += 1
+                        }
+                        return run_inspect_targets(pl_ids, opts, print_specs, send)
                     }
                     let items: Vec<app.live.DownloadBatchItem> = []
                     let out_buf = std.bytes.Bytes.with_capacity(pl_data.entries.len() * 96)
@@ -1163,70 +1181,7 @@ pub fn run_with_live_tools(
                 vi += 1
             }
             if opts.dump_json || !print_specs.is_empty() {
-                let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
-                let failed: u64 = 0
-                let ti: u64 = 0
-                while ti < targets.len() {
-                    let tgt = targets[ti].clone()
-                    let res: std.Result<Option<app.info.MediaInfo>, app.errors.AppError> = try {
-                        .Ok { value: app.live.inspect_youtube_metadata(tgt, opts, send)? }
-                    } catch {
-                        e => .Err { error: e },
-                    }
-                    match res {
-                        .Ok { value: maybe_info } => {
-                            if maybe_info is .Some(info) {
-                                if opts.dump_json {
-                                    let line_res: std.Result<str, app.info.InfoError> = try {
-                                        .Ok { value: app.info.dump_json_line(info)? }
-                                    } catch {
-                                        e => .Err { error: e },
-                                    }
-                                    match line_res {
-                                        .Ok { value: line } => out_buf.push_str(line),
-                                        .Err { error: e } => {
-                                            failed += 1
-                                            std.sys.Stdio.eprintln("${tgt}: error: ${e.message}")
-                                        },
-                                    }
-                                }
-                                let si: u64 = 0
-                                while si < print_specs.len() {
-                                    let line_res: std.Result<str, app.info.InfoError> = try {
-                                        .Ok { value: app.info.render_print(info, print_specs[si])? }
-                                    } catch {
-                                        e => .Err { error: e },
-                                    }
-                                    match line_res {
-                                        .Ok { value: line } => {
-                                            out_buf.push_str(line)
-                                            out_buf.push_byte('\n')
-                                        },
-                                        .Err { error: e } => {
-                                            failed += 1
-                                            std.sys.Stdio.eprintln("${tgt}: error: ${e.message}")
-                                        },
-                                    }
-                                    si += 1
-                                }
-                            } else if !opts.quiet {
-                                std.sys.Stdio.eprintln("skipped ${tgt} (already in archive)")
-                            }
-                        },
-                        .Err { error: err } => {
-                            failed += 1
-                            std.sys.Stdio.eprintln("${tgt}: ${app.errors.render_human(err)}")
-                        },
-                    }
-                    ti += 1
-                }
-                if out_buf.len() > 0 {
-                    let code = write_stdout(out_buf.to_str() ?? "")
-                    if code != EXIT_SUCCESS {
-                        return code
-                    }
-                }
-                return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
+                return run_inspect_targets(targets, opts, print_specs, send)
             }
             let items: Vec<app.live.DownloadBatchItem> = []
             let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 96)
@@ -1301,6 +1256,78 @@ pub fn run_with_live_tools(
             if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
         },
     }
+}
+
+priv fn run_inspect_targets(
+    targets: Vec<str>,
+    opts: app.options.Options,
+    print_specs: Vec<app.info.PrintSpec>,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
+    let failed: u64 = 0
+    let ti: u64 = 0
+    while ti < targets.len() {
+        let tgt = targets[ti].clone()
+        let res: std.Result<Option<app.info.MediaInfo>, app.errors.AppError> = try {
+            .Ok { value: app.live.inspect_youtube_metadata(tgt, opts, send)? }
+        } catch {
+            e => .Err { error: e },
+        }
+        match res {
+            .Ok { value: maybe_info } => {
+                if maybe_info is .Some(info) {
+                    if opts.dump_json {
+                        let line_res: std.Result<str, app.info.InfoError> = try {
+                            .Ok { value: app.info.dump_json_line(info)? }
+                        } catch {
+                            e => .Err { error: e },
+                        }
+                        match line_res {
+                            .Ok { value: line } => out_buf.push_str(line),
+                            .Err { error: e } => {
+                                failed += 1
+                                std.sys.Stdio.eprintln("${tgt}: error: ${e.message}")
+                            },
+                        }
+                    }
+                    let si: u64 = 0
+                    while si < print_specs.len() {
+                        let line_res: std.Result<str, app.info.InfoError> = try {
+                            .Ok { value: app.info.render_print(info, print_specs[si])? }
+                        } catch {
+                            e => .Err { error: e },
+                        }
+                        match line_res {
+                            .Ok { value: line } => {
+                                out_buf.push_str(line)
+                                out_buf.push_byte('\n')
+                            },
+                            .Err { error: e } => {
+                                failed += 1
+                                std.sys.Stdio.eprintln("${tgt}: error: ${e.message}")
+                            },
+                        }
+                        si += 1
+                    }
+                } else if !opts.quiet {
+                    std.sys.Stdio.eprintln("skipped ${tgt} (already in archive)")
+                }
+            },
+            .Err { error: err } => {
+                failed += 1
+                std.sys.Stdio.eprintln("${tgt}: ${app.errors.render_human(err)}")
+            },
+        }
+        ti += 1
+    }
+    if out_buf.len() > 0 {
+        let code = write_stdout(out_buf.to_str() ?? "")
+        if code != EXIT_SUCCESS {
+            return code
+        }
+    }
+    if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
 }
 
 pub fn run_with_transport(

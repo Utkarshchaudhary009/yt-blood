@@ -995,6 +995,7 @@ test "Phase 5 live playlists, channel handle resolution, continuation paging, fi
         assert penv.command == "playlist"
         assert penv.data.total_count == 3
         assert penv.data.count == 3
+        assert !penv.data.truncated
         assert penv.data.entries[0].id == "abc12345678"
         assert penv.data.entries[2].id == "dQw4w9WgXcQ"
 
@@ -1056,5 +1057,187 @@ test "Phase 5 live playlists, channel handle resolution, continuation paging, fi
         assert env2.ok
         assert env2.data.succeeded == 0
         assert env2.data.skipped == 2
+    }
+}
+
+priv fn fake_no_network_playlist(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    app.http.ExchangeResult.Network {
+        message: "unexpected network call to ${req.url}",
+    }
+}
+
+priv fn fake_truncated_playlist_browse(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/browse") {
+        let req_body = req.body ?? ""
+        if req_body.contains("\"continuation\"") {
+            let marker = "\"continuation\":\"T"
+            let pos = req_body.find(marker) ?? req_body.len()
+            let next_tok = if pos < req_body.len() {
+                let start = pos + marker.len() - 1
+                let end = req_body.find_from("\"", start) ?? start
+                "${req_body[start..end]}a"
+            } else {
+                "T2"
+            }
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: "{\"onResponseReceivedActions\":[{\"appendContinuationItemsAction\":{\"continuationItems\":[{\"videoRenderer\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":{\"simpleText\":\"Repeated Video\"}}},{\"continuationItemRenderer\":{\"continuationEndpoint\":{\"continuationCommand\":{\"token\":\"${next_tok}\"}}}}]}}]}",
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "{\"metadata\":{\"playlistMetadataRenderer\":{\"title\":\"Long Playlist\",\"androidAppindexingLink\":\"android-app://com.google.android.youtube/http/www.youtube.com/playlist?list=PL1234567890abcdef\"}},\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"playlistVideoRenderer\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":{\"runs\":[{\"text\":\"First Video\"}]}}},{\"continuationItemRenderer\":{\"continuationEndpoint\":{\"continuationCommand\":{\"token\":\"T1\"}}}}]}}]}}}}]}}}",
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+test "Phase 5 review fixes: reject date filters and non-videos tabs, inspect playlist without download, expose truncation" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let pl_url = "https://www.youtube.com/playlist?list=PL1234567890abcdef"
+
+        // --dateafter / --datebefore fail fast without network
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let da = app.run_with_live_tools(
+            ["--flat-playlist", "--dateafter", "20240101", pl_url.clone()],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert da == app.EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("upload dates")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let db = app.run_with_live_tools(
+            ["--datebefore", "20240101", pl_url.clone()],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert db == app.EXIT_USAGE
+
+        // Non-/videos channel tabs fail cleanly instead of serving UU uploads
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let shorts = app.run_with_live_tools(
+            ["--flat-playlist", "https://www.youtube.com/@jawed/shorts"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert shorts == app.EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("/shorts")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ch_pl = app.run_with_live_tools(
+            ["--flat-playlist", "https://www.youtube.com/channel/UC4QobU6STFB0P71PMvOGN5A/playlists"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert ch_pl == app.EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("/playlists")
+
+        // --list-formats / --list-subs rejected on playlist without downloading
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let lf = app.run_with_live_tools(
+            ["--list-formats", pl_url.clone()],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert lf == app.EXIT_USAGE
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ls = app.run_with_live_tools(
+            ["--list-subs", pl_url.clone()],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert ls == app.EXIT_USAGE
+
+        // --dump-json and -O inspect playlist entries without calling download
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let dj = app.run_with_live_tools(
+            ["--playlist-items", "1-2", "--dump-json", pl_url.clone()],
+            fake_playlist_browse_and_dl,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert dj == app.EXIT_SUCCESS
+        let dj_out = std.sys.Stdio.Capture.stdout_text()?
+        assert dj_out.contains("\"id\":\"dQw4w9WgXcQ\"")
+        assert dj_out.contains("\"id\":\"jNQXAC9IVRw\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let pr = app.run_with_live_tools(
+            ["--playlist-items", "1-2", "-O", "%(id)s|%(title)s", pl_url.clone()],
+            fake_playlist_browse_and_dl,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert pr == app.EXIT_SUCCESS
+        let pr_out = std.sys.Stdio.Capture.stdout_text()?
+        assert pr_out.contains("dQw4w9WgXcQ|Video dQw4w9WgXcQ")
+        assert pr_out.contains("jNQXAC9IVRw|Video jNQXAC9IVRw")
+
+        // --flat-playlist --dump-json returns flat JSON envelope without downloading
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let fdj = app.run_with_live_tools(
+            ["--flat-playlist", "--dump-json", pl_url.clone()],
+            fake_playlist_browse_and_dl,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert fdj == app.EXIT_SUCCESS
+        let fdj_env = std.json.decode<app.output.ResultEnvelope<app.live.PlaylistFlatData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert fdj_env.command == "playlist"
+        assert !fdj_env.data.truncated
+
+        // --flat-playlist -O is rejected
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let fpr = app.run_with_live_tools(
+            ["--flat-playlist", "-O", "%(title)s", pl_url.clone()],
+            fake_playlist_browse_and_dl,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert fpr == app.EXIT_USAGE
+
+        // Pagination cap sets truncated = true in JSON and annotates human output
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let tj = app.run_with_live_tools(
+            ["--flat-playlist", "--json", pl_url.clone()],
+            fake_truncated_playlist_browse,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert tj == app.EXIT_SUCCESS
+        let tenv = std.json.decode<app.output.ResultEnvelope<app.live.PlaylistFlatData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert tenv.data.truncated
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let th = app.run_with_live_tools(
+            ["--flat-playlist", pl_url],
+            fake_truncated_playlist_browse,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert th == app.EXIT_SUCCESS
+        assert (std.sys.Stdio.Capture.stdout_text()?).contains("+ truncated at 20 pages")
     }
 }
