@@ -1,0 +1,661 @@
+namespace app.live
+
+pub const YOUTUBE_PLAYER_URL: str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_REQUEST_BODY_BYTES: u64 = 65536
+priv const MAX_URL_BYTES: u64 = 8192
+priv const MAX_HEADERS: u64 = 64
+priv const MAX_HEADER_BYTES: u64 = 8192
+priv const MAX_REDIRECTS: u64 = 50
+priv const MAX_TIMEOUT_SECS: u64 = 300
+priv const MAX_STATUS_TAIL_BYTES: u64 = 64
+
+pub struct TransportRequest {
+    pub url: str
+    pub method: str
+    pub headers: Vec<(str, str)>
+    pub body: Option<str> = Option<str>.None
+    pub timeout_ms: u64 = 30000
+    pub max_redirects: u64 = 10
+    pub max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
+}
+
+pub fn offline_send(_req: TransportRequest) -> app.http.ExchangeResult {
+    app.http.ExchangeResult.Network {
+        message: "live network transport is not configured for this caller",
+    }
+}
+
+priv fn has_control_byte(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_nul_byte(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_http_url(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+priv fn is_video_id(text: str) -> bool {
+    if text.len() != 11 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn timeout_secs_for(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0 {
+        return 30
+    }
+    let max_ms = MAX_TIMEOUT_SECS * 1000
+    if timeout_ms >= max_ms {
+        return MAX_TIMEOUT_SECS
+    }
+    let secs = (timeout_ms + 999) / 1000
+    if secs == 0 {
+        1
+    } else {
+        secs
+    }
+}
+
+priv fn timeout_ms_clamped(timeout_secs: u64) -> u64 {
+    if timeout_secs == 0 {
+        return 30000
+    }
+    if timeout_secs >= MAX_TIMEOUT_SECS {
+        return MAX_TIMEOUT_SECS * 1000
+    }
+    timeout_secs * 1000
+}
+
+priv fn clamp_max_body_bytes(raw: Option<u64>, hard_cap: u64) -> u64 {
+    match raw {
+        .Some(v) => {
+            if v == 0 || v > hard_cap {
+                hard_cap
+            } else {
+                v
+            }
+        },
+        .None => hard_cap,
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn header_key_valid(key: str) -> bool {
+    if key.is_empty() || key.byte(0) == '@' {
+        return false
+    }
+    let i: u64 = 0
+    while i < key.len() {
+        let b = key.byte(i)
+        if b <= 32 || b >= 127 || b == ':' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_curl_status_body(raw: Vec<u8>) -> Option<(u16, str)> {
+    if raw.is_empty() {
+        return Option<(u16, str)>.None
+    }
+    let i = raw.len()
+    let found_nl = false
+    let nl_pos: u64 = 0
+    while i > 0 {
+        i -= 1
+        if raw[i] == '\n' {
+            found_nl = true
+            nl_pos = i
+            break
+        }
+    }
+    if !found_nl {
+        return Option<(u16, str)>.None
+    }
+    let status_text = try {
+        std.text.from_utf8_slice(raw[nl_pos + 1..raw.len()])?
+    } catch {
+        std.Malformed { .. } => return Option<(u16, str)>.None,
+    }
+    let trimmed = status_text.trim()
+    if trimmed.len() != 3 {
+        return Option<(u16, str)>.None
+    }
+    if !is_ascii_digit(trimmed.byte(0)) || !is_ascii_digit(trimmed.byte(1)) || !is_ascii_digit(trimmed.byte(2)) {
+        return Option<(u16, str)>.None
+    }
+    let code_u64 = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => return Option<(u16, str)>.None,
+        std.Overflow { .. } => return Option<(u16, str)>.None,
+    }
+    if code_u64 < 100 || code_u64 > 599 {
+        return Option<(u16, str)>.None
+    }
+    let body = try {
+        std.text.from_utf8_slice(raw[0..nl_pos])?
+    } catch {
+        std.Malformed { .. } => return Option<(u16, str)>.None,
+    }
+    Option<(u16, str)>.Some((code_u64.to_u16(), body))
+}
+
+priv fn decode_stderr_lossy(raw: Vec<u8>) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let text = try {
+        std.text.from_utf8_slice(raw[0..raw.len()])?
+    } catch {
+        std.Malformed { .. } => return "network command failed",
+    }
+    app.errors.redact(text.trim())
+}
+
+pub fn curl_send(req: TransportRequest) -> app.http.ExchangeResult needs { std.sys.Process } {
+    if req.url.is_empty() || req.url.len() > MAX_URL_BYTES || !is_http_url(req.url) || has_control_byte(req.url) {
+        return app.http.ExchangeResult.Network { message: "invalid request URL" }
+    }
+    if req.method != "GET" && req.method != "POST" && req.method != "HEAD" {
+        return app.http.ExchangeResult.Network { message: "unsupported HTTP method" }
+    }
+    let timeout_secs = timeout_secs_for(req.timeout_ms)
+    let redirects = if req.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { req.max_redirects }
+    let proto_redir = if req.url.starts_with("https://") { "=https" } else { "=http,https" }
+    if req.headers.len() > MAX_HEADERS {
+        return app.http.ExchangeResult.Network { message: "too many request headers" }
+    }
+    let args: Vec<str> = [
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--compressed",
+        "--location",
+        "--max-redirs",
+        "${redirects}",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        proto_redir,
+        "--connect-timeout",
+        "${timeout_secs}",
+        "--max-time",
+        "${timeout_secs}",
+        "--request",
+        req.method.clone(),
+    ]
+    let hi: u64 = 0
+    while hi < req.headers.len() {
+        let key = req.headers[hi].0
+        let val = req.headers[hi].1
+        let line = "${key}: ${val}"
+        if !header_key_valid(key) || line.len() > MAX_HEADER_BYTES || has_control_byte(line) {
+            return app.http.ExchangeResult.Network { message: "invalid request header" }
+        }
+        args.push("--header")
+        args.push(line)
+        hi += 1
+    }
+    if req.body is .Some(body) {
+        if body.len() > MAX_REQUEST_BODY_BYTES || has_nul_byte(body) {
+            return app.http.ExchangeResult.Network { message: "invalid request body" }
+        }
+        args.push("--data-raw")
+        args.push(body.clone())
+    }
+    args.push("--write-out")
+    args.push("\n%{http_code}")
+    args.push("--url")
+    args.push(req.url.clone())
+
+    let max_body = if req.max_body_bytes == 0 || req.max_body_bytes > DEFAULT_MAX_BODY_BYTES {
+        DEFAULT_MAX_BODY_BYTES
+    } else {
+        req.max_body_bytes
+    }
+    let limit = max_body + MAX_STATUS_TAIL_BYTES
+    let cmd = std.sys.Command {
+        program: "curl",
+        args,
+        cwd: "",
+        env: Option<Vec<str>>.None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: (timeout_secs + 5) * 1_000_000_000,
+        raw_win_args: Option<str>.None,
+    }
+    let out = try {
+        std.sys.run_bytes(cmd, limit)?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.NotFound {
+                return app.http.ExchangeResult.Network {
+                    message: "curl executable not found on PATH; install curl for live network requests",
+                }
+            }
+            if err.kind == std.sys.IoKind.TimedOut {
+                return app.http.ExchangeResult.Timeout
+            }
+            return app.http.ExchangeResult.Network {
+                message: app.errors.redact("failed to run curl"),
+            }
+        },
+    }
+    if out.timed_out {
+        return app.http.ExchangeResult.Timeout
+    }
+    if out.truncated {
+        return app.http.ExchangeResult.Network { message: "response body exceeds configured limit" }
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 28 {
+                return app.http.ExchangeResult.Timeout
+            }
+            if code == 47 {
+                return app.http.ExchangeResult.Network { message: "redirect limit exceeded" }
+            }
+            if code == 63 {
+                return app.http.ExchangeResult.Network { message: "response body exceeds configured limit" }
+            }
+            if code != 0 {
+                let detail = decode_stderr_lossy(out.stderr)
+                let msg = if detail.is_empty() {
+                    "curl failed with exit code ${code}"
+                } else {
+                    "curl failed: ${detail}"
+                }
+                return app.http.ExchangeResult.Network { message: msg }
+            }
+            match parse_curl_status_body(out.stdout) {
+                .Some((status, body)) => {
+                    if status == 0 {
+                        return app.http.ExchangeResult.Network { message: "HTTP request received no response status" }
+                    }
+                    app.http.ExchangeResult.Response {
+                        status,
+                        headers: [],
+                        body,
+                    }
+                },
+                .None => app.http.ExchangeResult.Network { message: "malformed HTTP response from curl" },
+            }
+        },
+        .Signal { number } => app.http.ExchangeResult.Network { message: "curl terminated by signal ${number}" },
+        .Unknown => app.http.ExchangeResult.Network { message: "curl exited with unknown status" },
+    }
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    return Option<std.json.Value>.Some(values[i].clone())
+                }
+                i += 1
+            }
+            Option<std.json.Value>.None
+        },
+        _ => Option<std.json.Value>.None,
+    }
+}
+
+priv fn json_str(value: std.json.Value, key: str) -> Option<str> {
+    match json_field(value, key) {
+        .Some(.Str { value: text }) => Option<str>.Some(text.clone()),
+        _ => Option<str>.None,
+    }
+}
+
+priv struct PlayerClient {
+    name: str
+    version: str
+    client_id: str
+    user_agent: str
+    include_embed: bool
+}
+
+priv fn player_clients() -> Vec<PlayerClient> {
+    [
+        PlayerClient {
+            name: "ANDROID_VR",
+            version: "1.60.19",
+            client_id: "28",
+            user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            include_embed: true,
+        },
+        PlayerClient {
+            name: "ANDROID",
+            version: "20.10.38",
+            client_id: "3",
+            user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            include_embed: false,
+        },
+        PlayerClient {
+            name: "WEB",
+            version: "2.20250101.00.00",
+            client_id: "1",
+            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            include_embed: false,
+        },
+    ]
+}
+
+priv fn player_body_for(client: PlayerClient, video_id: str) -> str {
+    let third_party = if client.include_embed {
+        ",\"thirdParty\":{\"embedUrl\":\"https://www.example.com/\"}"
+    } else {
+        ""
+    }
+    "{\"context\":{\"client\":{\"clientName\":\"${client.name}\",\"clientVersion\":\"${client.version}\",\"hl\":\"en\",\"gl\":\"US\"}${third_party}},\"videoId\":\"${video_id}\",\"contentCheckOk\":true,\"racyCheckOk\":true}"
+}
+
+pub fn fetch_youtube_player(
+    video_id: str,
+    config: app.http.ClientConfig,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> std.json.Value fails { app.errors.AppError } {
+    if !is_video_id(video_id) {
+        fail app.errors.usage("invalid YouTube video ID")
+    }
+    let clients = player_clients()
+    let last_reason = ""
+    let has_playability_reason = false
+    let i: u64 = 0
+    while i < clients.len() {
+        let client = clients[i]
+        let req = TransportRequest {
+            url: YOUTUBE_PLAYER_URL,
+            method: "POST",
+            headers: [
+                ("Content-Type", "application/json"),
+                ("User-Agent", client.user_agent.clone()),
+                ("X-YouTube-Client-Name", client.client_id.clone()),
+                ("X-YouTube-Client-Version", client.version.clone()),
+            ],
+            body: Option<str>.Some(player_body_for(client, video_id)),
+            timeout_ms: config.timeout_ms,
+            max_redirects: config.max_redirects,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        }
+        let outcome = send(req)
+        match outcome {
+            .Cancelled => fail app.errors.make(.Network, "request cancelled"),
+            .Timeout => {
+                if !has_playability_reason {
+                    last_reason = "YouTube player request timed out"
+                }
+            },
+            .Network { message } => {
+                if !has_playability_reason {
+                    last_reason = app.errors.redact(message)
+                }
+            },
+            .Response { status, body, .. } => {
+                if status < 200 || status >= 300 {
+                    if !has_playability_reason {
+                        last_reason = "YouTube player returned HTTP ${status}"
+                    }
+                } else {
+                    let parsed = try {
+                        std.json.Value.parse(body)?
+                    } catch {
+                        std.json.Bad { .. } => {
+                            if !has_playability_reason {
+                                last_reason = "YouTube player returned invalid JSON"
+                            }
+                            i += 1
+                            continue
+                        },
+                    }
+                    let playability = json_field(parsed, "playabilityStatus")
+                    match playability {
+                        .Some(ps) => {
+                            let ps_status = json_str(ps, "status") ?? ""
+                            if ps_status == "OK" {
+                                return parsed
+                            }
+                            let ps_reason = json_str(ps, "reason") ?? ""
+                            last_reason = if ps_reason.is_empty() {
+                                "playability status ${ps_status}"
+                            } else {
+                                "${ps_status}: ${app.errors.redact(ps_reason)}"
+                            }
+                            has_playability_reason = true
+                        },
+                        .None => {
+                            if !has_playability_reason {
+                                last_reason = "YouTube player response missing playabilityStatus"
+                            }
+                        },
+                    }
+                }
+            },
+        }
+        i += 1
+    }
+    let final_reason = if last_reason.is_empty() {
+        "no playable response returned"
+    } else {
+        last_reason
+    }
+    fail app.errors.make(.Extraction, "YouTube player request failed: ${final_reason}")
+}
+
+priv fn skip_xml_prologue(body: str) -> u64 {
+    let i: u64 = 0
+    if body.len() >= 3 && body.byte(0) == 239 && body.byte(1) == 187 && body.byte(2) == 191 {
+        i = 3
+    }
+    while i < body.len() {
+        while i < body.len() && (body.byte(i) == ' ' || body.byte(i) == '\t' || body.byte(i) == '\r' || body.byte(i) == '\n') {
+            i += 1
+        }
+        if i + 1 < body.len() && body.byte(i) == '<' && body.byte(i + 1) == '?' {
+            let end = body.find_from("?>", i + 2) ?? body.len()
+            if end + 1 >= body.len() {
+                return i
+            }
+            i = end + 2
+            continue
+        }
+        if i + 3 < body.len() && body.byte(i) == '<' && body.byte(i + 1) == '!' && body.byte(i + 2) == '-' && body.byte(i + 3) == '-' {
+            let end = body.find_from("-->", i + 4) ?? body.len()
+            if end + 2 >= body.len() {
+                return i
+            }
+            i = end + 3
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn detect_transcript_format(
+    body: str,
+    fallback: app.transcript.TranscriptFormat,
+) -> app.transcript.TranscriptFormat {
+    let start = skip_xml_prologue(body)
+    if start >= body.len() {
+        return fallback
+    }
+    let rest = body[start..body.len()]
+    if rest.starts_with("{") {
+        return app.transcript.TranscriptFormat.Json3
+    }
+    if rest.starts_with("<timedtext") {
+        return app.transcript.TranscriptFormat.Srv3
+    }
+    if rest.starts_with("<transcript") {
+        return app.transcript.TranscriptFormat.Srv1
+    }
+    fallback
+}
+
+priv fn http_get_with_transport(
+    config: app.http.ClientConfig,
+    request: app.http.Request,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> app.http.Response fails { app.http.HttpError } {
+    app.http.fetch(
+        config,
+        request,
+        |attempt: app.http.Request| -> app.http.ExchangeResult {
+            send(TransportRequest {
+                url: attempt.url.clone(),
+                method: attempt.method.clone(),
+                headers: attempt.headers.clone(),
+                body: Option<str>.None,
+                timeout_ms: attempt.timeout_ms,
+                max_redirects: config.max_redirects,
+                max_body_bytes: config.max_body_bytes,
+            })
+        },
+        |_ms: u64| {},
+        || false,
+    )?
+}
+
+pub fn fetch_formatted_transcript(
+    raw_target: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> str fails { app.errors.AppError } {
+    if !opts.check_certificates {
+        fail app.errors.usage("TLS certificate verification cannot be disabled")
+    }
+    let out_format = try {
+        app.transcript.resolve_output_format(opts.transcript_format, opts.json)?
+    } catch {
+        e => fail app.errors.usage(e.message),
+    }
+    let languages: Vec<str> = match opts.transcript_languages {
+        .Some(raw_langs) => try {
+            app.transcript.parse_language_preferences(raw_langs)?
+        } catch {
+            e => fail app.errors.usage(e.message),
+        },
+        .None => [],
+    }
+    let translation_language: Option<str> = match opts.translate {
+        .Some(raw_translate) => {
+            let validated = try {
+                app.transcript.validate_translation_language(raw_translate)?
+            } catch {
+                e => fail app.errors.usage(e.message),
+            }
+            Option<str>.Some(validated)
+        },
+        .None => Option<str>.None,
+    }
+    let input = try {
+        app.transcript.parse_input(raw_target)?
+    } catch {
+        e => match e.kind {
+            .UnsupportedTarget => fail app.errors.make(.Transcript, e.message),
+            _ => fail app.errors.usage(e.message),
+        },
+    }
+    let config = app.http.ClientConfig {
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_retries: opts.retries,
+        max_body_bytes: clamp_max_body_bytes(opts.max_filesize, app.transcript.MAX_TRANSCRIPT_BODY_BYTES),
+        backoff_base_ms: 0,
+        backoff_cap_ms: 0,
+        retry_after_cap_ms: 0,
+    }
+    let player_root = fetch_youtube_player(input.video_id, config, send)?
+    let source = try {
+        app.youtube.parse_transcript_source(player_root)?
+    } catch {
+        e => fail app.errors.make(.Transcript, e.message),
+    }
+    let selection = try {
+        app.transcript.select_track(
+            source,
+            app.transcript.TranscriptSelectionOptions {
+                languages,
+                prefer_auto: opts.prefer_auto,
+            },
+        )?
+    } catch {
+        e => fail app.errors.make(.Transcript, e.message),
+    }
+    let track = selection.track.clone()
+    let fetch_opts = app.transcript.TranscriptFetchOptions {
+        translation_language,
+    }
+    let request = try {
+        app.transcript.transcript_request(source, track, fetch_opts)?
+    } catch {
+        e => fail app.errors.make(.Transcript, e.message),
+    }
+    let response = try {
+        http_get_with_transport(
+            config,
+            app.http.Request {
+                url: request.url.clone(),
+                method: "GET",
+                headers: [],
+                range: Option<app.http.ByteRange>.None,
+                timeout_ms: config.timeout_ms,
+            },
+            send,
+        )?
+    } catch {
+        e => fail app.errors.make(.Transcript, e.message),
+    }
+    if response.body.len() > app.transcript.MAX_TRANSCRIPT_BODY_BYTES {
+        fail app.errors.make(.Transcript, "transcript payload exceeds ${app.transcript.MAX_TRANSCRIPT_BODY_BYTES} bytes")
+    }
+    let detected = detect_transcript_format(response.body, request.format)
+    let segments = try {
+        app.transcript.parse_transcript_payload(response.body, detected)?
+    } catch {
+        e => fail app.errors.make(.Transcript, e.message),
+    }
+    let doc = app.transcript.TranscriptDocument {
+        language_code: track.language_code.clone(),
+        translation_language: request.translation_language.clone(),
+        segments,
+    }
+    app.transcript.format_transcript(doc, out_format)
+}

@@ -141,7 +141,7 @@ test "capabilities --json is deterministic typed JSON" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert out.ends_with("\n")
-        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P16\",\"status\":\"metadata-output\"")
+        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P40\",\"status\":\"live-transcript\"")
         let envelope = std.json.decode<app.output.ResultEnvelope<CapabilityReport>>(out)?
         assert envelope.schema_version == 1
         assert envelope.ok
@@ -157,10 +157,11 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.modes[0].name == "download"
         assert report.modes[0].default_mode
         assert !report.modes[0].implemented
+        assert report.modes[1].implemented
         assert report.commands.len() == 2
         assert report.commands[0].name == "capabilities"
         assert report.commands[0].implemented
-        assert !report.commands[1].implemented
+        assert report.commands[1].implemented
         assert report.exit_codes.len() == 4
         assert report.exit_codes[0].code == 0
         assert report.exit_codes[2].code == 2
@@ -175,7 +176,8 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.global_flags.contains("--translate")
         assert report.global_flags.contains("--transcript-format")
         assert !report.features.download
-        assert !report.features.transcript
+        assert report.features.transcript
+        assert report.features.networking
 
         std.sys.Stdio.Capture.clear_stdout()
         let again = run(["--json", "capabilities"])
@@ -194,7 +196,7 @@ test "capabilities human output is concise and honest" {
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert out.contains("yt-blood 0.1.0 capabilities")
         assert out.contains("download (default, planned)")
-        assert out.contains("transcript (planned)")
+        assert out.contains("transcript (available)")
         assert out.contains("capabilities --json")
     }
 }
@@ -232,8 +234,8 @@ test "transcript help is specific to the transcript mode" {
         assert out.contains("Smart defaults:")
         assert out.contains("Streams and exit codes:")
         assert out.contains("YT_BLOOD_* environment overrides")
-        assert out.contains("P23")
-        assert out.contains("P26")
+        assert out.contains("P40")
+        assert out.contains("curl")
     }
 }
 
@@ -262,7 +264,7 @@ test "unimplemented pipelines fail clearly with runtime exit" {
         let tcode = run(["transcript", "dQw4w9WgXcQ"])
         assert tcode == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet (P23-P26 library complete); see README parity gaps")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("YouTube player request failed")
     }
 }
 
@@ -408,7 +410,7 @@ test "typed options flow into mode routing" {
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--no-progress", "--header", "X-Test: 1", "transcript", "dQw4w9WgXcQ"])
         assert code == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("YouTube player request failed")
     }
 }
 
@@ -674,7 +676,7 @@ test "transcript CLI options validate format, json conflicts, languages, transla
         std.sys.Stdio.Capture.clear_stderr()
         let env_overrides_file = run(["--config-location", cfg.clone(), "transcript", "dQw4w9WgXcQ"])
         assert env_overrides_file == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("YouTube player request failed")
 
         std.sys.Env.Test.set("YT_BLOOD_TRANSCRIPT_FORMAT", "bad")
         std.sys.Stdio.Capture.clear_stdout()
@@ -687,7 +689,7 @@ test "transcript CLI options validate format, json conflicts, languages, transla
         std.sys.Stdio.Capture.clear_stderr()
         let cli_overrides_env = run(["--config-location", cfg.clone(), "--no-prefer-auto", "--transcript-format", "srt", "transcript", "dQw4w9WgXcQ"])
         assert cli_overrides_env == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("YouTube player request failed")
 
         let env_snap = std.sys.Env.snapshot()
         let merged = app.config.merged_argv(
@@ -925,13 +927,13 @@ test "P38 presets select compatible CLI modes" {
         std.sys.Stdio.Capture.clear_stderr()
         let transcript = run(["--preset", "transcript", "dQw4w9WgXcQ"])
         assert transcript == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("YouTube player request failed")
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let explicit_transcript = run(["transcript", "--preset", "transcript", "dQw4w9WgXcQ"])
         assert explicit_transcript == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("YouTube player request failed")
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -953,7 +955,7 @@ test "P38 transcript preset stays idempotent with config env and explicit comman
         std.sys.Stdio.Capture.clear_stderr()
         let from_file = run(["--config-location", cfg.clone(), "transcript", "dQw4w9WgXcQ"])
         assert from_file == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("YouTube player request failed")
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -972,7 +974,7 @@ test "P38 transcript preset stays idempotent with config env and explicit comman
         std.sys.Stdio.Capture.clear_stderr()
         let from_env = run(["--ignore-config", "transcript", "dQw4w9WgXcQ"])
         assert from_env == EXIT_RUNTIME
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("transcript live extraction is not wired yet")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("YouTube player request failed")
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
