@@ -112,7 +112,10 @@ cookies, tokens, or session data.
   fails as `InvalidMetadata`; `has_more` with no entries also fails as
   `InvalidMetadata`. Present but malformed `page_info`/`pageInfo` objects, cursor
   types, and boolean flags fail as `InvalidMetadata` instead of silently ending
-  pagination. TikTok page URLs are emitted only for validated handle characters.
+  pagination. TikTok page entries require numeric IDs and emit URLs only for
+  validated handle characters. Twitch video entries synthesize VOD URLs when
+  `url` is absent, while clip entries leave the URL absent rather than guessing a
+  VOD link from a clip ID.
 - Wave 2 tests live in `app/extractor_waves_tests.blood` and are selected with
   `blood test -k "extractor wave"`.
 

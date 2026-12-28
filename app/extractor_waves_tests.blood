@@ -437,6 +437,13 @@ test "extractor wave tiktok pilot reports unavailable, malformed, unsupported, a
         ))
         assert wrong_has_more.kind == .InvalidMetadata
         assert wrong_has_more.message.contains("hasMore")
+        let bad_id = wave_require_error(wave_page_error(
+            "tiktok",
+            .Some("application/json"),
+            "{\"itemList\":[{\"id\":\"1/2\",\"desc\":\"x\"}],\"hasMore\":false}",
+        ))
+        assert bad_id.kind == .InvalidMetadata
+        assert bad_id.message.contains("numeric")
     }
 }
 
@@ -599,6 +606,23 @@ test "extractor wave twitch pilot extracts clip formats and pagination offline" 
         assert page.entries[1].title == .Some("Demo Twitch VOD two")
         assert page.next_cursor == .Some("cursor-twitch-2")
         assert page.has_more
+
+        let clips_page = extract_page_list(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"clips\":{\"edges\":[{\"node\":{\"id\":\"ClipId1\",\"title\":\"Demo clip page\"}}],\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"\"}}}}}",
+        )?
+        assert clips_page.entries.len() == 1
+        assert clips_page.entries[0].id == "ClipId1"
+        assert clips_page.entries[0].url == Option<str>.None
+
+        let videos_without_url = extract_page_list(
+            "twitch",
+            .Some("application/json"),
+            "{\"data\":{\"user\":{\"videos\":{\"edges\":[{\"node\":{\"id\":\"222\",\"title\":\"Demo VOD without url\"}}],\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"\"}}}}}",
+        )?
+        assert videos_without_url.entries.len() == 1
+        assert videos_without_url.entries[0].url == .Some("https://www.twitch.tv/videos/222")
     }
 }
 

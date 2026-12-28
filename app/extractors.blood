@@ -3870,6 +3870,9 @@ priv fn parse_tiktok_page(root: std.json.Value) -> ExtractedPage fails { Extract
             .Some(found) => found,
             .None => fail extract_error(.InvalidMetadata, "TikTok itemList entry id is missing"),
         }
+        if !all_digits(id) || id.len() > MAX_ID_BYTES {
+            fail extract_error(.InvalidMetadata, "TikTok itemList entry id must be numeric")
+        }
         let raw_title = json_string(item, "desc") ?? ""
         let title = collapse_text(raw_title, "TikTok page title")?
         let author = match json_field(item, "author") {
@@ -3995,6 +3998,10 @@ priv fn parse_twitch_page(root: std.json.Value) -> ExtractedPage fails { Extract
         .Some(found) => found,
         .None => fail extract_error(.InvalidMetadata, "Twitch API response is missing user data"),
     }
+    let connection_is_videos = match json_field(user, "videos") {
+        .Some(_) => true,
+        .None => false,
+    }
     let connection = match json_field(user, "videos") {
         .Some(found) => found,
         .None => match json_field(user, "clips") {
@@ -4032,7 +4039,11 @@ priv fn parse_twitch_page(root: std.json.Value) -> ExtractedPage fails { Extract
             } else {
                 Option<str>.Some(found)
             },
-            .None => Option<str>.Some("https://www.twitch.tv/videos/${id}"),
+            .None => if connection_is_videos {
+                Option<str>.Some("https://www.twitch.tv/videos/${id}")
+            } else {
+                Option<str>.None
+            },
         }
         entries.push(ExtractedPageEntry {
             id,
