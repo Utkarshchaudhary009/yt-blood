@@ -69,10 +69,17 @@ yt-blood capabilities --json
 
 Check the command before parsing stdout:
 
-- `--dump-json` emits a **flat 14-field object**:
-  `id`, `extractor`, `title`, `uploader`, `upload_date`, `duration`,
-  `view_count`, `filesize`, `ext`, `webpage_url`, `playlist_id`,
-  `playlist_title`, `playlist_index`, `playlist_count`.
+- `--dump-json` emits a **flat 51-field object** (not enveloped), starting
+  with the original 14 keys (`id`, `extractor`, `title`, `uploader`,
+  `upload_date`, `duration`, `view_count`, `filesize`, `ext`, `webpage_url`,
+  `playlist_id`, `playlist_title`, `playlist_index`, `playlist_count`) followed
+  by `fulltitle`, `description`, `channel`, `channel_id`, `channel_url`,
+  `uploader_id`, `uploader_url`, `timestamp`, `duration_string`, `thumbnail`,
+  `thumbnails`, `categories`, `tags`, `live_status`, `is_live`, `was_live`,
+  `age_limit`, `availability`, `like_count`, `comment_count`, `format_id`,
+  `format`, `resolution`, `width`, `height`, `fps`, `vcodec`, `acodec`, `abr`,
+  `vbr`, `tbr`, `protocol`, `formats`, `requested_subtitles`, `chapters`,
+  `epoch`, and `filename` (no signed media/subtitle URLs).
 - `transcript --json`, `search --json`, `-F --json`, `--flat-playlist --json`,
   and `capabilities --json` emit a **versioned envelope**:
   `{"schema_version":1,"ok":true,"command":"...","empty":false,"data":{...}}`.

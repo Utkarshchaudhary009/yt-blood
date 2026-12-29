@@ -61,6 +61,17 @@ pub struct YoutubeVideo {
     pub dash_manifest_url: Option<str> = .None
     pub is_live: bool = false
     pub transcript: app.transcript.TranscriptSource = app.transcript.empty_transcript_source()
+    pub channel: Option<str> = .None
+    pub channel_url: Option<str> = .None
+    pub uploader_id: Option<str> = .None
+    pub uploader_url: Option<str> = .None
+    pub timestamp: Option<u64> = .None
+    pub categories: Vec<str> = []
+    pub tags: Vec<str> = []
+    pub live_status: Option<str> = .None
+    pub was_live: bool = false
+    pub availability: Option<str> = .None
+    pub comment_count: Option<u64> = .None
 }
 
 @derive(Eq, Show)
@@ -120,6 +131,9 @@ pub const MAX_UPLOADER_BYTES: u64 = 4096
 pub const MAX_REASON_BYTES: u64 = 2048
 pub const MAX_DURATION_SECONDS: u64 = 1000000000000
 pub const MAX_DIMENSION: u64 = 1000000
+pub const MAX_TAGS: u64 = 256
+pub const MAX_TAG_BYTES: u64 = 256
+pub const MAX_CATEGORIES: u64 = 32
 
 @derive(Eq, Show)
 priv struct CodecPair {
@@ -468,6 +482,136 @@ priv fn days_in_month(year: u64, month: u64) -> u64 {
 
 priv fn valid_date(year: u64, month: u64, day: u64) -> bool {
     year >= 1000 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= days_in_month(year, month)
+}
+
+priv fn parse_timestamp_secs(text: str) -> Option<u64> {
+    let trimmed = trim_owned(text)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let ts = try {
+        std.time.parse_rfc3339(trimmed)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if ts.ns < 0 {
+        return .None
+    }
+    .Some((ts.ns / 1_000_000_000).to_u64())
+}
+
+priv fn is_safe_channel_id(cid: str) -> bool {
+    if cid.is_empty() || cid.len() > MAX_ID_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < cid.len() {
+        let b = cid.byte(i)
+        if !is_alpha_byte(b) && !is_digit_byte(b) && b != '_' && b != '-' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn sanitize_profile_url(raw: str) -> Option<str> {
+    let trimmed = trim_owned(raw)
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
+        return .None
+    }
+    let lower = ascii_lower(trimmed)
+    let upgraded = if lower.starts_with("http://www.youtube.com/") {
+        "https://www.youtube.com/${trimmed[23..]}"
+    } else if lower.starts_with("http://youtube.com/") {
+        "https://youtube.com/${trimmed[19..]}"
+    } else if lower.starts_with("http://m.youtube.com/") {
+        "https://m.youtube.com/${trimmed[21..]}"
+    } else if lower.starts_with("http://music.youtube.com/") {
+        "https://music.youtube.com/${trimmed[25..]}"
+    } else if lower.starts_with("https://www.youtube.com/")
+        || lower.starts_with("https://youtube.com/")
+        || lower.starts_with("https://m.youtube.com/")
+        || lower.starts_with("https://music.youtube.com/") {
+        trimmed.clone()
+    } else {
+        return .None
+    }
+    non_empty(app.errors.redact(upgraded))
+}
+
+priv fn uploader_id_from_url(url: str) -> Option<str> {
+    let q = find_sub(url, "?") ?? url.len()
+    let h = find_sub(url, "#") ?? url.len()
+    let end = if q < h { q } else { h }
+    let base = url[..end]
+    let scheme_end = match find_sub(base, "://") {
+        .Some(pos) => pos + 3,
+        .None => return .None,
+    }
+    let path_start = match find_sub(base[scheme_end..].clone(), "/") {
+        .Some(pos) => scheme_end + pos + 1,
+        .None => return .None,
+    }
+    let path = base[path_start..]
+    if path.starts_with("@") {
+        let slash = find_sub(path, "/") ?? path.len()
+        let handle = trim_owned(path[..slash].clone())
+        if handle.len() > 1 && handle.len() <= MAX_ID_BYTES {
+            return .Some(handle)
+        }
+    }
+    if path.starts_with("user/") {
+        let rest = path[5..]
+        let slash = find_sub(rest, "/") ?? rest.len()
+        let name = trim_owned(rest[..slash].clone())
+        if !name.is_empty() && name.len() <= MAX_ID_BYTES {
+            return .Some(name)
+        }
+    }
+    if path.starts_with("channel/") {
+        let rest = path[8..]
+        let slash = find_sub(rest, "/") ?? rest.len()
+        let cid = trim_owned(rest[..slash].clone())
+        if !cid.is_empty() && cid.len() <= MAX_ID_BYTES {
+            return .Some(cid)
+        }
+    }
+    .None
+}
+
+priv fn has_nul_byte(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn parse_tags(v: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() && out.len() < MAX_TAGS {
+                match items[i].clone() {
+                    .Str { value } => {
+                        let trimmed = trim_owned(value)
+                        if !trimmed.is_empty() && trimmed.len() <= MAX_TAG_BYTES && !has_nul_byte(trimmed) {
+                            out.push(trimmed)
+                        }
+                    },
+                    _ => {},
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    out
 }
 
 priv fn normalize_date(text: str) -> Option<u64> {
@@ -1519,13 +1663,55 @@ pub fn parse_player_response_value(root: std.json.Value, raw_len: u64) -> Youtub
         .None => json_u64_opt(field(micro, "viewCount")),
     }
     let like_count = json_u64_opt(field(micro, "likeCount"))
-    let upload_date: Option<u64> = match normalize_date(text_content(field(micro, "uploadDate")).unwrap_or("")) {
+    let comment_count: Option<u64> = match json_u64_opt(field(details, "commentCount")) {
         .Some(value) => Option<u64>.Some(value),
-        .None => normalize_date(text_content(field(micro, "publishDate")).unwrap_or("")),
+        .None => json_u64_opt(field(micro, "commentCount")),
     }
+    let raw_upload_date = text_content(field(micro, "uploadDate")).unwrap_or("")
+    let raw_publish_date = text_content(field(micro, "publishDate")).unwrap_or("")
+    let upload_date: Option<u64> = match normalize_date(raw_upload_date) {
+        .Some(value) => Option<u64>.Some(value),
+        .None => normalize_date(raw_publish_date),
+    }
+    let timestamp: Option<u64> = match parse_timestamp_secs(raw_upload_date) {
+        .Some(value) => Option<u64>.Some(value),
+        .None => parse_timestamp_secs(raw_publish_date),
+    }
+    let channel: Option<str> = uploader.clone()
+    let channel_url: Option<str> = match channel_id {
+        .Some(cid) => {
+            if is_safe_channel_id(cid) {
+                Option<str>.Some("https://www.youtube.com/channel/${cid}")
+            } else {
+                Option<str>.None
+            }
+        },
+        .None => Option<str>.None,
+    }
+    let raw_profile_url = text_content(field(micro, "ownerProfileUrl")).unwrap_or("")
+    let uploader_url = sanitize_profile_url(raw_profile_url)
+    let uploader_id: Option<str> = match uploader_url {
+        .Some(u) => uploader_id_from_url(u),
+        .None => Option<str>.None,
+    }
+    let categories: Vec<str> = []
+    if text_content(field(micro, "category")) is .Some(cat) {
+        let trimmed = trim_owned(cat)
+        if !trimmed.is_empty() && trimmed.len() <= MAX_TAG_BYTES && !has_nul_byte(trimmed) {
+            categories.push(trimmed)
+        }
+    }
+    let tags = parse_tags(field(details, "keywords"))
     let age_limit: Option<u64> = match json_bool_opt(field(micro, "isFamilySafe")) {
         .Some(value) => if value { Option<u64>.Some(0) } else { Option<u64>.Some(18) },
         .None => Option<u64>.None,
+    }
+    let availability: Option<str> = if json_bool_opt(field(details, "isPrivate")) == .Some(true) {
+        Option<str>.Some("private")
+    } else if json_bool_opt(field(micro, "isUnlisted")) == .Some(true) {
+        Option<str>.Some("unlisted")
+    } else {
+        Option<str>.Some("public")
     }
     let thumbnails: Vec<YoutubeThumbnail> = []
     let first_thumbs = parse_thumbnails(field2(details, "thumbnail", "thumbnails"))?
@@ -1564,10 +1750,21 @@ pub fn parse_player_response_value(root: std.json.Value, raw_len: u64) -> Youtub
     if formats.is_empty() && hls_manifest_url is .None && dash_manifest_url is .None {
         fail youtube_error(.NoFormats, "player response has no formats")
     }
-    let is_live = match json_bool_opt(field(details, "isLiveContent")) {
-        .Some(value) => value,
-        .None => false,
-    }
+    let is_live_now = (json_bool_opt(field(details, "isLive")) ?? false)
+        || (json_bool_opt(field2(micro, "liveBroadcastDetails", "isLiveNow")) ?? false)
+    let is_upcoming = json_bool_opt(field(details, "isUpcoming")) ?? false
+    let is_live_content = json_bool_opt(field(details, "isLiveContent")) ?? false
+    let is_live = is_live_now
+    let was_live = is_live_content && !is_live_now && !is_upcoming
+    let live_status: Option<str> = Option<str>.Some(if is_live_now {
+        "is_live"
+    } else if is_upcoming {
+        "is_upcoming"
+    } else if was_live {
+        "was_live"
+    } else {
+        "not_live"
+    })
     YoutubeVideo {
         id,
         title,
@@ -1587,6 +1784,17 @@ pub fn parse_player_response_value(root: std.json.Value, raw_len: u64) -> Youtub
         dash_manifest_url,
         is_live,
         transcript,
+        channel,
+        channel_url,
+        uploader_id,
+        uploader_url,
+        timestamp,
+        categories,
+        tags,
+        live_status,
+        was_live,
+        availability,
+        comment_count,
     }
 }
 

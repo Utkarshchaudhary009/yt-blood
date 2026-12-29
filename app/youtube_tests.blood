@@ -83,6 +83,16 @@ test "player_metadata fixture parses microformat and signature cipher" {
         assert video.view_count == .Some(1849965109)
         assert video.like_count == .Some(19600233)
         assert video.upload_date == .Some(20091025)
+        assert video.timestamp == .Some(1256453853)
+        assert video.channel == .Some("Rick Astley")
+        assert video.channel_url == .Some("https://www.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw")
+        assert video.uploader_id == .Some("@RickAstleyYT")
+        assert video.uploader_url == .Some("https://www.youtube.com/@RickAstleyYT")
+        assert video.categories.len() == 1 && video.categories[0] == "Music"
+        assert video.live_status == .Some("not_live")
+        assert !video.is_live
+        assert !video.was_live
+        assert video.availability == .Some("public")
         assert video.age_limit == .Some(0)
         assert video.thumbnail_url == .Some("https://i.ytimg.example.test/dQw4w9WgXcQ/maxresdefault.jpg")
         assert video.thumbnails.len() == 3
