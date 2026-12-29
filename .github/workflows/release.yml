@@ -118,7 +118,7 @@ jobs:
           Remove-Item -Recurse -Force dist
 
       - name: Upload standalone artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: yt-blood-${{ matrix.target }}
           path: yt-blood-${{ matrix.target }}.${{ matrix.ext }}
@@ -147,7 +147,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload checksums artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SHA256SUMS
           path: release-assets/SHA256SUMS.txt
