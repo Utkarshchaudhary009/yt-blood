@@ -787,10 +787,10 @@ pub fn aes128_cbc_decrypt(key: [u8], iv: [u8], ciphertext: [u8]) -> Vec<u8> fail
     }
     let p: u64 = 0
     while p < pad {
-        let _ = try {
-            out.pop()?
+        try {
+            let _ = out.pop()?
         } catch {
-            NotFound => 0,
+            NotFound => fail fragment_error(.DecryptFailed, "invalid PKCS#7 padding in decrypted fragment"),
         }
         p += 1
     }
