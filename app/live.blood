@@ -3,7 +3,11 @@ namespace app.live
 pub const YOUTUBE_PLAYER_URL: str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 pub const YOUTUBE_SEARCH_URL: str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
 pub const YOUTUBE_BROWSE_URL: str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
+pub const YOUTUBE_RESOLVE_URL: str = "https://www.youtube.com/youtubei/v1/navigation/resolve_url?prettyPrint=false"
 pub const MAX_PLAYLIST_PAGES: u64 = 20
+pub const MANIFEST_WINDOW_SIZE: u64 = 128
+pub const DEFAULT_BATCH_CONCURRENCY: u64 = 8
+pub const MAX_BATCH_CONCURRENCY: u64 = 16
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024
 pub const MAX_DOWNLOAD_BYTES_HARD_CAP: u64 = 16 * 1024 * 1024 * 1024
@@ -331,6 +335,7 @@ pub fn curl_send(req: TransportRequest) -> app.http.ExchangeResult needs { std.s
         "--silent",
         "--show-error",
         "--compressed",
+        "--http2",
         "--location",
         "--max-redirs",
         "${redirects}",
@@ -437,6 +442,278 @@ pub fn curl_send(req: TransportRequest) -> app.http.ExchangeResult needs { std.s
         .Signal { number } => app.http.ExchangeResult.Network { message: "curl terminated by signal ${number}" },
         .Unknown => app.http.ExchangeResult.Network { message: "curl exited with unknown status" },
     }
+}
+
+pub fn curl_parallel_send_batch(
+    reqs: Vec<TransportRequest>,
+    max_parallel: u64,
+    scratch_dir: str,
+) -> Vec<app.http.ExchangeResult> needs { std.sys.Process, std.sys.Fs } {
+    let outcomes: Vec<app.http.ExchangeResult> = []
+    if reqs.is_empty() {
+        return outcomes
+    }
+    if reqs.len() == 1 {
+        outcomes.push(curl_send(reqs[0]))
+        return outcomes
+    }
+    let base = if scratch_dir.is_empty() { "/tmp/yt-blood-http" } else { scratch_dir }
+    let (pid, seq) = std.sys.Fs.temp_seed(base)
+    let tmp_dir = "${base}-${pid}-${seq}"
+    let pre_exists = try {
+        std.sys.Fs.exists(tmp_dir)?
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    let mk_ok = if pre_exists {
+        false
+    } else {
+        try {
+            std.sys.Fs.make_dir_all(tmp_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if !mk_ok {
+        let fi: u64 = 0
+        while fi < reqs.len() {
+            outcomes.push(app.http.ExchangeResult.Network { message: "failed to create HTTP batch temp dir" })
+            fi += 1
+        }
+        return outcomes
+    }
+    let max_p = if max_parallel == 0 {
+        1
+    } else if max_parallel > MAX_BATCH_CONCURRENCY {
+        MAX_BATCH_CONCURRENCY
+    } else {
+        max_parallel
+    }
+    let max_timeout_secs: u64 = 30
+    let ti: u64 = 0
+    while ti < reqs.len() {
+        let ts = timeout_secs_for(reqs[ti].timeout_ms)
+        if ts > max_timeout_secs {
+            max_timeout_secs = ts
+        }
+        ti += 1
+    }
+    let args: Vec<str> = [
+        "--disable",
+        "--globoff",
+        "--silent",
+        "--show-error",
+        "--parallel",
+        "--parallel-immediate",
+        "--parallel-max",
+        "${max_p}",
+    ]
+    let valid_flags: Vec<bool> = []
+    let invalid_msgs: Vec<str> = []
+    let bin_paths: Vec<str> = []
+    let hdr_paths: Vec<str> = []
+    let body_paths: Vec<Option<str>> = []
+    let max_bodies: Vec<u64> = []
+    let added: u64 = 0
+    let i: u64 = 0
+    while i < reqs.len() {
+        let req = reqs[i]
+        let bin_p = "${tmp_dir}/r${i}.bin"
+        let hdr_p = "${tmp_dir}/r${i}.hdr"
+        bin_paths.push(bin_p.clone())
+        hdr_paths.push(hdr_p.clone())
+        let max_body = if req.max_body_bytes == 0 || req.max_body_bytes > DEFAULT_MAX_BODY_BYTES {
+            DEFAULT_MAX_BODY_BYTES
+        } else {
+            req.max_body_bytes
+        }
+        max_bodies.push(max_body)
+        if req.url.is_empty() || req.url.len() > MAX_URL_BYTES || !is_http_url(req.url) || has_control_byte(req.url) {
+            valid_flags.push(false)
+            invalid_msgs.push("invalid request URL")
+            body_paths.push(Option<str>.None)
+            i += 1
+            continue
+        }
+        if req.method != "GET" && req.method != "POST" && req.method != "HEAD" {
+            valid_flags.push(false)
+            invalid_msgs.push("unsupported HTTP method")
+            body_paths.push(Option<str>.None)
+            i += 1
+            continue
+        }
+        let body_path_opt: Option<str> = Option<str>.None
+        if req.body is .Some(body) {
+            if body.len() > MAX_REQUEST_BODY_BYTES || has_nul_byte(body) {
+                valid_flags.push(false)
+                invalid_msgs.push("invalid request body")
+                body_paths.push(Option<str>.None)
+                i += 1
+                continue
+            }
+            let bp = "${tmp_dir}/b${i}.raw"
+            let raw_b = std.bytes.of_str(body)
+            let wrote = try {
+                std.sys.Fs.write_atomic(bp, raw_b.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wrote {
+                valid_flags.push(false)
+                invalid_msgs.push("failed to stage HTTP request body")
+                body_paths.push(Option<str>.None)
+                i += 1
+                continue
+            }
+            body_path_opt = Option<str>.Some(bp)
+        }
+        let per_args: Vec<str> = []
+        let timeout_s = timeout_secs_for(req.timeout_ms)
+        let redirects = if req.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { req.max_redirects }
+        let proto_redir = if req.url.starts_with("https://") { "=https" } else { "=http,https" }
+        per_args.push("--compressed")
+        per_args.push("--http2")
+        per_args.push("--location")
+        per_args.push("--max-redirs")
+        per_args.push("${redirects}")
+        per_args.push("--proto")
+        per_args.push("=http,https")
+        per_args.push("--proto-redir")
+        per_args.push(proto_redir)
+        per_args.push("--connect-timeout")
+        per_args.push("${timeout_s}")
+        per_args.push("--max-time")
+        per_args.push("${timeout_s}")
+        per_args.push("--max-filesize")
+        per_args.push("${max_body}")
+        per_args.push("--request")
+        per_args.push(req.method.clone())
+        let net_err = append_curl_network_args(mut per_args, req.headers, req.proxy, req.cookies_file, req.force_ip)
+        if net_err is .Some(err_msg) {
+            if body_path_opt is .Some(bp) {
+                remove_part_quiet(bp)
+            }
+            valid_flags.push(false)
+            invalid_msgs.push(err_msg)
+            body_paths.push(Option<str>.None)
+            i += 1
+            continue
+        }
+        if body_path_opt is .Some(bp) {
+            per_args.push("--data-binary")
+            per_args.push("@${bp}")
+        }
+        per_args.push("--dump-header")
+        per_args.push(hdr_p)
+        per_args.push("--output")
+        per_args.push(bin_p)
+        per_args.push("--url")
+        per_args.push(req.url.clone())
+        if added > 0 {
+            args.push("--next")
+        }
+        let pi: u64 = 0
+        while pi < per_args.len() {
+            args.push(per_args[pi].clone())
+            pi += 1
+        }
+        added += 1
+        valid_flags.push(true)
+        invalid_msgs.push("")
+        body_paths.push(body_path_opt)
+        i += 1
+    }
+    let timed_out = false
+    let hard_spawn_failed = false
+    if added > 0 {
+        let cmd = std.sys.Command {
+            program: "curl",
+            args,
+            cwd: "",
+            env: Option<Vec<str>>.None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: (max_timeout_secs + 15) * 1_000_000_000,
+            raw_win_args: Option<str>.None,
+        }
+        let run_res: Option<std.sys.BytesOutput> = try {
+            Option<std.sys.BytesOutput>.Some(std.sys.run_bytes(cmd, 65536)?)
+        } catch {
+            std.sys.IoError { .. } => Option<std.sys.BytesOutput>.None,
+        }
+        match run_res {
+            .Some(out) => {
+                if out.timed_out {
+                    timed_out = true
+                }
+            },
+            .None => {
+                hard_spawn_failed = true
+            },
+        }
+    }
+    let k: u64 = 0
+    while k < reqs.len() {
+        if !valid_flags[k] {
+            outcomes.push(app.http.ExchangeResult.Network { message: invalid_msgs[k].clone() })
+        } else if hard_spawn_failed {
+            outcomes.push(app.http.ExchangeResult.Network { message: "failed to run curl for batch request" })
+        } else {
+            let hdr_buf: std.bytes.Bytes = try {
+                std.sys.Fs.read_regular_bounded(hdr_paths[k], 65536)?
+            } catch {
+                std.sys.IoError { .. } => std.bytes.Bytes.new(),
+            }
+            let status = parse_http_status_from_headers(std.bytes.Bytes.into_vec(move hdr_buf)) ?? 0
+            if status == 0 {
+                if timed_out {
+                    outcomes.push(app.http.ExchangeResult.Timeout)
+                } else {
+                    outcomes.push(app.http.ExchangeResult.Network { message: "HTTP request received no response status" })
+                }
+            } else {
+                let file_len = try {
+                    std.sys.Fs.stat(bin_paths[k])?.len
+                } catch {
+                    std.sys.IoError { .. } => 0,
+                }
+                if file_len > max_bodies[k] {
+                    outcomes.push(app.http.ExchangeResult.Network { message: "response body exceeds configured limit" })
+                } else {
+                    let body_buf: std.bytes.Bytes = try {
+                        std.sys.Fs.read_regular_bounded(bin_paths[k], max_bodies[k])?
+                    } catch {
+                        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+                    }
+                    let body_res: Option<str> = try {
+                        Option<str>.Some(body_buf.to_str()?)
+                    } catch {
+                        std.Malformed { .. } => Option<str>.None,
+                    }
+                    match body_res {
+                        .Some(body) => {
+                            outcomes.push(app.http.ExchangeResult.Response {
+                                status,
+                                headers: [],
+                                body,
+                            })
+                        },
+                        .None => outcomes.push(app.http.ExchangeResult.Network { message: "malformed HTTP response body" }),
+                    }
+                }
+            }
+        }
+        remove_part_quiet(bin_paths[k])
+        remove_part_quiet(hdr_paths[k])
+        if body_paths[k] is .Some(bp) {
+            remove_part_quiet(bp)
+        }
+        k += 1
+    }
+    let _ = try { std.sys.Fs.remove(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    outcomes
 }
 
 priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -1583,8 +1860,9 @@ priv fn append_curl_transfer_args(
         args.push("--silent")
         args.push("--show-error")
     }
-    // --globoff and --location are per-operation in curl and reset by --next.
+    // --globoff, --http2, and --location are per-operation in curl and reset by --next.
     args.push("--globoff")
+    args.push("--http2")
     args.push("--location")
     args.push("--max-redirs")
     args.push("${redirects}")
@@ -2730,6 +3008,15 @@ pub fn inspect_youtube_metadata(
     opts: app.options.Options,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> Option<app.info.MediaInfo> needs { std.sys.Fs } fails { app.errors.AppError } {
+    inspect_youtube_metadata_with_cache(raw_target, opts, Option<(str, std.json.Value)>.None, send)?
+}
+
+pub fn inspect_youtube_metadata_with_cache(
+    raw_target: str,
+    opts: app.options.Options,
+    prefetched_player: Option<(str, std.json.Value)>,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> Option<app.info.MediaInfo> needs { std.sys.Fs } fails { app.errors.AppError } {
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
@@ -2754,7 +3041,10 @@ pub fn inspect_youtube_metadata(
         backoff_cap_ms: 0,
         retry_after_cap_ms: 0,
     }
-    let (raw_player, _root) = fetch_youtube_player_with_raw_net(target.id, config, net, send)?
+    let (raw_player, _root) = match prefetched_player {
+        .Some(pair) => pair.clone(),
+        .None => fetch_youtube_player_with_raw_net(target.id, config, net, send)?,
+    }
     let video = try {
         app.youtube.parse_player_response(raw_player)?
     } catch {
@@ -3197,17 +3487,146 @@ priv fn replace_file_atomic(temp_path: str, target_path: str) -> u64 needs { std
     bytes
 }
 
+pub struct CombinedEmbedSpec {
+    pub input_paths: Vec<str>
+    pub output_path: str
+    pub container_ext: str
+    pub metadata_file_path: Option<str>
+    pub metadata_fields: Vec<app.sidecars.MetadataField>
+    pub subtitle_paths: Vec<str>
+    pub thumbnail_path: Option<str>
+    pub is_merge_va: bool
+}
+
+pub fn plan_combined_embed_args(spec: CombinedEmbedSpec) -> Vec<str> fails { app.errors.AppError } {
+    let args = app.ffmpeg.argv_new()
+    if spec.input_paths.is_empty() {
+        fail app.errors.make(.Postprocess, "combined ffmpeg plan requires at least one input")
+    }
+    let has_meta_file = spec.metadata_file_path.is_some()
+    let has_meta_fields = !spec.metadata_fields.is_empty()
+    let sub_codec_opt: Option<str> = if spec.subtitle_paths.is_empty() {
+        Option<str>.None
+    } else if spec.container_ext == "mp4" {
+        Option<str>.Some("mov_text")
+    } else if spec.container_ext == "webm" {
+        Option<str>.Some("webvtt")
+    } else if spec.container_ext == "mkv" {
+        Option<str>.Some("srt")
+    } else {
+        Option<str>.None
+    }
+    let embed_thumb = match spec.thumbnail_path {
+        .Some(_) => spec.container_ext == "mp4" || spec.container_ext == "m4a" || spec.container_ext == "mp3",
+        .None => false,
+    }
+    try {
+        app.ffmpeg.argv_flag(mut args, "-hide_banner")?
+        app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
+        let next_idx: u64 = 0
+        let ii: u64 = 0
+        while ii < spec.input_paths.len() {
+            app.ffmpeg.argv_input(mut args, spec.input_paths[ii])?
+            ii += 1
+            next_idx += 1
+        }
+        let meta_idx: Option<u64> = match spec.metadata_file_path {
+            .Some(mf) => {
+                app.ffmpeg.argv_input(mut args, mf)?
+                let idx = next_idx
+                next_idx += 1
+                Option<u64>.Some(idx)
+            },
+            .None => Option<u64>.None,
+        }
+        let sub_indices: Vec<u64> = []
+        if sub_codec_opt.is_some() {
+            let si: u64 = 0
+            while si < spec.subtitle_paths.len() {
+                app.ffmpeg.argv_input(mut args, spec.subtitle_paths[si])?
+                sub_indices.push(next_idx)
+                next_idx += 1
+                si += 1
+            }
+        }
+        let thumb_idx: Option<u64> = if embed_thumb {
+            match spec.thumbnail_path {
+                .Some(tp) => {
+                    app.ffmpeg.argv_input(mut args, tp)?
+                    let idx = next_idx
+                    next_idx += 1
+                    Option<u64>.Some(idx)
+                },
+                .None => Option<u64>.None,
+            }
+        } else {
+            Option<u64>.None
+        }
+        if spec.is_merge_va && spec.input_paths.len() >= 2 {
+            app.ffmpeg.argv_kv(mut args, "-map", "0:v:0")?
+            app.ffmpeg.argv_kv(mut args, "-map", "1:a:0")?
+        } else {
+            app.ffmpeg.argv_kv(mut args, "-map", "0")?
+        }
+        let mi: u64 = 0
+        while mi < sub_indices.len() {
+            app.ffmpeg.argv_kv(mut args, "-map", "${sub_indices[mi]}")?
+            mi += 1
+        }
+        if thumb_idx is .Some(tidx) {
+            app.ffmpeg.argv_kv(mut args, "-map", "${tidx}")?
+        }
+        match meta_idx {
+            .Some(midx) => {
+                app.ffmpeg.argv_kv(mut args, "-map_metadata", "${midx}")?
+                app.ffmpeg.argv_kv(mut args, "-map_chapters", "${midx}")?
+            },
+            .None => {
+                if has_meta_fields {
+                    app.ffmpeg.argv_kv(mut args, "-map_metadata", "0")?
+                    let fi: u64 = 0
+                    while fi < spec.metadata_fields.len() {
+                        let f = spec.metadata_fields[fi]
+                        app.ffmpeg.argv_kv(mut args, "-metadata", "${f.key}=${f.value}")?
+                        fi += 1
+                    }
+                } else if has_meta_file {
+                    app.ffmpeg.argv_kv(mut args, "-map_metadata", "0")?
+                }
+            },
+        }
+        app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+        if sub_codec_opt is .Some(sc) {
+            app.ffmpeg.argv_kv(mut args, "-c:s", sc)?
+        }
+        if thumb_idx.is_some() {
+            let disp_stream = if spec.container_ext == "m4a" || spec.container_ext == "mp3" {
+                "v:0"
+            } else {
+                "v:1"
+            }
+            app.ffmpeg.argv_kv(mut args, "-disposition:${disp_stream}", "attached_pic")?
+        }
+        app.ffmpeg.argv_output(mut args, spec.output_path)?
+    } catch {
+        e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+    }
+    args
+}
+
 priv fn run_phase4_post(
     video: app.youtube.YoutubeVideo,
     mut_info: app.info.MediaInfo,
     input_path: str,
     input_ext: str,
     input_bytes: u64,
+    merge_inputs: Option<(str, str)>,
     opts: app.options.Options,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
     download: FileDownloadRequest -> FileDownloadOutcome,
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+    fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
 ) -> (str, u64) needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
     let cur_path = input_path.clone()
     let cur_bytes = input_bytes
@@ -3288,18 +3707,11 @@ priv fn run_phase4_post(
         },
         .None => app.transcript.TranscriptOutputFormat.Vtt,
     }
+    let pending_sub_tracks: Vec<app.transcript.TranscriptTrack> = []
+    let pending_sub_reqs: Vec<app.transcript.TranscriptRequest> = []
     if opts.write_subs || opts.write_auto_subs || opts.embed_subs {
         let source = video.transcript
         let seen_langs: std.Set<str> = std.Set.new()
-        let http_cfg = app.http.ClientConfig {
-            timeout_ms: timeout_ms_clamped(opts.timeout_secs),
-            max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
-            max_retries: opts.retries,
-            max_body_bytes: app.transcript.MAX_TRANSCRIPT_BODY_BYTES,
-            backoff_base_ms: 0,
-            backoff_cap_ms: 0,
-            retry_after_cap_ms: 0,
-        }
         let ti: u64 = 0
         while ti < source.tracks.len() {
             let tr = source.tracks[ti].clone()
@@ -3313,61 +3725,169 @@ priv fn run_phase4_post(
                     } catch {
                         e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
                     }
-                    let resp = try {
-                        http_get_with_transport(
-                            http_cfg,
-                            app.http.Request {
-                                url: req.url.clone(),
-                                method: "GET",
-                                headers: [],
-                                range: Option<app.http.ByteRange>.None,
-                                timeout_ms: http_cfg.timeout_ms,
-                            },
-                            net,
-                            send,
-                        )?
-                    } catch {
-                        e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
-                    }
-                    let detected = detect_transcript_format(resp.body, req.format)
-                    let segments = try {
-                        app.transcript.parse_transcript_payload(resp.body, detected)?
-                    } catch {
-                        e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
-                    }
-                    let doc = app.transcript.TranscriptDocument {
-                        language_code: tr.language_code.clone(),
-                        translation_language: Option<str>.None,
-                        segments,
-                    }
-                    let sc = try {
-                        app.sidecars.plan_subtitle(sidecar_cfg, sidecar_rel, doc, sub_format)?
-                    } catch {
-                        e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
-                    }
-                    let w = try {
-                        app.sidecars.write_subtitle_sidecar(sc)?
-                    } catch {
-                        e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
-                    }
                     seen_langs.insert(norm_code)
-                    written_sub_paths.push(w.path.clone())
-                    emit_dl_progress(opts, "[sidecar] Wrote subtitle -> ${sanitize_terminal_text(w.path)} (${w.bytes_written} bytes)")
+                    pending_sub_tracks.push(tr)
+                    pending_sub_reqs.push(req)
                 }
             }
             ti += 1
         }
     }
 
-    let thumb_path: Option<str> = Option<str>.None
+    let pending_thumb_url: Option<str> = Option<str>.None
     if opts.write_thumbnail || opts.embed_thumbnail {
-        match select_best_thumbnail_url(video) {
-            .Some(thumb_url) => {
-                let sc = try {
-                    app.sidecars.plan_thumbnail(sidecar_cfg, sidecar_rel, Option<str>.Some(thumb_url.clone()))?
+        pending_thumb_url = select_best_thumbnail_url(video)
+        if pending_thumb_url.is_none() {
+            emit_dl_progress(opts, "[sidecar] No supported thumbnail URL available; skipping")
+        }
+    }
+
+    let total_sidecar_fetches = pending_sub_reqs.len() + (if pending_thumb_url.is_some() { 1 } else { 0 })
+    let sidecar_batch_outcomes: Option<Vec<app.fragments.FragmentFetchOutcome>> = if total_sidecar_fetches > 1 {
+        let batch_reqs: Vec<app.fragments.FragmentRequest> = []
+        let bi: u64 = 0
+        while bi < pending_sub_reqs.len() {
+            batch_reqs.push(app.fragments.FragmentRequest {
+                index: bi,
+                sequence: bi,
+                url: pending_sub_reqs[bi].url.clone(),
+                byte_range: Option<app.manifest.ByteRange>.None,
+                attempt: 0,
+                max_bytes: app.transcript.MAX_TRANSCRIPT_BODY_BYTES,
+            })
+            bi += 1
+        }
+        if pending_thumb_url is .Some(turl) {
+            batch_reqs.push(app.fragments.FragmentRequest {
+                index: pending_sub_reqs.len(),
+                sequence: pending_sub_reqs.len(),
+                url: turl.clone(),
+                byte_range: Option<app.manifest.ByteRange>.None,
+                attempt: 0,
+                max_bytes: app.sidecars.MAX_THUMBNAIL_BYTES,
+            })
+        }
+        let max_p = if total_sidecar_fetches > 8 { 8 } else { total_sidecar_fetches }
+        let outs = fetch_batch(FragmentBatchRequest {
+            requests: batch_reqs,
+            max_parallel: max_p,
+            opts: opts.clone(),
+            net: net.clone(),
+            scratch_dir: "${cur_path}.sidecars",
+        })
+        if outs.len() == total_sidecar_fetches {
+            Option<Vec<app.fragments.FragmentFetchOutcome>>.Some(outs)
+        } else {
+            Option<Vec<app.fragments.FragmentFetchOutcome>>.None
+        }
+    } else {
+        Option<Vec<app.fragments.FragmentFetchOutcome>>.None
+    }
+
+    let http_cfg = app.http.ClientConfig {
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_retries: opts.retries,
+        max_body_bytes: app.transcript.MAX_TRANSCRIPT_BODY_BYTES,
+        backoff_base_ms: 0,
+        backoff_cap_ms: 0,
+        retry_after_cap_ms: 0,
+    }
+    let si: u64 = 0
+    while si < pending_sub_reqs.len() {
+        let tr = pending_sub_tracks[si].clone()
+        let req = pending_sub_reqs[si].clone()
+        let body_opt: Option<str> = match sidecar_batch_outcomes {
+            .Some(outs) => match outs[si] {
+                .Ok { body: raw_b, .. } => {
+                    try {
+                        Option<str>.Some(std.text.from_utf8_slice(raw_b[0..raw_b.len()])?)
+                    } catch {
+                        std.Malformed { .. } => Option<str>.None,
+                    }
+                },
+                _ => Option<str>.None,
+            },
+            .None => Option<str>.None,
+        }
+        let body_text: str = match body_opt {
+            .Some(b) => b,
+            .None => {
+                let resp = try {
+                    http_get_with_transport(
+                        http_cfg,
+                        app.http.Request {
+                            url: req.url.clone(),
+                            method: "GET",
+                            headers: [],
+                            range: Option<app.http.ByteRange>.None,
+                            timeout_ms: http_cfg.timeout_ms,
+                        },
+                        net,
+                        send,
+                    )?
                 } catch {
-                    e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+                    e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
                 }
+                resp.body
+            },
+        }
+        let detected = detect_transcript_format(body_text, req.format)
+        let segments = try {
+            app.transcript.parse_transcript_payload(body_text, detected)?
+        } catch {
+            e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+        }
+        let doc = app.transcript.TranscriptDocument {
+            language_code: tr.language_code.clone(),
+            translation_language: Option<str>.None,
+            segments,
+        }
+        let sc = try {
+            app.sidecars.plan_subtitle(sidecar_cfg, sidecar_rel, doc, sub_format)?
+        } catch {
+            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+        }
+        let w = try {
+            app.sidecars.write_subtitle_sidecar(sc)?
+        } catch {
+            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+        }
+        written_sub_paths.push(w.path.clone())
+        emit_dl_progress(opts, "[sidecar] Wrote subtitle -> ${sanitize_terminal_text(w.path)} (${w.bytes_written} bytes)")
+        si += 1
+    }
+
+    let thumb_path: Option<str> = Option<str>.None
+    if pending_thumb_url is .Some(thumb_url) {
+        let sc = try {
+            app.sidecars.plan_thumbnail(sidecar_cfg, sidecar_rel, Option<str>.Some(thumb_url.clone()))?
+        } catch {
+            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+        }
+        let thumb_bytes_opt: Option<Vec<u8>> = match sidecar_batch_outcomes {
+            .Some(outs) => {
+                let tidx = pending_sub_reqs.len()
+                if tidx < outs.len() {
+                    match outs[tidx] {
+                        .Ok { body: raw_b, .. } => {
+                            if !raw_b.is_empty() && raw_b.len() <= app.sidecars.MAX_THUMBNAIL_BYTES {
+                                Option<Vec<u8>>.Some(raw_b.clone())
+                            } else {
+                                Option<Vec<u8>>.None
+                            }
+                        },
+                        _ => Option<Vec<u8>>.None,
+                    }
+                } else {
+                    Option<Vec<u8>>.None
+                }
+            },
+            .None => Option<Vec<u8>>.None,
+        }
+        let raw_thumb_vec: Vec<u8> = match thumb_bytes_opt {
+            .Some(b) => b,
+            .None => {
                 let tmp_thumb = "${sc.path}.dl"
                 let _ = download_single_stream(thumb_url, tmp_thumb, "thumbnail", opts, net, download)?
                 let raw_thumb = try {
@@ -3379,28 +3899,40 @@ priv fn run_phase4_post(
                     },
                 }
                 remove_part_quiet(tmp_thumb)
-                let w = try {
-                    app.sidecars.write_thumbnail_sidecar(sc, raw_thumb.view_of())?
-                } catch {
-                    e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
-                }
-                thumb_path = Option<str>.Some(w.path.clone())
-                emit_dl_progress(opts, "[sidecar] Wrote thumbnail -> ${sanitize_terminal_text(w.path)} (${w.bytes_written} bytes)")
-            },
-            .None => {
-                emit_dl_progress(opts, "[sidecar] No supported thumbnail URL available; skipping")
+                std.bytes.Bytes.into_vec(move raw_thumb)
             },
         }
+        let w = try {
+            app.sidecars.write_thumbnail_sidecar(sc, raw_thumb_vec[0..raw_thumb_vec.len()])?
+        } catch {
+            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+        }
+        thumb_path = Option<str>.Some(w.path.clone())
+        emit_dl_progress(opts, "[sidecar] Wrote thumbnail -> ${sanitize_terminal_text(w.path)} (${w.bytes_written} bytes)")
     }
 
-    if opts.embed_metadata || opts.embed_chapters {
-        let fields = if opts.embed_metadata { build_embed_metadata_fields(video) } else { [] }
-        let chapters = if opts.embed_chapters { parse_description_chapters(video.description, video.duration) } else { [] }
-        if !fields.is_empty() || !chapters.is_empty() {
-            let meta_out = replace_path_ext(cur_path, "meta.${input_ext}")
+    let embed_fields = if opts.embed_metadata { build_embed_metadata_fields(video) } else { [] }
+    let embed_chapters = if opts.embed_chapters { parse_description_chapters(video.description, video.duration) } else { [] }
+    let do_meta = (opts.embed_metadata || opts.embed_chapters) && (!embed_fields.is_empty() || !embed_chapters.is_empty())
+    let embed_sub_list: Vec<str> = if opts.embed_subs && !written_sub_paths.is_empty() && (input_ext == "mp4" || input_ext == "mkv" || input_ext == "webm") {
+        [written_sub_paths[0].clone()]
+    } else {
+        []
+    }
+    let embed_thumb_opt: Option<str> = if opts.embed_thumbnail && (input_ext == "mp4" || input_ext == "m4a" || input_ext == "mp3") {
+        thumb_path.clone()
+    } else {
+        Option<str>.None
+    }
+    let any_embed = do_meta || !embed_sub_list.is_empty() || embed_thumb_opt.is_some()
+    let is_merge_va = merge_inputs.is_some()
+
+    if any_embed || is_merge_va {
+        let meta_file_opt: Option<str> = Option<str>.None
+        if do_meta && !embed_chapters.is_empty() {
             let meta_file = "${cur_path}.ffmetadata"
             let plan = try {
-                app.sidecars.plan_metadata_embedding(cur_path, meta_out, meta_file, fields, chapters)?
+                app.sidecars.plan_metadata_embedding(cur_path, replace_path_ext(cur_path, "meta.${input_ext}"), meta_file, embed_fields, embed_chapters)?
             } catch {
                 e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
             }
@@ -3409,87 +3941,99 @@ priv fn run_phase4_post(
             } catch {
                 e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
             }
-            emit_dl_progress(opts, "[ffmpeg] Embedding metadata -> ${sanitize_terminal_text(cur_path)}")
-            let run_res: std.Result<(), app.errors.AppError> = try {
-                run_ffmpeg_live(plan.args, opts, runner)?
-                .Ok { value: () }
-            } catch {
-                e => .Err { error: e },
-            }
-            if !chapters.is_empty() {
-                remove_part_quiet(meta_file)
-            }
-            match run_res {
-                .Ok { .. } => {},
-                .Err { error: e } => {
-                    remove_part_quiet(meta_out)
-                    fail e
-                },
-            }
-            cur_bytes = replace_file_atomic(meta_out, cur_path)?
+            meta_file_opt = Option<str>.Some(meta_file)
         }
-    }
-
-    if opts.embed_subs && !written_sub_paths.is_empty() && (input_ext == "mp4" || input_ext == "mkv" || input_ext == "webm") {
-        let sub_codec = if input_ext == "mp4" {
-            "mov_text"
-        } else if input_ext == "webm" {
-            "webvtt"
-        } else {
-            "srt"
+        let inputs: Vec<str> = match merge_inputs {
+            .Some((vp, ap)) => [vp.clone(), ap.clone()],
+            .None => [cur_path.clone()],
         }
-        let sub_out = replace_path_ext(cur_path, "subembed.${input_ext}")
-        let args = app.ffmpeg.argv_new()
-        try {
-            app.ffmpeg.argv_flag(mut args, "-hide_banner")?
-            app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
-            app.ffmpeg.argv_input(mut args, cur_path)?
-            app.ffmpeg.argv_input(mut args, written_sub_paths[0])?
-            app.ffmpeg.argv_kv(mut args, "-map", "0")?
-            app.ffmpeg.argv_kv(mut args, "-map", "1")?
-            app.ffmpeg.argv_kv(mut args, "-c", "copy")?
-            app.ffmpeg.argv_kv(mut args, "-c:s", sub_codec)?
-            app.ffmpeg.argv_output(mut args, sub_out)?
+        let combined_out = replace_path_ext(cur_path, "post.${input_ext}")
+        let embed_args_res: std.Result<Vec<str>, app.errors.AppError> = try {
+            .Ok {
+                value: plan_combined_embed_args(CombinedEmbedSpec {
+                    input_paths: inputs,
+                    output_path: combined_out.clone(),
+                    container_ext: input_ext.clone(),
+                    metadata_file_path: meta_file_opt.clone(),
+                    metadata_fields: if do_meta && embed_chapters.is_empty() { embed_fields } else { [] },
+                    subtitle_paths: embed_sub_list,
+                    thumbnail_path: embed_thumb_opt,
+                    is_merge_va,
+                })?,
+            }
         } catch {
-            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+            e => .Err { error: e },
         }
-        emit_dl_progress(opts, "[ffmpeg] Embedding subtitles -> ${sanitize_terminal_text(cur_path)}")
-        run_ffmpeg_live(args, opts, runner)?
-        cur_bytes = replace_file_atomic(sub_out, cur_path)?
-        if !opts.write_subs && !opts.write_auto_subs {
-            let ri: u64 = 0
-            while ri < written_sub_paths.len() {
-                remove_part_quiet(written_sub_paths[ri])
-                ri += 1
-            }
+        let embed_args = match embed_args_res {
+            .Ok { value } => value,
+            .Err { error: e } => {
+                if meta_file_opt is .Some(mf) {
+                    remove_part_quiet(mf)
+                }
+                if merge_inputs is .Some((vp, ap)) {
+                    remove_part_quiet(vp)
+                    remove_part_quiet(ap)
+                }
+                fail e
+            },
         }
+        let label = if is_merge_va && any_embed {
+            "Merging and embedding sidecars"
+        } else if is_merge_va {
+            "Merging streams"
+        } else {
+            "Embedding sidecars"
+        }
+        emit_dl_progress(opts, "[ffmpeg] ${label} -> ${sanitize_terminal_text(cur_path)}")
+        let run_res: std.Result<(), app.errors.AppError> = try {
+            run_ffmpeg_live(embed_args, opts, runner)?
+            .Ok { value: () }
+        } catch {
+            e => .Err { error: e },
+        }
+        if meta_file_opt is .Some(mf) {
+            remove_part_quiet(mf)
+        }
+        match run_res {
+            .Ok { .. } => {},
+            .Err { error: e } => {
+                remove_part_quiet(combined_out)
+                if merge_inputs is .Some((vp, ap)) {
+                    remove_part_quiet(vp)
+                    remove_part_quiet(ap)
+                }
+                if opts.embed_subs && !written_sub_paths.is_empty() && !opts.write_subs && !opts.write_auto_subs {
+                    let ri: u64 = 0
+                    while ri < written_sub_paths.len() {
+                        remove_part_quiet(written_sub_paths[ri])
+                        ri += 1
+                    }
+                }
+                if opts.embed_thumbnail && !opts.write_thumbnail {
+                    if thumb_path is .Some(tp) {
+                        remove_part_quiet(tp)
+                    }
+                }
+                fail e
+            },
+        }
+        if merge_inputs is .Some((vp, ap)) {
+            remove_part_quiet(vp)
+            remove_part_quiet(ap)
+        }
+        cur_bytes = replace_file_atomic(combined_out, cur_path)?
     }
 
-    if opts.embed_thumbnail {
+    if opts.embed_subs && !written_sub_paths.is_empty() && !opts.write_subs && !opts.write_auto_subs {
+        let ri: u64 = 0
+        while ri < written_sub_paths.len() {
+            remove_part_quiet(written_sub_paths[ri])
+            ri += 1
+        }
+    }
+    if opts.embed_thumbnail && !opts.write_thumbnail {
         if thumb_path is .Some(tp) {
-            if input_ext == "mp4" || input_ext == "m4a" || input_ext == "mp3" {
-                let th_out = replace_path_ext(cur_path, "thumbed.${input_ext}")
-                let args = app.ffmpeg.argv_new()
-                try {
-                    app.ffmpeg.argv_flag(mut args, "-hide_banner")?
-                    app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
-                    app.ffmpeg.argv_input(mut args, cur_path)?
-                    app.ffmpeg.argv_input(mut args, tp)?
-                    app.ffmpeg.argv_kv(mut args, "-map", "0")?
-                    app.ffmpeg.argv_kv(mut args, "-map", "1")?
-                    app.ffmpeg.argv_kv(mut args, "-c", "copy")?
-                    app.ffmpeg.argv_kv(mut args, "-disposition:v:1", "attached_pic")?
-                    app.ffmpeg.argv_output(mut args, th_out)?
-                } catch {
-                    e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
-                }
-                emit_dl_progress(opts, "[ffmpeg] Embedding thumbnail -> ${sanitize_terminal_text(cur_path)}")
-                run_ffmpeg_live(args, opts, runner)?
-                cur_bytes = replace_file_atomic(th_out, cur_path)?
-            }
-            if !opts.write_thumbnail {
-                remove_part_quiet(tp)
-            }
+            remove_part_quiet(tp)
         }
     }
 
@@ -4110,10 +4654,65 @@ pub fn download_youtube_video_with_tools(
         raw_target,
         opts,
         hook_env,
+        Option<(str, std.json.Value)>.None,
         send,
         download,
         false,
         offline_download_pair,
+        runner,
+        hook_runner,
+        fetch_batch,
+    )?
+}
+
+pub fn download_youtube_video_with_tools_and_cache(
+    raw_target: str,
+    opts: app.options.Options,
+    hook_env: Vec<(str, str)>,
+    prefetched_player: Option<(str, std.json.Value)>,
+    send: TransportRequest -> app.http.ExchangeResult,
+    download: FileDownloadRequest -> FileDownloadOutcome,
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+    hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
+    fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    download_youtube_video_inner(
+        raw_target,
+        opts,
+        hook_env,
+        prefetched_player,
+        send,
+        download,
+        false,
+        offline_download_pair,
+        runner,
+        hook_runner,
+        fetch_batch,
+    )?
+}
+
+pub fn download_youtube_video_with_all_tools(
+    raw_target: str,
+    opts: app.options.Options,
+    hook_env: Vec<(str, str)>,
+    prefetched_player: Option<(str, std.json.Value)>,
+    send: TransportRequest -> app.http.ExchangeResult,
+    download: FileDownloadRequest -> FileDownloadOutcome,
+    use_parallel_pair: bool,
+    download_pair: (FileDownloadRequest, FileDownloadRequest) -> (FileDownloadOutcome, FileDownloadOutcome),
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+    hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
+    fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    download_youtube_video_inner(
+        raw_target,
+        opts,
+        hook_env,
+        prefetched_player,
+        send,
+        download,
+        use_parallel_pair,
+        download_pair,
         runner,
         hook_runner,
         fetch_batch,
@@ -4135,6 +4734,7 @@ pub fn download_youtube_video_with_pair_tools(
         raw_target,
         opts,
         hook_env,
+        Option<(str, std.json.Value)>.None,
         send,
         download,
         true,
@@ -4324,6 +4924,7 @@ priv fn download_youtube_video_inner(
     raw_target: str,
     opts: app.options.Options,
     hook_env: Vec<(str, str)>,
+    prefetched_player: Option<(str, std.json.Value)>,
     send: TransportRequest -> app.http.ExchangeResult,
     download: FileDownloadRequest -> FileDownloadOutcome,
     use_parallel_pair: bool,
@@ -4375,10 +4976,21 @@ priv fn download_youtube_video_inner(
     let last_err = Option<app.errors.AppError>.None
     let client_idx: u64 = 0
     while client_idx < clients.len() {
-        let player_res: std.Result<(str, std.json.Value), app.errors.AppError> = try {
-            .Ok { value: fetch_youtube_player_for_client(target.id, client_idx, config, net, send)? }
-        } catch {
-            e => .Err { error: e },
+        let player_res: std.Result<(str, std.json.Value), app.errors.AppError> = if client_idx == 0 {
+            match prefetched_player {
+                .Some(pair) => .Ok { value: pair.clone() },
+                .None => try {
+                    .Ok { value: fetch_youtube_player_for_client(target.id, client_idx, config, net, send)? }
+                } catch {
+                    e => .Err { error: e },
+                },
+            }
+        } else {
+            try {
+                .Ok { value: fetch_youtube_player_for_client(target.id, client_idx, config, net, send)? }
+            } catch {
+                e => .Err { error: e },
+            }
         }
         let raw_player = match player_res {
             .Ok { value: (raw, _root) } => raw,
@@ -4584,6 +5196,13 @@ priv fn download_youtube_video_inner(
             }
             run_hooks_for_timing(app.postproc.HookTiming.BeforeDownload, before_ctx, opts, hook_env, hook_runner)?
             let downloaded_path = base_output_path.clone()
+            let deferred_merge: Option<(str, str)> = Option<(str, str)>.None
+            let can_defer_merge = opts.exec_hooks.is_empty()
+                && !opts.extract_audio
+                && opts.remux_video.is_none()
+                && opts.recode_video.is_none()
+                && opts.download_sections.is_none()
+                && (opts.embed_metadata || opts.embed_chapters || opts.embed_subs || opts.embed_thumbnail)
             let pair_v_failed = false
             let pair_a_failed = false
             let dl_res: std.Result<u64, app.errors.AppError> = if chosen.merged && chosen.formats.len() >= 2 {
@@ -4624,27 +5243,32 @@ priv fn download_youtube_video_inner(
                 }
                 match pair_res {
                     .Ok { .. } => {
-                        let merge_res: std.Result<u64, app.errors.AppError> = try {
-                            .Ok {
-                                value: run_media_post_op(
-                                    app.media.MediaOperation.Merge,
-                                    [v_path.clone(), a_path.clone()],
-                                    base_output_path,
-                                    opts,
-                                    runner,
-                                    "Merging formats ${f_video.format_id}+${f_audio.format_id}",
-                                )?,
+                        if can_defer_merge {
+                            deferred_merge = Option<(str, str)>.Some((v_path, a_path))
+                            .Ok { value: 0 }
+                        } else {
+                            let merge_res: std.Result<u64, app.errors.AppError> = try {
+                                .Ok {
+                                    value: run_media_post_op(
+                                        app.media.MediaOperation.Merge,
+                                        [v_path.clone(), a_path.clone()],
+                                        base_output_path,
+                                        opts,
+                                        runner,
+                                        "Merging formats ${f_video.format_id}+${f_audio.format_id}",
+                                    )?,
+                                }
+                            } catch {
+                                e => {
+                                    remove_part_quiet(v_path)
+                                    remove_part_quiet(a_path)
+                                    fail e
+                                },
                             }
-                        } catch {
-                            e => {
-                                remove_part_quiet(v_path)
-                                remove_part_quiet(a_path)
-                                fail e
-                            },
+                            remove_part_quiet(v_path)
+                            remove_part_quiet(a_path)
+                            merge_res
                         }
-                        remove_part_quiet(v_path)
-                        remove_part_quiet(a_path)
-                        merge_res
                     },
                     .Err { error: pe } => {
                         pair_v_failed = pe.video_failed
@@ -4851,18 +5475,36 @@ priv fn download_youtube_video_inner(
                 }
                 final_bytes = out_bytes
             }
-            let (out_final_path, out_final_bytes) = run_phase4_post(
-                video,
-                mut_info,
-                final_output_path,
-                final_ext,
-                final_bytes,
-                opts,
-                net,
-                send,
-                download,
-                runner,
-            )?
+            let p4_res: std.Result<(str, u64), app.errors.AppError> = try {
+                .Ok {
+                    value: run_phase4_post(
+                        video,
+                        mut_info,
+                        final_output_path,
+                        final_ext,
+                        final_bytes,
+                        deferred_merge,
+                        opts,
+                        net,
+                        send,
+                        download,
+                        runner,
+                        fetch_batch,
+                    )?,
+                }
+            } catch {
+                e => .Err { error: e },
+            }
+            let (out_final_path, out_final_bytes) = match p4_res {
+                .Ok { value } => value,
+                .Err { error: e } => {
+                    if deferred_merge is .Some((vp, ap)) {
+                        remove_part_quiet(vp)
+                        remove_part_quiet(ap)
+                    }
+                    fail e
+                },
+            }
             let sb_bytes = run_sponsorblock_post(
                 video.id,
                 out_final_path,
@@ -5190,6 +5832,15 @@ pub fn list_subs_youtube(
     opts: app.options.Options,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> SubListData fails { app.errors.AppError } {
+    list_subs_youtube_with_cache(raw_target, opts, Option<(str, std.json.Value)>.None, send)?
+}
+
+pub fn list_subs_youtube_with_cache(
+    raw_target: str,
+    opts: app.options.Options,
+    prefetched_player: Option<(str, std.json.Value)>,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> SubListData fails { app.errors.AppError } {
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
@@ -5204,7 +5855,10 @@ pub fn list_subs_youtube(
         backoff_cap_ms: app.http.DEFAULT_BACKOFF_CAP_MS,
         retry_after_cap_ms: app.http.DEFAULT_RETRY_AFTER_CAP_MS,
     }
-    let (raw_player, parsed) = fetch_youtube_player_with_raw_net(video_id, config, net, send)?
+    let (raw_player, parsed) = match prefetched_player {
+        .Some(pair) => pair.clone(),
+        .None => fetch_youtube_player_with_raw_net(video_id, config, net, send)?,
+    }
     let title = match json_field(parsed, "videoDetails") {
         .Some(vd) => json_str(vd, "title") ?? video_id.clone(),
         .None => video_id.clone(),
@@ -5420,18 +6074,86 @@ priv fn channel_tab_from_canonical(canonical: str) -> str {
     ""
 }
 
-priv fn resolve_channel_uploads_list_id(
+pub fn resolve_channel_id_from_resolve_url_json(body: str) -> Option<str> {
+    let parsed = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => return Option<str>.None,
+    }
+    if json_field(parsed, "endpoint") is .Some(ep) {
+        if json_field(ep, "browseEndpoint") is .Some(be) {
+            if json_str(be, "browseId") is .Some(cid) {
+                if is_valid_uc_channel_id(cid) {
+                    return Option<str>.Some(cid)
+                }
+            }
+        }
+    }
+    Option<str>.None
+}
+
+priv fn send_resolve_url_post(
+    channel_url: str,
+    opts: app.options.Options,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> Option<str> {
+    let base_headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        ("X-YouTube-Client-Name", "1"),
+        ("X-YouTube-Client-Version", "2.20250101.00.00"),
+    ]
+    let headers = app.request.merge_headers(base_headers, net.headers)
+    let encoded_url = std.json.encode(channel_url)
+    let body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"url\":${encoded_url}}"
+    let req = TransportRequest {
+        url: YOUTUBE_RESOLVE_URL,
+        method: "POST",
+        headers,
+        body: Option<str>.Some(body),
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_body_bytes: 256 * 1024,
+        proxy: net.proxy.clone(),
+        cookies_file: net.cookies_file.clone(),
+        force_ip: net.force_ip,
+    }
+    match send(req) {
+        .Response { status, body: resp_body, .. } => {
+            if status >= 200 && status < 300 {
+                resolve_channel_id_from_resolve_url_json(resp_body)
+            } else {
+                Option<str>.None
+            }
+        },
+        _ => Option<str>.None,
+    }
+}
+
+priv fn resolve_channel_uploads_list_id_cached(
     target: app.targets.Target,
     opts: app.options.Options,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
+    mut cache: std.Map<str, str>,
 ) -> str fails { app.errors.AppError } {
     if !target.canonical.ends_with("/videos") {
         let tab = channel_tab_from_canonical(target.canonical)
         fail app.errors.usage("channel tab '/${tab}' is not supported yet; only '/videos' uploads are supported")
     }
     if is_valid_uc_channel_id(target.id) {
-        return "UU${target.id[2..]}"
+        let uu = "UU${target.id[2..]}"
+        cache.insert(target.canonical.clone(), uu.clone())
+        return uu
+    }
+    if cache.lookup(target.canonical) is .Some(cached_uu) {
+        return cached_uu
+    }
+    if send_resolve_url_post(target.canonical, opts, net, send) is .Some(resolved_cid) {
+        let uu = "UU${resolved_cid[2..]}"
+        cache.insert(target.canonical.clone(), uu.clone())
+        return uu
     }
     let config = app.http.ClientConfig {
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
@@ -5462,7 +6184,19 @@ priv fn resolve_channel_uploads_list_id(
         .Some(cid) => cid,
         .None => fail app.errors.make(.Extraction, "could not locate channel ID on channel page"),
     }
-    "UU${channel_id[2..]}"
+    let uu = "UU${channel_id[2..]}"
+    cache.insert(target.canonical.clone(), uu.clone())
+    uu
+}
+
+priv fn resolve_channel_uploads_list_id(
+    target: app.targets.Target,
+    opts: app.options.Options,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> str fails { app.errors.AppError } {
+    let cache: std.Map<str, str> = std.Map.new()
+    resolve_channel_uploads_list_id_cached(target, opts, net, send, mut cache)?
 }
 
 priv fn find_first_continuation_token(json_text: str) -> Option<str> {
@@ -5488,6 +6222,16 @@ pub fn fetch_youtube_playlist(
     opts: app.options.Options,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> PlaylistFlatData fails { app.errors.AppError } {
+    let channel_cache: std.Map<str, str> = std.Map.new()
+    fetch_youtube_playlist_cached(raw_target, opts, send, mut channel_cache)?
+}
+
+pub fn fetch_youtube_playlist_cached(
+    raw_target: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+    mut channel_cache: std.Map<str, str>,
+) -> PlaylistFlatData fails { app.errors.AppError } {
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
@@ -5502,9 +6246,29 @@ pub fn fetch_youtube_playlist(
     }
     let list_id = match target.kind {
         .Playlist => target.id.clone(),
-        .Channel => resolve_channel_uploads_list_id(target, opts, net, send)?,
+        .Channel => resolve_channel_uploads_list_id_cached(target, opts, net, send, mut channel_cache)?,
         _ => fail app.errors.usage("expected a YouTube playlist or channel URL"),
     }
+    let pl_opts = app.playlist.PlaylistOptions {
+        items: opts.playlist_items.clone(),
+        title_contains: opts.match_title.clone(),
+        title_excludes: opts.reject_title.clone(),
+        date_after: opts.date_after.clone(),
+        date_before: opts.date_before.clone(),
+        min_views: opts.min_views,
+        max_views: opts.max_views,
+        viewer_age_limit: Option<u64>.None,
+        min_filesize: Option<u64>.None,
+        max_filesize: Option<u64>.None,
+        min_duration: opts.min_duration,
+        max_duration: opts.max_duration,
+        sort_by: app.playlist.PlaylistSort.Original,
+        descending: false,
+        reverse: opts.playlist_reverse,
+        limit: opts.search_limit,
+        today: Option<u64>.None,
+    }
+    let stop_at = app.playlist.early_stop_fetch_count(pl_opts)
     let browse_id = if list_id.starts_with("VL") { list_id.clone() } else { "VL${list_id}" }
     let encoded_browse = std.json.encode(browse_id)
     let first_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"browseId\":${encoded_browse}}"
@@ -5527,9 +6291,15 @@ pub fn fetch_youtube_playlist(
     }
     let seen_tokens: std.Set<str> = std.Set.new()
     let next_token = find_first_continuation_token(first_resp)
+    let stopped_early = false
+    if stop_at is .Some(needed) {
+        if collected.len() >= needed {
+            stopped_early = true
+        }
+    }
     let truncated = false
     let page_no: u64 = 1
-    while page_no < MAX_PLAYLIST_PAGES {
+    while !stopped_early && page_no < MAX_PLAYLIST_PAGES {
         let tok = match next_token {
             .Some(t) => t,
             .None => break,
@@ -5570,32 +6340,20 @@ pub fn fetch_youtube_playlist(
             .None => find_first_continuation_token(cont_resp),
         }
         page_no += 1
+        if stop_at is .Some(needed) {
+            if collected.len() >= needed {
+                stopped_early = true
+            }
+        }
     }
-    if next_token is .Some(remaining) {
-        if !seen_tokens.contains(remaining) {
-            truncated = true
+    if !stopped_early {
+        if next_token is .Some(remaining) {
+            if !seen_tokens.contains(remaining) {
+                truncated = true
+            }
         }
     }
     let total_count = collected.len()
-    let pl_opts = app.playlist.PlaylistOptions {
-        items: opts.playlist_items.clone(),
-        title_contains: opts.match_title.clone(),
-        title_excludes: opts.reject_title.clone(),
-        date_after: opts.date_after.clone(),
-        date_before: opts.date_before.clone(),
-        min_views: opts.min_views,
-        max_views: opts.max_views,
-        viewer_age_limit: Option<u64>.None,
-        min_filesize: Option<u64>.None,
-        max_filesize: Option<u64>.None,
-        min_duration: opts.min_duration,
-        max_duration: opts.max_duration,
-        sort_by: app.playlist.PlaylistSort.Original,
-        descending: false,
-        reverse: opts.playlist_reverse,
-        limit: opts.search_limit,
-        today: Option<u64>.None,
-    }
     let selection = try {
         app.playlist.select_playlist(collected, pl_opts)?
     } catch {
@@ -6298,14 +7056,16 @@ priv fn run_sponsorblock_post(
     }
 
     let removed_intervals: Vec<(u64, u64)> = []
+    let keeps: Vec<(u64, u64)> = []
+    let coalesced_count: u64 = 0
     if !raw_removes.is_empty() {
         let total_ms = match probe_media_duration_ms(media_path, opts, runner) {
             .Some(ms) => ms,
             .None => fail app.errors.make(.Postprocess, "ffprobe could not determine media duration for SponsorBlock removal"),
         }
         let coalesced = coalesce_intervals(raw_removes)
+        coalesced_count = coalesced.len()
         let clamped_removed: Vec<(u64, u64)> = []
-        let keeps: Vec<(u64, u64)> = []
         let cursor: u64 = 0
         let ki: u64 = 0
         while ki < coalesced.len() {
@@ -6314,134 +7074,28 @@ priv fn run_sponsorblock_post(
             if e > s {
                 clamped_removed.push((s, e))
             }
-            if s > cursor && (s - cursor) >= 200 {
-                keeps.push((cursor, s))
+            if s > cursor {
+                if (s - cursor) >= 200 {
+                    keeps.push((cursor, s))
+                } else {
+                    clamped_removed.push((cursor, s))
+                }
             }
             if e > cursor {
                 cursor = e
             }
             ki += 1
         }
-        removed_intervals = clamped_removed
-        if total_ms > cursor && (total_ms - cursor) >= 200 {
-            keeps.push((cursor, total_ms))
+        if total_ms > cursor {
+            if (total_ms - cursor) >= 200 {
+                keeps.push((cursor, total_ms))
+            } else {
+                clamped_removed.push((cursor, total_ms))
+            }
         }
+        removed_intervals = clamped_removed
         if keeps.is_empty() {
             fail app.errors.make(.Postprocess, "SponsorBlock removal would leave no playable media")
-        }
-        let out_path = replace_path_ext(media_path, "sbcut.${media_ext}")
-        if keeps.len() == 1 {
-            let args = app.ffmpeg.argv_new()
-            try {
-                app.ffmpeg.argv_flag(mut args, "-hide_banner")?
-                app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
-                app.ffmpeg.argv_kv(mut args, "-ss", ms_to_secs_str(keeps[0].0))?
-                app.ffmpeg.argv_kv(mut args, "-to", ms_to_secs_str(keeps[0].1))?
-                app.ffmpeg.argv_input(mut args, media_path)?
-                app.ffmpeg.argv_kv(mut args, "-c", "copy")?
-                app.ffmpeg.argv_kv(mut args, "-avoid_negative_ts", "make_zero")?
-                app.ffmpeg.argv_output(mut args, out_path)?
-            } catch {
-                e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
-            }
-            emit_dl_progress(opts, "[SponsorBlock] Removing ${coalesced.len()} segment(s) (${ms_to_secs_str(keeps[0].0)}s-${ms_to_secs_str(keeps[0].1)}s kept)")
-            run_ffmpeg_live(args, opts, runner)?
-            cur_bytes = replace_file_atomic(out_path, media_path)?
-        } else {
-            let seg_paths: Vec<str> = []
-            let list_lines = std.bytes.Bytes.with_capacity(keeps.len() * 64)
-            let si: u64 = 0
-            while si < keeps.len() {
-                let sp = replace_path_ext(media_path, "sbpart${si}.${media_ext}")
-                let sargs = app.ffmpeg.argv_new()
-                try {
-                    app.ffmpeg.argv_flag(mut sargs, "-hide_banner")?
-                    app.ffmpeg.argv_kv(mut sargs, "-loglevel", "error")?
-                    app.ffmpeg.argv_kv(mut sargs, "-ss", ms_to_secs_str(keeps[si].0))?
-                    app.ffmpeg.argv_kv(mut sargs, "-to", ms_to_secs_str(keeps[si].1))?
-                    app.ffmpeg.argv_input(mut sargs, media_path)?
-                    app.ffmpeg.argv_kv(mut sargs, "-c", "copy")?
-                    app.ffmpeg.argv_kv(mut sargs, "-avoid_negative_ts", "make_zero")?
-                    app.ffmpeg.argv_output(mut sargs, sp)?
-                } catch {
-                    e => {
-                        let di: u64 = 0
-                        while di < seg_paths.len() {
-                            remove_part_quiet(seg_paths[di])
-                            di += 1
-                        }
-                        fail app.errors.make(.Postprocess, app.errors.redact(e.message))
-                    },
-                }
-                let cut_res: std.Result<(), app.errors.AppError> = try {
-                    run_ffmpeg_live(sargs, opts, runner)?
-                    .Ok { value: () }
-                } catch {
-                    e => .Err { error: e },
-                }
-                match cut_res {
-                    .Ok { .. } => {
-                        seg_paths.push(sp.clone())
-                        let escaped = sp.replace("'", "'\\''")
-                        list_lines.push_str("file '${escaped}'\n")
-                    },
-                    .Err { error: err } => {
-                        remove_part_quiet(sp)
-                        let di: u64 = 0
-                        while di < seg_paths.len() {
-                            remove_part_quiet(seg_paths[di])
-                            di += 1
-                        }
-                        fail err
-                    },
-                }
-                si += 1
-            }
-            let list_path = replace_path_ext(media_path, "sblist.txt")
-            let list_text = list_lines.to_str() ?? ""
-            let list_bytes = std.bytes.of_str(list_text)
-            write_bytes_atomic(list_path, list_bytes.view_of())?
-            let cargs = app.ffmpeg.argv_new()
-            try {
-                app.ffmpeg.argv_flag(mut cargs, "-hide_banner")?
-                app.ffmpeg.argv_kv(mut cargs, "-loglevel", "error")?
-                app.ffmpeg.argv_kv(mut cargs, "-f", "concat")?
-                app.ffmpeg.argv_kv(mut cargs, "-safe", "0")?
-                app.ffmpeg.argv_input(mut cargs, list_path)?
-                app.ffmpeg.argv_kv(mut cargs, "-c", "copy")?
-                app.ffmpeg.argv_output(mut cargs, out_path)?
-            } catch {
-                e => {
-                    remove_part_quiet(list_path)
-                    let di: u64 = 0
-                    while di < seg_paths.len() {
-                        remove_part_quiet(seg_paths[di])
-                        di += 1
-                    }
-                    fail app.errors.make(.Postprocess, app.errors.redact(e.message))
-                },
-            }
-            emit_dl_progress(opts, "[SponsorBlock] Concatenating ${keeps.len()} kept segment(s)")
-            let concat_res: std.Result<(), app.errors.AppError> = try {
-                run_ffmpeg_live(cargs, opts, runner)?
-                .Ok { value: () }
-            } catch {
-                e => .Err { error: e },
-            }
-            remove_part_quiet(list_path)
-            let di: u64 = 0
-            while di < seg_paths.len() {
-                remove_part_quiet(seg_paths[di])
-                di += 1
-            }
-            match concat_res {
-                .Ok { .. } => {},
-                .Err { error: err } => {
-                    remove_part_quiet(out_path)
-                    fail err
-                },
-            }
-            cur_bytes = replace_file_atomic(out_path, media_path)?
         }
     }
 
@@ -6466,24 +7120,218 @@ priv fn run_sponsorblock_post(
         }
     }
 
+    let meta_path_opt: Option<str> = Option<str>.None
     if !final_chapters.is_empty() {
         let ffmeta_text = try {
-            app.sidecars.render_chapters_metadata(final_chapters)?
+            app.sidecars.render_metadata_file([], final_chapters)?
         } catch {
             e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
         }
         let meta_path = replace_path_ext(media_path, "sb.ffmeta")
-        let out_path = replace_path_ext(media_path, "sbmark.${media_ext}")
         let meta_bytes = std.bytes.of_str(ffmeta_text)
         write_bytes_atomic(meta_path, meta_bytes.view_of())?
+        meta_path_opt = Option<str>.Some(meta_path)
+    }
+
+    if !keeps.is_empty() {
+        let out_path = replace_path_ext(media_path, "sbcut.${media_ext}")
+        if keeps.len() == 1 {
+            let args = app.ffmpeg.argv_new()
+            try {
+                app.ffmpeg.argv_flag(mut args, "-hide_banner")?
+                app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
+                app.ffmpeg.argv_kv(mut args, "-ss", ms_to_secs_str(keeps[0].0))?
+                app.ffmpeg.argv_kv(mut args, "-to", ms_to_secs_str(keeps[0].1))?
+                app.ffmpeg.argv_input(mut args, media_path)?
+                if meta_path_opt is .Some(mp) {
+                    app.ffmpeg.argv_kv(mut args, "-f", "ffmetadata")?
+                    app.ffmpeg.argv_input(mut args, mp)?
+                    app.ffmpeg.argv_kv(mut args, "-map", "0")?
+                    app.ffmpeg.argv_kv(mut args, "-map_metadata", "0")?
+                    app.ffmpeg.argv_kv(mut args, "-map_chapters", "1")?
+                }
+                app.ffmpeg.argv_kv(mut args, "-c", "copy")?
+                app.ffmpeg.argv_kv(mut args, "-avoid_negative_ts", "make_zero")?
+                app.ffmpeg.argv_output(mut args, out_path)?
+            } catch {
+                e => {
+                    if meta_path_opt is .Some(mp) {
+                        remove_part_quiet(mp)
+                    }
+                    fail app.errors.make(.Postprocess, app.errors.redact(e.message))
+                },
+            }
+            if meta_path_opt.is_some() {
+                emit_dl_progress(opts, "[SponsorBlock] Removing ${coalesced_count} segment(s), Marking ${final_chapters.len()} chapter(s)")
+            } else {
+                emit_dl_progress(opts, "[SponsorBlock] Removing ${coalesced_count} segment(s) (${ms_to_secs_str(keeps[0].0)}s-${ms_to_secs_str(keeps[0].1)}s kept)")
+            }
+            let run_res: std.Result<(), app.errors.AppError> = try {
+                run_ffmpeg_live(args, opts, runner)?
+                .Ok { value: () }
+            } catch {
+                e => .Err { error: e },
+            }
+            if meta_path_opt is .Some(mp) {
+                remove_part_quiet(mp)
+            }
+            match run_res {
+                .Ok { .. } => {},
+                .Err { error: err } => {
+                    remove_part_quiet(out_path)
+                    fail err
+                },
+            }
+            cur_bytes = replace_file_atomic(out_path, media_path)?
+        } else {
+            let seg_paths: Vec<str> = []
+            let list_lines = std.bytes.Bytes.with_capacity(keeps.len() * 64)
+            let si: u64 = 0
+            while si < keeps.len() {
+                let sp = replace_path_ext(media_path, "sbpart${si}.${media_ext}")
+                let sargs = app.ffmpeg.argv_new()
+                try {
+                    app.ffmpeg.argv_flag(mut sargs, "-hide_banner")?
+                    app.ffmpeg.argv_kv(mut sargs, "-loglevel", "error")?
+                    app.ffmpeg.argv_kv(mut sargs, "-ss", ms_to_secs_str(keeps[si].0))?
+                    app.ffmpeg.argv_kv(mut sargs, "-to", ms_to_secs_str(keeps[si].1))?
+                    app.ffmpeg.argv_input(mut sargs, media_path)?
+                    app.ffmpeg.argv_kv(mut sargs, "-c", "copy")?
+                    app.ffmpeg.argv_kv(mut sargs, "-avoid_negative_ts", "make_zero")?
+                    app.ffmpeg.argv_output(mut sargs, sp)?
+                } catch {
+                    e => {
+                        if meta_path_opt is .Some(mp) {
+                            remove_part_quiet(mp)
+                        }
+                        let di: u64 = 0
+                        while di < seg_paths.len() {
+                            remove_part_quiet(seg_paths[di])
+                            di += 1
+                        }
+                        fail app.errors.make(.Postprocess, app.errors.redact(e.message))
+                    },
+                }
+                let cut_res: std.Result<(), app.errors.AppError> = try {
+                    run_ffmpeg_live(sargs, opts, runner)?
+                    .Ok { value: () }
+                } catch {
+                    e => .Err { error: e },
+                }
+                match cut_res {
+                    .Ok { .. } => {
+                        seg_paths.push(sp.clone())
+                        let escaped = sp.replace("'", "'\\''")
+                        list_lines.push_str("file '${escaped}'\n")
+                    },
+                    .Err { error: err } => {
+                        remove_part_quiet(sp)
+                        if meta_path_opt is .Some(mp) {
+                            remove_part_quiet(mp)
+                        }
+                        let di: u64 = 0
+                        while di < seg_paths.len() {
+                            remove_part_quiet(seg_paths[di])
+                            di += 1
+                        }
+                        fail err
+                    },
+                }
+                si += 1
+            }
+            let list_path = replace_path_ext(media_path, "sblist.txt")
+            let list_text = list_lines.to_str() ?? ""
+            let list_bytes = std.bytes.of_str(list_text)
+            let wrote_list: std.Result<(), app.errors.AppError> = try {
+                write_bytes_atomic(list_path, list_bytes.view_of())?
+                .Ok { value: () }
+            } catch {
+                e => .Err { error: e },
+            }
+            match wrote_list {
+                .Ok { .. } => {},
+                .Err { error: err } => {
+                    if meta_path_opt is .Some(mp) {
+                        remove_part_quiet(mp)
+                    }
+                    let di: u64 = 0
+                    while di < seg_paths.len() {
+                        remove_part_quiet(seg_paths[di])
+                        di += 1
+                    }
+                    fail err
+                },
+            }
+            let cargs = app.ffmpeg.argv_new()
+            try {
+                app.ffmpeg.argv_flag(mut cargs, "-hide_banner")?
+                app.ffmpeg.argv_kv(mut cargs, "-loglevel", "error")?
+                app.ffmpeg.argv_kv(mut cargs, "-f", "concat")?
+                app.ffmpeg.argv_kv(mut cargs, "-safe", "0")?
+                app.ffmpeg.argv_input(mut cargs, list_path)?
+                if meta_path_opt is .Some(mp) {
+                    app.ffmpeg.argv_kv(mut cargs, "-f", "ffmetadata")?
+                    app.ffmpeg.argv_input(mut cargs, mp)?
+                    app.ffmpeg.argv_kv(mut cargs, "-map", "0")?
+                    app.ffmpeg.argv_kv(mut cargs, "-map_metadata", "0")?
+                    app.ffmpeg.argv_kv(mut cargs, "-map_chapters", "1")?
+                }
+                app.ffmpeg.argv_kv(mut cargs, "-c", "copy")?
+                app.ffmpeg.argv_output(mut cargs, out_path)?
+            } catch {
+                e => {
+                    remove_part_quiet(list_path)
+                    if meta_path_opt is .Some(mp) {
+                        remove_part_quiet(mp)
+                    }
+                    let di: u64 = 0
+                    while di < seg_paths.len() {
+                        remove_part_quiet(seg_paths[di])
+                        di += 1
+                    }
+                    fail app.errors.make(.Postprocess, app.errors.redact(e.message))
+                },
+            }
+            if meta_path_opt.is_some() {
+                emit_dl_progress(opts, "[SponsorBlock] Concatenating ${keeps.len()} kept segment(s), Marking ${final_chapters.len()} chapter(s)")
+            } else {
+                emit_dl_progress(opts, "[SponsorBlock] Concatenating ${keeps.len()} kept segment(s)")
+            }
+            let concat_res: std.Result<(), app.errors.AppError> = try {
+                run_ffmpeg_live(cargs, opts, runner)?
+                .Ok { value: () }
+            } catch {
+                e => .Err { error: e },
+            }
+            remove_part_quiet(list_path)
+            if meta_path_opt is .Some(mp) {
+                remove_part_quiet(mp)
+            }
+            let di: u64 = 0
+            while di < seg_paths.len() {
+                remove_part_quiet(seg_paths[di])
+                di += 1
+            }
+            match concat_res {
+                .Ok { .. } => {},
+                .Err { error: err } => {
+                    remove_part_quiet(out_path)
+                    fail err
+                },
+            }
+            cur_bytes = replace_file_atomic(out_path, media_path)?
+        }
+    } else if meta_path_opt is .Some(meta_path) {
+        let out_path = replace_path_ext(media_path, "sbmark.${media_ext}")
         let args = app.ffmpeg.argv_new()
         try {
             app.ffmpeg.argv_flag(mut args, "-hide_banner")?
             app.ffmpeg.argv_kv(mut args, "-loglevel", "error")?
             app.ffmpeg.argv_input(mut args, media_path)?
+            app.ffmpeg.argv_kv(mut args, "-f", "ffmetadata")?
             app.ffmpeg.argv_input(mut args, meta_path)?
             app.ffmpeg.argv_kv(mut args, "-map", "0")?
-            app.ffmpeg.argv_kv(mut args, "-map_metadata", "1")?
+            app.ffmpeg.argv_kv(mut args, "-map_metadata", "0")?
             app.ffmpeg.argv_kv(mut args, "-map_chapters", "1")?
             app.ffmpeg.argv_kv(mut args, "-c", "copy")?
             app.ffmpeg.argv_output(mut args, out_path)?
@@ -6635,34 +7483,21 @@ pub fn curl_parallel_fragment_batch(
     }
     let timeout_s = download_timeout_secs(timeout_ms_clamped(batch.opts.timeout_secs))
     let connect_s = if timeout_s < 30 { timeout_s } else { 30 }
+    let max_redirs = if batch.opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { batch.opts.max_redirects }
     let args: Vec<str> = [
         "--disable",
         "--globoff",
         "--silent",
         "--show-error",
-        "--location",
-        "--max-redirs", "${if batch.opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { batch.opts.max_redirects }}",
-        "--connect-timeout", "${connect_s}",
-        "--max-time", "${timeout_s}",
         "--parallel",
         "--parallel-immediate",
         "--parallel-max", "${max_p}",
     ]
-    if batch.net.proxy is .Some(proxy_url) {
-        args.push("--proxy")
-        args.push(proxy_url.clone())
-    }
-    if batch.net.cookies_file is .Some(cf) {
-        args.push("--cookie")
-        args.push(cf.clone())
-    }
-    match batch.net.force_ip {
-        .V4 => args.push("--ipv4"),
-        .V6 => args.push("--ipv6"),
-        .Any => {},
-    }
+    let valid_flags: Vec<bool> = []
+    let invalid_msgs: Vec<str> = []
     let bin_paths: Vec<str> = []
     let hdr_paths: Vec<str> = []
+    let added: u64 = 0
     let i: u64 = 0
     while i < batch.requests.len() {
         let req = batch.requests[i]
@@ -6670,64 +7505,106 @@ pub fn curl_parallel_fragment_batch(
         let hdr_p = "${tmp_dir}/f${i}.hdr"
         bin_paths.push(bin_p.clone())
         hdr_paths.push(hdr_p.clone())
-        if i > 0 {
-            args.push("--next")
+        if req.url.is_empty() || req.url.len() > MAX_URL_BYTES || !is_http_url(req.url) || has_control_byte(req.url) {
+            valid_flags.push(false)
+            invalid_msgs.push("invalid fragment URL")
+            i += 1
+            continue
         }
-        let hi: u64 = 0
-        while hi < batch.net.headers.len() {
-            let hk = batch.net.headers[hi].0
-            let hv = batch.net.headers[hi].1
-            if header_key_valid(hk) && !has_control_byte(hv) {
-                args.push("--header")
-                args.push("${hk}: ${hv}")
-            }
-            hi += 1
+        let per_args: Vec<str> = []
+        let proto_redir = if req.url.starts_with("https://") { "=https" } else { "=http,https" }
+        per_args.push("--http2")
+        per_args.push("--location")
+        per_args.push("--max-redirs")
+        per_args.push("${max_redirs}")
+        per_args.push("--proto")
+        per_args.push("=http,https")
+        per_args.push("--proto-redir")
+        per_args.push(proto_redir)
+        per_args.push("--connect-timeout")
+        per_args.push("${connect_s}")
+        per_args.push("--max-time")
+        per_args.push("${timeout_s}")
+        if req.max_bytes > 0 {
+            per_args.push("--max-filesize")
+            per_args.push("${req.max_bytes}")
+        }
+        let net_err = append_curl_network_args(mut per_args, batch.net.headers, batch.net.proxy, batch.net.cookies_file, batch.net.force_ip)
+        if net_err is .Some(err_msg) {
+            valid_flags.push(false)
+            invalid_msgs.push(err_msg)
+            i += 1
+            continue
         }
         if req.byte_range is .Some(br) {
-            args.push("--header")
-            args.push("Range: bytes=${br.start}-${br.end}")
+            per_args.push("--header")
+            per_args.push("Range: bytes=${br.start}-${br.end}")
         }
-        args.push("--dump-header")
-        args.push(hdr_p)
-        args.push("--output")
-        args.push(bin_p)
-        args.push(req.url.clone())
+        per_args.push("--dump-header")
+        per_args.push(hdr_p)
+        per_args.push("--output")
+        per_args.push(bin_p)
+        per_args.push("--url")
+        per_args.push(req.url.clone())
+        if added > 0 {
+            args.push("--next")
+        }
+        let pi: u64 = 0
+        while pi < per_args.len() {
+            args.push(per_args[pi].clone())
+            pi += 1
+        }
+        added += 1
+        valid_flags.push(true)
+        invalid_msgs.push("")
         i += 1
     }
-    let cmd = std.sys.Command {
-        program: "curl",
-        args,
-        cwd: "",
-        env: Option<Vec<str>>.None,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        timeout_ns: (timeout_s + 30) * 1_000_000_000,
-        raw_win_args: Option<str>.None,
+    let spawn_failed = false
+    if added > 0 {
+        let cmd = std.sys.Command {
+            program: "curl",
+            args,
+            cwd: "",
+            env: Option<Vec<str>>.None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: (timeout_s + 30) * 1_000_000_000,
+            raw_win_args: Option<str>.None,
+        }
+        try {
+            let _ = std.sys.run_bytes(cmd, 65536)?
+        } catch {
+            std.sys.IoError { .. } => {
+                spawn_failed = true
+            },
+        }
     }
-    let _ = try {
-        std.sys.run_bytes(cmd, 65536)?
-    } catch {
-        _ => {
-            let j: u64 = 0
-            while j < batch.requests.len() {
-                remove_part_quiet(bin_paths[j])
-                remove_part_quiet(hdr_paths[j])
-                outcomes.push(app.fragments.FragmentFetchOutcome.TransientError { message: "curl fragment batch failed" })
-                j += 1
-            }
-            let _ = try { std.sys.Fs.remove(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
-            return outcomes
-        },
+    if spawn_failed {
+        let j: u64 = 0
+        while j < batch.requests.len() {
+            remove_part_quiet(bin_paths[j])
+            remove_part_quiet(hdr_paths[j])
+            outcomes.push(app.fragments.FragmentFetchOutcome.TransientError { message: "curl fragment batch failed" })
+            j += 1
+        }
+        let _ = try { std.sys.Fs.remove(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return outcomes
     }
     let k: u64 = 0
     while k < batch.requests.len() {
+        if !valid_flags[k] {
+            outcomes.push(app.fragments.FragmentFetchOutcome.FatalError { message: invalid_msgs[k].clone() })
+            remove_part_quiet(bin_paths[k])
+            remove_part_quiet(hdr_paths[k])
+            k += 1
+            continue
+        }
         let hdr_buf: std.bytes.Bytes = try {
             std.sys.Fs.read_regular_bounded(hdr_paths[k], 65536)?
         } catch {
             std.sys.IoError { .. } => std.bytes.Bytes.new(),
         }
-        let hdr_text = hdr_buf.to_str() ?? ""
-        let status = parse_http_status_from_headers(std.bytes.of_str(hdr_text)) ?? 0
+        let status = parse_http_status_from_headers(std.bytes.Bytes.into_vec(move hdr_buf)) ?? 0
         let stat_ok = try {
             std.sys.Fs.stat(bin_paths[k])?.len
         } catch {
@@ -6802,6 +7679,86 @@ priv fn pick_manifest_variant(
     }
 }
 
+pub fn manifest_window_size(remaining: u64, max_parallel: u64) -> u64 {
+    let floor_w = if max_parallel > MANIFEST_WINDOW_SIZE { max_parallel } else { MANIFEST_WINDOW_SIZE }
+    if remaining < floor_w { remaining } else { floor_w }
+}
+
+priv fn decrypt_manifest_segment_payload(
+    seg: app.manifest.ManifestSegment,
+    raw_bytes: Vec<u8>,
+    opts: app.options.Options,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+    mut key_cache: Vec<(str, Vec<u8>)>,
+) -> Vec<u8> fails { app.errors.AppError } {
+    match seg.key {
+        .Some(k) => {
+            if k.method == .Aes128 {
+                let key_uri = match k.uri {
+                    .Some(u) => try {
+                        app.fragments.validate_key_uri(u, false)?
+                    } catch {
+                        e => fail app.errors.make(.Download, e.message),
+                    },
+                    .None => fail app.errors.make(.Download, "AES-128 key URI missing"),
+                }
+                let key_bytes: Vec<u8> = []
+                let cached = false
+                let ci: u64 = 0
+                while ci < key_cache.len() {
+                    if key_cache[ci].0 == key_uri {
+                        key_bytes = key_cache[ci].1.clone()
+                        cached = true
+                        break
+                    }
+                    ci += 1
+                }
+                if !cached {
+                    let kr = send(TransportRequest {
+                        url: key_uri.clone(),
+                        method: "GET",
+                        headers: net.headers.clone(),
+                        body: Option<str>.None,
+                        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+                        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+                        max_body_bytes: 64,
+                        proxy: net.proxy.clone(),
+                        cookies_file: net.cookies_file.clone(),
+                        force_ip: net.force_ip,
+                    })
+                    match kr {
+                        .Response { status, body: kbody, .. } => {
+                            if status < 200 || status >= 300 || kbody.len() != 16 {
+                                fail app.errors.make(.Download, "invalid AES-128 key response")
+                            }
+                            key_bytes = std.bytes.of_str(kbody)
+                            key_cache.push((key_uri, key_bytes.clone()))
+                        },
+                        _ => fail app.errors.make(.Network, "failed to fetch AES-128 decryption key"),
+                    }
+                }
+                let iv = match k.iv {
+                    .Some(iv_hex) => try {
+                        app.fragments.parse_iv_hex(iv_hex)?
+                    } catch {
+                        e => fail app.errors.make(.Download, e.message),
+                    },
+                    .None => app.fragments.sequence_iv(seg.sequence),
+                }
+                try {
+                    app.fragments.aes128_cbc_decrypt(key_bytes[0..key_bytes.len()], iv[0..16], raw_bytes[0..raw_bytes.len()])?
+                } catch {
+                    e => fail app.errors.make(.Download, e.message),
+                }
+            } else {
+                raw_bytes
+            }
+        },
+        .None => raw_bytes,
+    }
+}
+
 priv fn download_manifest_segments(
     segments: Vec<app.manifest.ManifestSegment>,
     output_path: str,
@@ -6834,7 +7791,8 @@ priv fn download_manifest_segments(
     let written: u64 = 0
     let idx: u64 = 0
     while idx < segments.len() {
-        let batch_end = if idx + max_par < segments.len() { idx + max_par } else { segments.len() }
+        let win = manifest_window_size(segments.len() - idx, max_par)
+        let batch_end = idx + win
         let reqs: Vec<app.fragments.FragmentRequest> = []
         let bi = idx
         while bi < batch_end {
@@ -6887,92 +7845,18 @@ priv fn download_manifest_segments(
                     fail app.errors.make(.Download, "fragment download cancelled")
                 },
             }
-            let payload: Vec<u8> = match seg.key {
-                .Some(k) => {
-                    if k.method == .Aes128 {
-                        let key_uri = match k.uri {
-                            .Some(u) => try {
-                                app.fragments.validate_key_uri(u, false)?
-                            } catch {
-                                e => {
-                                    std.sys.Fs.close_quiet(move fd)
-                                    remove_part_quiet(part_path)
-                                    fail app.errors.make(.Download, e.message)
-                                },
-                            },
-                            .None => {
-                                std.sys.Fs.close_quiet(move fd)
-                                remove_part_quiet(part_path)
-                                fail app.errors.make(.Download, "AES-128 key URI missing")
-                            },
-                        }
-                        let key_bytes: Vec<u8> = []
-                        let cached = false
-                        let ci: u64 = 0
-                        while ci < key_cache.len() {
-                            if key_cache[ci].0 == key_uri {
-                                key_bytes = key_cache[ci].1.clone()
-                                cached = true
-                                break
-                            }
-                            ci += 1
-                        }
-                        if !cached {
-                            let kr = send(TransportRequest {
-                                url: key_uri.clone(),
-                                method: "GET",
-                                headers: net.headers.clone(),
-                                body: Option<str>.None,
-                                timeout_ms: timeout_ms_clamped(opts.timeout_secs),
-                                max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
-                                max_body_bytes: 64,
-                                proxy: net.proxy.clone(),
-                                cookies_file: net.cookies_file.clone(),
-                                force_ip: net.force_ip,
-                            })
-                            match kr {
-                                .Response { status, body: kbody, .. } => {
-                                    if status < 200 || status >= 300 || kbody.len() != 16 {
-                                        std.sys.Fs.close_quiet(move fd)
-                                        remove_part_quiet(part_path)
-                                        fail app.errors.make(.Download, "invalid AES-128 key response")
-                                    }
-                                    key_bytes = std.bytes.of_str(kbody)
-                                    key_cache.push((key_uri, key_bytes.clone()))
-                                },
-                                _ => {
-                                    std.sys.Fs.close_quiet(move fd)
-                                    remove_part_quiet(part_path)
-                                    fail app.errors.make(.Network, "failed to fetch AES-128 decryption key")
-                                },
-                            }
-                        }
-                        let iv = match k.iv {
-                            .Some(iv_hex) => try {
-                                app.fragments.parse_iv_hex(iv_hex)?
-                            } catch {
-                                e => {
-                                    std.sys.Fs.close_quiet(move fd)
-                                    remove_part_quiet(part_path)
-                                    fail app.errors.make(.Download, e.message)
-                                },
-                            },
-                            .None => app.fragments.sequence_iv(seg.sequence),
-                        }
-                        try {
-                            app.fragments.aes128_cbc_decrypt(key_bytes[0..key_bytes.len()], iv[0..16], raw_bytes[0..raw_bytes.len()])?
-                        } catch {
-                            e => {
-                                std.sys.Fs.close_quiet(move fd)
-                                remove_part_quiet(part_path)
-                                fail app.errors.make(.Download, e.message)
-                            },
-                        }
-                    } else {
-                        raw_bytes
-                    }
+            let payload_res: std.Result<Vec<u8>, app.errors.AppError> = try {
+                .Ok { value: decrypt_manifest_segment_payload(seg, raw_bytes, opts, net, send, mut key_cache)? }
+            } catch {
+                e => .Err { error: e },
+            }
+            let payload: Vec<u8> = match payload_res {
+                .Ok { value } => value,
+                .Err { error: e } => {
+                    std.sys.Fs.close_quiet(move fd)
+                    remove_part_quiet(part_path)
+                    fail e
                 },
-                .None => raw_bytes,
             }
             if written + payload.len() > max_total {
                 std.sys.Fs.close_quiet(move fd)
@@ -7007,6 +7891,223 @@ priv fn download_manifest_segments(
         },
     }
     written
+}
+
+priv fn download_manifest_segments_pair(
+    v_segments: Vec<app.manifest.ManifestSegment>,
+    v_output_path: str,
+    a_segments: Vec<app.manifest.ManifestSegment>,
+    a_output_path: str,
+    opts: app.options.Options,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+    fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    if v_segments.is_empty() || a_segments.is_empty() {
+        fail app.errors.make(.Download, "DASH stream contains no segments")
+    }
+    ensure_parent_dir(v_output_path)?
+    ensure_parent_dir(a_output_path)?
+    let max_par = if opts.concurrent_fragments == 0 {
+        1
+    } else if opts.concurrent_fragments > app.fragments.MAX_FRAGMENT_CONCURRENCY {
+        app.fragments.MAX_FRAGMENT_CONCURRENCY
+    } else {
+        opts.concurrent_fragments
+    }
+    let max_total = clamp_max_body_bytes(opts.max_filesize, DEFAULT_MAX_DOWNLOAD_BYTES)
+    let key_cache: Vec<(str, Vec<u8>)> = []
+    let v_part = "${v_output_path}.part"
+    let a_part = "${a_output_path}.part"
+    let v_fd = try {
+        std.sys.Fs.open(v_part, std.sys.OpenHow.ReadWriteCreateNew)?
+    } catch {
+        std.sys.IoError { .. } => fail app.errors.make(.Download, "could not open DASH video staging file"),
+    }
+    let a_fd = try {
+        std.sys.Fs.open(a_part, std.sys.OpenHow.ReadWriteCreateNew)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move v_fd)
+            remove_part_quiet(v_part)
+            fail app.errors.make(.Download, "could not open DASH audio staging file")
+        },
+    }
+    let v_written: u64 = 0
+    let a_written: u64 = 0
+    let v_idx: u64 = 0
+    let a_idx: u64 = 0
+    let half_win = if max_par > (MANIFEST_WINDOW_SIZE / 2) { max_par } else { MANIFEST_WINDOW_SIZE / 2 }
+    while v_idx < v_segments.len() || a_idx < a_segments.len() {
+        let v_rem = v_segments.len() - v_idx
+        let a_rem = a_segments.len() - a_idx
+        let v_take = if v_rem < half_win { v_rem } else { half_win }
+        let a_take = if a_rem < half_win { a_rem } else { half_win }
+        let reqs: Vec<app.fragments.FragmentRequest> = []
+        let vi: u64 = 0
+        while vi < v_take {
+            let seg = v_segments[v_idx + vi]
+            let br = match seg.byte_range {
+                .Some(r) => Option<app.manifest.ByteRange>.Some(r),
+                .None => Option<app.manifest.ByteRange>.None,
+            }
+            reqs.push(app.fragments.FragmentRequest {
+                index: vi,
+                sequence: seg.sequence,
+                url: seg.url.clone(),
+                byte_range: br,
+                attempt: 0,
+                max_bytes: app.fragments.DEFAULT_MAX_FRAGMENT_BYTES,
+            })
+            vi += 1
+        }
+        let ai: u64 = 0
+        while ai < a_take {
+            let seg = a_segments[a_idx + ai]
+            let br = match seg.byte_range {
+                .Some(r) => Option<app.manifest.ByteRange>.Some(r),
+                .None => Option<app.manifest.ByteRange>.None,
+            }
+            reqs.push(app.fragments.FragmentRequest {
+                index: v_take + ai,
+                sequence: seg.sequence,
+                url: seg.url.clone(),
+                byte_range: br,
+                attempt: 0,
+                max_bytes: app.fragments.DEFAULT_MAX_FRAGMENT_BYTES,
+            })
+            ai += 1
+        }
+        emit_dl_progress(opts, "[download] Fetching DASH v(${v_idx + 1}-${v_idx + v_take}/${v_segments.len()}) + a(${a_idx + 1}-${a_idx + a_take}/${a_segments.len()}) (-N ${max_par})")
+        let outs = fetch_batch(FragmentBatchRequest {
+            requests: reqs,
+            max_parallel: max_par,
+            opts: opts.clone(),
+            net: net.clone(),
+            scratch_dir: "${v_output_path}.frags",
+        })
+        if outs.len() != v_take + a_take {
+            std.sys.Fs.close_quiet(move v_fd)
+            std.sys.Fs.close_quiet(move a_fd)
+            remove_part_quiet(v_part)
+            remove_part_quiet(a_part)
+            fail app.errors.make(.Download, "DASH fragment batch returned unexpected result count")
+        }
+        let oi: u64 = 0
+        while oi < outs.len() {
+            let is_video = oi < v_take
+            let seg = if is_video { v_segments[v_idx + oi] } else { a_segments[a_idx + (oi - v_take)] }
+            let raw_bytes: Vec<u8> = match outs[oi] {
+                .Ok { body, .. } => body.clone(),
+                .TransientError { message } => {
+                    std.sys.Fs.close_quiet(move v_fd)
+                    std.sys.Fs.close_quiet(move a_fd)
+                    remove_part_quiet(v_part)
+                    remove_part_quiet(a_part)
+                    fail app.errors.make(.Network, "DASH fragment download failed: ${app.errors.redact(message)}")
+                },
+                .FatalError { message } => {
+                    std.sys.Fs.close_quiet(move v_fd)
+                    std.sys.Fs.close_quiet(move a_fd)
+                    remove_part_quiet(v_part)
+                    remove_part_quiet(a_part)
+                    fail app.errors.make(.Download, "DASH fragment download failed: ${app.errors.redact(message)}")
+                },
+                .Cancelled => {
+                    std.sys.Fs.close_quiet(move v_fd)
+                    std.sys.Fs.close_quiet(move a_fd)
+                    remove_part_quiet(v_part)
+                    remove_part_quiet(a_part)
+                    fail app.errors.make(.Download, "DASH fragment download cancelled")
+                },
+            }
+            let payload_res: std.Result<Vec<u8>, app.errors.AppError> = try {
+                .Ok { value: decrypt_manifest_segment_payload(seg, raw_bytes, opts, net, send, mut key_cache)? }
+            } catch {
+                e => .Err { error: e },
+            }
+            let payload: Vec<u8> = match payload_res {
+                .Ok { value } => value,
+                .Err { error: e } => {
+                    std.sys.Fs.close_quiet(move v_fd)
+                    std.sys.Fs.close_quiet(move a_fd)
+                    remove_part_quiet(v_part)
+                    remove_part_quiet(a_part)
+                    fail e
+                },
+            }
+            if is_video {
+                if v_written + a_written + payload.len() > max_total {
+                    std.sys.Fs.close_quiet(move v_fd)
+                    std.sys.Fs.close_quiet(move a_fd)
+                    remove_part_quiet(v_part)
+                    remove_part_quiet(a_part)
+                    fail app.errors.make(.Download, "DASH download exceeded max filesize (${max_total} bytes)")
+                }
+                try {
+                    let _ = std.sys.Fs.write_all(v_fd, payload[0..payload.len()])?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Fs.close_quiet(move v_fd)
+                        std.sys.Fs.close_quiet(move a_fd)
+                        remove_part_quiet(v_part)
+                        remove_part_quiet(a_part)
+                        fail app.errors.make(.Download, "failed writing DASH video segment")
+                    },
+                }
+                v_written += payload.len()
+            } else {
+                if v_written + a_written + payload.len() > max_total {
+                    std.sys.Fs.close_quiet(move v_fd)
+                    std.sys.Fs.close_quiet(move a_fd)
+                    remove_part_quiet(v_part)
+                    remove_part_quiet(a_part)
+                    fail app.errors.make(.Download, "DASH download exceeded max filesize (${max_total} bytes)")
+                }
+                try {
+                    let _ = std.sys.Fs.write_all(a_fd, payload[0..payload.len()])?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Fs.close_quiet(move v_fd)
+                        std.sys.Fs.close_quiet(move a_fd)
+                        remove_part_quiet(v_part)
+                        remove_part_quiet(a_part)
+                        fail app.errors.make(.Download, "failed writing DASH audio segment")
+                    },
+                }
+                a_written += payload.len()
+            }
+            oi += 1
+        }
+        v_idx += v_take
+        a_idx += a_take
+    }
+    std.sys.Fs.close_quiet(move v_fd)
+    std.sys.Fs.close_quiet(move a_fd)
+    if v_written == 0 || a_written == 0 {
+        remove_part_quiet(v_part)
+        remove_part_quiet(a_part)
+        fail app.errors.make(.Download, "DASH stream download produced 0 bytes")
+    }
+    try {
+        std.sys.Fs.rename(v_part, v_output_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_part_quiet(v_part)
+            remove_part_quiet(a_part)
+            fail app.errors.make(.Download, "failed to finalize DASH video file")
+        },
+    }
+    try {
+        std.sys.Fs.rename(a_part, a_output_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_part_quiet(v_output_path)
+            remove_part_quiet(a_part)
+            fail app.errors.make(.Download, "failed to finalize DASH audio file")
+        },
+    }
+    (v_written, a_written)
 }
 
 priv fn run_direct_post_ops(
@@ -7353,8 +8454,7 @@ priv fn download_manifest_body_with_tools(
                 fmt_id = "${v.id}+${a.id}"
                 let v_path = replace_path_ext(base_output_path, "dashv.mp4")
                 let a_path = replace_path_ext(base_output_path, "dasha.m4a")
-                let _ = download_manifest_segments(v.segments, v_path, opts, net, send, fetch_batch)?
-                let _ = download_manifest_segments(a.segments, a_path, opts, net, send, fetch_batch)?
+                let _ = download_manifest_segments_pair(v.segments, v_path, a.segments, a_path, opts, net, send, fetch_batch)?
                 let mbytes = try {
                     run_media_post_op(
                         app.media.MediaOperation.Merge,
@@ -7616,4 +8716,498 @@ priv fn download_non_youtube_url_with_tools(
         .None => direct_media_ext_from_url(best_fmt.url) ?? "mp4",
     }
     download_direct_media_with_tools(MediaItemMeta { id: item_id, title: item_title, url: best_fmt.url }, ext, best_fmt.format_id, opts, net, hook_env, download, runner, hook_runner)?
+}
+
+// --- Phase 8: bounded batch transport & prefetching ---
+
+pub struct SendBatchRequest {
+    pub requests: Vec<TransportRequest>
+    pub max_parallel: u64
+    pub scratch_dir: str = ""
+}
+
+pub fn offline_send_batch(batch: SendBatchRequest) -> Vec<app.http.ExchangeResult> {
+    let out: Vec<app.http.ExchangeResult> = []
+    let i: u64 = 0
+    while i < batch.requests.len() {
+        out.push(offline_send(batch.requests[i]))
+        i += 1
+    }
+    out
+}
+
+pub fn curl_parallel_send_batch_req(
+    batch: SendBatchRequest,
+) -> Vec<app.http.ExchangeResult> needs { std.sys.Process, std.sys.Fs } {
+    curl_parallel_send_batch(batch.requests, batch.max_parallel, batch.scratch_dir)
+}
+
+priv fn batch_concurrency_for(opts: app.options.Options) -> u64 {
+    let base = if opts.concurrent_fragments > DEFAULT_BATCH_CONCURRENCY {
+        opts.concurrent_fragments
+    } else {
+        DEFAULT_BATCH_CONCURRENCY
+    }
+    if base == 0 {
+        1
+    } else if base > MAX_BATCH_CONCURRENCY {
+        MAX_BATCH_CONCURRENCY
+    } else {
+        base
+    }
+}
+
+pub struct PlayerPrefetchEntry {
+    pub ok: bool
+    pub raw_body: str
+    pub parsed: Option<std.json.Value>
+    pub error_message: str
+    pub error_category: app.errors.Category
+}
+
+pub fn prefetch_youtube_players_batch(
+    video_ids: Vec<str>,
+    opts: app.options.Options,
+    net: NetworkContext,
+    send_batch: SendBatchRequest -> Vec<app.http.ExchangeResult>,
+) -> std.Map<str, PlayerPrefetchEntry> {
+    let out: std.Map<str, PlayerPrefetchEntry> = std.Map.new()
+    if video_ids.is_empty() {
+        return out
+    }
+    let unique_ids: Vec<str> = []
+    let seen: std.Set<str> = std.Set.new()
+    let i: u64 = 0
+    while i < video_ids.len() {
+        let vid = video_ids[i].clone()
+        if is_video_id(vid) && !seen.contains(vid) {
+            seen.insert(vid.clone())
+            unique_ids.push(vid)
+        }
+        i += 1
+    }
+    if unique_ids.is_empty() {
+        return out
+    }
+    let pending: Vec<str> = unique_ids.clone()
+    let last_reasons: std.Map<str, str> = std.Map.new()
+    let has_playability: std.Set<str> = std.Set.new()
+    let clients = player_clients()
+    let timeout_ms = timeout_ms_clamped(opts.timeout_secs)
+    let max_redirects = if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects }
+    let max_par = batch_concurrency_for(opts)
+    let ci: u64 = 0
+    while ci < clients.len() && !pending.is_empty() {
+        let client = clients[ci]
+        let base_headers: Vec<(str, str)> = [
+            ("Content-Type", "application/json"),
+            ("User-Agent", client.user_agent.clone()),
+            ("X-YouTube-Client-Name", client.client_id.clone()),
+            ("X-YouTube-Client-Version", client.version.clone()),
+        ]
+        let headers = app.request.merge_headers(base_headers, net.headers)
+        let reqs: Vec<TransportRequest> = []
+        let pi: u64 = 0
+        while pi < pending.len() {
+            let vid = pending[pi].clone()
+            reqs.push(TransportRequest {
+                url: YOUTUBE_PLAYER_URL,
+                method: "POST",
+                headers: headers.clone(),
+                body: Option<str>.Some(player_body_for(client, vid)),
+                timeout_ms,
+                max_redirects,
+                max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+                proxy: net.proxy.clone(),
+                cookies_file: net.cookies_file.clone(),
+                force_ip: net.force_ip,
+            })
+            pi += 1
+        }
+        let outcomes = send_batch(SendBatchRequest {
+            requests: reqs,
+            max_parallel: max_par,
+            scratch_dir: "",
+        })
+        if outcomes.len() != pending.len() {
+            break
+        }
+        let next_pending: Vec<str> = []
+        let oi: u64 = 0
+        while oi < pending.len() {
+            let vid = pending[oi].clone()
+            let done = false
+            match outcomes[oi] {
+                .Cancelled => {
+                    out.insert(vid.clone(), PlayerPrefetchEntry {
+                        ok: false,
+                        raw_body: "",
+                        parsed: Option<std.json.Value>.None,
+                        error_message: "request cancelled",
+                        error_category: app.errors.Category.Network,
+                    })
+                    done = true
+                },
+                .Timeout => {
+                    if !has_playability.contains(vid) {
+                        last_reasons.insert(vid.clone(), "YouTube player request timed out")
+                    }
+                },
+                .Network { message } => {
+                    if !has_playability.contains(vid) {
+                        last_reasons.insert(vid.clone(), app.errors.redact(message))
+                    }
+                },
+                .Response { status, body, .. } => {
+                    if status < 200 || status >= 300 {
+                        if !has_playability.contains(vid) {
+                            last_reasons.insert(vid.clone(), "YouTube player returned HTTP ${status}")
+                        }
+                    } else {
+                        let parsed_opt: Option<std.json.Value> = try {
+                            Option<std.json.Value>.Some(std.json.Value.parse(body)?)
+                        } catch {
+                            std.json.Bad { .. } => Option<std.json.Value>.None,
+                        }
+                        match parsed_opt {
+                            .Some(parsed) => {
+                                match json_field(parsed, "playabilityStatus") {
+                                    .Some(ps) => {
+                                        let ps_status = json_str(ps, "status") ?? ""
+                                        if ps_status == "OK" {
+                                            out.insert(vid.clone(), PlayerPrefetchEntry {
+                                                ok: true,
+                                                raw_body: body.clone(),
+                                                parsed: Option<std.json.Value>.Some(parsed),
+                                                error_message: "",
+                                                error_category: app.errors.Category.Extraction,
+                                            })
+                                            done = true
+                                        } else {
+                                            let ps_reason = json_str(ps, "reason") ?? ""
+                                            let msg = if ps_reason.is_empty() {
+                                                "playability status ${ps_status}"
+                                            } else {
+                                                "${ps_status}: ${app.errors.redact(ps_reason)}"
+                                            }
+                                            last_reasons.insert(vid.clone(), msg)
+                                            has_playability.insert(vid.clone())
+                                        }
+                                    },
+                                    .None => {
+                                        if !has_playability.contains(vid) {
+                                            last_reasons.insert(vid.clone(), "YouTube player response missing playabilityStatus")
+                                        }
+                                    },
+                                }
+                            },
+                            .None => {
+                                if !has_playability.contains(vid) {
+                                    last_reasons.insert(vid.clone(), "YouTube player returned invalid JSON")
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+            if !done {
+                next_pending.push(vid)
+            }
+            oi += 1
+        }
+        pending = next_pending
+        ci += 1
+    }
+    let ri: u64 = 0
+    while ri < pending.len() {
+        let vid = pending[ri].clone()
+        let reason = last_reasons.lookup(vid) ?? "no playable response returned"
+        out.insert(vid, PlayerPrefetchEntry {
+            ok: false,
+            raw_body: "",
+            parsed: Option<std.json.Value>.None,
+            error_message: "YouTube player request failed: ${reason}",
+            error_category: app.errors.Category.Extraction,
+        })
+        ri += 1
+    }
+    out
+}
+
+pub fn player_prefetch_lookup(
+    cache: std.Map<str, PlayerPrefetchEntry>,
+    video_id: str,
+) -> Option<std.Result<(str, std.json.Value), app.errors.AppError>> {
+    match cache.lookup(video_id) {
+        .Some(entry) => {
+            if entry.ok {
+                if entry.parsed is .Some(p) {
+                    return Option<std.Result<(str, std.json.Value), app.errors.AppError>>.Some(.Ok { value: (entry.raw_body.clone(), p) })
+                }
+            }
+            Option<std.Result<(str, std.json.Value), app.errors.AppError>>.Some(.Err {
+                error: app.errors.make(entry.error_category, entry.error_message),
+            })
+        },
+        .None => Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None,
+    }
+}
+
+pub fn fetch_transcript_documents_batch(
+    targets: Vec<str>,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+    send_batch: SendBatchRequest -> Vec<app.http.ExchangeResult>,
+) -> Vec<std.Result<app.transcript.TranscriptDocument, app.errors.AppError>> {
+    let results: Vec<std.Result<app.transcript.TranscriptDocument, app.errors.AppError>> = []
+    if targets.is_empty() {
+        return results
+    }
+    if !opts.check_certificates {
+        let err = app.errors.usage("TLS certificate verification cannot be disabled")
+        let i: u64 = 0
+        while i < targets.len() {
+            results.push(.Err { error: err.clone() })
+            i += 1
+        }
+        return results
+    }
+    let net_res: std.Result<NetworkContext, app.errors.AppError> = try {
+        .Ok { value: network_context_from_options(opts)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    let net = match net_res {
+        .Ok { value } => value,
+        .Err { error: err } => {
+            let i: u64 = 0
+            while i < targets.len() {
+                results.push(.Err { error: err.clone() })
+                i += 1
+            }
+            return results
+        },
+    }
+    let languages: Vec<str> = match opts.transcript_languages {
+        .Some(raw_langs) => try {
+            app.transcript.parse_language_preferences(raw_langs)?
+        } catch {
+            e => {
+                let err = app.errors.usage(e.message)
+                let i: u64 = 0
+                while i < targets.len() {
+                    results.push(.Err { error: err.clone() })
+                    i += 1
+                }
+                return results
+            },
+        },
+        .None => [],
+    }
+    let translation_language: Option<str> = match opts.translate {
+        .Some(raw_translate) => try {
+            Option<str>.Some(app.transcript.validate_translation_language(raw_translate)?)
+        } catch {
+            e => {
+                let err = app.errors.usage(e.message)
+                let i: u64 = 0
+                while i < targets.len() {
+                    results.push(.Err { error: err.clone() })
+                    i += 1
+                }
+                return results
+            },
+        },
+        .None => Option<str>.None,
+    }
+    let parsed_ids: Vec<Option<str>> = []
+    let prefetch_ids: Vec<str> = []
+    let slot_errs: Vec<Option<app.errors.AppError>> = []
+    let ti: u64 = 0
+    while ti < targets.len() {
+        let in_res: std.Result<app.transcript.TranscriptInput, app.errors.AppError> = try {
+            .Ok { value: app.transcript.parse_input(targets[ti])? }
+        } catch {
+            e => match e.kind {
+                .UnsupportedTarget => .Err { error: app.errors.make(.Transcript, e.message) },
+                _ => .Err { error: app.errors.usage(e.message) },
+            },
+        }
+        match in_res {
+            .Ok { value: inp } => {
+                parsed_ids.push(Option<str>.Some(inp.video_id.clone()))
+                prefetch_ids.push(inp.video_id)
+                slot_errs.push(Option<app.errors.AppError>.None)
+            },
+            .Err { error: err } => {
+                parsed_ids.push(Option<str>.None)
+                slot_errs.push(Option<app.errors.AppError>.Some(err))
+            },
+        }
+        ti += 1
+    }
+    let cache = prefetch_youtube_players_batch(prefetch_ids, opts, net, send_batch)
+    let pending_req_slots: Vec<u64> = []
+    let pending_tracks: Vec<app.transcript.TranscriptTrack> = []
+    let pending_fetch_reqs: Vec<app.transcript.TranscriptRequest> = []
+    let transport_reqs: Vec<TransportRequest> = []
+    let timeout_ms = timeout_ms_clamped(opts.timeout_secs)
+    let max_redirects = if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects }
+    let max_body = clamp_max_body_bytes(opts.max_filesize, app.transcript.MAX_TRANSCRIPT_BODY_BYTES)
+    let si: u64 = 0
+    while si < targets.len() {
+        if slot_errs[si].is_some() {
+            si += 1
+            continue
+        }
+        let vid = match parsed_ids[si] {
+            .Some(v) => v.clone(),
+            .None => "",
+        }
+        let player_root_opt: Option<std.json.Value> = match player_prefetch_lookup(cache, vid) {
+            .Some(.Ok { value: (_raw, root) }) => Option<std.json.Value>.Some(root),
+            .Some(.Err { error: err }) => {
+                slot_errs[si] = Option<app.errors.AppError>.Some(err)
+                Option<std.json.Value>.None
+            },
+            .None => {
+                let config = app.http.ClientConfig {
+                    timeout_ms,
+                    max_redirects,
+                    max_retries: opts.retries,
+                    max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+                    backoff_base_ms: 0,
+                    backoff_cap_ms: 0,
+                    retry_after_cap_ms: 0,
+                }
+                let p_res: std.Result<std.json.Value, app.errors.AppError> = try {
+                    let (_r, p) = fetch_youtube_player_with_raw_net(vid, config, net, send)?
+                    .Ok { value: p }
+                } catch {
+                    e => .Err { error: e },
+                }
+                match p_res {
+                    .Ok { value: p } => Option<std.json.Value>.Some(p),
+                    .Err { error: err } => {
+                        slot_errs[si] = Option<app.errors.AppError>.Some(err)
+                        Option<std.json.Value>.None
+                    },
+                }
+            },
+        }
+        if player_root_opt is .Some(player_root) {
+            let sel_res: std.Result<(app.transcript.TranscriptTrack, app.transcript.TranscriptRequest), app.errors.AppError> = try {
+                let source = try {
+                    app.youtube.parse_transcript_source(player_root)?
+                } catch {
+                    e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+                }
+                let selection = try {
+                    app.transcript.select_track(
+                        source,
+                        app.transcript.TranscriptSelectionOptions {
+                            languages: languages.clone(),
+                            prefer_auto: opts.prefer_auto,
+                        },
+                    )?
+                } catch {
+                    e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+                }
+                let req = try {
+                    app.transcript.transcript_request(
+                        source,
+                        selection.track,
+                        app.transcript.TranscriptFetchOptions { translation_language: translation_language.clone() },
+                    )?
+                } catch {
+                    e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+                }
+                .Ok { value: (selection.track, req) }
+            } catch {
+                e => .Err { error: e },
+            }
+            match sel_res {
+                .Ok { value: (tr, req) } => {
+                    pending_req_slots.push(si)
+                    pending_tracks.push(tr)
+                    pending_fetch_reqs.push(req.clone())
+                    transport_reqs.push(TransportRequest {
+                        url: req.url.clone(),
+                        method: "GET",
+                        headers: app.request.merge_headers([], net.headers),
+                        body: Option<str>.None,
+                        timeout_ms,
+                        max_redirects,
+                        max_body_bytes: max_body,
+                        proxy: net.proxy.clone(),
+                        cookies_file: net.cookies_file.clone(),
+                        force_ip: net.force_ip,
+                    })
+                },
+                .Err { error: err } => {
+                    slot_errs[si] = Option<app.errors.AppError>.Some(err)
+                },
+            }
+        }
+        si += 1
+    }
+    let docs_by_slot: std.Map<u64, std.Result<app.transcript.TranscriptDocument, app.errors.AppError>> = std.Map.new()
+    if !transport_reqs.is_empty() {
+        let outs = send_batch(SendBatchRequest {
+            requests: transport_reqs.clone(),
+            max_parallel: batch_concurrency_for(opts),
+            scratch_dir: "",
+        })
+        let use_batch = outs.len() == transport_reqs.len()
+        let bi: u64 = 0
+        while bi < pending_req_slots.len() {
+            let slot = pending_req_slots[bi]
+            let tr = pending_tracks[bi].clone()
+            let req = pending_fetch_reqs[bi].clone()
+            let outcome = if use_batch { outs[bi].clone() } else { send(transport_reqs[bi]) }
+            let doc_res: std.Result<app.transcript.TranscriptDocument, app.errors.AppError> = match outcome {
+                .Response { status, body, .. } => {
+                    if status < 200 || status >= 300 {
+                        .Err { error: app.errors.make(.Transcript, "timedtext request returned HTTP ${status}") }
+                    } else {
+                        try {
+                            let detected = detect_transcript_format(body, req.format)
+                            let segments = try {
+                                app.transcript.parse_transcript_payload(body, detected)?
+                            } catch {
+                                e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+                            }
+                            .Ok {
+                                value: app.transcript.TranscriptDocument {
+                                    language_code: tr.language_code.clone(),
+                                    translation_language: translation_language.clone(),
+                                    segments,
+                                },
+                            }
+                        } catch {
+                            e => .Err { error: e },
+                        }
+                    }
+                },
+                .Timeout => .Err { error: app.errors.make(.Network, "timedtext request timed out") },
+                .Cancelled => .Err { error: app.errors.make(.Network, "request cancelled") },
+                .Network { message } => .Err { error: app.errors.make(.Network, app.errors.redact(message)) },
+            }
+            docs_by_slot.insert(slot, doc_res)
+            bi += 1
+        }
+    }
+    let out_i: u64 = 0
+    while out_i < targets.len() {
+        if slot_errs[out_i] is .Some(err) {
+            results.push(.Err { error: err.clone() })
+        } else {
+            match docs_by_slot.lookup(out_i) {
+                .Some(r) => results.push(r),
+                .None => results.push(.Err { error: app.errors.make(.Transcript, "missing transcript result") }),
+            }
+        }
+        out_i += 1
+    }
+    results
 }

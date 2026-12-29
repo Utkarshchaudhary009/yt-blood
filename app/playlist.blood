@@ -927,6 +927,92 @@ priv fn reverse_entries(entries: Vec<SelectedEntry>) -> Vec<SelectedEntry> {
     out
 }
 
+pub fn early_stop_fetch_count(options: PlaylistOptions) -> Option<u64> {
+    if options.reverse || options.sort_by != .Original || options.descending {
+        return .None
+    }
+    if options.date_after.is_some()
+        || options.date_before.is_some()
+        || options.min_views.is_some()
+        || options.max_views.is_some()
+        || options.viewer_age_limit.is_some()
+        || options.min_filesize.is_some()
+        || options.max_filesize.is_some()
+        || options.min_duration.is_some()
+        || options.max_duration.is_some()
+    {
+        return .None
+    }
+    if options.title_contains is .Some(t) {
+        if !t.is_empty() {
+            return .None
+        }
+    }
+    if options.title_excludes is .Some(t) {
+        if !t.is_empty() {
+            return .None
+        }
+    }
+    let lim_opt: Option<u64> = match options.limit {
+        .Some(l) => if l > 0 { .Some(l) } else { return .None },
+        .None => .None,
+    }
+    match options.items {
+        .None => lim_opt,
+        .Some(spec) => {
+            let slices = try {
+                parse_item_spec(spec)?
+            } catch {
+                PlaylistError { .. } => return .None,
+            }
+            if slices.is_empty() {
+                return .None
+            }
+            let max_needed: u64 = 0
+            let i: u64 = 0
+            while i < slices.len() {
+                let s = slices[i]
+                let start_v = match s.start {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                let end_v = match s.end {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                if start_v < 1 || end_v < 1 {
+                    return .None
+                }
+                let start_u = start_v.to_u64()
+                let end_u = end_v.to_u64()
+                let hi = if start_u >= end_u { start_u } else { end_u }
+                if hi > max_needed {
+                    max_needed = hi
+                }
+                i += 1
+            }
+            if slices.len() == 1 && slices[0].step > 0 {
+                if lim_opt is .Some(lim) {
+                    let s0 = slices[0]
+                    let start_u = (s0.start ?? 1).to_u64()
+                    let end_u = (s0.end ?? 1).to_u64()
+                    let step_u = s0.step.to_u64()
+                    if start_u <= end_u {
+                        let span = lim - 1
+                        if step_u == 0 || span <= (MAX_ITEM_INDEX_MAGNITUDE / step_u) {
+                            let capped = start_u + span * step_u
+                            if capped < max_needed {
+                                max_needed = capped
+                            }
+                        }
+                    }
+                }
+            }
+            if max_needed == 0 { .None } else { .Some(max_needed) }
+        },
+    }
+}
+
 pub fn select_playlist(entries: Vec<PlaylistEntry>, options: PlaylistOptions) -> PlaylistSelection fails { PlaylistError } {
     let resolved = resolve_options(options)?
     validate_entries(entries)?

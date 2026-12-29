@@ -311,7 +311,7 @@ test "P33 external downloader and advanced options parse" {
     assert defaults.downloaders.is_empty()
     assert defaults.downloader_args.is_empty()
     assert defaults.http_chunk_size.is_none()
-    assert defaults.concurrent_fragments == 1
+    assert defaults.concurrent_fragments == 4
 
     let long = app.options.parse(["--concurrent-fragments=8"])?
     assert long.concurrent_fragments == 8

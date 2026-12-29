@@ -2074,3 +2074,317 @@ test "Phase 7 retry resume, format/client fallback, parallel pair, batch flat-pl
         assert app.run_with_live_tools(["--flat-playlist", "ytsearch2:music", "M7lc1UVf-VE"], fake_p7_flat_playlist_batch, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
     }
 }
+
+// --- Phase 8 offline tests ---
+
+priv fn fake_p8_resolve_url_only(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/navigation/resolve_url") {
+        if (req.body ?? "").contains("@fastchan/videos") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"endpoint":{"browseEndpoint":{"browseId":"UCuAXFkgsw1L7xaCfnd5JJOw","params":"EgZ2aWRlb3O4AQCSAwDyBgQKAjoA"}}}"#,
+            }
+        }
+        return app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+    }
+    if req.url.contains("/youtubei/v1/browse") {
+        let req_body = req.body ?? ""
+        if req_body.contains("\"continuation\"") {
+            if req_body.contains("TOK_P2") {
+                return app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [],
+                    body: r#"{"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[{"videoRenderer":{"videoId":"VID00000004","title":{"simpleText":"V4"}}},{"videoRenderer":{"videoId":"VID00000005","title":{"simpleText":"V5"}}},{"videoRenderer":{"videoId":"VID00000006","title":{"simpleText":"V6"}}},{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"TOK_P3"}}}}]}}]}"#,
+                }
+            }
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[{"videoRenderer":{"videoId":"VID00000007","title":{"simpleText":"V7"}}}]}}]}"#,
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"metadata":{"playlistMetadataRenderer":{"title":"Fast Playlist","androidAppindexingLink":"android-app://com.google.android.youtube/http/www.youtube.com/playlist?list=PL1234567890abcdef"}},"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"selected":true,"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"playlistVideoRenderer":{"videoId":"VID00000001","title":{"simpleText":"V1"}}},{"playlistVideoRenderer":{"videoId":"VID00000002","title":{"simpleText":"V2"}}},{"playlistVideoRenderer":{"videoId":"VID00000003","title":{"simpleText":"V3"}}},{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"TOK_P2"}}}}]}}]}}}}]}}}"#,
+        }
+    }
+    // Fail loudly if HTML page is fetched for @fastchan
+    app.http.ExchangeResult.Network { message: "unexpected HTML fetch for ${req.url}" }
+}
+
+priv fn fake_p8_no_resolve_browse(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/browse") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"metadata":{"playlistMetadataRenderer":{"title":"Cached Channel","androidAppindexingLink":"android-app://com.google.android.youtube/http/www.youtube.com/playlist?list=UUuAXFkgsw1L7xaCfnd5JJOw"}},"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"selected":true,"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"playlistVideoRenderer":{"videoId":"VID00000001","title":{"simpleText":"V1"}}}]}}]}}}}]}}}"#,
+        }
+    }
+    app.http.ExchangeResult.Network { message: "should have hit channel cache for ${req.url}" }
+}
+
+priv fn fake_p8_manifest_transport(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("six.m3u8") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nhttps://cdn.example.invalid/s1.ts\n#EXTINF:2,\nhttps://cdn.example.invalid/s2.ts\n#EXTINF:2,\nhttps://cdn.example.invalid/s3.ts\n#EXTINF:2,\nhttps://cdn.example.invalid/s4.ts\n#EXTINF:2,\nhttps://cdn.example.invalid/s5.ts\n#EXTINF:2,\nhttps://cdn.example.invalid/s6.ts\n#EXT-X-ENDLIST\n",
+        }
+    }
+    if req.url.contains("pair.mpd") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"<MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1000000" width="640" height="360"><SegmentList><SegmentURL media="https://cdn.example.invalid/v1.m4s"/><SegmentURL media="https://cdn.example.invalid/v2.m4s"/></SegmentList></Representation></AdaptationSet><AdaptationSet mimeType="audio/mp4"><Representation id="a1" bandwidth="128000"><SegmentList><SegmentURL media="https://cdn.example.invalid/a1.m4s"/><SegmentURL media="https://cdn.example.invalid/a2.m4s"/></SegmentList></Representation></AdaptationSet></Period></MPD>"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_p8_echo_batch(batch: app.live.FragmentBatchRequest) -> Vec<app.fragments.FragmentFetchOutcome> {
+    let out: Vec<app.fragments.FragmentFetchOutcome> = []
+    let i: u64 = 0
+    while i < batch.requests.len() {
+        out.push(app.fragments.FragmentFetchOutcome.Ok {
+            status: 200,
+            body: std.bytes.of_str("SEG_${i}_"),
+            retry_after_ms: Option<u64>.None,
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn fake_p8_send_batch(batch: app.live.SendBatchRequest) -> Vec<app.http.ExchangeResult> {
+    let out: Vec<app.http.ExchangeResult> = []
+    let i: u64 = 0
+    while i < batch.requests.len() {
+        let req = batch.requests[i]
+        if req.url.contains("/api/timedtext") {
+            let tag = if req.url.contains("OKVID000001") { "Hello One" } else { "Hello Three" }
+            out.push(app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: "<transcript><text start=\"0\" dur=\"1\">${tag}</text></transcript>",
+            })
+        } else {
+            let body = req.body ?? ""
+            if body.contains("BADVID00002") {
+                out.push(app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [],
+                    body: r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in required token=SECRET_TOK_99"}}"#,
+                })
+            } else {
+                let vid = if body.contains("OKVID000001") { "OKVID000001" } else { "OKVID000003" }
+                out.push(app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [],
+                    body: "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"${vid}\",\"title\":\"Title ${vid}\",\"lengthSeconds\":\"12\"},\"streamingData\":{\"formats\":[{\"itag\":18,\"url\":\"https://example.invalid/${vid}.mp4\",\"mimeType\":\"video/mp4; codecs=\\\"avc1.42001E, mp4a.40.2\\\"\",\"width\":640,\"height\":360,\"bitrate\":500000,\"contentLength\":\"12\"}]},\"captions\":{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://www.youtube.com/api/timedtext?v=${vid}&lang=en\",\"languageCode\":\"en\",\"name\":{\"simpleText\":\"English\"}}]}}}",
+                })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+test "Phase 8 early-stop pagination, resolve_url + cache, manifest windowing, batch ordering, and single-pass ffmpeg" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-phase8")?
+        defer std.test.TempDir.close_quiet(move ws)
+
+        // 1. early_stop_fetch_count rules
+        let p_items5 = app.playlist.PlaylistOptions { items: .Some("1-5") }
+        assert (app.playlist.early_stop_fetch_count(p_items5) ?? 0) == 5
+        let p_lim10 = app.playlist.PlaylistOptions { limit: .Some(10) }
+        assert (app.playlist.early_stop_fetch_count(p_lim10) ?? 0) == 10
+        let p_cap = app.playlist.PlaylistOptions { items: .Some("1-20"), limit: .Some(5) }
+        assert (app.playlist.early_stop_fetch_count(p_cap) ?? 0) == 5
+        let p_rev = app.playlist.PlaylistOptions { items: .Some("1-5"), reverse: true }
+        assert app.playlist.early_stop_fetch_count(p_rev).is_none()
+        let p_filt = app.playlist.PlaylistOptions { items: .Some("1-5"), title_contains: .Some("abc") }
+        assert app.playlist.early_stop_fetch_count(p_filt).is_none()
+        let p_neg = app.playlist.PlaylistOptions { items: .Some("-5:-1") }
+        assert app.playlist.early_stop_fetch_count(p_neg).is_none()
+        let p_open = app.playlist.PlaylistOptions { items: .Some("1:") }
+        assert app.playlist.early_stop_fetch_count(p_open).is_none()
+
+        // 2. resolve_url JSON parsing + cache reuse (no HTML fetch!)
+        assert (app.live.resolve_channel_id_from_resolve_url_json(r#"{"endpoint":{"browseEndpoint":{"browseId":"UCuAXFkgsw1L7xaCfnd5JJOw"}}}"#) ?? "") == "UCuAXFkgsw1L7xaCfnd5JJOw"
+        assert app.live.resolve_channel_id_from_resolve_url_json(r#"{"endpoint":{"browseEndpoint":{"browseId":"bad"}}}"#).is_none()
+        assert app.live.resolve_channel_id_from_resolve_url_json("not json").is_none()
+
+        let cache: std.Map<str, str> = std.Map.new()
+        let pl_opts = app.options.parse(["--playlist-items", "1-3", "https://www.youtube.com/@fastchan/videos"])?
+        let fast_data = app.live.fetch_youtube_playlist_cached(
+            "https://www.youtube.com/@fastchan/videos",
+            pl_opts,
+            fake_p8_resolve_url_only,
+            mut cache,
+        )?
+        assert fast_data.id == "UUuAXFkgsw1L7xaCfnd5JJOw"
+        assert fast_data.count == 3
+        assert fast_data.total_count == 3
+        assert !fast_data.truncated
+
+        // Second lookup hits channel_cache without calling resolve_url or HTML
+        let cached_data = app.live.fetch_youtube_playlist_cached(
+            "https://www.youtube.com/@fastchan/videos",
+            app.options.parse(["--playlist-items", "1-1", "https://www.youtube.com/@fastchan/videos"])?,
+            fake_p8_no_resolve_browse,
+            mut cache,
+        )?
+        assert cached_data.id == "UUuAXFkgsw1L7xaCfnd5JJOw"
+        assert cached_data.count == 1
+
+        // Needs page 2 for 1-5 (3 per page), stops before TOK_P3
+        let page2_data = app.live.fetch_youtube_playlist(
+            "https://www.youtube.com/playlist?list=PL1234567890abcdef",
+            app.options.parse(["--playlist-items", "1-5", "https://www.youtube.com/playlist?list=PL1234567890abcdef"])?,
+            fake_p8_resolve_url_only,
+        )?
+        assert page2_data.count == 5
+        assert page2_data.total_count == 6
+        assert !page2_data.truncated
+
+        // 3. Manifest windowing removes max_par barrier & DASH v+a fetches in one window
+        assert app.live.manifest_window_size(64, 4) == 64
+        assert app.live.manifest_window_size(200, 4) == app.live.MANIFEST_WINDOW_SIZE
+        assert app.live.manifest_window_size(20, 1) == 20
+        assert app.options.DEFAULT_CONCURRENT_FRAGMENTS == 4
+
+        let hls_out = "${ws.path()}/six.ts"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let h_rc = app.run_with_live_all(
+            ["-N", "2", "-o", hls_out, "--json", "https://cdn.example.invalid/six.m3u8"],
+            fake_p8_manifest_transport,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            fake_p8_echo_batch,
+        )
+        assert h_rc == app.EXIT_SUCCESS
+        let h_err = std.sys.Stdio.Capture.stderr_text()?
+        assert h_err.contains("Fetching segments 1-6/6 (-N 2)")
+
+        let dash_out = "${ws.path()}/pair.mp4"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let d_rc = app.run_with_live_all(
+            ["-N", "4", "-o", dash_out, "--json", "https://cdn.example.invalid/pair.mpd"],
+            fake_p8_manifest_transport,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            fake_p8_echo_batch,
+        )
+        assert d_rc == app.EXIT_SUCCESS
+        let d_err = std.sys.Stdio.Capture.stderr_text()?
+        assert d_err.contains("Fetching DASH v(1-2/2) + a(1-2/2) (-N 4)")
+
+        // 4. Batch deterministic ordering + secret redaction
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bt_rc = app.run_with_live_batch(
+            ["transcript", "--json", "OKVID000001", "BADVID00002", "OKVID000003"],
+            fake_no_network_playlist,
+            fake_p8_send_batch,
+            fake_file_download_fail,
+            app.live.offline_download_pair,
+            app.LiveBatchFlags { use_send_batch: true, use_parallel_pair: false },
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert bt_rc == app.EXIT_RUNTIME
+        let bt_stdout = std.sys.Stdio.Capture.stdout_text()?
+        let bt_env = std.json.decode<app.output.ResultEnvelope<app.live.TranscriptBatchData>>(bt_stdout)?
+        assert !bt_env.ok
+        assert bt_env.data.count == 3
+        assert bt_env.data.succeeded == 2
+        assert bt_env.data.failed == 1
+        assert bt_env.data.results[0].target == "OKVID000001" && bt_env.data.results[0].ok
+        assert bt_env.data.results[1].target == "BADVID00002" && !bt_env.data.results[1].ok
+        assert bt_env.data.results[2].target == "OKVID000003" && bt_env.data.results[2].ok
+        assert !bt_stdout.contains("SECRET_TOK_99")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let dj_rc = app.run_with_live_batch(
+            ["--dump-json", "OKVID000001", "BADVID00002", "OKVID000003"],
+            fake_no_network_playlist,
+            fake_p8_send_batch,
+            fake_file_download_fail,
+            app.live.offline_download_pair,
+            app.LiveBatchFlags { use_send_batch: true, use_parallel_pair: false },
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert dj_rc == app.EXIT_RUNTIME
+        let dj_out = std.sys.Stdio.Capture.stdout_text()?
+        let p1 = dj_out.find("OKVID000001") ?? 9999
+        let p3 = dj_out.find("OKVID000003") ?? 0
+        assert p1 < 9999 && p3 > 0 && p1 < p3
+        assert !(std.sys.Stdio.Capture.stderr_text()?).contains("SECRET_TOK_99")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ls_rc = app.run_with_live_batch(
+            ["transcript", "--list", "--json", "OKVID000001", "BADVID00002", "OKVID000003"],
+            fake_no_network_playlist,
+            fake_p8_send_batch,
+            fake_file_download_fail,
+            app.live.offline_download_pair,
+            app.LiveBatchFlags { use_send_batch: true, use_parallel_pair: false },
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert ls_rc == app.EXIT_RUNTIME
+        let ls_env = std.json.decode<app.output.ResultEnvelope<app.live.SubListBatchData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert ls_env.data.results[0].target == "OKVID000001" && ls_env.data.results[0].ok
+        assert ls_env.data.results[1].target == "BADVID00002" && !ls_env.data.results[1].ok
+        assert ls_env.data.results[2].target == "OKVID000003" && ls_env.data.results[2].ok
+
+        // 5. Combined ffmpeg post-op argv planning
+        let mp4_args = app.live.plan_combined_embed_args(app.live.CombinedEmbedSpec {
+            input_paths: ["v.mp4", "a.m4a"],
+            output_path: "out.mp4",
+            container_ext: "mp4",
+            metadata_file_path: .Some("meta.ffmeta"),
+            metadata_fields: [],
+            subtitle_paths: ["en.srt"],
+            thumbnail_path: .Some("thumb.jpg"),
+            is_merge_va: true,
+        })?
+        let mp4_joined = std.text.join(mp4_args, " ")
+        assert mp4_joined.contains("-map 0:v:0")
+        assert mp4_joined.contains("-map 1:a:0")
+        assert mp4_joined.contains("-map 3")
+        assert mp4_joined.contains("-map 4")
+        assert mp4_joined.contains("-map_metadata 2")
+        assert mp4_joined.contains("-map_chapters 2")
+        assert mp4_joined.contains("-c copy")
+        assert mp4_joined.contains("-c:s mov_text")
+        assert mp4_joined.contains("-disposition:v:1 attached_pic")
+
+        let m4a_args = app.live.plan_combined_embed_args(app.live.CombinedEmbedSpec {
+            input_paths: ["audio.m4a"],
+            output_path: "out.m4a",
+            container_ext: "m4a",
+            metadata_file_path: .None,
+            metadata_fields: [app.sidecars.MetadataField { key: "title", value: "Song" }],
+            subtitle_paths: [],
+            thumbnail_path: .Some("cover.jpg"),
+            is_merge_va: false,
+        })?
+        let m4a_joined = std.text.join(m4a_args, " ")
+        assert m4a_joined.contains("-metadata title=Song")
+        assert m4a_joined.contains("-disposition:v:0 attached_pic")
+    }
+}

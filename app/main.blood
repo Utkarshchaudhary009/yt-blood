@@ -326,7 +326,7 @@ Global options:
       --downloader SPEC      External downloader [PROTO:][NAME][:PATH]; repeatable
       --downloader-args NAME:ARGS  Shell-tokenized extra arguments for a downloader; repeatable
       --http-chunk-size SIZE HTTP chunk size in bytes with optional K/M/G/T suffix
-  -N, --concurrent-fragments N  Fragment concurrency 1-64 (default 1)
+  -N, --concurrent-fragments N  Fragment concurrency 1-64 (default 4)
       --lang LIST            Preferred transcript language codes (comma-separated)
       --prefer-auto          Prefer auto-generated transcript tracks
       --no-prefer-auto       Prefer manual transcript tracks (default)
@@ -646,6 +646,11 @@ pub fn run_with_live_all(
     )
 }
 
+pub struct LiveBatchFlags {
+    pub use_send_batch: bool
+    pub use_parallel_pair: bool
+}
+
 pub fn run_with_live_pair(
     args: Vec<str>,
     send: app.live.TransportRequest -> app.http.ExchangeResult,
@@ -656,6 +661,85 @@ pub fn run_with_live_pair(
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: app.live.FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
 ) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    run_with_live_batch(
+        args,
+        send,
+        app.live.offline_send_batch,
+        download,
+        download_pair,
+        LiveBatchFlags { use_send_batch: false, use_parallel_pair },
+        runner,
+        hook_runner,
+        fetch_batch,
+    )
+}
+
+priv fn normalize_video_id_opt(raw: str) -> Option<str> {
+    try {
+        let t = app.targets.normalize(raw)?
+        if t.kind == .Video { Option<str>.Some(t.id) } else { Option<str>.None }
+    } catch {
+        err => {
+            let _ = err
+            Option<str>.None
+        },
+    }
+}
+
+priv fn prefetch_cache_for_targets(
+    raw_targets: Vec<str>,
+    opts: app.options.Options,
+    skip_archived: bool,
+    use_send_batch: bool,
+    send_batch: app.live.SendBatchRequest -> Vec<app.http.ExchangeResult>,
+) -> std.Map<str, app.live.PlayerPrefetchEntry> needs { std.sys.Fs } {
+    if !use_send_batch || raw_targets.len() <= 1 {
+        return std.Map.new()
+    }
+    let net_opt: Option<app.live.NetworkContext> = try {
+        Option<app.live.NetworkContext>.Some(app.live.network_context_from_options(opts)?)
+    } catch {
+        app.errors.AppError { .. } => Option<app.live.NetworkContext>.None,
+    }
+    let net = match net_opt {
+        .Some(n) => n,
+        .None => return std.Map.new(),
+    }
+    let vids: Vec<str> = []
+    let vi: u64 = 0
+    while vi < raw_targets.len() {
+        if normalize_video_id_opt(raw_targets[vi]) is .Some(vid) {
+            let archived = if skip_archived {
+                try {
+                    app.live.is_video_archived(opts.download_archive, vid)?
+                } catch {
+                    app.errors.AppError { .. } => false,
+                }
+            } else {
+                false
+            }
+            if !archived {
+                vids.push(vid)
+            }
+        }
+        vi += 1
+    }
+    app.live.prefetch_youtube_players_batch(vids, opts, net, send_batch)
+}
+
+pub fn run_with_live_batch(
+    args: Vec<str>,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+    send_batch: app.live.SendBatchRequest -> Vec<app.http.ExchangeResult>,
+    download: app.live.FileDownloadRequest -> app.live.FileDownloadOutcome,
+    download_pair: (app.live.FileDownloadRequest, app.live.FileDownloadRequest) -> (app.live.FileDownloadOutcome, app.live.FileDownloadOutcome),
+    flags: LiveBatchFlags,
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+    hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
+    fetch_batch: app.live.FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let use_send_batch = flags.use_send_batch
+    let use_parallel_pair = flags.use_parallel_pair
     let json_hint = args_json_hint(args)
     let cli = try {
         app.options.parse(args)?
@@ -806,6 +890,7 @@ pub fn run_with_live_pair(
                 return write_stdout(formatted)
             }
             if opts.list_tracks || opts.list_subs {
+                let player_cache = prefetch_cache_for_targets(targets, opts, false, use_send_batch, send_batch)
                 let items: Vec<app.live.SubListBatchItem> = []
                 let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
                 let succeeded: u64 = 0
@@ -813,10 +898,27 @@ pub fn run_with_live_pair(
                 let ti: u64 = 0
                 while ti < targets.len() {
                     let tgt = targets[ti].clone()
-                    let res: std.Result<app.live.SubListData, app.errors.AppError> = try {
-                        .Ok { value: app.live.list_subs_youtube(tgt, opts, send)? }
-                    } catch {
-                        e => .Err { error: e },
+                    let cached_opt: Option<std.Result<(str, std.json.Value), app.errors.AppError>> = if use_send_batch && targets.len() > 1 {
+                        if normalize_video_id_opt(tgt) is .Some(vid) {
+                            app.live.player_prefetch_lookup(player_cache, vid)
+                        } else {
+                            Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
+                        }
+                    } else {
+                        Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
+                    }
+                    let res: std.Result<app.live.SubListData, app.errors.AppError> = match cached_opt {
+                        .Some(.Err { error: err }) => .Err { error: err },
+                        .Some(.Ok { value: pair }) => try {
+                            .Ok { value: app.live.list_subs_youtube_with_cache(tgt, opts, Option<(str, std.json.Value)>.Some(pair), send)? }
+                        } catch {
+                            e => .Err { error: e },
+                        },
+                        .None => try {
+                            .Ok { value: app.live.list_subs_youtube(tgt, opts, send)? }
+                        } catch {
+                            e => .Err { error: e },
+                        },
                     }
                     match res {
                         .Ok { value: subs } => {
@@ -874,6 +976,13 @@ pub fn run_with_live_pair(
                 }
                 return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
             }
+            let batch_docs: Option<Vec<std.Result<app.transcript.TranscriptDocument, app.errors.AppError>>> = if use_send_batch && targets.len() > 1 {
+                Option<Vec<std.Result<app.transcript.TranscriptDocument, app.errors.AppError>>>.Some(
+                    app.live.fetch_transcript_documents_batch(targets, opts, send, send_batch),
+                )
+            } else {
+                Option<Vec<std.Result<app.transcript.TranscriptDocument, app.errors.AppError>>>.None
+            }
             let items: Vec<app.live.TranscriptBatchItem> = []
             let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
             let succeeded: u64 = 0
@@ -881,10 +990,13 @@ pub fn run_with_live_pair(
             let ti: u64 = 0
             while ti < targets.len() {
                 let tgt = targets[ti].clone()
-                let res: std.Result<app.transcript.TranscriptDocument, app.errors.AppError> = try {
-                    .Ok { value: app.live.fetch_transcript_document(tgt, opts, send)? }
-                } catch {
-                    e => .Err { error: e },
+                let res: std.Result<app.transcript.TranscriptDocument, app.errors.AppError> = match batch_docs {
+                    .Some(docs) => docs[ti].clone(),
+                    .None => try {
+                        .Ok { value: app.live.fetch_transcript_document(tgt, opts, send)? }
+                    } catch {
+                        e => .Err { error: e },
+                    },
                 }
                 match res {
                     .Ok { value: doc } => {
@@ -1054,8 +1166,17 @@ pub fn run_with_live_pair(
                             pl_ids.push(pl_data.entries[ii].id.clone())
                             ii += 1
                         }
-                        return run_inspect_targets(pl_ids, opts, print_specs, send)
+                        return run_inspect_targets(pl_ids, opts, print_specs, send, use_send_batch, send_batch)
                     }
+                    let pl_prefetch_ids: Vec<str> = []
+                    if use_send_batch && pl_data.entries.len() > 1 {
+                        let ppi: u64 = 0
+                        while ppi < pl_data.entries.len() {
+                            pl_prefetch_ids.push(pl_data.entries[ppi].id.clone())
+                            ppi += 1
+                        }
+                    }
+                    let pl_player_cache = prefetch_cache_for_targets(pl_prefetch_ids, opts, true, use_send_batch, send_batch)
                     let items: Vec<app.live.DownloadBatchItem> = []
                     let out_buf = std.bytes.Bytes.with_capacity(pl_data.entries.len() * 96)
                     let succeeded: u64 = 0
@@ -1065,15 +1186,28 @@ pub fn run_with_live_pair(
                     let safe_hook_env = safe_hook_env_from_snapshot(env)
                     while pi < pl_data.entries.len() {
                         let vid = pl_data.entries[pi].id.clone()
-                        let res: std.Result<app.live.DownloadResultData, app.errors.AppError> = try {
-                            let val = if use_parallel_pair {
-                                app.live.download_youtube_video_with_pair_tools(vid, opts, safe_hook_env, send, download, download_pair, runner, hook_runner, fetch_batch)?
-                            } else {
-                                app.live.download_youtube_video_with_tools(vid, opts, safe_hook_env, send, download, runner, hook_runner, fetch_batch)?
-                            }
-                            .Ok { value: val }
-                        } catch {
-                            e => .Err { error: e },
+                        let cached_opt = if use_send_batch && pl_data.entries.len() > 1 {
+                            app.live.player_prefetch_lookup(pl_player_cache, vid)
+                        } else {
+                            Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
+                        }
+                        let res: std.Result<app.live.DownloadResultData, app.errors.AppError> = match cached_opt {
+                            .Some(.Err { error: err }) => .Err { error: err },
+                            .Some(.Ok { value: pair }) => try {
+                                .Ok { value: app.live.download_youtube_video_with_all_tools(vid, opts, safe_hook_env, Option<(str, std.json.Value)>.Some(pair), send, download, use_parallel_pair, download_pair, runner, hook_runner, fetch_batch)? }
+                            } catch {
+                                e => .Err { error: e },
+                            },
+                            .None => try {
+                                let val = if use_parallel_pair {
+                                    app.live.download_youtube_video_with_pair_tools(vid, opts, safe_hook_env, send, download, download_pair, runner, hook_runner, fetch_batch)?
+                                } else {
+                                    app.live.download_youtube_video_with_tools(vid, opts, safe_hook_env, send, download, runner, hook_runner, fetch_batch)?
+                                }
+                                .Ok { value: val }
+                            } catch {
+                                e => .Err { error: e },
+                            },
                         }
                         match res {
                             .Ok { value: dl } => {
@@ -1243,8 +1377,9 @@ pub fn run_with_live_pair(
                 return run_flat_playlist_targets(targets, opts, send)
             }
             if opts.dump_json || !print_specs.is_empty() {
-                return run_inspect_targets(targets, opts, print_specs, send)
+                return run_inspect_targets(targets, opts, print_specs, send, use_send_batch, send_batch)
             }
+            let dl_player_cache = prefetch_cache_for_targets(targets, opts, true, use_send_batch, send_batch)
             let items: Vec<app.live.DownloadBatchItem> = []
             let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 96)
             let succeeded: u64 = 0
@@ -1254,15 +1389,32 @@ pub fn run_with_live_pair(
             let ti: u64 = 0
             while ti < targets.len() {
                 let tgt = targets[ti].clone()
-                let res: std.Result<app.live.DownloadResultData, app.errors.AppError> = try {
-                    let val = if use_parallel_pair {
-                        app.live.download_youtube_video_with_pair_tools(tgt, opts, safe_hook_env, send, download, download_pair, runner, hook_runner, fetch_batch)?
+                let cached_opt: Option<std.Result<(str, std.json.Value), app.errors.AppError>> = if use_send_batch && targets.len() > 1 {
+                    if normalize_video_id_opt(tgt) is .Some(vid) {
+                        app.live.player_prefetch_lookup(dl_player_cache, vid)
                     } else {
-                        app.live.download_youtube_video_with_tools(tgt, opts, safe_hook_env, send, download, runner, hook_runner, fetch_batch)?
+                        Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
                     }
-                    .Ok { value: val }
-                } catch {
-                    e => .Err { error: e },
+                } else {
+                    Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
+                }
+                let res: std.Result<app.live.DownloadResultData, app.errors.AppError> = match cached_opt {
+                    .Some(.Err { error: err }) => .Err { error: err },
+                    .Some(.Ok { value: pair }) => try {
+                        .Ok { value: app.live.download_youtube_video_with_all_tools(tgt, opts, safe_hook_env, Option<(str, std.json.Value)>.Some(pair), send, download, use_parallel_pair, download_pair, runner, hook_runner, fetch_batch)? }
+                    } catch {
+                        e => .Err { error: e },
+                    },
+                    .None => try {
+                        let val = if use_parallel_pair {
+                            app.live.download_youtube_video_with_pair_tools(tgt, opts, safe_hook_env, send, download, download_pair, runner, hook_runner, fetch_batch)?
+                        } else {
+                            app.live.download_youtube_video_with_tools(tgt, opts, safe_hook_env, send, download, runner, hook_runner, fetch_batch)?
+                        }
+                        .Ok { value: val }
+                    } catch {
+                        e => .Err { error: e },
+                    },
                 }
                 match res {
                     .Ok { value: dl } => {
@@ -1456,16 +1608,36 @@ priv fn run_inspect_targets(
     opts: app.options.Options,
     print_specs: Vec<app.info.PrintSpec>,
     send: app.live.TransportRequest -> app.http.ExchangeResult,
+    use_send_batch: bool,
+    send_batch: app.live.SendBatchRequest -> Vec<app.http.ExchangeResult>,
 ) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let player_cache = prefetch_cache_for_targets(targets, opts, true, use_send_batch, send_batch)
     let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
     let failed: u64 = 0
     let ti: u64 = 0
     while ti < targets.len() {
         let tgt = targets[ti].clone()
-        let res: std.Result<Option<app.info.MediaInfo>, app.errors.AppError> = try {
-            .Ok { value: app.live.inspect_youtube_metadata(tgt, opts, send)? }
-        } catch {
-            e => .Err { error: e },
+        let cached_opt: Option<std.Result<(str, std.json.Value), app.errors.AppError>> = if use_send_batch && targets.len() > 1 {
+            if normalize_video_id_opt(tgt) is .Some(vid) {
+                app.live.player_prefetch_lookup(player_cache, vid)
+            } else {
+                Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
+            }
+        } else {
+            Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
+        }
+        let res: std.Result<Option<app.info.MediaInfo>, app.errors.AppError> = match cached_opt {
+            .Some(.Err { error: err }) => .Err { error: err },
+            .Some(.Ok { value: pair }) => try {
+                .Ok { value: app.live.inspect_youtube_metadata_with_cache(tgt, opts, Option<(str, std.json.Value)>.Some(pair), send)? }
+            } catch {
+                e => .Err { error: e },
+            },
+            .None => try {
+                .Ok { value: app.live.inspect_youtube_metadata(tgt, opts, send)? }
+            } catch {
+                e => .Err { error: e },
+            },
         }
         match res {
             .Ok { value: maybe_info } => {
@@ -1551,12 +1723,13 @@ priv fn safe_hook_env_from_snapshot(env: std.sys.EnvMap) -> Vec<(str, str)> {
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     provide { std.sys.SystemProcess } {
-        run_with_live_pair(
+        run_with_live_batch(
             std.os.args(),
             app.live.curl_send,
+            app.live.curl_parallel_send_batch_req,
             app.live.curl_download_file,
-            true,
             app.live.curl_download_pair,
+            LiveBatchFlags { use_send_batch: true, use_parallel_pair: true },
             app.live.system_process_runner,
             app.live.system_hook_runner,
             app.live.curl_parallel_fragment_batch,

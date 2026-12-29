@@ -115,7 +115,7 @@ pub struct Options {
 pub const DEFAULT_RETRIES: u64 = 3
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30
 pub const DEFAULT_MAX_REDIRECTS: u64 = 10
-pub const DEFAULT_CONCURRENT_FRAGMENTS: u64 = 1
+pub const DEFAULT_CONCURRENT_FRAGMENTS: u64 = 4
 
 priv fn is_youtube_id(text: str) -> bool {
     if text.len() != 11 {
