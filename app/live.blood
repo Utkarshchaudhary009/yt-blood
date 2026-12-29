@@ -923,57 +923,6 @@ priv fn fetch_youtube_player_for_client(
     }
 }
 
-priv fn skip_xml_prologue(body: str) -> u64 {
-    let i: u64 = 0
-    if body.len() >= 3 && body.byte(0) == 239 && body.byte(1) == 187 && body.byte(2) == 191 {
-        i = 3
-    }
-    while i < body.len() {
-        while i < body.len() && (body.byte(i) == ' ' || body.byte(i) == '\t' || body.byte(i) == '\r' || body.byte(i) == '\n') {
-            i += 1
-        }
-        if i + 1 < body.len() && body.byte(i) == '<' && body.byte(i + 1) == '?' {
-            let end = body.find_from("?>", i + 2) ?? body.len()
-            if end + 1 >= body.len() {
-                return i
-            }
-            i = end + 2
-            continue
-        }
-        if i + 3 < body.len() && body.byte(i) == '<' && body.byte(i + 1) == '!' && body.byte(i + 2) == '-' && body.byte(i + 3) == '-' {
-            let end = body.find_from("-->", i + 4) ?? body.len()
-            if end + 2 >= body.len() {
-                return i
-            }
-            i = end + 3
-            continue
-        }
-        break
-    }
-    i
-}
-
-priv fn detect_transcript_format(
-    body: str,
-    fallback: app.transcript.TranscriptFormat,
-) -> app.transcript.TranscriptFormat {
-    let start = skip_xml_prologue(body)
-    if start >= body.len() {
-        return fallback
-    }
-    let rest = body[start..body.len()]
-    if rest.starts_with("{") {
-        return app.transcript.TranscriptFormat.Json3
-    }
-    if rest.starts_with("<timedtext") {
-        return app.transcript.TranscriptFormat.Srv3
-    }
-    if rest.starts_with("<transcript") {
-        return app.transcript.TranscriptFormat.Srv1
-    }
-    fallback
-}
-
 priv fn http_get_with_transport(
     config: app.http.ClientConfig,
     request: app.http.Request,
@@ -1098,7 +1047,7 @@ pub fn fetch_transcript_document(
     if response.body.len() > app.transcript.MAX_TRANSCRIPT_BODY_BYTES {
         fail app.errors.make(.Transcript, "transcript payload exceeds ${app.transcript.MAX_TRANSCRIPT_BODY_BYTES} bytes")
     }
-    let detected = detect_transcript_format(response.body, request.format)
+    let detected = app.transcript.detect_transcript_format(response.body, request.format)
     let segments = try {
         app.transcript.parse_transcript_payload(response.body, detected)?
     } catch {
@@ -3430,51 +3379,6 @@ priv fn fold_lang_code(raw: str) -> str {
     lower_ascii_simple(raw.trim()).replace("_", "-")
 }
 
-priv fn sub_lang_matches_token(code: str, token: str) -> bool {
-    let norm_code = fold_lang_code(code)
-    let norm_tok = fold_lang_code(token)
-    if norm_tok.is_empty() {
-        return false
-    }
-    if norm_tok == "all" || norm_tok == "*" {
-        return true
-    }
-    if norm_tok.ends_with(".*") {
-        let prefix = norm_tok[..norm_tok.len() - 2]
-        return norm_code == prefix || norm_code.starts_with("${prefix}-")
-    }
-    if norm_tok.ends_with("*") {
-        let prefix = norm_tok[..norm_tok.len() - 1]
-        return norm_code.starts_with(prefix)
-    }
-    norm_code == norm_tok
-}
-
-priv fn sub_lang_selected(code: str, raw_langs: Option<str>) -> bool {
-    let spec = raw_langs ?? "en"
-    let parts = spec.split(",")
-    let has_positive = false
-    let matched = false
-    for raw_part in parts {
-        let tok = raw_part.trim().clone()
-        if tok.is_empty() {
-            continue
-        }
-        if tok.starts_with("-") {
-            let excl = tok[1..].clone()
-            if sub_lang_matches_token(code, excl) {
-                return false
-            }
-        } else {
-            has_positive = true
-            if sub_lang_matches_token(code, tok) {
-                matched = true
-            }
-        }
-    }
-    if has_positive { matched } else { true }
-}
-
 priv fn parse_timestamp_prefix_ms(token: str) -> Option<u64> {
     let parts = token.split(":")
     if parts.len() != 2 && parts.len() != 3 {
@@ -3918,6 +3822,13 @@ priv fn run_phase4_post(
     let pending_sub_tracks: Vec<app.transcript.TranscriptTrack> = []
     let pending_sub_reqs: Vec<app.transcript.TranscriptRequest> = []
     if opts.write_subs || opts.write_auto_subs || opts.embed_subs {
+        if opts.sub_langs is .Some(raw_sub_langs) {
+            try {
+                let _ = app.transcript.parse_language_preferences(raw_sub_langs)?
+            } catch {
+                e => fail app.errors.usage(app.errors.redact(e.message)),
+            }
+        }
         let source = video.transcript
         let seen_langs: std.Set<str> = std.Set.new()
         let ti: u64 = 0
@@ -3925,7 +3836,16 @@ priv fn run_phase4_post(
             let tr = source.tracks[ti].clone()
             let want_manual = (opts.write_subs || opts.embed_subs) && tr.kind == app.transcript.TranscriptKind.Manual
             let want_auto = opts.write_auto_subs && tr.kind == app.transcript.TranscriptKind.Auto
-            if tr.available && (want_manual || want_auto) && sub_lang_selected(tr.language_code, opts.sub_langs) {
+            let lang_ok = if tr.available && (want_manual || want_auto) {
+                try {
+                    app.transcript.sub_lang_selected(tr.language_code, opts.sub_langs)?
+                } catch {
+                    e => fail app.errors.usage(app.errors.redact(e.message)),
+                }
+            } else {
+                false
+            }
+            if lang_ok {
                 let norm_code = fold_lang_code(tr.language_code)
                 if !seen_langs.contains(norm_code) {
                     let req = try {
@@ -4040,19 +3960,16 @@ priv fn run_phase4_post(
                 resp.body
             },
         }
-        let detected = detect_transcript_format(body_text, req.format)
-        let segments = try {
-            app.transcript.parse_transcript_payload(body_text, detected)?
-        } catch {
-            e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
-        }
-        let doc = app.transcript.TranscriptDocument {
-            language_code: tr.language_code.clone(),
-            translation_language: Option<str>.None,
-            segments,
-        }
         let sc = try {
-            app.sidecars.plan_subtitle(sidecar_cfg, sidecar_rel, doc, sub_format)?
+            app.sidecars.plan_subtitle_from_payload(
+                sidecar_cfg,
+                sidecar_rel,
+                tr.language_code,
+                Option<str>.None,
+                body_text,
+                req.format,
+                sub_format,
+            )?
         } catch {
             e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
         }
@@ -10331,7 +10248,7 @@ pub fn fetch_transcript_documents_batch(
                         .Err { error: app.errors.make(.Transcript, "timedtext request returned HTTP ${status}") }
                     } else {
                         try {
-                            let detected = detect_transcript_format(body, req.format)
+                            let detected = app.transcript.detect_transcript_format(body, req.format)
                             let segments = try {
                                 app.transcript.parse_transcript_payload(body, detected)?
                             } catch {

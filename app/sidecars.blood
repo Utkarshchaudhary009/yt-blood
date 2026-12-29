@@ -580,6 +580,32 @@ pub fn plan_subtitle(
     )?
 }
 
+pub fn plan_subtitle_from_payload(
+    config: SidecarConfig,
+    base_output: str,
+    language_code: str,
+    translation_language: Option<str>,
+    payload: str,
+    hint_format: app.transcript.TranscriptFormat,
+    output_format: app.transcript.TranscriptOutputFormat,
+) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
+    if payload.len() > MAX_SUBTITLE_BYTES {
+        fail sidecar_error(.TooLong, "subtitle payload exceeds ${MAX_SUBTITLE_BYTES} bytes")
+    }
+    let detected = app.transcript.detect_transcript_format(payload, hint_format)
+    let segments = try {
+        app.transcript.parse_transcript_payload(payload, detected)?
+    } catch {
+        e => fail sidecar_error(.InvalidMetadata, e.message),
+    }
+    let document = app.transcript.TranscriptDocument {
+        language_code: language_code.clone(),
+        translation_language: translation_language.clone(),
+        segments,
+    }
+    plan_subtitle(config, base_output, document, output_format)?
+}
+
 pub fn plan_description(
     config: SidecarConfig,
     base_output: str,

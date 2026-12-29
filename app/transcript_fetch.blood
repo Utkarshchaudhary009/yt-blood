@@ -57,7 +57,11 @@ pub const MAX_TRANSCRIPT_URL_BYTES: u64 = 4096
 pub const DEFAULT_TIMEDTEXT_DURATION_MS: u64 = 5000
 priv const MAX_OVERLAP_WINDOW: u64 = 64
 priv const MAX_XML_ATTR_BYTES: u64 = 4096
+priv const MAX_XML_ATTRS: u64 = 64
+priv const MAX_XML_DEPTH: u64 = 64
 priv const MAX_ENTITY_BYTES: u64 = 16
+priv const MAX_VTT_TAG_BYTES: u64 = 256
+priv const MAX_VTT_BLOCKS: u64 = 100000
 
 priv struct XmlOpenTag {
     name: str
@@ -251,8 +255,8 @@ priv fn format_query_value(format: TranscriptFormat) -> Option<str> {
         .Srv1 => .Some("srv1"),
         .Srv2 => .Some("srv2"),
         .Srv3 => .Some("srv3"),
-        .Ttml => .None,
-        .Vtt => .None,
+        .Ttml => .Some("ttml"),
+        .Vtt => .Some("vtt"),
         .Unknown => .None,
     }
 }
@@ -264,8 +268,8 @@ priv fn format_supported(format: TranscriptFormat) -> bool {
         .Srv1 => true,
         .Srv2 => true,
         .Srv3 => true,
-        .Ttml => false,
-        .Vtt => false,
+        .Ttml => true,
+        .Vtt => true,
         .Unknown => false,
     }
 }
@@ -622,7 +626,7 @@ priv fn parse_numeric_entity(body: str) -> u32 fails { TranscriptFetchError } {
     value.to_u32()
 }
 
-priv fn xml_entities(text: str) -> str fails { TranscriptFetchError } {
+priv fn xml_entities_mode(text: str, allow_bidi: bool) -> str fails { TranscriptFetchError } {
     let out = std.bytes.Bytes.with_capacity(text.len() + 8)
     let i: u64 = 0
     while i < text.len() {
@@ -655,12 +659,121 @@ priv fn xml_entities(text: str) -> str fails { TranscriptFetchError } {
             out.push_byte('\'')
         } else if body == "nbsp" {
             out.push_byte(' ')
+        } else if allow_bidi && body == "lrm" {
+            let _ = out.push_scalar(0x200E)
+        } else if allow_bidi && body == "rlm" {
+            let _ = out.push_scalar(0x200F)
         } else {
             fail fetch_error(.InvalidPayload, "unknown XML entity")
         }
         i = semi + 1
     }
     out.to_str() ?? ""
+}
+
+priv fn xml_entities(text: str) -> str fails { TranscriptFetchError } {
+    xml_entities_mode(text, false)?
+}
+
+priv fn strip_utf8_bom(body: str) -> str {
+    if body.len() >= 3 && body.byte(0) == 239 && body.byte(1) == 187 && body.byte(2) == 191 {
+        body[3..body.len()].clone()
+    } else {
+        body.clone()
+    }
+}
+
+priv fn xml_local_name(name: str) -> str {
+    let colon: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == ':' {
+            colon = i + 1
+            found = true
+        }
+        i += 1
+    }
+    if found { name[colon..name.len()].clone() } else { name.clone() }
+}
+
+priv fn skip_xml_prologue(body: str) -> u64 {
+    let i: u64 = 0
+    if body.len() >= 3 && body.byte(0) == 239 && body.byte(1) == 187 && body.byte(2) == 191 {
+        i = 3
+    }
+    while i < body.len() {
+        while i < body.len() && is_space_byte(body.byte(i)) {
+            i += 1
+        }
+        if i + 1 < body.len() && body.byte(i) == '<' && body.byte(i + 1) == '?' {
+            let end = find_xml_from(body, "?>", i + 2) ?? body.len()
+            if end + 1 >= body.len() {
+                return i
+            }
+            i = end + 2
+            continue
+        }
+        if i + 3 < body.len() && body.byte(i) == '<' && body.byte(i + 1) == '!' && body.byte(i + 2) == '-' && body.byte(i + 3) == '-' {
+            let end = find_xml_from(body, "-->", i + 4) ?? body.len()
+            if end + 2 >= body.len() {
+                return i
+            }
+            i = end + 3
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn starts_with_vtt_header(text: str) -> bool {
+    if !text.starts_with("WEBVTT") {
+        return false
+    }
+    if text.len() == 6 {
+        return true
+    }
+    let next = text.byte(6)
+    next == ' ' || next == '\t' || next == '\r' || next == '\n'
+}
+
+priv fn starts_with_tt_root(text: str) -> bool {
+    if !text.starts_with("<tt") {
+        return false
+    }
+    if text.len() == 3 {
+        return false
+    }
+    let next = text.byte(3)
+    is_space_byte(next) || next == '>' || next == '/' || next == ':'
+}
+
+pub fn detect_transcript_format(
+    body: str,
+    fallback: TranscriptFormat,
+) -> TranscriptFormat {
+    let start = skip_xml_prologue(body)
+    if start >= body.len() {
+        return fallback
+    }
+    let rest = body[start..body.len()]
+    if rest.starts_with("{") {
+        return TranscriptFormat.Json3
+    }
+    if starts_with_vtt_header(rest) {
+        return TranscriptFormat.Vtt
+    }
+    if starts_with_tt_root(rest) {
+        return TranscriptFormat.Ttml
+    }
+    if rest.starts_with("<timedtext") {
+        return TranscriptFormat.Srv3
+    }
+    if rest.starts_with("<transcript") {
+        return TranscriptFormat.Srv1
+    }
+    fallback
 }
 
 priv fn is_xml_name_start(b: u8) -> bool {
@@ -765,6 +878,9 @@ priv fn parse_xml_open_tag(text: str, from: u64) -> XmlOpenTag fails { Transcrip
         let value = xml_entities(raw_value)?
         if has_attr(attrs, attr_name) {
             fail fetch_error(.InvalidPayload, "duplicate XML attribute")
+        }
+        if attrs.len() >= MAX_XML_ATTRS {
+            fail fetch_error(.InvalidPayload, "XML element exceeds ${MAX_XML_ATTRS} attributes")
         }
         attrs.push((attr_name, value))
         i += 1
@@ -1048,6 +1164,9 @@ priv fn parse_xml_transcript(
             }
         }
         if !tag.self_closing {
+            if stack.len() >= MAX_XML_DEPTH {
+                fail fetch_error(.InvalidPayload, "XML transcript exceeds ${MAX_XML_DEPTH} nesting levels")
+            }
             stack.push(tag_name.clone())
         }
         i = tag.next
@@ -1166,6 +1285,549 @@ priv fn parse_json3(body: str) -> Vec<TranscriptSegment> fails { TranscriptFetch
     segments
 }
 
+priv fn parse_scaled_decimal_ms(raw: str, unit_ms: u64, label: str) -> u64 fails { TranscriptFetchError } {
+    let text = raw.trim()
+    if text.is_empty() {
+        fail fetch_error(.InvalidTiming, "${label} is empty")
+    }
+    let dot = text.find(".") ?? text.len()
+    let whole_text = text[..dot]
+    if whole_text.is_empty() {
+        fail fetch_error(.InvalidTiming, "${label} must be a non-negative decimal number")
+    }
+    let whole = parse_ms_digits(whole_text, label)?
+    if whole > MAX_TRANSCRIPT_TIME_MS / unit_ms {
+        fail fetch_error(.InvalidTiming, "${label} exceeds supported range")
+    }
+    let total = whole * unit_ms
+    if dot < text.len() {
+        let frac = text[dot + 1..text.len()]
+        if frac.is_empty() {
+            fail fetch_error(.InvalidTiming, "${label} must have fractional digits after the decimal point")
+        }
+        let num: u64 = 0
+        let den: u64 = 1
+        let max_digits: u64 = 6
+        let extra_round: u64 = 0
+        let i: u64 = 0
+        while i < frac.len() {
+            let b = frac.byte(i)
+            if !is_digit_byte(b) {
+                fail fetch_error(.InvalidTiming, "${label} must be a non-negative decimal number")
+            }
+            let d = (b - '0').to_u64()
+            if i < max_digits {
+                num = num * 10 + d
+                den = den * 10
+            } else if i == max_digits && d >= 5 {
+                extra_round = 1
+            }
+            i += 1
+        }
+        if extra_round == 1 && num + 1 < den {
+            num += 1
+        }
+        let frac_ms = (num * unit_ms + den / 2) / den
+        if frac_ms > MAX_TRANSCRIPT_TIME_MS - total {
+            fail fetch_error(.InvalidTiming, "${label} exceeds supported range")
+        }
+        total += frac_ms
+    }
+    total
+}
+
+priv fn parse_clock_time_ms(
+    raw: str,
+    allow_mm_ss: bool,
+    max_frac_digits: u64,
+    label: str,
+) -> u64 fails { TranscriptFetchError } {
+    let text = raw.trim()
+    if text.is_empty() {
+        fail fetch_error(.InvalidTiming, "${label} is empty")
+    }
+    let parts = text.split(":")
+    let hours: u64 = 0
+    let minutes: u64 = 0
+    let sec_part = ""
+    if parts.len() == 3 {
+        if parts[0].is_empty() || parts[1].len() != 2 {
+            fail fetch_error(.InvalidTiming, "${label} has malformed clock time")
+        }
+        hours = parse_ms_digits(parts[0], label)?
+        minutes = parse_ms_digits(parts[1], label)?
+        sec_part = parts[2]
+    } else if allow_mm_ss && parts.len() == 2 {
+        if parts[0].is_empty() {
+            fail fetch_error(.InvalidTiming, "${label} has malformed clock time")
+        }
+        minutes = parse_ms_digits(parts[0], label)?
+        sec_part = parts[1]
+    } else {
+        fail fetch_error(.InvalidTiming, "${label} has malformed clock time")
+    }
+    if minutes >= 60 {
+        fail fetch_error(.InvalidTiming, "${label} minutes must be less than 60")
+    }
+    let dot = sec_part.find(".") ?? sec_part.len()
+    let whole_sec_text = sec_part[..dot]
+    if whole_sec_text.len() != 2 {
+        fail fetch_error(.InvalidTiming, "${label} seconds must have two digits")
+    }
+    let seconds = parse_ms_digits(whole_sec_text, label)?
+    if seconds >= 60 {
+        fail fetch_error(.InvalidTiming, "${label} seconds must be less than 60")
+    }
+    let millis: u64 = 0
+    if dot < sec_part.len() {
+        let frac = sec_part[dot + 1..sec_part.len()]
+        if frac.is_empty() || frac.len() > max_frac_digits {
+            fail fetch_error(.InvalidTiming, "${label} fractional seconds are invalid")
+        }
+        millis = parse_scaled_decimal_ms("0.${frac}", 1000, label)?
+    }
+    if hours > MAX_TRANSCRIPT_TIME_MS / 3600000 {
+        fail fetch_error(.InvalidTiming, "${label} exceeds supported range")
+    }
+    let total = hours * 3600000
+    let min_ms = minutes * 60000
+    if min_ms > MAX_TRANSCRIPT_TIME_MS - total {
+        fail fetch_error(.InvalidTiming, "${label} exceeds supported range")
+    }
+    total += min_ms
+    let sec_ms = seconds * 1000 + millis
+    if sec_ms > MAX_TRANSCRIPT_TIME_MS - total {
+        fail fetch_error(.InvalidTiming, "${label} exceeds supported range")
+    }
+    total + sec_ms
+}
+
+priv fn parse_ttml_time_ms(raw: str, label: str) -> u64 fails { TranscriptFetchError } {
+    let text = raw.trim()
+    if text.is_empty() {
+        fail fetch_error(.InvalidTiming, "${label} is empty")
+    }
+    if text.ends_with("ms") {
+        let num = text[..text.len() - 2]
+        return parse_scaled_decimal_ms(num, 1, label)?
+    }
+    if text.ends_with("s") {
+        let num = text[..text.len() - 1]
+        return parse_scaled_decimal_ms(num, 1000, label)?
+    }
+    if text.ends_with("m") {
+        let num = text[..text.len() - 1]
+        return parse_scaled_decimal_ms(num, 60000, label)?
+    }
+    if text.ends_with("h") {
+        let num = text[..text.len() - 1]
+        return parse_scaled_decimal_ms(num, 3600000, label)?
+    }
+    parse_clock_time_ms(text, false, 6, label)?
+}
+
+priv fn ttml_timing(attrs: Vec<(str, str)>) -> (u64, u64) fails { TranscriptFetchError } {
+    let begin_raw = match attr_value(attrs, "begin") {
+        .Some(value) => value,
+        .None => fail fetch_error(.InvalidTiming, "TTML p element is missing begin"),
+    }
+    let start_ms = parse_ttml_time_ms(begin_raw, "TTML begin")?
+    let duration_ms: u64 = match attr_value(attrs, "end") {
+        .Some(end_raw) => {
+            let end_ms = parse_ttml_time_ms(end_raw, "TTML end")?
+            if end_ms < start_ms {
+                fail fetch_error(.InvalidTiming, "TTML end precedes begin")
+            }
+            end_ms - start_ms
+        },
+        .None => match attr_value(attrs, "dur") {
+            .Some(dur_raw) => parse_ttml_time_ms(dur_raw, "TTML dur")?,
+            .None => DEFAULT_TIMEDTEXT_DURATION_MS,
+        },
+    }
+    if timed_out_of_range(start_ms, duration_ms) {
+        fail fetch_error(.InvalidTiming, "TTML timing exceeds supported range")
+    }
+    (start_ms, duration_ms)
+}
+
+priv fn parse_ttml_transcript(body: str) -> Vec<TranscriptSegment> fails { TranscriptFetchError } {
+    let content = strip_utf8_bom(body)
+    let segments: Vec<TranscriptSegment> = []
+    let stack: Vec<str> = []
+    let seen_root = false
+    let root_closed = false
+    let head_level: Option<u64> = .None
+    let capture_level: Option<u64> = .None
+    let capture_attrs: Vec<(str, str)> = []
+    let capture_text = std.bytes.Bytes.with_capacity(256)
+    let i: u64 = 0
+    while i < content.len() {
+        let b = content.byte(i)
+        if b != '<' {
+            let end = find_xml_from(content, "<", i) ?? content.len()
+            let raw = content[i..end]
+            if capture_level is .Some(_) {
+                let decoded = xml_entities(raw)?
+                if decoded.len() > MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES - capture_text.len() {
+                    fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+                }
+                capture_text.push_str(decoded)
+            } else if head_level.is_none() {
+                if normalize_text(raw, MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES, "transcript text")?.len() > 0 {
+                    fail fetch_error(.InvalidPayload, "unexpected text outside TTML elements")
+                }
+            }
+            i = end
+            continue
+        }
+        if i + 1 >= content.len() {
+            fail fetch_error(.InvalidPayload, "truncated TTML transcript")
+        }
+        let next = content.byte(i + 1)
+        if next == '?' {
+            let close = find_xml_from(content, "?>", i + 2) ?? content.len()
+            if close + 1 >= content.len() {
+                fail fetch_error(.InvalidPayload, "unterminated XML processing instruction")
+            }
+            i = close + 2
+            continue
+        }
+        if next == '!' {
+            if i + 3 < content.len() && content.byte(i + 2) == '-' && content.byte(i + 3) == '-' {
+                let close = find_xml_from(content, "-->", i + 4) ?? content.len()
+                if close + 2 >= content.len() {
+                    fail fetch_error(.InvalidPayload, "unterminated XML comment")
+                }
+                i = close + 3
+                continue
+            }
+            if i + 8 < content.len() && content[i + 2..i + 9] == "[CDATA[" {
+                let close = find_xml_from(content, "]]>", i + 9) ?? content.len()
+                if close + 2 >= content.len() {
+                    fail fetch_error(.InvalidPayload, "unterminated XML CDATA section")
+                }
+                if capture_level is .Some(_) {
+                    let raw = content[i + 9..close]
+                    if raw.len() > MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES - capture_text.len() {
+                        fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+                    }
+                    capture_text.push_str(raw)
+                }
+                i = close + 3
+                continue
+            }
+            fail fetch_error(.InvalidPayload, "unsupported XML declaration")
+        }
+        if next == '/' {
+            if stack.is_empty() {
+                fail fetch_error(.InvalidPayload, "unexpected XML closing tag")
+            }
+            let (close_name, after) = parse_xml_close_tag(content, i + 2)?
+            let open_name = stack[stack.len() - 1]
+            if open_name != close_name {
+                fail fetch_error(.InvalidPayload, "mismatched XML closing tag")
+            }
+            let level = stack.len()
+            match capture_level {
+                .Some(captured_level) => {
+                    if captured_level == level {
+                        let (start_ms, duration_ms) = ttml_timing(capture_attrs)?
+                        let raw_text = capture_text.to_str() ?? ""
+                        push_segment(mut segments, start_ms, duration_ms, raw_text)?
+                        capture_level = .None
+                        capture_attrs = []
+                        capture_text.clear()
+                    }
+                },
+                .None => {},
+            }
+            match head_level {
+                .Some(hlevel) => {
+                    if hlevel == level {
+                        head_level = .None
+                    }
+                },
+                .None => {},
+            }
+            stack = stack.slice(0, stack.len() - 1)
+            if stack.is_empty() {
+                root_closed = true
+            }
+            i = after
+            continue
+        }
+        if stack.is_empty() && root_closed {
+            fail fetch_error(.InvalidPayload, "unexpected content after TTML root")
+        }
+        let tag = parse_xml_open_tag(content, i + 1)?
+        let local = xml_local_name(tag.name)
+        if stack.is_empty() {
+            if seen_root {
+                fail fetch_error(.InvalidPayload, "TTML transcript must have one root element")
+            }
+            if local != "tt" {
+                fail fetch_error(.InvalidPayload, "unexpected TTML root element")
+            }
+            seen_root = true
+            if tag.self_closing {
+                root_closed = true
+            } else {
+                stack.push(tag.name)
+            }
+            i = tag.next
+            continue
+        }
+        if head_level.is_none() && local == "head" && !tag.self_closing {
+            head_level = .Some(stack.len() + 1)
+        } else if capture_level is .Some(_) && local == "br" {
+            if capture_text.len() >= MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES {
+                fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+            }
+            capture_text.push_byte(' ')
+        } else if head_level.is_none() && capture_level.is_none() && local == "p" {
+            if tag.self_closing {
+                let (start_ms, duration_ms) = ttml_timing(tag.attrs)?
+                push_segment(mut segments, start_ms, duration_ms, "")?
+            } else {
+                capture_level = .Some(stack.len() + 1)
+                capture_attrs = tag.attrs
+                capture_text.clear()
+            }
+        }
+        if !tag.self_closing {
+            if stack.len() >= MAX_XML_DEPTH {
+                fail fetch_error(.InvalidPayload, "TTML transcript exceeds ${MAX_XML_DEPTH} nesting levels")
+            }
+            stack.push(tag.name)
+        }
+        i = tag.next
+    }
+    if !seen_root {
+        fail fetch_error(.InvalidPayload, "TTML transcript has no root element")
+    }
+    if !stack.is_empty() || !root_closed {
+        fail fetch_error(.InvalidPayload, "unterminated TTML transcript")
+    }
+    if capture_level is .Some(_) {
+        fail fetch_error(.InvalidPayload, "unterminated TTML p element")
+    }
+    segments
+}
+
+priv fn next_line_span(text: str, pos: u64) -> (u64, u64, u64) {
+    let start = pos
+    let i = pos
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\n' {
+            return (start, i, i + 1)
+        }
+        if b == '\r' {
+            let next = if i + 1 < text.len() && text.byte(i + 1) == '\n' {
+                i + 2
+            } else {
+                i + 1
+            }
+            return (start, i, next)
+        }
+        i += 1
+    }
+    (start, text.len(), text.len())
+}
+
+priv fn is_vtt_skip_block(first_line: str) -> bool {
+    let trimmed = first_line.trim()
+    if trimmed == "NOTE" || trimmed.starts_with("NOTE ") || trimmed.starts_with("NOTE\t") {
+        return true
+    }
+    if trimmed == "STYLE" || trimmed.starts_with("STYLE ") || trimmed.starts_with("STYLE\t") {
+        return true
+    }
+    if trimmed == "REGION" || trimmed.starts_with("REGION ") || trimmed.starts_with("REGION\t") {
+        return true
+    }
+    false
+}
+
+priv fn parse_vtt_time_ms(raw: str, label: str) -> u64 fails { TranscriptFetchError } {
+    parse_clock_time_ms(raw, true, 3, label)?
+}
+
+priv fn parse_vtt_timing_line(line: str) -> (u64, u64) fails { TranscriptFetchError } {
+    let arrow = line.find("-->") ?? line.len()
+    if arrow >= line.len() {
+        fail fetch_error(.InvalidTiming, "WebVTT cue timing line is missing '-->'")
+    }
+    let start_raw = line[..arrow].trim()
+    let after = line[arrow + 3..line.len()].trim()
+    let end_len: u64 = 0
+    while end_len < after.len() && !is_space_byte(after.byte(end_len)) {
+        end_len += 1
+    }
+    let end_raw = after[..end_len]
+    let start_ms = parse_vtt_time_ms(start_raw, "WebVTT cue start")?
+    let end_ms = parse_vtt_time_ms(end_raw, "WebVTT cue end")?
+    if end_ms < start_ms {
+        fail fetch_error(.InvalidTiming, "WebVTT cue end precedes start")
+    }
+    let duration_ms = end_ms - start_ms
+    if timed_out_of_range(start_ms, duration_ms) {
+        fail fetch_error(.InvalidTiming, "WebVTT cue timing exceeds supported range")
+    }
+    (start_ms, duration_ms)
+}
+
+priv fn is_vtt_br_tag(tag_inner: str) -> bool {
+    let trimmed = tag_inner.trim()
+    if trimmed.len() == 2 {
+        return ascii_lower_byte(trimmed.byte(0)) == 'b' && ascii_lower_byte(trimmed.byte(1)) == 'r'
+    }
+    if trimmed.len() == 3 {
+        return ascii_lower_byte(trimmed.byte(0)) == 'b'
+            && ascii_lower_byte(trimmed.byte(1)) == 'r'
+            && trimmed.byte(2) == '/'
+    }
+    false
+}
+
+priv fn strip_vtt_tags_and_decode(raw: str) -> str fails { TranscriptFetchError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let lt = find_xml_from(raw, "<", i) ?? raw.len()
+        if lt > i {
+            let chunk = raw[i..lt]
+            let decoded = xml_entities_mode(chunk, true)?
+            if decoded.len() > MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES - out.len() {
+                fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+            }
+            out.push_str(decoded)
+        }
+        if lt >= raw.len() {
+            break
+        }
+        let search_limit = if lt + 1 + MAX_VTT_TAG_BYTES < raw.len() {
+            lt + 1 + MAX_VTT_TAG_BYTES
+        } else {
+            raw.len()
+        }
+        let close = search_limit
+        let j = lt + 1
+        while j < search_limit {
+            if raw.byte(j) == '>' {
+                close = j
+                break
+            }
+            j += 1
+        }
+        if close >= search_limit {
+            fail fetch_error(.InvalidPayload, "unterminated WebVTT inline tag")
+        }
+        let inner = raw[lt + 1..close]
+        if is_vtt_br_tag(inner) {
+            if out.len() >= MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES {
+                fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+            }
+            out.push_byte(' ')
+        }
+        i = close + 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_vtt_transcript(body: str) -> Vec<TranscriptSegment> fails { TranscriptFetchError } {
+    let content = strip_utf8_bom(body)
+    if content.is_empty() {
+        fail fetch_error(.InvalidPayload, "WebVTT payload is empty")
+    }
+    let (hstart, hend, pos) = next_line_span(content, 0)
+    let header_line = content[hstart..hend]
+    if !starts_with_vtt_header(header_line) {
+        fail fetch_error(.InvalidPayload, "WebVTT payload must start with WEBVTT header")
+    }
+    // Skip header metadata lines until the first blank line.
+    while pos < content.len() {
+        let (ls, le, next_pos) = next_line_span(content, pos)
+        pos = next_pos
+        if content[ls..le].is_empty() {
+            break
+        }
+    }
+    let segments: Vec<TranscriptSegment> = []
+    let blocks: u64 = 0
+    while pos < content.len() {
+        // Skip blank lines between blocks.
+        let (ls, le, next_pos) = next_line_span(content, pos)
+        if content[ls..le].is_empty() {
+            pos = next_pos
+            continue
+        }
+        blocks += 1
+        if blocks > MAX_VTT_BLOCKS {
+            fail fetch_error(.TooManySegments, "WebVTT exceeds ${MAX_VTT_BLOCKS} blocks")
+        }
+        let first_line = content[ls..le]
+        let skip = is_vtt_skip_block(first_line)
+        let line_idx: u64 = 0
+        let has_timing = false
+        let start_ms: u64 = 0
+        let duration_ms: u64 = 0
+        let cue_buf = std.bytes.Bytes.with_capacity(128)
+        let cur_start = ls
+        let cur_end = le
+        pos = next_pos
+        while true {
+            if !skip {
+                let line = content[cur_start..cur_end]
+                if !has_timing {
+                    if line.contains("-->") {
+                        let (s, d) = parse_vtt_timing_line(line)?
+                        start_ms = s
+                        duration_ms = d
+                        has_timing = true
+                    } else if line_idx >= 1 {
+                        fail fetch_error(.InvalidPayload, "malformed WebVTT cue block")
+                    }
+                } else {
+                    if cue_buf.len() > 0 {
+                        if cue_buf.len() >= MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES {
+                            fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+                        }
+                        cue_buf.push_byte('\n')
+                    }
+                    if line.len() > MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES - cue_buf.len() {
+                        fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+                    }
+                    cue_buf.push_str(line)
+                }
+            }
+            line_idx += 1
+            if pos >= content.len() {
+                break
+            }
+            let (ns, ne, npos) = next_line_span(content, pos)
+            if content[ns..ne].is_empty() {
+                pos = npos
+                break
+            }
+            cur_start = ns
+            cur_end = ne
+            pos = npos
+        }
+        if skip {
+            continue
+        }
+        if !has_timing {
+            fail fetch_error(.InvalidPayload, "malformed WebVTT cue block")
+        }
+        let raw_cue = cue_buf.to_str() ?? ""
+        let cleaned = strip_vtt_tags_and_decode(raw_cue)?
+        push_segment(mut segments, start_ms, duration_ms, cleaned)?
+    }
+    segments
+}
+
 pub fn parse_transcript_payload(
     body: str,
     format: TranscriptFormat,
@@ -1179,8 +1841,8 @@ pub fn parse_transcript_payload(
         .Srv1 => parse_xml_transcript(body, format)?,
         .Srv2 => parse_xml_transcript(body, format)?,
         .Srv3 => parse_xml_transcript(body, format)?,
-        .Ttml => fail fetch_error(.UnsupportedFormat, "TTML transcript payloads are not supported yet"),
-        .Vtt => fail fetch_error(.UnsupportedFormat, "WebVTT transcript payloads are not supported yet"),
+        .Ttml => parse_ttml_transcript(body)?,
+        .Vtt => parse_vtt_transcript(body)?,
         .Unknown => fail fetch_error(.UnsupportedFormat, "transcript payload format is unknown"),
     }
     combine_segments(raw)
