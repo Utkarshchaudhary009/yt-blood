@@ -44,10 +44,14 @@ echo "Downloading ${ARCHIVE} (${VERSION})..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
+checksum_line="$(awk -v f="$ARCHIVE" 'NF == 2 && length($1) == 64 && $2 == f { print; n++ } END { if (n != 1) exit 1 }' "${TMP_DIR}/SHA256SUMS.txt")" || {
+  echo "error: missing or ambiguous SHA-256 entry for ${ARCHIVE} in SHA256SUMS.txt" >&2
+  exit 1
+}
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "$TMP_DIR" && grep "  ${ARCHIVE}\$" SHA256SUMS.txt | sha256sum -c -)
+  (cd "$TMP_DIR" && printf '%s\n' "$checksum_line" | sha256sum -c -)
 elif command -v shasum >/dev/null 2>&1; then
-  (cd "$TMP_DIR" && grep "  ${ARCHIVE}\$" SHA256SUMS.txt | shasum -a 256 -c -)
+  (cd "$TMP_DIR" && printf '%s\n' "$checksum_line" | shasum -a 256 -c -)
 else
   echo "error: need sha256sum or shasum to verify download checksum" >&2
   exit 1

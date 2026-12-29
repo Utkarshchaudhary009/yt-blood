@@ -24,21 +24,40 @@ Every `v*` tag publishes a versioned release.
 
 ## Install
 
-### macOS & Linux (one-line installer)
+### macOS & Linux
+
+Download, inspect, and run the installer (which verifies the release archive
+against `SHA256SUMS.txt` before installing):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Utkarshchaudhary009/yt-blood/main/scripts/install.sh | sh
+curl -fsSLO https://raw.githubusercontent.com/Utkarshchaudhary009/yt-blood/main/scripts/install.sh
+less install.sh   # optional: review before running
+sh install.sh
 ```
 
 Pin a version or target directory with `YT_BLOOD_VERSION=v0.1.0` and
-`YT_BLOOD_INSTALL_DIR=/usr/local/bin`.
+`YT_BLOOD_INSTALL_DIR=/usr/local/bin`. Or download the archive for your OS from
+the Download buttons above and verify it directly against `SHA256SUMS.txt`:
+
+```sh
+# Linux
+entry="$(awk 'NF == 2 && $2 == "yt-blood-linux-x86_64.tar.gz" { print; n++ } END { exit n != 1 }' SHA256SUMS.txt)" && printf '%s\n' "$entry" | sha256sum -c -
+# macOS
+entry="$(awk 'NF == 2 && $2 == "yt-blood-macos-arm64.tar.gz" { print; n++ } END { exit n != 1 }' SHA256SUMS.txt)" && printf '%s\n' "$entry" | shasum -a 256 -c -
+```
 
 ### Windows (PowerShell)
 
 ```powershell
-$url = "https://github.com/Utkarshchaudhary009/yt-blood/releases/download/nightly/yt-blood-windows-x86_64.zip"
-Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\yt-blood.zip"
-Expand-Archive -Path "$env:TEMP\yt-blood.zip" -DestinationPath "$env:LOCALAPPDATA\yt-blood" -Force
+$base = "https://github.com/Utkarshchaudhary009/yt-blood/releases/download/nightly"
+$zip = "yt-blood-windows-x86_64.zip"
+Invoke-WebRequest -Uri "$base/$zip" -OutFile "$env:TEMP\$zip"
+Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile "$env:TEMP\SHA256SUMS.txt"
+$expected = ((Get-Content "$env:TEMP\SHA256SUMS.txt" | Where-Object { $_ -match "  $([regex]::Escape($zip))$" }) -split '\s+')[0]
+if (-not $expected) { throw "Missing SHA-256 entry for $zip" }
+$actual = (Get-FileHash "$env:TEMP\$zip" -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $expected.ToLower()) { throw "SHA-256 mismatch: expected $expected, got $actual" }
+Expand-Archive -Path "$env:TEMP\$zip" -DestinationPath "$env:LOCALAPPDATA\yt-blood" -Force
 & "$env:LOCALAPPDATA\yt-blood\yt-blood-windows-x86_64\yt-blood.exe" --version
 ```
 
