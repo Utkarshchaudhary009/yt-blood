@@ -72,6 +72,13 @@ pub struct Options {
     pub list_subs: bool
     pub list_tracks: bool
     pub search_limit: Option<u64>
+    pub max_pages: Option<u64>
+    pub search_sort: Option<str>
+    pub search_type: Option<str>
+    pub search_date: Option<str>
+    pub search_duration: Option<str>
+    pub video_crf: Option<u64>
+    pub video_preset: Option<str>
     pub download_archive: Option<str>
     pub print_templates: Vec<str>
     pub extractor_args: Vec<str>
@@ -261,6 +268,13 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let date_after: Option<str> = .None
     let date_before: Option<str> = .None
     let batch_files: Vec<str> = []
+    let max_pages: Option<u64> = .None
+    let search_sort: Option<str> = .None
+    let search_type: Option<str> = .None
+    let search_date: Option<str> = .None
+    let search_duration: Option<str> = .None
+    let video_crf: Option<u64> = .None
+    let video_preset: Option<str> = .None
     let update = false
     let targets: Vec<str> = []
     let saw_command = false
@@ -930,6 +944,58 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 search_limit = .Some(parse_u64_value(name, value)?)
                 continue
             }
+            if name == "--max-pages" {
+                let mp = parse_u64_value(name, value)?
+                if mp == 0 || mp > 100 {
+                    fail parse_error(.InvalidValue, "option --max-pages must be between 1 and 100")
+                }
+                max_pages = .Some(mp)
+                continue
+            }
+            if name == "--search-sort" {
+                if app.youtube.parse_search_sort(value).is_none() {
+                    fail parse_error(.InvalidValue, "option --search-sort must be relevance, date, views, or rating")
+                }
+                search_sort = .Some(value.trim().clone())
+                continue
+            }
+            if name == "--search-type" {
+                if app.youtube.parse_search_type(value).is_none() {
+                    fail parse_error(.InvalidValue, "option --search-type must be video, channel, playlist, or shorts")
+                }
+                search_type = .Some(value.trim().clone())
+                continue
+            }
+            if name == "--search-date" {
+                if app.youtube.parse_search_date(value).is_none() {
+                    fail parse_error(.InvalidValue, "option --search-date must be hour, today, week, month, or year")
+                }
+                search_date = .Some(value.trim().clone())
+                continue
+            }
+            if name == "--search-duration" {
+                if app.youtube.parse_search_duration(value).is_none() {
+                    fail parse_error(.InvalidValue, "option --search-duration must be short, medium, or long")
+                }
+                search_duration = .Some(value.trim().clone())
+                continue
+            }
+            if name == "--video-crf" {
+                let crf = parse_u64_value(name, value)?
+                if crf > 51 {
+                    fail parse_error(.InvalidValue, "option --video-crf must be between 0 and 51")
+                }
+                video_crf = .Some(crf)
+                continue
+            }
+            if name == "--video-preset" {
+                let vp = value.trim().clone()
+                if !app.media.is_valid_video_preset(vp) {
+                    fail parse_error(.InvalidValue, "option --video-preset must be one of: ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow, placebo")
+                }
+                video_preset = .Some(vp)
+                continue
+            }
             if name == "-a" || name == "--batch-file" {
                 batch_files.push(value)
                 continue
@@ -1008,6 +1074,13 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         list_subs,
         list_tracks,
         search_limit,
+        max_pages,
+        search_sort,
+        search_type,
+        search_date,
+        search_duration,
+        video_crf,
+        video_preset,
         download_archive,
         print_templates,
         extractor_args,

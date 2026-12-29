@@ -1019,6 +1019,83 @@ priv fn feed_parse_lockup(v: std.json.Value) -> Option<YoutubeFeedEntry> fails {
     })
 }
 
+priv fn feed_parse_shorts_lockup(v: std.json.Value) -> Option<YoutubeFeedEntry> fails { YoutubeError } {
+    let raw_id: Option<str> = match field3(v, "onTap", "innertubeCommand", "reelWatchEndpoint") {
+        .Some(ep) => json_str_opt(field(ep, "videoId")),
+        .None => Option<str>.None,
+    }
+    let id = match raw_id {
+        .Some(value) => value,
+        .None => match json_str_opt(field(v, "entityId")) {
+            .Some(eid) => {
+                if eid.starts_with("shorts-shelf-item-") {
+                    eid[18..].clone()
+                } else {
+                    return .None
+                }
+            },
+            .None => return .None,
+        },
+    }
+    if id.is_empty() {
+        return .None
+    }
+    check_len(id, MAX_ID_BYTES, "feed entry id")?
+    let om = match field(v, "overlayMetadata") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let title = match text_content(field(om, "primaryText")) {
+        .Some(value) => value,
+        .None => match json_str_opt(field(v, "accessibilityText")) {
+            .Some(value) => value,
+            .None => id.clone(),
+        },
+    }
+    check_len(title, MAX_TITLE_BYTES, "feed entry title")?
+    let view_text: Option<str> = match text_content(field(om, "secondaryText")) {
+        .Some(value) => .Some(value),
+        .None => match field2(om, "secondRow", "metadataParts") {
+            .Some(.List { items }) => {
+                if items.len() == 0 {
+                    Option<str>.None
+                } else {
+                    text_content(field(items[0], "text"))
+                }
+            },
+            _ => Option<str>.None,
+        },
+    }
+    let view_count: Option<u64> = match view_text {
+        .Some(value) => parse_count_text(value),
+        .None => Option<u64>.None,
+    }
+    let thumbnails: Vec<YoutubeThumbnail> = match field3(v, "thumbnailViewModel", "thumbnailViewModel", "image") {
+        .Some(image) => parse_thumbnails(field(image, "sources"))?,
+        .None => match field3(v, "onTap", "innertubeCommand", "reelWatchEndpoint") {
+            .Some(ep) => match field(ep, "thumbnail") {
+                .Some(tn) => parse_thumbnails(field(tn, "thumbnails"))?,
+                .None => [],
+            },
+            .None => [],
+        },
+    }
+    Option<YoutubeFeedEntry>.Some(YoutubeFeedEntry {
+        id,
+        title,
+        kind: FeedEntryKind.Video,
+        uploader: Option<str>.None,
+        channel_id: Option<str>.None,
+        description: Option<str>.None,
+        duration: Option<u64>.None,
+        view_count,
+        subscriber_count: Option<u64>.None,
+        video_count: Option<u64>.None,
+        scheduled_start: Option<u64>.None,
+        thumbnails,
+    })
+}
+
 priv fn feed_is_renderer_key(key: str) -> bool {
     if key == "videoRenderer" {
         return true
@@ -1029,10 +1106,16 @@ priv fn feed_is_renderer_key(key: str) -> bool {
     if key == "reelItemRenderer" {
         return true
     }
+    if key == "shortsLockupViewModel" {
+        return true
+    }
     if key == "channelRenderer" {
         return true
     }
     if key == "playlistRenderer" {
+        return true
+    }
+    if key == "gridPlaylistRenderer" {
         return true
     }
     if key == "playlistVideoRenderer" {
@@ -1048,10 +1131,13 @@ priv fn feed_parse_renderer(key: str, node: std.json.Value) -> Option<YoutubeFee
     if key == "reelItemRenderer" {
         return feed_parse_reel_renderer(node)?
     }
+    if key == "shortsLockupViewModel" {
+        return feed_parse_shorts_lockup(node)?
+    }
     if key == "channelRenderer" {
         return feed_parse_channel_renderer(node)?
     }
-    if key == "playlistRenderer" {
+    if key == "playlistRenderer" || key == "gridPlaylistRenderer" {
         return feed_parse_playlist_renderer(node)?
     }
     if key == "playlistVideoRenderer" {
@@ -1474,4 +1560,296 @@ pub fn parse_channel_response(text: str) -> YoutubeChannelPage fails { YoutubeEr
         thumbnails,
         page,
     }
+}
+
+priv fn tab_title_matches(title: str, tab_name: str) -> bool {
+    let lt = ascii_lower(trim_owned(title))
+    let ln = ascii_lower(trim_owned(tab_name))
+    if lt == ln {
+        return true
+    }
+    if ln == "featured" && lt == "home" {
+        return true
+    }
+    if ln == "streams" && lt == "live" {
+        return true
+    }
+    false
+}
+
+pub fn find_channel_tab_params(body: str, tab_name: str) -> Option<str> {
+    if body.len() > MAX_FEED_BYTES {
+        return Option<str>.None
+    }
+    let root = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => return Option<str>.None,
+    }
+    let tabs_opt: Option<std.json.Value> = match field3(root, "contents", "twoColumnBrowseResultsRenderer", "tabs") {
+        .Some(v) => .Some(v),
+        .None => field3(root, "contents", "singleColumnBrowseResultsRenderer", "tabs"),
+    }
+    let tabs = match tabs_opt {
+        .Some(.List { items }) => items,
+        _ => return Option<str>.None,
+    }
+    let wanted = ascii_lower(trim_owned(tab_name))
+    let suffix = "/${wanted}"
+    let i: u64 = 0
+    while i < tabs.len() {
+        if field(tabs[i], "tabRenderer") is .Some(tr) {
+            let ep_opt = field(tr, "endpoint")
+            let url_match = match ep_opt {
+                .Some(ep) => match json_str_opt(field3(ep, "commandMetadata", "webCommandMetadata", "url")) {
+                    .Some(u) => ascii_lower(u).ends_with(suffix),
+                    .None => false,
+                },
+                .None => false,
+            }
+            let title_match = match json_str_opt(field(tr, "title")) {
+                .Some(t) => tab_title_matches(t, wanted),
+                .None => false,
+            }
+            if url_match || title_match {
+                match ep_opt {
+                    .Some(ep) => match json_str_opt(field2(ep, "browseEndpoint", "params")) {
+                        .Some(p) => {
+                            if !p.is_empty() {
+                                return Option<str>.Some(p)
+                            }
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+        }
+        i += 1
+    }
+    Option<str>.None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchSort {
+    Relevance
+    Rating
+    Date
+    Views
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchType {
+    Video
+    Channel
+    Playlist
+    Shorts
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchDate {
+    Hour
+    Today
+    Week
+    Month
+    Year
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchDuration {
+    Short
+    Medium
+    Long
+}
+
+pub fn parse_search_sort(raw: str) -> Option<SearchSort> {
+    let v = ascii_lower(trim_owned(raw))
+    if v == "relevance" {
+        return .Some(.Relevance)
+    }
+    if v == "rating" {
+        return .Some(.Rating)
+    }
+    if v == "date" || v == "upload_date" || v == "newest" {
+        return .Some(.Date)
+    }
+    if v == "views" || v == "view_count" {
+        return .Some(.Views)
+    }
+    .None
+}
+
+pub fn parse_search_type(raw: str) -> Option<SearchType> {
+    let v = ascii_lower(trim_owned(raw))
+    if v == "video" || v == "videos" {
+        return .Some(.Video)
+    }
+    if v == "channel" || v == "channels" {
+        return .Some(.Channel)
+    }
+    if v == "playlist" || v == "playlists" {
+        return .Some(.Playlist)
+    }
+    if v == "short" || v == "shorts" {
+        return .Some(.Shorts)
+    }
+    .None
+}
+
+pub fn parse_search_date(raw: str) -> Option<SearchDate> {
+    let v = ascii_lower(trim_owned(raw))
+    if v == "hour" {
+        return .Some(.Hour)
+    }
+    if v == "today" || v == "day" {
+        return .Some(.Today)
+    }
+    if v == "week" {
+        return .Some(.Week)
+    }
+    if v == "month" {
+        return .Some(.Month)
+    }
+    if v == "year" {
+        return .Some(.Year)
+    }
+    .None
+}
+
+pub fn parse_search_duration(raw: str) -> Option<SearchDuration> {
+    let v = ascii_lower(trim_owned(raw))
+    if v == "short" {
+        return .Some(.Short)
+    }
+    if v == "medium" {
+        return .Some(.Medium)
+    }
+    if v == "long" {
+        return .Some(.Long)
+    }
+    .None
+}
+
+priv fn base64_encode_bytes(data: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < data.len() {
+        let b0 = data[i].to_u64()
+        let has1 = i + 1 < data.len()
+        let has2 = i + 2 < data.len()
+        let b1: u64 = if has1 { data[i + 1].to_u64() } else { 0 }
+        let b2: u64 = if has2 { data[i + 2].to_u64() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(alphabet.byte((triple >> 18) & 63))
+        out.push_byte(alphabet.byte((triple >> 12) & 63))
+        if has1 {
+            out.push_byte(alphabet.byte((triple >> 6) & 63))
+        } else {
+            out.push_byte('=')
+        }
+        if has2 {
+            out.push_byte(alphabet.byte(triple & 63))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+pub fn encode_search_params(
+    sort: Option<SearchSort>,
+    entry_type: Option<SearchType>,
+    upload_date: Option<SearchDate>,
+    duration: Option<SearchDuration>,
+) -> Option<str> {
+    let filter_bytes: Vec<u8> = []
+    match upload_date {
+        .Some(.Hour) => {
+            filter_bytes.push(0x08)
+            filter_bytes.push(0x01)
+        },
+        .Some(.Today) => {
+            filter_bytes.push(0x08)
+            filter_bytes.push(0x02)
+        },
+        .Some(.Week) => {
+            filter_bytes.push(0x08)
+            filter_bytes.push(0x03)
+        },
+        .Some(.Month) => {
+            filter_bytes.push(0x08)
+            filter_bytes.push(0x04)
+        },
+        .Some(.Year) => {
+            filter_bytes.push(0x08)
+            filter_bytes.push(0x05)
+        },
+        .None => {},
+    }
+    match entry_type {
+        .Some(.Video) => {
+            filter_bytes.push(0x10)
+            filter_bytes.push(0x01)
+        },
+        .Some(.Channel) => {
+            filter_bytes.push(0x10)
+            filter_bytes.push(0x02)
+        },
+        .Some(.Playlist) => {
+            filter_bytes.push(0x10)
+            filter_bytes.push(0x03)
+        },
+        .Some(.Shorts) => {
+            filter_bytes.push(0x10)
+            filter_bytes.push(0x09)
+        },
+        .None => {},
+    }
+    match duration {
+        .Some(.Short) => {
+            filter_bytes.push(0x18)
+            filter_bytes.push(0x01)
+        },
+        .Some(.Long) => {
+            filter_bytes.push(0x18)
+            filter_bytes.push(0x02)
+        },
+        .Some(.Medium) => {
+            filter_bytes.push(0x18)
+            filter_bytes.push(0x03)
+        },
+        .None => {},
+    }
+    let proto: Vec<u8> = []
+    match sort {
+        .Some(.Rating) => {
+            proto.push(0x08)
+            proto.push(0x01)
+        },
+        .Some(.Date) => {
+            proto.push(0x08)
+            proto.push(0x02)
+        },
+        .Some(.Views) => {
+            proto.push(0x08)
+            proto.push(0x03)
+        },
+        .Some(.Relevance) => {},
+        .None => {},
+    }
+    if !filter_bytes.is_empty() {
+        proto.push(0x12)
+        proto.push(filter_bytes.len().to_u8())
+        let fi: u64 = 0
+        while fi < filter_bytes.len() {
+            proto.push(filter_bytes[fi])
+            fi += 1
+        }
+    }
+    if proto.is_empty() {
+        return .None
+    }
+    .Some(base64_encode_bytes(proto))
 }

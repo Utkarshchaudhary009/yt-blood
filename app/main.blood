@@ -116,6 +116,8 @@ priv fn capabilities_report() -> CapabilityReport {
             "--audio-quality",
             "--remux-video",
             "--recode-video",
+            "--video-crf",
+            "--video-preset",
             "--merge-output-format",
             "--ffmpeg-location",
             "-c",
@@ -135,6 +137,11 @@ priv fn capabilities_report() -> CapabilityReport {
             "--list",
             "--no-list",
             "--limit",
+            "--max-pages",
+            "--search-sort",
+            "--search-type",
+            "--search-date",
+            "--search-duration",
             "--download-archive",
             "-H",
             "--header",
@@ -493,6 +500,11 @@ Options:
       --version              Show version
       --json, --no-json      Emit deterministic JSON envelope (schema_version 1)
       --limit N              Maximum number of results (1-100, default 20)
+      --max-pages N          Maximum pagination pages (1-100, default 10)
+      --search-sort SORT     Sort order: relevance, date, views, rating
+      --search-type TYPE     Filter type: video, channel, playlist, shorts
+      --search-date DATE     Upload window: hour, today, week, month, year
+      --search-duration DUR  Duration filter: short, medium, long
       --timeout SECONDS      Connect/read timeout in seconds (default 30)
       --max-redirects N      Redirect limit (default 10)
       --max-filesize BYTES   Cap search response body size
@@ -507,8 +519,8 @@ Streams and exit codes:
   exit codes      0 success, 1 runtime or network/extraction failure, 2 usage/configuration error, 101 internal error
 
 Current limits:
-  Returns the first page of live YouTube search results (requires curl on PATH).
-  Search filters, sorting, and multi-page continuation traversal are planned.
+  Supports Innertube search filters, sorting, and continuation pagination
+  up to --max-pages (capped at 100). Requires curl on PATH.
   See README parity gaps.
 "#
 }
@@ -1152,6 +1164,28 @@ pub fn run_with_live_batch(
                     } catch {
                         e => return emit_error(e, opts.json),
                     }
+                    if opts.flat_playlist {
+                        let pl_data = app.live.search_data_to_playlist_flat(data)
+                        if !print_specs.is_empty() {
+                            let lines = try {
+                                app.live.format_playlist_flat_prints(pl_data, print_specs)?
+                            } catch {
+                                e => return emit_error(e, opts.json),
+                            }
+                            let buf = std.bytes.Bytes.with_capacity(lines.len() * 64)
+                            let li: u64 = 0
+                            while li < lines.len() {
+                                buf.push_str(lines[li])
+                                buf.push_byte('\n')
+                                li += 1
+                            }
+                            return write_stdout(buf.to_str() ?? "")
+                        }
+                        if opts.json || opts.dump_json {
+                            return write_stdout(app.live.format_playlist_json(move pl_data))
+                        }
+                        return write_stdout(app.live.format_playlist_human(pl_data))
+                    }
                     if opts.json {
                         return write_stdout(app.live.format_search_json(move data))
                     }
@@ -1167,13 +1201,25 @@ pub fn run_with_live_batch(
                         return usage_error("options --list-formats and --list-subs accept one video URL or ID; use --flat-playlist to inspect playlists", opts.json)
                     }
                     let pl_data = try {
-                        app.live.fetch_youtube_playlist(targets[0], opts, send)?
+                        app.live.fetch_youtube_playlist_live(targets[0], opts, send)?
                     } catch {
                         e => return emit_error(e, opts.json),
                     }
                     if opts.flat_playlist {
                         if !print_specs.is_empty() {
-                            return usage_error("option -O/--print cannot be combined with --flat-playlist", opts.json)
+                            let lines = try {
+                                app.live.format_playlist_flat_prints(pl_data, print_specs)?
+                            } catch {
+                                e => return emit_error(e, opts.json),
+                            }
+                            let buf = std.bytes.Bytes.with_capacity(lines.len() * 64)
+                            let li: u64 = 0
+                            while li < lines.len() {
+                                buf.push_str(lines[li])
+                                buf.push_byte('\n')
+                                li += 1
+                            }
+                            return write_stdout(buf.to_str() ?? "")
                         }
                         if opts.json || opts.dump_json {
                             return write_stdout(app.live.format_playlist_json(move pl_data))
@@ -1181,7 +1227,8 @@ pub fn run_with_live_batch(
                         return write_stdout(app.live.format_playlist_human(pl_data))
                     }
                     if pl_data.truncated && !opts.quiet && !opts.json {
-                        std.sys.Stdio.eprintln("warning: playlist truncated at ${app.live.MAX_PLAYLIST_PAGES} pages (${pl_data.total_count} entries fetched)")
+                        let mp = app.live.effective_playlist_max_pages(opts)
+                        std.sys.Stdio.eprintln("warning: playlist truncated at ${mp} pages (${pl_data.total_count} entries fetched)")
                     }
                     if opts.dump_json || !print_specs.is_empty() {
                         let pl_ids: Vec<str> = []
@@ -1400,22 +1447,7 @@ pub fn run_with_live_batch(
                 vi += 1
             }
             if opts.flat_playlist {
-                if !print_specs.is_empty() {
-                    return usage_error("option -O/--print cannot be combined with --flat-playlist", opts.json)
-                }
-                let si: u64 = 0
-                while si < targets.len() {
-                    let ps = try {
-                        app.live.parse_ytsearch_spec(targets[si])?
-                    } catch {
-                        e => return emit_error(e, opts.json),
-                    }
-                    if ps.is_some() {
-                        return usage_error("cannot combine --flat-playlist with ytsearch target", opts.json)
-                    }
-                    si += 1
-                }
-                return run_flat_playlist_targets(targets, opts, send)
+                return run_flat_playlist_targets(targets, opts, print_specs, send)
             }
             if opts.dump_json || !print_specs.is_empty() {
                 return run_inspect_targets(targets, opts, print_specs, send, use_send_batch, send_batch)
@@ -1522,8 +1554,9 @@ pub fn run_with_live_batch(
 priv fn run_flat_playlist_targets(
     targets: Vec<str>,
     opts: app.options.Options,
+    print_specs: Vec<app.info.PrintSpec>,
     send: app.live.TransportRequest -> app.http.ExchangeResult,
-) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let items: Vec<app.live.PlaylistBatchItem> = []
     let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
     let succeeded: u64 = 0
@@ -1531,71 +1564,107 @@ priv fn run_flat_playlist_targets(
     let ti: u64 = 0
     while ti < targets.len() {
         let tgt = targets[ti].clone()
-        let norm_res: std.Result<app.targets.Target, app.errors.AppError> = try {
-            .Ok { value: app.targets.normalize(tgt)? }
+        let parsed_search: std.Result<Option<(u64, str)>, app.errors.AppError> = try {
+            .Ok { value: app.live.parse_ytsearch_spec(tgt)? }
         } catch {
-            e => .Err { error: app.errors.usage(app.targets.error_message(e)) },
+            e => .Err { error: e },
         }
-        let pl_res: std.Result<app.live.PlaylistFlatData, app.errors.AppError> = match norm_res {
+        let pl_res: std.Result<app.live.PlaylistFlatData, app.errors.AppError> = match parsed_search {
             .Err { error: err } => .Err { error: err },
-            .Ok { value: target } => {
-                if target.kind == .Playlist || target.kind == .Channel {
-                    try {
-                        .Ok { value: app.live.fetch_youtube_playlist(tgt, opts, send)? }
-                    } catch {
-                        e => .Err { error: e },
-                    }
-                } else if target.kind == .Video {
-                    try {
-                        let maybe_info = app.live.inspect_youtube_metadata(tgt, opts, send)?
-                        match maybe_info {
-                            .Some(info) => {
-                                let title = info.title ?? info.id.clone()
-                                let entry = app.live.PlaylistFlatItem {
-                                    index: 1,
-                                    id: info.id.clone(),
-                                    title: title.clone(),
-                                    url: info.webpage_url ?? target.canonical.clone(),
-                                    uploader: info.uploader.clone(),
-                                    duration: info.duration,
-                                    view_count: info.view_count,
-                                }
-                                .Ok {
-                                    value: app.live.PlaylistFlatData {
-                                        id: info.id.clone(),
-                                        title,
-                                        url: target.canonical.clone(),
-                                        total_count: 1,
-                                        count: 1,
-                                        truncated: false,
-                                        entries: [entry],
+            .Ok { value: .Some((spec_limit, spec_query)) } => try {
+                let limit = opts.search_limit ?? spec_limit
+                let sdata = app.live.search_youtube_with_limit(spec_query, limit, opts, send)?
+                .Ok { value: app.live.search_data_to_playlist_flat(sdata) }
+            } catch {
+                e => .Err { error: e },
+            },
+            .Ok { value: .None } => {
+                let norm_res: std.Result<app.targets.Target, app.errors.AppError> = try {
+                    .Ok { value: app.targets.normalize(tgt)? }
+                } catch {
+                    e => .Err { error: app.errors.usage(app.targets.error_message(e)) },
+                }
+                match norm_res {
+                    .Err { error: err } => .Err { error: err },
+                    .Ok { value: target } => {
+                        if target.kind == .Playlist || target.kind == .Channel {
+                            try {
+                                .Ok { value: app.live.fetch_youtube_playlist_live(tgt, opts, send)? }
+                            } catch {
+                                e => .Err { error: e },
+                            }
+                        } else if target.kind == .Video {
+                            try {
+                                let maybe_info = app.live.inspect_youtube_metadata(tgt, opts, send)?
+                                match maybe_info {
+                                    .Some(info) => {
+                                        let title = info.title ?? info.id.clone()
+                                        let entry = app.live.PlaylistFlatItem {
+                                            index: 1,
+                                            id: info.id.clone(),
+                                            title: title.clone(),
+                                            url: info.webpage_url ?? target.canonical.clone(),
+                                            uploader: info.uploader.clone(),
+                                            duration: info.duration,
+                                            view_count: info.view_count,
+                                        }
+                                        .Ok {
+                                            value: app.live.PlaylistFlatData {
+                                                id: info.id.clone(),
+                                                title,
+                                                url: target.canonical.clone(),
+                                                total_count: 1,
+                                                count: 1,
+                                                truncated: false,
+                                                entries: [entry],
+                                            },
+                                        }
+                                    },
+                                    .None => .Ok {
+                                        value: app.live.PlaylistFlatData {
+                                            id: target.id.clone(),
+                                            title: target.id.clone(),
+                                            url: target.canonical.clone(),
+                                            total_count: 0,
+                                            count: 0,
+                                            truncated: false,
+                                            entries: [],
+                                        },
                                     },
                                 }
-                            },
-                            .None => .Ok {
-                                value: app.live.PlaylistFlatData {
-                                    id: target.id.clone(),
-                                    title: target.id.clone(),
-                                    url: target.canonical.clone(),
-                                    total_count: 0,
-                                    count: 0,
-                                    truncated: false,
-                                    entries: [],
-                                },
-                            },
+                            } catch {
+                                e => .Err { error: e },
+                            }
+                        } else {
+                            .Err { error: app.errors.make(.Extraction, "target is not a YouTube playlist, channel, or video") }
                         }
-                    } catch {
-                        e => .Err { error: e },
-                    }
-                } else {
-                    .Err { error: app.errors.make(.Extraction, "target is not a YouTube playlist, channel, or video") }
+                    },
                 }
             },
         }
         match pl_res {
             .Ok { value: pl_data } => {
                 succeeded += 1
-                if opts.json || opts.dump_json {
+                if !print_specs.is_empty() {
+                    let lines_res: std.Result<Vec<str>, app.errors.AppError> = try {
+                        .Ok { value: app.live.format_playlist_flat_prints(pl_data, print_specs)? }
+                    } catch {
+                        e => .Err { error: e },
+                    }
+                    match lines_res {
+                        .Ok { value: lines } => {
+                            let li: u64 = 0
+                            while li < lines.len() {
+                                out_buf.push_str(lines[li])
+                                out_buf.push_byte('\n')
+                                li += 1
+                            }
+                        },
+                        .Err { error: err } => {
+                            return emit_error(err, opts.json)
+                        },
+                    }
+                } else if opts.json || opts.dump_json {
                     items.push(app.live.PlaylistBatchItem {
                         target: tgt,
                         ok: true,
@@ -1621,6 +1690,15 @@ priv fn run_flat_playlist_targets(
             },
         }
         ti += 1
+    }
+    if !print_specs.is_empty() {
+        if out_buf.len() > 0 {
+            let code = write_stdout(out_buf.to_str() ?? "")
+            if code != EXIT_SUCCESS {
+                return code
+            }
+        }
+        return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
     }
     if opts.json || opts.dump_json {
         let data = app.live.PlaylistBatchData {

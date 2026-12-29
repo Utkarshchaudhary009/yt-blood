@@ -1249,6 +1249,68 @@ priv fn send_search_post(
     }
 }
 
+pub fn effective_playlist_max_pages(opts: app.options.Options) -> u64 {
+    match opts.max_pages {
+        .Some(n) => {
+            if n == 0 {
+                MAX_PLAYLIST_PAGES
+            } else if n > app.youtube.MAX_FEED_PAGES {
+                app.youtube.MAX_FEED_PAGES
+            } else {
+                n
+            }
+        },
+        .None => MAX_PLAYLIST_PAGES,
+    }
+}
+
+pub fn effective_search_max_pages(opts: app.options.Options) -> u64 {
+    match opts.max_pages {
+        .Some(n) => {
+            if n == 0 {
+                MAX_SEARCH_PAGES
+            } else if n > app.youtube.MAX_FEED_PAGES {
+                app.youtube.MAX_FEED_PAGES
+            } else {
+                n
+            }
+        },
+        .None => MAX_SEARCH_PAGES,
+    }
+}
+
+priv fn search_params_from_options(opts: app.options.Options) -> Option<str> fails { app.errors.AppError } {
+    let sort: Option<app.youtube.SearchSort> = match opts.search_sort {
+        .Some(raw) => match app.youtube.parse_search_sort(raw) {
+            .Some(v) => .Some(v),
+            .None => fail app.errors.usage("option --search-sort must be relevance, date, views, or rating"),
+        },
+        .None => .None,
+    }
+    let entry_type: Option<app.youtube.SearchType> = match opts.search_type {
+        .Some(raw) => match app.youtube.parse_search_type(raw) {
+            .Some(v) => .Some(v),
+            .None => fail app.errors.usage("option --search-type must be video, channel, playlist, or shorts"),
+        },
+        .None => .None,
+    }
+    let upload_date: Option<app.youtube.SearchDate> = match opts.search_date {
+        .Some(raw) => match app.youtube.parse_search_date(raw) {
+            .Some(v) => .Some(v),
+            .None => fail app.errors.usage("option --search-date must be hour, today, week, month, or year"),
+        },
+        .None => .None,
+    }
+    let duration: Option<app.youtube.SearchDuration> = match opts.search_duration {
+        .Some(raw) => match app.youtube.parse_search_duration(raw) {
+            .Some(v) => .Some(v),
+            .None => fail app.errors.usage("option --search-duration must be short, medium, or long"),
+        },
+        .None => .None,
+    }
+    app.youtube.encode_search_params(sort, entry_type, upload_date, duration)
+}
+
 pub fn search_youtube_with_limit(
     raw_query: str,
     limit: u64,
@@ -1263,9 +1325,11 @@ pub fn search_youtube_with_limit(
     }
     let net = network_context_from_options(opts)?
     let query = validate_search_query(raw_query)?
+    let search_params = search_params_from_options(opts)?
+    let max_pages = effective_search_max_pages(opts)
     let pager = try {
         app.youtube.feed_pager_new(app.youtube.FeedPaginationOptions {
-            max_pages: MAX_SEARCH_PAGES,
+            max_pages,
             max_entries: limit,
             max_continuation_bytes: app.youtube.MAX_FEED_CONTINUATION_BYTES,
         })?
@@ -1273,7 +1337,13 @@ pub fn search_youtube_with_limit(
         e => fail app.errors.make(.Extraction, e.message),
     }
     let encoded_query = std.json.encode(query)
-    let first_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"query\":${encoded_query}}"
+    let first_body = match search_params {
+        .Some(sp) => {
+            let encoded_sp = std.json.encode(sp)
+            "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"query\":${encoded_query},\"params\":${encoded_sp}}"
+        },
+        .None => "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"query\":${encoded_query}}",
+    }
     let first_resp = send_search_post(first_body, opts, net, send)?
     let first_page = try {
         app.youtube.parse_search_response(first_resp)?
@@ -5161,7 +5231,25 @@ priv fn run_media_post_op(
 ) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
     emit_dl_progress(opts, "[ffmpeg] ${label} -> ${sanitize_terminal_text(target_path)}")
     let plan = try {
-        app.media.build_plan(operation, inputs, target_path)?
+        match operation {
+            .Recode { video_codec, audio_codec } => {
+                if opts.video_crf.is_some() || opts.video_preset.is_some() {
+                    app.media.plan_recode_with_options(
+                        inputs[0],
+                        target_path,
+                        video_codec,
+                        audio_codec,
+                        app.media.RecodeOptions {
+                            crf: opts.video_crf,
+                            preset: opts.video_preset.clone(),
+                        },
+                    )?
+                } else {
+                    app.media.build_plan(operation, inputs, target_path)?
+                }
+            },
+            _ => app.media.build_plan(operation, inputs, target_path)?,
+        }
     } catch {
         e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
     }
@@ -6710,30 +6798,38 @@ priv fn channel_tab_from_canonical(canonical: str) -> str {
     ""
 }
 
-pub fn resolve_channel_id_from_resolve_url_json(body: str) -> Option<str> {
+pub fn resolve_channel_endpoint_from_resolve_url_json(body: str) -> Option<(str, Option<str>)> {
     let parsed = try {
         std.json.Value.parse(body)?
     } catch {
-        std.json.Bad { .. } => return Option<str>.None,
+        std.json.Bad { .. } => return Option<(str, Option<str>)>.None,
     }
     if json_field(parsed, "endpoint") is .Some(ep) {
         if json_field(ep, "browseEndpoint") is .Some(be) {
             if json_str(be, "browseId") is .Some(cid) {
                 if is_valid_uc_channel_id(cid) {
-                    return Option<str>.Some(cid)
+                    let params = json_str(be, "params")
+                    return Option<(str, Option<str>)>.Some((cid, params))
                 }
             }
         }
     }
-    Option<str>.None
+    Option<(str, Option<str>)>.None
 }
 
-priv fn send_resolve_url_post(
+pub fn resolve_channel_id_from_resolve_url_json(body: str) -> Option<str> {
+    match resolve_channel_endpoint_from_resolve_url_json(body) {
+        .Some((cid, _)) => Option<str>.Some(cid),
+        .None => Option<str>.None,
+    }
+}
+
+priv fn send_resolve_url_endpoint_post(
     channel_url: str,
     opts: app.options.Options,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
-) -> Option<str> {
+) -> Option<(str, Option<str>)> {
     let base_headers: Vec<(str, str)> = [
         ("Content-Type", "application/json"),
         ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
@@ -6758,39 +6854,47 @@ priv fn send_resolve_url_post(
     match send(req) {
         .Response { status, body: resp_body, .. } => {
             if status >= 200 && status < 300 {
-                resolve_channel_id_from_resolve_url_json(resp_body)
+                resolve_channel_endpoint_from_resolve_url_json(resp_body)
             } else {
-                Option<str>.None
+                Option<(str, Option<str>)>.None
             }
         },
-        _ => Option<str>.None,
+        _ => Option<(str, Option<str>)>.None,
     }
 }
 
-priv fn resolve_channel_uploads_list_id_cached(
+priv fn is_supported_channel_tab(tab: str) -> bool {
+    tab == "videos" || tab == "shorts" || tab == "streams" || tab == "playlists" || tab == "featured"
+}
+
+priv fn encode_cached_endpoint(browse_id: str, params: Option<str>) -> str {
+    match params {
+        .Some(p) => "${browse_id}\n${p}",
+        .None => browse_id.clone(),
+    }
+}
+
+priv fn decode_cached_endpoint(raw: str) -> (str, Option<str>) {
+    let nl = raw.find("\n") ?? raw.len()
+    if nl < raw.len() {
+        let bid = raw[..nl].clone()
+        let p = raw[nl + 1..].clone()
+        if p.is_empty() {
+            (bid, Option<str>.None)
+        } else {
+            (bid, Option<str>.Some(p))
+        }
+    } else {
+        (raw.clone(), Option<str>.None)
+    }
+}
+
+priv fn fetch_channel_id_from_html_fallback(
     target: app.targets.Target,
     opts: app.options.Options,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
-    mut cache: std.Map<str, str>,
 ) -> str fails { app.errors.AppError } {
-    if !target.canonical.ends_with("/videos") {
-        let tab = channel_tab_from_canonical(target.canonical)
-        fail app.errors.usage("channel tab '/${tab}' is not supported yet; only '/videos' uploads are supported")
-    }
-    if is_valid_uc_channel_id(target.id) {
-        let uu = "UU${target.id[2..]}"
-        cache.insert(target.canonical.clone(), uu.clone())
-        return uu
-    }
-    if cache.lookup(target.canonical) is .Some(cached_uu) {
-        return cached_uu
-    }
-    if send_resolve_url_post(target.canonical, opts, net, send) is .Some(resolved_cid) {
-        let uu = "UU${resolved_cid[2..]}"
-        cache.insert(target.canonical.clone(), uu.clone())
-        return uu
-    }
     let config = app.http.ClientConfig {
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
         max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
@@ -6816,23 +6920,202 @@ priv fn resolve_channel_uploads_list_id_cached(
     } catch {
         e => fail app.errors.make(.Extraction, "failed to fetch YouTube channel page: ${app.errors.redact(e.message)}"),
     }
-    let channel_id = match extract_channel_id_from_html(resp.body) {
+    match extract_channel_id_from_html(resp.body) {
         .Some(cid) => cid,
         .None => fail app.errors.make(.Extraction, "could not locate channel ID on channel page"),
     }
-    let uu = "UU${channel_id[2..]}"
-    cache.insert(target.canonical.clone(), uu.clone())
-    uu
 }
 
-priv fn resolve_channel_uploads_list_id(
+priv fn resolve_channel_browse_cached(
     target: app.targets.Target,
+    tab: str,
     opts: app.options.Options,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
-) -> str fails { app.errors.AppError } {
-    let cache: std.Map<str, str> = std.Map.new()
-    resolve_channel_uploads_list_id_cached(target, opts, net, send, mut cache)?
+    mut cache: std.Map<str, str>,
+) -> (str, Option<str>, bool) fails { app.errors.AppError } {
+    if !is_supported_channel_tab(tab) {
+        fail app.errors.usage("channel tab '/${tab}' is not supported; supported tabs: /videos, /shorts, /streams, /playlists, /featured")
+    }
+    if cache.lookup(target.canonical) is .Some(cached_val) {
+        let (bid, params) = decode_cached_endpoint(cached_val)
+        return (bid, params, tab != "videos")
+    }
+    if tab == "videos" {
+        if is_valid_uc_channel_id(target.id) {
+            let uu = "UU${target.id[2..]}"
+            cache.insert(target.canonical.clone(), uu.clone())
+            return (uu, Option<str>.None, false)
+        }
+        if send_resolve_url_endpoint_post(target.canonical, opts, net, send) is .Some((resolved_cid, _)) {
+            let uu = "UU${resolved_cid[2..]}"
+            cache.insert(target.canonical.clone(), uu.clone())
+            return (uu, Option<str>.None, false)
+        }
+        let cid = fetch_channel_id_from_html_fallback(target, opts, net, send)?
+        let uu = "UU${cid[2..]}"
+        cache.insert(target.canonical.clone(), uu.clone())
+        return (uu, Option<str>.None, false)
+    }
+    if send_resolve_url_endpoint_post(target.canonical, opts, net, send) is .Some((resolved_cid, resolved_params)) {
+        if resolved_params is .Some(p) {
+            cache.insert(target.canonical.clone(), encode_cached_endpoint(resolved_cid, .Some(p.clone())))
+            return (resolved_cid, Option<str>.Some(p), true)
+        }
+        let encoded_bid = std.json.encode(resolved_cid)
+        let root_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"browseId\":${encoded_bid}}"
+        let root_resp = send_browse_post(root_body, opts, net, send)?
+        if app.youtube.find_channel_tab_params(root_resp, tab) is .Some(tab_params) {
+            cache.insert(target.canonical.clone(), encode_cached_endpoint(resolved_cid, .Some(tab_params.clone())))
+            return (resolved_cid, Option<str>.Some(tab_params), true)
+        }
+        fail app.errors.make(.Extraction, "channel tab '/${tab}' not found on channel ${resolved_cid}")
+    }
+    let cid = if is_valid_uc_channel_id(target.id) {
+        target.id.clone()
+    } else {
+        fetch_channel_id_from_html_fallback(target, opts, net, send)?
+    }
+    let encoded_bid = std.json.encode(cid)
+    let root_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"browseId\":${encoded_bid}}"
+    let root_resp = send_browse_post(root_body, opts, net, send)?
+    if app.youtube.find_channel_tab_params(root_resp, tab) is .Some(tab_params) {
+        cache.insert(target.canonical.clone(), encode_cached_endpoint(cid, .Some(tab_params.clone())))
+        return (cid, Option<str>.Some(tab_params), true)
+    }
+    fail app.errors.make(.Extraction, "channel tab '/${tab}' not found on channel ${cid}")
+}
+
+pub fn epoch_secs_to_yyyymmdd(epoch_secs: u64) -> u64 {
+    let z = (epoch_secs / 86400).to_i64() + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = (z - era * 146097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    if year < 1970 {
+        return 19700101
+    }
+    year.to_u64() * 10000 + m * 100 + d
+}
+
+priv fn enrich_playlist_upload_dates(
+    entries: [app.playlist.PlaylistEntry],
+    opts: app.options.Options,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> Vec<app.playlist.PlaylistEntry> {
+    let config = app.http.ClientConfig {
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_retries: opts.retries,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        backoff_base_ms: 0,
+        backoff_cap_ms: 0,
+        retry_after_cap_ms: 0,
+    }
+    let out: Vec<app.playlist.PlaylistEntry> = Vec.with_capacity(entries.len())
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i].clone()
+        if entry.upload_date.is_none() && is_video_id(entry.id) {
+            let fetched: Option<u64> = try {
+                let (_, root) = fetch_youtube_player_with_raw_net(entry.id, config, net, send)?
+                let video = try {
+                    app.youtube.parse_player_response_value(root, 0)?
+                } catch {
+                    app.youtube.YoutubeError { .. } => fail app.errors.make(.Extraction, "failed to parse player response"),
+                }
+                video.upload_date
+            } catch {
+                app.errors.AppError { .. } => Option<u64>.None,
+            }
+            out.push(app.playlist.PlaylistEntry {
+                id: entry.id,
+                title: entry.title,
+                upload_date: fetched,
+                duration: entry.duration,
+                filesize: entry.filesize,
+                view_count: entry.view_count,
+                age_limit: entry.age_limit,
+                uploader: entry.uploader,
+            })
+        } else {
+            out.push(entry)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn search_data_to_playlist_flat(data: SearchJsonData) -> PlaylistFlatData {
+    let items: Vec<PlaylistFlatItem> = Vec.with_capacity(data.results.len())
+    let i: u64 = 0
+    while i < data.results.len() {
+        let r = data.results[i].clone()
+        items.push(PlaylistFlatItem {
+            index: i + 1,
+            id: r.id,
+            title: r.title,
+            url: r.url,
+            uploader: r.uploader,
+            duration: r.duration,
+            view_count: r.view_count,
+        })
+        i += 1
+    }
+    let count = items.len()
+    PlaylistFlatData {
+        id: "ytsearch:${data.query}",
+        title: data.query.clone(),
+        url: "ytsearch:${data.query}",
+        total_count: count,
+        count,
+        truncated: false,
+        entries: items,
+    }
+}
+
+pub fn format_playlist_flat_prints(
+    data: PlaylistFlatData,
+    print_specs: [app.info.PrintSpec],
+) -> Vec<str> fails { app.errors.AppError } {
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < data.entries.len() {
+        let item = data.entries[i].clone()
+        let info = app.info.MediaInfo {
+            id: item.id.clone(),
+            extractor: "youtube",
+            title: .Some(item.title.clone()),
+            fulltitle: .Some(item.title),
+            uploader: item.uploader,
+            duration: item.duration,
+            duration_string: app.info.format_duration_string(item.duration),
+            view_count: item.view_count,
+            webpage_url: .Some(item.url),
+            playlist_id: .Some(data.id.clone()),
+            playlist_title: .Some(data.title.clone()),
+            playlist_index: .Some(item.index),
+            playlist_count: .Some(data.total_count),
+        }
+        let si: u64 = 0
+        while si < print_specs.len() {
+            let line = try {
+                app.info.render_print(info, print_specs[si])?
+            } catch {
+                e => fail app.errors.usage(e.message),
+            }
+            lines.push(line)
+            si += 1
+        }
+        i += 1
+    }
+    lines
 }
 
 priv fn find_first_continuation_token(json_text: str) -> Option<str> {
@@ -6859,7 +7142,20 @@ pub fn fetch_youtube_playlist(
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> PlaylistFlatData fails { app.errors.AppError } {
     let channel_cache: std.Map<str, str> = std.Map.new()
-    fetch_youtube_playlist_cached(raw_target, opts, send, mut channel_cache)?
+    fetch_youtube_playlist_with_today(raw_target, opts, send, mut channel_cache, Option<u64>.None)?
+}
+
+pub fn fetch_youtube_playlist_live(
+    raw_target: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> PlaylistFlatData needs { std.sys.Clock } fails { app.errors.AppError } {
+    let today: Option<u64> = match wall_epoch_secs() {
+        .Some(s) => Option<u64>.Some(epoch_secs_to_yyyymmdd(s)),
+        .None => Option<u64>.None,
+    }
+    let channel_cache: std.Map<str, str> = std.Map.new()
+    fetch_youtube_playlist_with_today(raw_target, opts, send, mut channel_cache, today)?
 }
 
 pub fn fetch_youtube_playlist_cached(
@@ -6868,23 +7164,24 @@ pub fn fetch_youtube_playlist_cached(
     send: TransportRequest -> app.http.ExchangeResult,
     mut channel_cache: std.Map<str, str>,
 ) -> PlaylistFlatData fails { app.errors.AppError } {
+    fetch_youtube_playlist_with_today(raw_target, opts, send, mut channel_cache, Option<u64>.None)?
+}
+
+pub fn fetch_youtube_playlist_with_today(
+    raw_target: str,
+    opts: app.options.Options,
+    send: TransportRequest -> app.http.ExchangeResult,
+    mut channel_cache: std.Map<str, str>,
+    today: Option<u64>,
+) -> PlaylistFlatData fails { app.errors.AppError } {
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
-    if opts.date_after.is_some() || opts.date_before.is_some() {
-        fail app.errors.usage("--dateafter/--datebefore are not supported for live YouTube playlist browse (entries omit upload dates)")
+    let has_date_filter = opts.date_after.is_some() || opts.date_before.is_some()
+    if has_date_filter && opts.flat_playlist {
+        fail app.errors.usage("--dateafter/--datebefore are not supported with --flat-playlist (flat browse entries omit upload dates)")
     }
-    let net = network_context_from_options(opts)?
-    let target = try {
-        app.targets.normalize(raw_target)?
-    } catch {
-        e => fail app.errors.usage(app.targets.error_message(e)),
-    }
-    let list_id = match target.kind {
-        .Playlist => target.id.clone(),
-        .Channel => resolve_channel_uploads_list_id_cached(target, opts, net, send, mut channel_cache)?,
-        _ => fail app.errors.usage("expected a YouTube playlist or channel URL"),
-    }
+    let max_pages = effective_playlist_max_pages(opts)
     let pl_opts = app.playlist.PlaylistOptions {
         items: opts.playlist_items.clone(),
         title_contains: opts.match_title.clone(),
@@ -6902,31 +7199,125 @@ pub fn fetch_youtube_playlist_cached(
         descending: false,
         reverse: opts.playlist_reverse,
         limit: opts.search_limit,
-        today: Option<u64>.None,
+        today,
+    }
+    if has_date_filter {
+        let _ = try {
+            app.playlist.select_playlist([], pl_opts)?
+        } catch {
+            e => {
+                if e.kind != .EmptyPlaylist {
+                    fail app.errors.usage(e.message)
+                }
+                app.playlist.PlaylistSelection {
+                    entries: [],
+                    skipped: [],
+                }
+            },
+        }
+    }
+    let net = network_context_from_options(opts)?
+    let target = try {
+        app.targets.normalize(raw_target)?
+    } catch {
+        e => fail app.errors.usage(app.targets.error_message(e)),
+    }
+    let list_id = ""
+    let browse_id = ""
+    let browse_params: Option<str> = Option<str>.None
+    let is_channel_tab = false
+    let channel_tab = ""
+    match target.kind {
+        .Playlist => {
+            list_id = target.id.clone()
+            browse_id = if list_id.starts_with("VL") { list_id.clone() } else { "VL${list_id}" }
+        },
+        .Channel => {
+            channel_tab = channel_tab_from_canonical(target.canonical)
+            let (bid, params, is_tab) = resolve_channel_browse_cached(target, channel_tab, opts, net, send, mut channel_cache)?
+            is_channel_tab = is_tab
+            browse_params = params
+            if is_tab {
+                list_id = "${bid}:${channel_tab}"
+                browse_id = bid
+            } else {
+                list_id = bid.clone()
+                browse_id = if bid.starts_with("VL") { bid } else { "VL${bid}" }
+            }
+        },
+        _ => fail app.errors.usage("expected a YouTube playlist or channel URL"),
     }
     let stop_at = app.playlist.early_stop_fetch_count(pl_opts)
-    let browse_id = if list_id.starts_with("VL") { list_id.clone() } else { "VL${list_id}" }
     let encoded_browse = std.json.encode(browse_id)
-    let first_body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"browseId\":${encoded_browse}}"
-    let first_resp = send_browse_post(first_body, opts, net, send)?
-    let parsed_pl = try {
-        app.youtube.parse_playlist_initial_data(first_resp)?
-    } catch {
-        e => fail app.errors.make(.Extraction, e.message),
+    let first_body = match browse_params {
+        .Some(bp) => {
+            let encoded_params = std.json.encode(bp)
+            "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"browseId\":${encoded_browse},\"params\":${encoded_params}}"
+        },
+        .None => "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\",\"hl\":\"en\",\"gl\":\"US\"}},\"browseId\":${encoded_browse}}",
     }
+    let first_resp = send_browse_post(first_body, opts, net, send)?
     let collected: Vec<app.playlist.PlaylistEntry> = []
+    let url_by_id: std.Map<str, str> = std.Map.new()
     let seen: std.Set<str> = std.Set.new()
-    let ei: u64 = 0
-    while ei < parsed_pl.entries.len() {
-        let entry = parsed_pl.entries[ei].clone()
-        if is_video_id(entry.id) && !seen.contains(entry.id) {
-            seen.insert(entry.id.clone())
-            collected.push(entry)
+    let display_title = list_id.clone()
+    let next_token: Option<str> = Option<str>.None
+    if is_channel_tab {
+        let parsed_ch = try {
+            app.youtube.parse_channel_response(first_resp)?
+        } catch {
+            e => fail app.errors.make(.Extraction, e.message),
         }
-        ei += 1
+        let ch_name = parsed_ch.title ?? browse_id.clone()
+        display_title = "${ch_name} - ${channel_tab}"
+        let ei: u64 = 0
+        while ei < parsed_ch.page.entries.len() {
+            let fe = parsed_ch.page.entries[ei].clone()
+            let accept_entry = if fe.kind == .Playlist {
+                is_safe_entry_id(fe.id)
+            } else {
+                is_video_id(fe.id)
+            }
+            if accept_entry && !seen.contains(fe.id) {
+                seen.insert(fe.id.clone())
+                let entry_url = feed_entry_url(fe)
+                url_by_id.insert(fe.id.clone(), entry_url)
+                collected.push(app.playlist.PlaylistEntry {
+                    id: fe.id.clone(),
+                    title: fe.title.clone(),
+                    upload_date: Option<u64>.None,
+                    duration: fe.duration,
+                    filesize: Option<u64>.None,
+                    view_count: fe.view_count,
+                    age_limit: Option<u64>.None,
+                    uploader: fe.uploader.clone(),
+                })
+            }
+            ei += 1
+        }
+        next_token = match parsed_ch.page.continuation {
+            .Some(t) => Option<str>.Some(t),
+            .None => find_first_continuation_token(first_resp),
+        }
+    } else {
+        let parsed_pl = try {
+            app.youtube.parse_playlist_initial_data(first_resp)?
+        } catch {
+            e => fail app.errors.make(.Extraction, e.message),
+        }
+        display_title = parsed_pl.title ?? list_id.clone()
+        let ei: u64 = 0
+        while ei < parsed_pl.entries.len() {
+            let entry = parsed_pl.entries[ei].clone()
+            if is_video_id(entry.id) && !seen.contains(entry.id) {
+                seen.insert(entry.id.clone())
+                collected.push(entry)
+            }
+            ei += 1
+        }
+        next_token = find_first_continuation_token(first_resp)
     }
     let seen_tokens: std.Set<str> = std.Set.new()
-    let next_token = find_first_continuation_token(first_resp)
     let stopped_early = false
     if stop_at is .Some(needed) {
         if collected.len() >= needed {
@@ -6935,7 +7326,7 @@ pub fn fetch_youtube_playlist_cached(
     }
     let truncated = false
     let page_no: u64 = 1
-    while !stopped_early && page_no < MAX_PLAYLIST_PAGES {
+    while !stopped_early && page_no < max_pages {
         let tok = match next_token {
             .Some(t) => t,
             .None => break,
@@ -6956,8 +7347,16 @@ pub fn fetch_youtube_playlist_cached(
         let ci: u64 = 0
         while ci < cont_page.entries.len() {
             let fe = cont_page.entries[ci].clone()
-            if is_video_id(fe.id) && !seen.contains(fe.id) {
+            let accept_entry = if is_channel_tab && fe.kind == .Playlist {
+                is_safe_entry_id(fe.id)
+            } else {
+                is_video_id(fe.id)
+            }
+            if accept_entry && !seen.contains(fe.id) {
                 seen.insert(fe.id.clone())
+                if is_channel_tab {
+                    url_by_id.insert(fe.id.clone(), feed_entry_url(fe))
+                }
                 collected.push(app.playlist.PlaylistEntry {
                     id: fe.id.clone(),
                     title: fe.title.clone(),
@@ -6989,6 +7388,9 @@ pub fn fetch_youtube_playlist_cached(
             }
         }
     }
+    if has_date_filter && !opts.flat_playlist {
+        collected = enrich_playlist_upload_dates(collected, opts, net, send)
+    }
     let total_count = collected.len()
     let selection = try {
         app.playlist.select_playlist(collected, pl_opts)?
@@ -6999,21 +7401,24 @@ pub fn fetch_youtube_playlist_cached(
     let si: u64 = 0
     while si < selection.entries.len() {
         let se = selection.entries[si].clone()
+        let item_url = match url_by_id.lookup(se.entry.id) {
+            .Some(u) => u,
+            .None => "https://www.youtube.com/watch?v=${se.entry.id}",
+        }
         items.push(PlaylistFlatItem {
             index: se.index,
             id: se.entry.id.clone(),
             title: se.entry.title.clone(),
-            url: "https://www.youtube.com/watch?v=${se.entry.id}",
+            url: item_url,
             uploader: se.entry.uploader.clone(),
             duration: se.entry.duration,
             view_count: se.entry.view_count,
         })
         si += 1
     }
-    let pl_title = parsed_pl.title ?? list_id.clone()
     PlaylistFlatData {
         id: list_id,
-        title: pl_title,
+        title: display_title,
         url: target.canonical.clone(),
         total_count,
         count: items.len(),

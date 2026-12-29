@@ -57,7 +57,10 @@ pub fn option_takes_value(name: str) -> bool {
         || name == "--min-views" || name == "--max-views"
         || name == "--min-duration" || name == "--max-duration"
         || name == "--dateafter" || name == "--datebefore"
-        || name == "--limit"
+        || name == "--limit" || name == "--max-pages"
+        || name == "--search-sort" || name == "--search-type"
+        || name == "--search-date" || name == "--search-duration"
+        || name == "--video-crf" || name == "--video-preset"
         || name == "-a" || name == "--batch-file"
 }
 

@@ -242,6 +242,26 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("--datebefore=${value}")
         return
     }
+    if key == "search-sort" {
+        out.push("--search-sort=${value}")
+        return
+    }
+    if key == "search-type" {
+        out.push("--search-type=${value}")
+        return
+    }
+    if key == "search-date" {
+        out.push("--search-date=${value}")
+        return
+    }
+    if key == "search-duration" {
+        out.push("--search-duration=${value}")
+        return
+    }
+    if key == "video-preset" {
+        out.push("--video-preset=${value}")
+        return
+    }
     if key == "preset" {
         out.push("--preset=${value}")
         return
@@ -267,7 +287,8 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
     }
     if key == "retries" || key == "timeout" || key == "max-redirects" || key == "max-filesize"
         || key == "concurrent-fragments" || key == "audio-quality"
-        || key == "min-views" || key == "max-views" || key == "min-duration" || key == "max-duration" {
+        || key == "min-views" || key == "max-views" || key == "min-duration" || key == "max-duration"
+        || key == "max-pages" || key == "video-crf" {
         if !parse_number(value) {
             fail config_error("config line ${line_no}: invalid value for '${key}'; expected a non-negative integer")
         }
@@ -289,6 +310,10 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
             "--min-duration"
         } else if key == "max-duration" {
             "--max-duration"
+        } else if key == "max-pages" {
+            "--max-pages"
+        } else if key == "video-crf" {
+            "--video-crf"
         } else {
             "--concurrent-fragments"
         }
