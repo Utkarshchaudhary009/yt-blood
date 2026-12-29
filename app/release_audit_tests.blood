@@ -50,7 +50,7 @@ test "P39 release audit documents completion, parity gaps, and decisions evidenc
 }
 
 test "P39 every command exercises help in long and short form" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         assert app.run(["--help"]) == app.EXIT_SUCCESS

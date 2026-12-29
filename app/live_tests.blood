@@ -35,7 +35,7 @@ priv fn fake_player_bot_check(_req: app.live.TransportRequest) -> app.http.Excha
 }
 
 test "P40 live transcript CLI emits text, json, and srt from srv3 timedtext" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = app.run_with_transport(
@@ -78,7 +78,7 @@ test "P40 live transcript CLI emits text, json, and srt from srv3 timedtext" {
 }
 
 test "P40 live transcript surfaces bot-check playability error and supports multi-target" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = app.run_with_transport(
@@ -139,7 +139,7 @@ priv fn fake_srv1_with_timedtext_literal(req: app.live.TransportRequest) -> app.
 }
 
 test "P40 detects srv1 root tag even when text mentions timedtext and clamps huge timeout" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = app.run_with_transport(
@@ -172,7 +172,7 @@ priv fn fake_search_empty(_req: app.live.TransportRequest) -> app.http.ExchangeR
 }
 
 test "P41 search CLI emits deduped human and json results, handles empty and missing query" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = app.run_with_transport(["search", "me at the zoo"], fake_search_transport)
@@ -246,7 +246,7 @@ priv fn fake_file_download_fail(_req: app.live.FileDownloadRequest) -> app.live.
 }
 
 test "P42 download CLI writes atomically, supports simulate and json, and cleans part on failure" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-p42-dl")?
         defer std.test.TempDir.close_quiet(move ws)
         let out_path = std.path.join(ws.path(), "out.mp4")
@@ -340,7 +340,7 @@ priv fn fake_search_paged(req: app.live.TransportRequest) -> app.http.ExchangeRe
 }
 
 test "Phase 1 list-formats, list-subs, transcript --list, and paginated search/ytsearch" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let f_human = app.run_with_transport(["-F", "dQw4w9WgXcQ"], fake_inspect_player)
@@ -527,7 +527,7 @@ priv fn fake_net_check_download(req: app.live.FileDownloadRequest) -> app.live.F
 }
 
 test "Phase 2 dump-json, print, template output, download-archive, batch-file, and network forwarding" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase2")?
         defer std.test.TempDir.close_quiet(move ws)
         let archive_path = std.path.join(ws.path(), "archive.txt")
@@ -752,7 +752,7 @@ priv fn fake_fail_partial_player(req: app.live.TransportRequest) -> app.http.Exc
 }
 
 test "Phase 3 format selection, merge, extract-audio, remux, recode, and .part resume" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase3")?
         defer std.test.TempDir.close_quiet(move ws)
 
@@ -880,7 +880,7 @@ priv fn fake_phase4_player(req: app.live.TransportRequest) -> app.http.ExchangeR
 }
 
 test "Phase 4 sidecars, sub-langs filtering, metadata/chapters embed, and download-sections" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase4")?
         defer std.test.TempDir.close_quiet(move ws)
 
@@ -975,7 +975,7 @@ priv fn fake_playlist_browse_and_dl(req: app.live.TransportRequest) -> app.http.
 }
 
 test "Phase 5 live playlists, channel handle resolution, continuation paging, filtering, and archive skip" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase5")?
         defer std.test.TempDir.close_quiet(move ws)
         let pl_url = "https://www.youtube.com/playlist?list=PL1234567890abcdef"
@@ -1095,7 +1095,7 @@ priv fn fake_truncated_playlist_browse(req: app.live.TransportRequest) -> app.ht
 }
 
 test "Phase 5 review fixes: reject date filters and non-videos tabs, inspect playlist without download, expose truncation" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let pl_url = "https://www.youtube.com/playlist?list=PL1234567890abcdef"
 
         // --dateafter / --datebefore fail fast without network
@@ -1413,7 +1413,7 @@ priv fn fake_sb_ffmpeg_runner(op: app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOut
 }
 
 test "Phase 6 HLS AES-128, JS decipher, SponsorBlock mark/remove, secret-safe hooks, and generic HTML extraction" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase6")?
         defer std.test.TempDir.close_quiet(move ws)
 
@@ -1882,7 +1882,7 @@ test "Phase 7 format ranking prefers opus/vp9/av1 over higher-bitrate aac/h264" 
     assert app.live.format_rank_better(f247, f136)
     assert !app.live.format_rank_better(f136, f247)
 
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-p7-rank")?
         defer std.test.TempDir.close_quiet(move ws)
 
@@ -1915,7 +1915,7 @@ test "Phase 7 format ranking prefers opus/vp9/av1 over higher-bitrate aac/h264" 
 }
 
 test "Phase 7 retry resume, format/client fallback, parallel pair, batch flat-playlist, and exact ext" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-p7")?
         defer std.test.TempDir.close_quiet(move ws)
 
@@ -2192,7 +2192,7 @@ priv fn fake_p8_send_batch(batch: app.live.SendBatchRequest) -> Vec<app.http.Exc
 }
 
 test "Phase 8 early-stop pagination, resolve_url + cache, manifest windowing, batch ordering, and single-pass ffmpeg" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase8")?
         defer std.test.TempDir.close_quiet(move ws)
 
@@ -2386,5 +2386,214 @@ test "Phase 8 early-stop pagination, resolve_url + cache, manifest windowing, ba
         let m4a_joined = std.text.join(m4a_args, " ")
         assert m4a_joined.contains("-metadata title=Song")
         assert m4a_joined.contains("-disposition:v:0 attached_pic")
+    }
+}
+
+priv fn fake_p11_manifest_transport(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("retry_aes.m3u8") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://hls.example.invalid/key.bin\"\n#EXTINF:2,\nhttps://hls.example.invalid/p11_seg0.ts\n#EXTINF:2,\nhttps://hls.example.invalid/p11_seg1.ts\n#EXTINF:2,\nhttps://hls.example.invalid/p11_seg2.ts\n#EXT-X-ENDLIST\n",
+        }
+    }
+    if req.url.contains("key.bin") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "0123456789abcdef",
+        }
+    }
+    if req.url.contains("duration.mpd") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"<MPD type="static" mediaPresentationDuration="PT6S"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1000000" width="640" height="360"><SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="$RepresentationID$/init.mp4" media="$RepresentationID$/seg-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#,
+        }
+    }
+    if req.url.contains("pair_dur.mpd") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1000000" width="640" height="360"><SegmentTemplate timescale="1000" duration="2000" startNumber="1" media="v-$Number$.m4s"/></Representation></AdaptationSet><AdaptationSet mimeType="audio/mp4"><Representation id="a1" bandwidth="128000"><SegmentTemplate timescale="1000" duration="2000" startNumber="1" media="a-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+test "Phase 11 HLS AES-128 transient 503 retry and DASH SegmentTemplate duration download" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-phase11")?
+        defer std.test.TempDir.close_quiet(move ws)
+
+        // 1. HLS AES-128 with default sequence IVs: seg 11 fails once with 503, only seg 11 is retried,
+        //    and assembled decrypted bytes preserve exact ordering and key/IV association.
+        let hls_calls: Vec<str> = []
+        let hls_failed_once = false
+        let key = std.bytes.of_str("0123456789abcdef")
+        let hls_out = "${ws.path()}/p11_aes.ts"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let h_rc = app.run_with_live_all(
+            ["-N", "3", "--retries", "2", "-o", hls_out.clone(), "--json", "https://hls.example.invalid/retry_aes.m3u8"],
+            fake_p11_manifest_transport,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            { batch =>
+                let outs: Vec<app.fragments.FragmentFetchOutcome> = []
+                let i: u64 = 0
+                while i < batch.requests.len() {
+                    let r = batch.requests[i]
+                    hls_calls.push(r.url.clone())
+                    if r.sequence == 11 && !hls_failed_once {
+                        hls_failed_once = true
+                        outs.push(app.fragments.FragmentFetchOutcome.Ok {
+                            status: 503,
+                            body: [],
+                            retry_after_ms: Option<u64>.Some(1),
+                        })
+                        i += 1
+                        continue
+                    }
+                    let plain = if r.sequence == 10 {
+                        std.bytes.of_str("P11_SEG_TEN_____")
+                    } else if r.sequence == 11 {
+                        std.bytes.of_str("P11_SEG_ELEVEN__")
+                    } else {
+                        std.bytes.of_str("P11_SEG_TWELVE__")
+                    }
+                    let iv = app.fragments.sequence_iv(r.sequence)
+                    let ct = try {
+                        fake_aes128_cbc_encrypt_pkcs7(key.view_of(), iv[0..16], plain.view_of())?
+                    } catch {
+                        e => {
+                            outs.push(app.fragments.FragmentFetchOutcome.FatalError { message: e.message })
+                            i += 1
+                            continue
+                        },
+                    }
+                    outs.push(app.fragments.FragmentFetchOutcome.Ok {
+                        status: 200,
+                        body: ct,
+                        retry_after_ms: Option<u64>.None,
+                    })
+                    i += 1
+                }
+                outs
+            },
+        )
+        assert h_rc == app.EXIT_SUCCESS
+        // Only segment 11 retried (total 4 calls, not 6)
+        assert hls_calls == [
+            "https://hls.example.invalid/p11_seg0.ts",
+            "https://hls.example.invalid/p11_seg1.ts",
+            "https://hls.example.invalid/p11_seg2.ts",
+            "https://hls.example.invalid/p11_seg1.ts",
+        ]
+        let h_bytes = std.sys.Fs.read_regular_bounded(hls_out, 1024)?
+        assert (h_bytes.to_str() ?? "") == "P11_SEG_TEN_____P11_SEG_ELEVEN__P11_SEG_TWELVE__"
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("Retrying 1 failed segment(s) (retry 1/2)")
+
+        // 2. DASH SegmentTemplate@duration (no SegmentTimeline) with transient timeout on seg-2
+        let dash_calls: Vec<str> = []
+        let dash_failed_once = false
+        let dash_out = "${ws.path()}/p11_dur.mp4"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let d_rc = app.run_with_live_all(
+            ["-N", "4", "--retries", "2", "-o", dash_out.clone(), "--json", "https://dash.example.invalid/duration.mpd"],
+            fake_p11_manifest_transport,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            { batch =>
+                let outs: Vec<app.fragments.FragmentFetchOutcome> = []
+                let i: u64 = 0
+                while i < batch.requests.len() {
+                    let r = batch.requests[i]
+                    dash_calls.push(r.url.clone())
+                    if r.url.contains("seg-2.m4s") && !dash_failed_once {
+                        dash_failed_once = true
+                        outs.push(app.fragments.FragmentFetchOutcome.TransientError { message: "fragment HTTP 0" })
+                        i += 1
+                        continue
+                    }
+                    let tag = if r.url.contains("init.mp4") {
+                        "INIT|"
+                    } else if r.url.contains("seg-1.m4s") {
+                        "S1|"
+                    } else if r.url.contains("seg-2.m4s") {
+                        "S2|"
+                    } else {
+                        "S3"
+                    }
+                    outs.push(app.fragments.FragmentFetchOutcome.Ok {
+                        status: 200,
+                        body: std.bytes.of_str(tag),
+                        retry_after_ms: Option<u64>.None,
+                    })
+                    i += 1
+                }
+                outs
+            },
+        )
+        assert d_rc == app.EXIT_SUCCESS
+        assert dash_calls == [
+            "https://dash.example.invalid/v1/init.mp4",
+            "https://dash.example.invalid/v1/seg-1.m4s",
+            "https://dash.example.invalid/v1/seg-2.m4s",
+            "https://dash.example.invalid/v1/seg-3.m4s",
+            "https://dash.example.invalid/v1/seg-2.m4s",
+        ]
+        let d_bytes = std.sys.Fs.read_regular_bounded(dash_out, 1024)?
+        assert (d_bytes.to_str() ?? "") == "INIT|S1|S2|S3"
+
+        // 3. DASH v+a pair download with transient HTTP 408 on v-2 only
+        let pair_calls: Vec<str> = []
+        let pair_failed_once = false
+        let pair_out = "${ws.path()}/p11_pair.mp4"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let p_rc = app.run_with_live_all(
+            ["-N", "4", "--retries", "2", "-o", pair_out, "--json", "https://dash.example.invalid/pair_dur.mpd"],
+            fake_p11_manifest_transport,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            { batch =>
+                let outs: Vec<app.fragments.FragmentFetchOutcome> = []
+                let i: u64 = 0
+                while i < batch.requests.len() {
+                    let r = batch.requests[i]
+                    pair_calls.push(r.url.clone())
+                    if r.url.contains("v-2.m4s") && !pair_failed_once {
+                        pair_failed_once = true
+                        outs.push(app.fragments.FragmentFetchOutcome.Ok {
+                            status: 408,
+                            body: [],
+                            retry_after_ms: Option<u64>.Some(1),
+                        })
+                        i += 1
+                        continue
+                    }
+                    outs.push(app.fragments.FragmentFetchOutcome.Ok {
+                        status: 200,
+                        body: std.bytes.of_str("PAIR_${r.sequence}"),
+                        retry_after_ms: Option<u64>.None,
+                    })
+                    i += 1
+                }
+                outs
+            },
+        )
+        assert p_rc == app.EXIT_SUCCESS
+        assert pair_calls == [
+            "https://dash.example.invalid/v-1.m4s",
+            "https://dash.example.invalid/v-2.m4s",
+            "https://dash.example.invalid/a-1.m4s",
+            "https://dash.example.invalid/a-2.m4s",
+            "https://dash.example.invalid/v-2.m4s",
+        ]
     }
 }

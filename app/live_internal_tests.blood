@@ -104,3 +104,187 @@ test "Phase 9 raw header status parsing and rank_direct_formats ordering equival
     assert got_ids.len() == 8
     assert got_ids[got_ids.len() - 1] == "cipher_ok"
 }
+
+priv fn make_frag_req(index: u64, seq: u64, url: str) -> app.fragments.FragmentRequest {
+    app.fragments.FragmentRequest {
+        index,
+        sequence: seq,
+        url: url.clone(),
+        byte_range: Option<app.manifest.ByteRange>.None,
+        attempt: 0,
+        max_bytes: app.fragments.DEFAULT_MAX_FRAGMENT_BYTES,
+    }
+}
+
+test "Phase 11 per-segment retry re-queues only failed indices with backoff and preserves order" {
+    provide { std.sys.Stdio.Capture } {
+        let opts = app.options.parse(["--retries", "3", "https://cdn.example.invalid/live.m3u8"])?
+        let net = default_network_context()
+        let reqs: Vec<app.fragments.FragmentRequest> = [
+            make_frag_req(0, 10, "https://cdn.example.invalid/s0.ts"),
+            make_frag_req(1, 11, "https://cdn.example.invalid/s1.ts"),
+            make_frag_req(2, 12, "https://cdn.example.invalid/s2.ts"),
+            make_frag_req(3, 13, "https://cdn.example.invalid/s3.ts"),
+        ]
+        let seen_batches: Vec<Vec<u64>> = []
+        let seen_attempts: Vec<Vec<u64>> = []
+        let sleeps: Vec<u64> = []
+        let round: u64 = 0
+
+        let got = fetch_fragment_window_with_retries(
+            reqs.clone(),
+            4,
+            opts,
+            net,
+            "scratch",
+            { batch =>
+                let seqs: Vec<u64> = []
+                let atts: Vec<u64> = []
+                let outs: Vec<app.fragments.FragmentFetchOutcome> = []
+                let i: u64 = 0
+                while i < batch.requests.len() {
+                    let r = batch.requests[i]
+                    seqs.push(r.sequence)
+                    atts.push(r.attempt)
+                    if r.sequence == 11 && round == 0 {
+                        outs.push(app.fragments.FragmentFetchOutcome.Ok {
+                            status: 503,
+                            body: [],
+                            retry_after_ms: Option<u64>.Some(900),
+                        })
+                    } else if r.sequence == 11 && round == 1 {
+                        outs.push(app.fragments.FragmentFetchOutcome.Ok {
+                            status: 408,
+                            body: [],
+                            retry_after_ms: Option<u64>.None,
+                        })
+                    } else if r.sequence == 12 && round == 0 {
+                        outs.push(app.fragments.FragmentFetchOutcome.TransientError {
+                            message: "fragment transfer truncated (10/20 bytes)",
+                        })
+                    } else {
+                        outs.push(app.fragments.FragmentFetchOutcome.Ok {
+                            status: 200,
+                            body: std.bytes.of_str("BODY_${r.sequence}"),
+                            retry_after_ms: Option<u64>.None,
+                        })
+                    }
+                    i += 1
+                }
+                seen_batches.push(seqs)
+                seen_attempts.push(atts)
+                round += 1
+                outs
+            },
+            { ms => sleeps.push(ms) },
+        )?
+        // Round 0 fetched all 4; round 1 fetched ONLY 11 and 12; round 2 fetched ONLY 11.
+        assert seen_batches.len() == 3
+        assert seen_batches[0] == [10, 11, 12, 13]
+        assert seen_batches[1] == [11, 12]
+        assert seen_batches[2] == [11]
+        assert seen_attempts[0] == [0, 0, 0, 0]
+        assert seen_attempts[1] == [1, 1]
+        assert seen_attempts[2] == [2]
+        // Round 0 delay = min(Retry-After 900, cap 5000) = 900; round 1 delay = backoff(attempt=1) = 500
+        assert sleeps == [900, 500]
+        assert got.len() == 4
+        let idx: u64 = 0
+        while idx < 4 {
+            match got[idx] {
+                .Ok { status, body, .. } => {
+                    assert status == 200
+                    assert (std.text.from_utf8_slice(body[0..body.len()]) ?? "") == "BODY_${10 + idx}"
+                },
+                _ => assert false,
+            }
+            idx += 1
+        }
+
+        // Exhaustion honors --retries = 1 (fails after 2 attempts)
+        let low_opts = app.options.parse(["--retries", "1", "https://cdn.example.invalid/live.m3u8"])?
+        let ex_calls: u64 = 0
+        let ex_failed = try {
+            let _ = fetch_fragment_window_with_retries(
+                [make_frag_req(0, 1, "https://cdn.example.invalid/x.ts")],
+                1,
+                low_opts,
+                net,
+                "scratch",
+                { batch =>
+                    ex_calls += 1
+                    let outs: Vec<app.fragments.FragmentFetchOutcome> = []
+                    let j: u64 = 0
+                    while j < batch.requests.len() {
+                        outs.push(app.fragments.FragmentFetchOutcome.Ok { status: 503, body: [], retry_after_ms: Option<u64>.None })
+                        j += 1
+                    }
+                    outs
+                },
+                { ms => sleeps.push(ms) },
+            )?
+            false
+        } catch {
+            e => e.message.contains("after 2 attempt(s)") && e.message.contains("HTTP 503"),
+        }
+        assert ex_failed
+        assert ex_calls == 2
+
+        // Fatal 404 fails immediately without retry
+        let fatal_calls: u64 = 0
+        let fatal_ok = try {
+            let _ = fetch_fragment_window_with_retries(
+                [make_frag_req(0, 1, "https://cdn.example.invalid/x.ts")],
+                1,
+                opts,
+                net,
+                "scratch",
+                { _batch =>
+                    fatal_calls += 1
+                    [app.fragments.FragmentFetchOutcome.FatalError { message: "fragment HTTP 404" }]
+                },
+                { ms => sleeps.push(ms) },
+            )?
+            false
+        } catch {
+            e => e.message.contains("HTTP 404"),
+        }
+        assert fatal_ok
+        assert fatal_calls == 1
+
+        // Cancelled fails immediately without retry
+        let cancel_calls: u64 = 0
+        let cancel_ok = try {
+            let _ = fetch_fragment_window_with_retries(
+                [make_frag_req(0, 1, "https://cdn.example.invalid/x.ts")],
+                1,
+                opts,
+                net,
+                "scratch",
+                { _batch =>
+                    cancel_calls += 1
+                    [app.fragments.FragmentFetchOutcome.Cancelled]
+                },
+                { ms => sleeps.push(ms) },
+            )?
+            false
+        } catch {
+            e => e.message.contains("cancelled"),
+        }
+        assert cancel_ok
+        assert cancel_calls == 1
+
+        // Retry-After parsing and HTTP 408 retryability
+        assert parse_retry_after_secs_ms(std.bytes.of_str("HTTP/1.1 429 Too Many\r\nRetry-After: 2\r\n\r\n"), 5000) == Option<u64>.Some(2000)
+        assert parse_retry_after_secs_ms(std.bytes.of_str("HTTP/1.1 429 Too Many\r\nRetry-After: 99\r\n\r\n"), 5000) == Option<u64>.Some(5000)
+        assert parse_retry_after_secs_ms(std.bytes.of_str("HTTP/1.1 503 Unavailable\r\nRetry-After: invalid\r\n\r\n"), 5000).is_none()
+        assert parse_retry_after_secs_ms(std.bytes.of_str("HTTP/1.1 503 Unavailable\r\n\r\n"), 5000).is_none()
+        assert is_retryable_download_error("HTTP 408 Request Timeout")
+        assert is_retryable_download_error("HTTP 425 Too Early")
+        assert is_retryable_curl_exit_code(28)
+        assert is_retryable_curl_exit_code(56)
+        assert !is_retryable_curl_exit_code(63)
+        assert can_use_curl_write_out_file("/tmp/yt-blood-frag/f0.ec")
+        assert !can_use_curl_write_out_file("/tmp/bad%{dir}/f0.ec")
+    }
+}

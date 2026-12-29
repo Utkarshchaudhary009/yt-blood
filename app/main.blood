@@ -613,7 +613,7 @@ pub fn run_with_live(
     args: Vec<str>,
     send: app.live.TransportRequest -> app.http.ExchangeResult,
     download: app.live.FileDownloadRequest -> app.live.FileDownloadOutcome,
-) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     run_with_live_tools(args, send, download, app.live.offline_process_runner)
 }
 
@@ -622,7 +622,7 @@ pub fn run_with_live_tools(
     send: app.live.TransportRequest -> app.http.ExchangeResult,
     download: app.live.FileDownloadRequest -> app.live.FileDownloadOutcome,
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
-) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     run_with_live_all(args, send, download, runner, app.live.offline_hook_runner, app.live.offline_fragment_batch)
 }
 
@@ -633,7 +633,7 @@ pub fn run_with_live_all(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: app.live.FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     run_with_live_pair(
         args,
         send,
@@ -660,7 +660,7 @@ pub fn run_with_live_pair(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: app.live.FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     run_with_live_batch(
         args,
         send,
@@ -737,7 +737,7 @@ pub fn run_with_live_batch(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: app.live.FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let use_send_batch = flags.use_send_batch
     let use_parallel_pair = flags.use_parallel_pair
     let json_hint = args_json_hint(args)
@@ -1698,11 +1698,11 @@ priv fn run_inspect_targets(
 pub fn run_with_transport(
     args: Vec<str>,
     send: app.live.TransportRequest -> app.http.ExchangeResult,
-) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     run_with_live(args, send, app.live.offline_download_file)
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     run_with_live(args, app.live.offline_send, app.live.offline_download_file)
 }
 
@@ -1721,7 +1721,7 @@ priv fn safe_hook_env_from_snapshot(env: std.sys.EnvMap) -> Vec<(str, str)> {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     provide { std.sys.SystemProcess } {
         run_with_live_batch(
             std.os.args(),

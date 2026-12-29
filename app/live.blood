@@ -4295,6 +4295,8 @@ pub fn is_retryable_download_error(message: str) -> bool {
         || has_exact_curl_exit_code(message, "56")
         || has_exact_curl_exit_code(message, "92")
         || message.contains("timed out")
+        || message.contains("HTTP 408")
+        || message.contains("HTTP 425")
         || message.contains("HTTP 429")
         || message.contains("HTTP 5")
 }
@@ -4618,7 +4620,7 @@ pub fn download_youtube_video(
     opts: app.options.Options,
     send: TransportRequest -> app.http.ExchangeResult,
     download: FileDownloadRequest -> FileDownloadOutcome,
-) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     download_youtube_video_with_runner(raw_target, opts, send, download, offline_process_runner)?
 }
 
@@ -4628,7 +4630,7 @@ pub fn download_youtube_video_with_runner(
     send: TransportRequest -> app.http.ExchangeResult,
     download: FileDownloadRequest -> FileDownloadOutcome,
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
-) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     download_youtube_video_with_tools(
         raw_target,
         opts,
@@ -4650,7 +4652,7 @@ pub fn download_youtube_video_with_tools(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     download_youtube_video_inner(
         raw_target,
         opts,
@@ -4676,7 +4678,7 @@ pub fn download_youtube_video_with_tools_and_cache(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     download_youtube_video_inner(
         raw_target,
         opts,
@@ -4704,7 +4706,7 @@ pub fn download_youtube_video_with_all_tools(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     download_youtube_video_inner(
         raw_target,
         opts,
@@ -4730,7 +4732,7 @@ pub fn download_youtube_video_with_pair_tools(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     download_youtube_video_inner(
         raw_target,
         opts,
@@ -4933,7 +4935,7 @@ priv fn download_youtube_video_inner(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
@@ -7465,6 +7467,219 @@ priv fn parse_http_status_from_headers(raw: [u8]) -> Option<u16> {
     last_code
 }
 
+priv const DEFAULT_FRAGMENT_BACKOFF_BASE_MS: u64 = 250
+priv const DEFAULT_FRAGMENT_BACKOFF_CAP_MS: u64 = 5000
+
+priv fn parse_retry_after_secs_ms(raw_headers: Vec<u8>, cap_ms: u64) -> Option<u64> {
+    let raw = match find_header_value(raw_headers, "retry-after") {
+        .Some(v) => v,
+        .None => return Option<u64>.None,
+    }
+    let seconds = match parse_u64_strict(raw.trim()) {
+        .Some(s) => s,
+        .None => return Option<u64>.None,
+    }
+    let cap_secs = cap_ms / 1000
+    if seconds >= cap_secs {
+        Option<u64>.Some(cap_ms)
+    } else {
+        Option<u64>.Some(seconds * 1000)
+    }
+}
+
+priv fn fragment_retry_opts() -> app.fragments.FragmentOptions {
+    let base = app.fragments.default_options()
+    app.fragments.FragmentOptions {
+        max_concurrency: base.max_concurrency,
+        max_retries: base.max_retries,
+        backoff_base_ms: DEFAULT_FRAGMENT_BACKOFF_BASE_MS,
+        backoff_cap_ms: DEFAULT_FRAGMENT_BACKOFF_CAP_MS,
+        max_fragment_bytes: base.max_fragment_bytes,
+        max_total_bytes: base.max_total_bytes,
+        max_fragments: base.max_fragments,
+        allow_http_keys: base.allow_http_keys,
+        allow_collision_suffix: base.allow_collision_suffix,
+        max_collision_suffix: base.max_collision_suffix,
+    }
+}
+
+priv fn live_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    if ms == 0 {
+        return
+    }
+    let clamped = if ms > DEFAULT_FRAGMENT_BACKOFF_CAP_MS {
+        DEFAULT_FRAGMENT_BACKOFF_CAP_MS
+    } else {
+        ms
+    }
+    std.time.sleep(std.time.millis(clamped.to_i64()))
+}
+
+priv fn can_use_curl_write_out_file(path: str) -> bool {
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '%' || b == '{' || b == '}' || b == '\r' || b == '\n' {
+            return false
+        }
+        i += 1
+    }
+    !path.is_empty()
+}
+
+priv fn is_retryable_curl_exit_code(code: u64) -> bool {
+    code == 7 || code == 18 || code == 28 || code == 52 || code == 55 || code == 56 || code == 92
+}
+
+priv fn fetch_fragment_window_with_retries(
+    initial_reqs: Vec<app.fragments.FragmentRequest>,
+    max_par: u64,
+    opts: app.options.Options,
+    net: NetworkContext,
+    scratch_dir: str,
+    fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
+    sleep_ms: (u64) -> (),
+) -> Vec<app.fragments.FragmentFetchOutcome> needs { std.sys.Stdio } fails { app.errors.AppError } {
+    let total = initial_reqs.len()
+    let results: Vec<Option<app.fragments.FragmentFetchOutcome>> = Vec.with_capacity(total)
+    let pending: Vec<u64> = Vec.with_capacity(total)
+    let attempts: Vec<u64> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total {
+        results.push(Option<app.fragments.FragmentFetchOutcome>.None)
+        pending.push(i)
+        attempts.push(0)
+        i += 1
+    }
+    let max_retries = if opts.retries > app.fragments.MAX_FRAGMENT_RETRIES {
+        app.fragments.MAX_FRAGMENT_RETRIES
+    } else {
+        opts.retries
+    }
+    let retry_opts = fragment_retry_opts()
+    let retry_round: u64 = 0
+    while !pending.is_empty() {
+        let batch_reqs: Vec<app.fragments.FragmentRequest> = Vec.with_capacity(pending.len())
+        let pi: u64 = 0
+        while pi < pending.len() {
+            let slot = pending[pi]
+            let src = initial_reqs[slot]
+            batch_reqs.push(app.fragments.FragmentRequest {
+                index: src.index,
+                sequence: src.sequence,
+                url: src.url.clone(),
+                byte_range: src.byte_range,
+                attempt: attempts[slot],
+                max_bytes: src.max_bytes,
+            })
+            pi += 1
+        }
+        let outs = fetch_batch(FragmentBatchRequest {
+            requests: batch_reqs,
+            max_parallel: max_par,
+            opts: opts.clone(),
+            net: net.clone(),
+            scratch_dir: scratch_dir.clone(),
+        })
+        if outs.len() != pending.len() {
+            fail app.errors.make(.Download, "fragment batch returned unexpected result count")
+        }
+        if retry_round == 0 && pending.len() == total {
+            let all_ok = true
+            let ci: u64 = 0
+            while ci < outs.len() {
+                match outs[ci] {
+                    .Ok { status, .. } => {
+                        if status < 200 || status >= 300 {
+                            all_ok = false
+                            break
+                        }
+                    },
+                    _ => {
+                        all_ok = false
+                        break
+                    },
+                }
+                ci += 1
+            }
+            if all_ok {
+                return outs
+            }
+        }
+        let next_pending: Vec<u64> = []
+        let max_delay_ms: u64 = 0
+        let oi: u64 = 0
+        while oi < outs.len() {
+            let slot = pending[oi]
+            let seq = initial_reqs[slot].sequence
+            match outs[oi] {
+                .Ok { status, body, retry_after_ms } => {
+                    if status >= 200 && status < 300 {
+                        let copied: Vec<u8> = body.clone()
+                        results[slot] = Option<app.fragments.FragmentFetchOutcome>.Some(
+                            app.fragments.FragmentFetchOutcome.Ok {
+                                status,
+                                body: copied,
+                                retry_after_ms,
+                            },
+                        )
+                    } else if app.fragments.is_retryable_http_status(status) {
+                        if attempts[slot] < max_retries {
+                            let delay = app.fragments.backoff_delay_ms(retry_opts, attempts[slot], retry_after_ms)
+                            if delay > max_delay_ms {
+                                max_delay_ms = delay
+                            }
+                            attempts[slot] += 1
+                            next_pending.push(slot)
+                        } else {
+                            fail app.errors.make(.Network, "fragment ${seq} download failed after ${attempts[slot] + 1} attempt(s): HTTP ${status}")
+                        }
+                    } else {
+                        fail app.errors.make(.Download, "fragment ${seq} download failed: HTTP ${status}")
+                    }
+                },
+                .TransientError { message } => {
+                    if attempts[slot] < max_retries {
+                        let delay = app.fragments.backoff_delay_ms(retry_opts, attempts[slot], Option<u64>.None)
+                        if delay > max_delay_ms {
+                            max_delay_ms = delay
+                        }
+                        attempts[slot] += 1
+                        next_pending.push(slot)
+                    } else {
+                        fail app.errors.make(.Network, "fragment ${seq} download failed after ${attempts[slot] + 1} attempt(s): ${app.errors.redact(message)}")
+                    }
+                },
+                .FatalError { message } => {
+                    fail app.errors.make(.Download, "fragment ${seq} download failed: ${app.errors.redact(message)}")
+                },
+                .Cancelled => {
+                    fail app.errors.make(.Download, "fragment download cancelled")
+                },
+            }
+            oi += 1
+        }
+        if !next_pending.is_empty() {
+            retry_round += 1
+            emit_dl_progress(opts, "[download] Retrying ${next_pending.len()} failed segment(s) (retry ${retry_round}/${max_retries})")
+            if max_delay_ms > 0 {
+                sleep_ms(max_delay_ms)
+            }
+        }
+        pending = next_pending
+    }
+    let ordered: Vec<app.fragments.FragmentFetchOutcome> = Vec.with_capacity(total)
+    let ri: u64 = 0
+    while ri < total {
+        match results[ri] {
+            .Some(o) => ordered.push(o.clone()),
+            .None => fail app.errors.make(.Download, "fragment batch dropped segment result"),
+        }
+        ri += 1
+    }
+    ordered
+}
+
 pub fn curl_parallel_fragment_batch(
     batch: FragmentBatchRequest,
 ) -> Vec<app.fragments.FragmentFetchOutcome> needs { std.sys.Process, std.sys.Fs } {
@@ -7521,14 +7736,17 @@ pub fn curl_parallel_fragment_batch(
     let invalid_msgs: Vec<str> = []
     let bin_paths: Vec<str> = []
     let hdr_paths: Vec<str> = []
+    let ec_paths: Vec<str> = []
     let added: u64 = 0
     let i: u64 = 0
     while i < batch.requests.len() {
         let req = batch.requests[i]
         let bin_p = "${tmp_dir}/f${i}.bin"
         let hdr_p = "${tmp_dir}/f${i}.hdr"
+        let ec_p = "${tmp_dir}/f${i}.ec"
         bin_paths.push(bin_p.clone())
         hdr_paths.push(hdr_p.clone())
+        ec_paths.push(ec_p.clone())
         if req.url.is_empty() || req.url.len() > MAX_URL_BYTES || !is_http_url(req.url) || has_control_byte(req.url) {
             valid_flags.push(false)
             invalid_msgs.push("invalid fragment URL")
@@ -7563,6 +7781,10 @@ pub fn curl_parallel_fragment_batch(
         if req.byte_range is .Some(br) {
             per_args.push("--header")
             per_args.push("Range: bytes=${br.start}-${br.end}")
+        }
+        if can_use_curl_write_out_file(ec_p) {
+            per_args.push("--write-out")
+            per_args.push("%output{${ec_p}}%{exitcode}")
         }
         per_args.push("--dump-header")
         per_args.push(hdr_p)
@@ -7608,6 +7830,7 @@ pub fn curl_parallel_fragment_batch(
         while j < batch.requests.len() {
             remove_part_quiet(bin_paths[j])
             remove_part_quiet(hdr_paths[j])
+            remove_part_quiet(ec_paths[j])
             outcomes.push(app.fragments.FragmentFetchOutcome.TransientError { message: "curl fragment batch failed" })
             j += 1
         }
@@ -7620,6 +7843,7 @@ pub fn curl_parallel_fragment_batch(
             outcomes.push(app.fragments.FragmentFetchOutcome.FatalError { message: invalid_msgs[k].clone() })
             remove_part_quiet(bin_paths[k])
             remove_part_quiet(hdr_paths[k])
+            remove_part_quiet(ec_paths[k])
             k += 1
             continue
         }
@@ -7628,27 +7852,128 @@ pub fn curl_parallel_fragment_batch(
         } catch {
             std.sys.IoError { .. } => std.bytes.Bytes.new(),
         }
-        let status = parse_http_status_from_headers(hdr_buf.view_of()) ?? 0
-        let stat_ok = try {
-            std.sys.Fs.stat(bin_paths[k])?.len
+        let ec_opt: Option<u64> = try {
+            let ec_raw = std.sys.Fs.read_regular_bounded(ec_paths[k], 32)?
+            parse_u64_strict((ec_raw.to_str() ?? "").trim())
         } catch {
-            std.sys.IoError { .. } => 0,
+            std.sys.IoError { .. } => Option<u64>.None,
         }
-        if status >= 200 && status < 300 && stat_ok <= batch.requests[k].max_bytes {
-            let body_buf: std.bytes.Bytes = try {
-                std.sys.Fs.read_regular_bounded(bin_paths[k], batch.requests[k].max_bytes)?
-            } catch {
-                std.sys.IoError { .. } => std.bytes.Bytes.new(),
+        let status = parse_http_status_from_headers(hdr_buf.view_of()) ?? 0
+        if ec_opt is .Some(ec) && ec != 0 {
+            if is_retryable_curl_exit_code(ec) {
+                outcomes.push(app.fragments.FragmentFetchOutcome.TransientError {
+                    message: "curl fragment transfer failed (exit code ${ec})",
+                })
+                remove_part_quiet(bin_paths[k])
+                remove_part_quiet(hdr_paths[k])
+                remove_part_quiet(ec_paths[k])
+                k += 1
+                continue
             }
-            let body = std.bytes.Bytes.into_vec(move body_buf)
+            if ec == 63 {
+                outcomes.push(app.fragments.FragmentFetchOutcome.FatalError {
+                    message: "fragment exceeds max size",
+                })
+                remove_part_quiet(bin_paths[k])
+                remove_part_quiet(hdr_paths[k])
+                remove_part_quiet(ec_paths[k])
+                k += 1
+                continue
+            }
+            if !app.fragments.is_retryable_http_status(status) && status != 0 {
+                outcomes.push(app.fragments.FragmentFetchOutcome.FatalError {
+                    message: "curl fragment transfer failed (exit code ${ec})",
+                })
+                remove_part_quiet(bin_paths[k])
+                remove_part_quiet(hdr_paths[k])
+                remove_part_quiet(ec_paths[k])
+                k += 1
+                continue
+            }
+        }
+        let stat_opt: Option<u64> = try {
+            Option<u64>.Some(std.sys.Fs.stat(bin_paths[k])?.len)
+        } catch {
+            std.sys.IoError { .. } => Option<u64>.None,
+        }
+        if status >= 200 && status < 300 {
+            let stat_ok = match stat_opt {
+                .Some(n) => n,
+                .None => {
+                    outcomes.push(app.fragments.FragmentFetchOutcome.TransientError {
+                        message: "fragment body file missing after HTTP ${status}",
+                    })
+                    remove_part_quiet(bin_paths[k])
+                    remove_part_quiet(hdr_paths[k])
+                    remove_part_quiet(ec_paths[k])
+                    k += 1
+                    continue
+                },
+            }
+            if batch.requests[k].max_bytes > 0 && stat_ok > batch.requests[k].max_bytes {
+                outcomes.push(app.fragments.FragmentFetchOutcome.FatalError {
+                    message: "fragment exceeds max size",
+                })
+            } else {
+                let hdr_vec = std.bytes.Bytes.into_vec(move hdr_buf)
+                let enc_identity = match find_header_value(hdr_vec, "content-encoding") {
+                    .None => true,
+                    .Some(v) => lower_ascii_simple(v.trim()) == "identity",
+                }
+                let truncated_msg: Option<str> = if enc_identity {
+                    match parse_content_length_header(hdr_vec) {
+                        .Some(expected_len) => {
+                            if stat_ok < expected_len {
+                                Option<str>.Some("fragment transfer truncated (${stat_ok}/${expected_len} bytes)")
+                            } else {
+                                Option<str>.None
+                            }
+                        },
+                        .None => Option<str>.None,
+                    }
+                } else {
+                    Option<str>.None
+                }
+                match truncated_msg {
+                    .Some(msg) => outcomes.push(app.fragments.FragmentFetchOutcome.TransientError { message: msg }),
+                    .None => {
+                        let read_limit = if batch.requests[k].max_bytes > 0 {
+                            batch.requests[k].max_bytes
+                        } else {
+                            stat_ok
+                        }
+                        let body_res: Option<std.bytes.Bytes> = try {
+                            Option<std.bytes.Bytes>.Some(std.sys.Fs.read_regular_bounded(bin_paths[k], read_limit)?)
+                        } catch {
+                            std.sys.IoError { .. } => Option<std.bytes.Bytes>.None,
+                        }
+                        match body_res {
+                            .Some(body_buf) => {
+                                let body = std.bytes.Bytes.into_vec(move body_buf)
+                                outcomes.push(app.fragments.FragmentFetchOutcome.Ok {
+                                    status,
+                                    body,
+                                    retry_after_ms: Option<u64>.None,
+                                })
+                            },
+                            .None => outcomes.push(app.fragments.FragmentFetchOutcome.TransientError {
+                                message: "failed reading fragment body",
+                            }),
+                        }
+                    },
+                }
+            }
+        } else if app.fragments.is_retryable_http_status(status) {
+            let hdr_vec = std.bytes.Bytes.into_vec(move hdr_buf)
+            let retry_after_ms = parse_retry_after_secs_ms(hdr_vec, DEFAULT_FRAGMENT_BACKOFF_CAP_MS)
             outcomes.push(app.fragments.FragmentFetchOutcome.Ok {
                 status,
-                body,
-                retry_after_ms: Option<u64>.None,
+                body: [],
+                retry_after_ms,
             })
-        } else if status == 429 || status >= 500 || status == 0 {
+        } else if status == 0 {
             outcomes.push(app.fragments.FragmentFetchOutcome.TransientError {
-                message: "fragment HTTP ${status}",
+                message: "fragment HTTP 0",
             })
         } else {
             outcomes.push(app.fragments.FragmentFetchOutcome.FatalError {
@@ -7657,6 +7982,7 @@ pub fn curl_parallel_fragment_batch(
         }
         remove_part_quiet(bin_paths[k])
         remove_part_quiet(hdr_paths[k])
+        remove_part_quiet(ec_paths[k])
         k += 1
     }
     let _ = try { std.sys.Fs.remove(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
@@ -7785,7 +8111,7 @@ priv fn download_manifest_segments(
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     if segments.is_empty() {
         fail app.errors.make(.Download, "manifest contains no segments")
     }
@@ -7831,17 +8157,28 @@ priv fn download_manifest_segments(
             bi += 1
         }
         emit_dl_progress(opts, "[download] Fetching segments ${idx + 1}-${batch_end}/${segments.len()} (-N ${max_par})")
-        let outs = fetch_batch(FragmentBatchRequest {
-            requests: reqs,
-            max_parallel: max_par,
-            opts: opts.clone(),
-            net: net.clone(),
-            scratch_dir: "${output_path}.frags",
-        })
-        if outs.len() != batch_end - idx {
-            std.sys.Fs.close_quiet(move fd)
-            remove_part_quiet(part_path)
-            fail app.errors.make(.Download, "fragment batch returned unexpected result count")
+        let outs_res: std.Result<Vec<app.fragments.FragmentFetchOutcome>, app.errors.AppError> = try {
+            .Ok {
+                value: fetch_fragment_window_with_retries(
+                    reqs,
+                    max_par,
+                    opts,
+                    net,
+                    "${output_path}.frags",
+                    fetch_batch,
+                    { ms => live_sleep_ms(ms) },
+                )?,
+            }
+        } catch {
+            e => .Err { error: e },
+        }
+        let outs = match outs_res {
+            .Ok { value } => value,
+            .Err { error: e } => {
+                std.sys.Fs.close_quiet(move fd)
+                remove_part_quiet(part_path)
+                fail e
+            },
         }
         let oi: u64 = 0
         while oi < outs.len() {
@@ -7943,7 +8280,7 @@ priv fn download_manifest_segments_pair(
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     if v_segments.is_empty() || a_segments.is_empty() {
         fail app.errors.make(.Download, "DASH stream contains no segments")
     }
@@ -8020,19 +8357,30 @@ priv fn download_manifest_segments_pair(
             ai += 1
         }
         emit_dl_progress(opts, "[download] Fetching DASH v(${v_idx + 1}-${v_idx + v_take}/${v_segments.len()}) + a(${a_idx + 1}-${a_idx + a_take}/${a_segments.len()}) (-N ${max_par})")
-        let outs = fetch_batch(FragmentBatchRequest {
-            requests: reqs,
-            max_parallel: max_par,
-            opts: opts.clone(),
-            net: net.clone(),
-            scratch_dir: "${v_output_path}.frags",
-        })
-        if outs.len() != v_take + a_take {
-            std.sys.Fs.close_quiet(move v_fd)
-            std.sys.Fs.close_quiet(move a_fd)
-            remove_part_quiet(v_part)
-            remove_part_quiet(a_part)
-            fail app.errors.make(.Download, "DASH fragment batch returned unexpected result count")
+        let outs_res: std.Result<Vec<app.fragments.FragmentFetchOutcome>, app.errors.AppError> = try {
+            .Ok {
+                value: fetch_fragment_window_with_retries(
+                    reqs,
+                    max_par,
+                    opts,
+                    net,
+                    "${v_output_path}.frags",
+                    fetch_batch,
+                    { ms => live_sleep_ms(ms) },
+                )?,
+            }
+        } catch {
+            e => .Err { error: e },
+        }
+        let outs = match outs_res {
+            .Ok { value } => value,
+            .Err { error: e } => {
+                std.sys.Fs.close_quiet(move v_fd)
+                std.sys.Fs.close_quiet(move a_fd)
+                remove_part_quiet(v_part)
+                remove_part_quiet(a_part)
+                fail e
+            },
         }
         let oi: u64 = 0
         while oi < outs.len() {
@@ -8362,7 +8710,7 @@ priv fn download_manifest_url_with_tools(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     let config = app.http.ClientConfig {
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
         max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
@@ -8411,7 +8759,7 @@ priv fn download_manifest_body_with_tools(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     let item_id = meta.id.clone()
     let title = meta.title.clone()
     let manifest_url = meta.url.clone()
@@ -8689,7 +9037,7 @@ priv fn download_non_youtube_url_with_tools(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
-) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
     if target.kind != app.targets.TargetKind.Url {
         fail app.errors.make(.Download, "unsupported target kind for direct download")
     }
