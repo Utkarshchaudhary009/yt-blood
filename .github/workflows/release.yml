@@ -1,0 +1,182 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            ext: tar.gz
+          - os: macos-latest
+            target: macos-arm64
+            ext: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            ext: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.22 (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood 0.0.22 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.ps1" -OutFile "install.ps1"
+          $root = Join-Path $env:RUNNER_TEMP "blood"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.0.22 -InstallRoot $root -NoPathUpdate -SkipDoctor
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $root "bin")
+
+      - name: Build standalone release binary (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          blood build --release app.main -o ./yt-blood
+          chmod +x ./yt-blood
+
+      - name: Build standalone release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood build --release app.main -o .\yt-blood.exe
+
+      - name: Smoke test standalone binary (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          ./yt-blood --version
+          ./yt-blood --help >/dev/null
+          ./yt-blood transcript --help >/dev/null
+          ./yt-blood search --help >/dev/null
+          ./yt-blood capabilities --json | grep -q '"ok":true'
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            ldd ./yt-blood
+          else
+            otool -L ./yt-blood
+          fi
+
+      - name: Smoke test standalone binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\yt-blood.exe --version
+          .\yt-blood.exe --help | Out-Null
+          .\yt-blood.exe transcript --help | Out-Null
+          .\yt-blood.exe search --help | Out-Null
+          $caps = .\yt-blood.exe capabilities --json
+          if ($caps -notmatch '"ok":true') { throw "capabilities --json failed: $caps" }
+
+      - name: Package standalone archive (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p "dist/yt-blood-${{ matrix.target }}"
+          cp ./yt-blood README.md LICENSE "dist/yt-blood-${{ matrix.target }}/"
+          tar -C dist -czf "yt-blood-${{ matrix.target }}.tar.gz" "yt-blood-${{ matrix.target }}"
+          rm -rf dist
+
+      - name: Package standalone archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = "dist/yt-blood-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item .\yt-blood.exe, README.md, LICENSE -Destination $dir
+          Compress-Archive -Path $dir -DestinationPath "yt-blood-${{ matrix.target }}.zip" -Force
+          Remove-Item -Recurse -Force dist
+
+      - name: Upload standalone artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yt-blood-${{ matrix.target }}
+          path: yt-blood-${{ matrix.target }}.${{ matrix.ext }}
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: release-assets
+        run: |
+          sha256sum yt-blood-*.tar.gz yt-blood-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish rolling nightly release (main push)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          NOTES="Rolling standalone builds from \`main\` (\`${SHORT_SHA}\`) for **macOS (arm64)**, **Windows (x86_64)**, and **Linux (x86_64)**."
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release upload nightly release-assets/* --clobber
+            gh release edit nightly \
+              --title "yt-blood nightly (${SHORT_SHA})" \
+              --notes "$NOTES" \
+              --prerelease \
+              --target "$GITHUB_SHA"
+          else
+            gh release create nightly release-assets/* \
+              --title "yt-blood nightly (${SHORT_SHA})" \
+              --notes "$NOTES" \
+              --prerelease \
+              --target "$GITHUB_SHA"
+          fi
+
+      - name: Publish tagged release (v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "yt-blood ${TAG}" \
+              --generate-notes
+          fi
