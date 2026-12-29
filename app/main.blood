@@ -335,14 +335,14 @@ Global options:
       --downloader-args NAME:ARGS  Shell-tokenized extra arguments for a downloader; repeatable
       --http-chunk-size SIZE HTTP chunk size in bytes with optional K/M/G/T suffix
   -N, --concurrent-fragments N  Fragment concurrency 1-64 (default 4)
-      --lang LIST            Preferred transcript language codes (comma-separated)
+      --lang LIST            Preferred transcript languages (codes, prefix, wildcard, regex, -exclude)
       --prefer-auto          Prefer auto-generated transcript tracks
       --no-prefer-auto       Prefer manual transcript tracks (default)
       --translate LANG       Request transcript translation into LANG
       --transcript-format FMT  Transcript output: text, timestamps, json, srt, vtt
       --write-subs             Write manual subtitle sidecars
       --write-auto-subs        Write auto-generated subtitle sidecars
-      --sub-langs LIST         Subtitle languages (comma-separated, wildcards, -exclude)
+      --sub-langs LIST         Subtitle languages (codes, prefix, wildcard, regex, -exclude)
       --sub-format FMT         Subtitle sidecar format: vtt (default), srt, json, text
       --embed-subs             Embed subtitle track into mp4/mkv/webm
       --write-thumbnail        Write thumbnail sidecar image
@@ -434,7 +434,7 @@ Pipeline:
 Options:
   -h, --help                 Show transcript help
       --version              Show version
-      --lang LIST            Preferred comma-separated language codes (case-insensitive)
+      --lang LIST            Preferred comma-separated languages (codes, prefix, wildcard, regex, -exclude)
       --list                 List available manual/auto/translatable caption tracks
       --prefer-auto          Prefer auto-generated tracks before manual tracks
       --no-prefer-auto       Prefer manual tracks before auto-generated (default)
@@ -466,10 +466,13 @@ Configuration:
 
 Current limits:
   Live YouTube transcript extraction works via curl and YouTube's Innertube
-  player API; language preferences, --prefer-auto, --translate, --list,
-  multi-target/-a batching, and text/timestamps/json/srt/vtt formatters are
-  wired. Videos blocked by YouTube bot checks return clear exit errors.
-  See README parity gaps.
+  player API; bounded TTML/WebVTT/XML/JSON3 payload parsing, prefix/wildcard/
+  regex --lang matching with -exclude negations (e.g. -live_chat),
+  --prefer-auto, --translate, --list, multi-target/-a batching, and
+  text/timestamps/json/srt/vtt formatters are wired.
+  Auth & PO-token boundary: yt-blood never bypasses LOGIN_REQUIRED or bot
+  checks and has no PO-token generator. For gated videos, pass user-supplied
+  --cookies FILE (redacted, never logged). See README parity gaps.
 "#
 }
 

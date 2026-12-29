@@ -51,7 +51,7 @@ yt-blood --list-subs --json URL_OR_ID
 # Transcripts & captions
 yt-blood transcript URL_OR_ID
 yt-blood transcript --json URL_OR_ID
-yt-blood transcript --lang en,de --transcript-format srt URL_OR_ID
+yt-blood transcript --lang "en.*,-en-orig" --transcript-format srt URL_OR_ID
 yt-blood transcript --list --json URL_OR_ID
 
 # Search & playlists / channels
@@ -100,10 +100,12 @@ Check the command before parsing stdout:
 
 ## Gotchas
 
-- **Datacenter bot-check (`LOGIN_REQUIRED`):** Some YouTube videos return
-  `Sign in to confirm you're not a bot` from cloud/CI IPs. Do not retry in a
-  tight loop; pass user-supplied `--cookies FILE` if authorized, or report the
-  auth requirement and stop.
+- **Datacenter bot-check (`LOGIN_REQUIRED`) & PO tokens:** Some YouTube videos
+  return `Sign in to confirm you're not a bot` or enforce PO tokens on
+  timedtext/media requests from cloud/CI IPs. `yt-blood` never bypasses
+  `LOGIN_REQUIRED` and has no PO-token generator. Do not retry in a tight
+  loop; pass user-supplied `--cookies FILE` if authorized, or report the auth
+  requirement and stop.
 - **Format `18` without JS runtime:** `yt-blood -f 18 URL` works directly via
   multi-client Innertube fallback even where `yt-dlp` fails without Node/Deno.
 - **Exact final extension in `-o`:** `-x --audio-format mp3 -o out.mp3` and

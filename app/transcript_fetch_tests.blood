@@ -220,8 +220,8 @@ test "malformed XML, JSON, schema, and unsupported formats fail at the boundary"
     assert parse_error_kind("{\"events\":[{\"tStartMs\":-1,\"segs\":[{\"utf8\":\"   \"}]}]}", .Json3) == .Some(.InvalidTiming)
     assert parse_error_kind("{\"events\":[{\"tStartMs\":0,\"dDurationMs\":\"bad\",\"segs\":[{\"utf8\":\"   \"}]}]}", .Json3) == .Some(.InvalidPayload)
     assert parse_error_kind("{\"events\":[{\"tStartMs\":0,\"dDurMs\":1.5,\"segs\":[{\"utf8\":\"   \"}]}]}", .Json3) == .Some(.InvalidTiming)
-    assert parse_error_kind("<transcript></transcript>", .Ttml) == .Some(.UnsupportedFormat)
-    assert parse_error_kind("<transcript></transcript>", .Vtt) == .Some(.UnsupportedFormat)
+    assert parse_error_kind("<transcript></transcript>", .Ttml) == .Some(.InvalidPayload)
+    assert parse_error_kind("<transcript></transcript>", .Vtt) == .Some(.InvalidPayload)
     assert parse_error_kind("<transcript></transcript>", .Unknown) == .Some(.UnsupportedFormat)
     let huge = "x".repeat(app.transcript.MAX_TRANSCRIPT_BODY_BYTES + 1)
     assert parse_error_kind(huge, .Srv1) == .Some(.ResponseTooLarge)
@@ -327,8 +327,22 @@ test "transcript request validation rejects bad tracks, formats, and translation
         fetch_track("https://.../api/timedtext?lang=en", .Srv1, true),
         app.transcript.TranscriptFetchOptions {},
     ) == .Some(.InvalidUrl)
-    let ttml = fetch_track("https://captions.example.test/api/timedtext?lang=en", .Ttml, true)
-    assert request_error_kind(source, ttml, app.transcript.TranscriptFetchOptions {}) == .Some(.UnsupportedFormat)
+    let ttml_req = app.transcript.transcript_request(
+        source,
+        fetch_track("https://captions.example.test/api/timedtext?lang=en", .Ttml, true),
+        app.transcript.TranscriptFetchOptions {},
+    )?
+    assert ttml_req.url == "https://captions.example.test/api/timedtext?lang=en&fmt=ttml"
+    assert ttml_req.format == .Ttml
+    let vtt_req = app.transcript.transcript_request(
+        source,
+        fetch_track("https://captions.example.test/api/timedtext?lang=en", .Vtt, true),
+        app.transcript.TranscriptFetchOptions {},
+    )?
+    assert vtt_req.url == "https://captions.example.test/api/timedtext?lang=en&fmt=vtt"
+    assert vtt_req.format == .Vtt
+    let unknown_fmt = fetch_track("https://captions.example.test/api/timedtext?lang=en", .Unknown, true)
+    assert request_error_kind(source, unknown_fmt, app.transcript.TranscriptFetchOptions {}) == .Some(.UnsupportedFormat)
     let untranslatable = fetch_track("https://captions.example.test/api/timedtext?lang=en", .Srv1, false)
     assert request_error_kind(
         source,
@@ -445,4 +459,322 @@ test "fetch_transcript retries through bounded HTTP, maps errors, and supports t
         )
         assert cancelled == .Some(.Cancelled)
     }
+}
+
+priv fn make_lang_track(
+    id: str,
+    code: str,
+    kind: app.transcript.TranscriptKind,
+) -> app.transcript.TranscriptTrack {
+    app.transcript.TranscriptTrack {
+        id: .Some(id.clone()),
+        url: .Some("https://captions.example.test/api/timedtext?v=dQw4w9WgXcQ&lang=${code}"),
+        language_code: code.clone(),
+        language_name: .None,
+        kind: kind,
+        format: .Vtt,
+        available: true,
+        is_translatable: false,
+    }
+}
+
+priv fn lang_pref_error(raw: str) -> Option<app.transcript.TranscriptSelectionErrorKind> {
+    try {
+        let _ = app.transcript.parse_language_preferences(raw)?
+        Option<app.transcript.TranscriptSelectionErrorKind>.None
+    } catch {
+        e => .Some(e.kind),
+    }
+}
+
+priv fn sub_lang_error(code: str, spec: Option<str>) -> Option<app.transcript.TranscriptSelectionErrorKind> {
+    try {
+        let _ = app.transcript.sub_lang_selected(code, spec)?
+        Option<app.transcript.TranscriptSelectionErrorKind>.None
+    } catch {
+        e => .Some(e.kind),
+    }
+}
+
+priv fn select_lang_error(
+    src: app.transcript.TranscriptSource,
+    langs: Vec<str>,
+) -> Option<app.transcript.TranscriptSelectionErrorKind> {
+    try {
+        let _ = app.transcript.select_track(src, app.transcript.TranscriptSelectionOptions { languages: langs.clone() })?
+        Option<app.transcript.TranscriptSelectionErrorKind>.None
+    } catch {
+        e => .Some(e.kind),
+    }
+}
+
+test "TTML and WebVTT payloads parse cleanly and match across segments, SRT, and JSON" {
+    let ttml = std.text.join([
+        "\u{FEFF}<?xml version=\"1.0\" encoding=\"utf-8\"?><!-- header comment -->",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\" xml:lang=\"en\">",
+        "<head><metadata><title>Ignore me</title></metadata><styling><style xml:id=\"s1\"/></styling></head>",
+        "<body><div>",
+        "<p begin=\"00:00:00.000\" end=\"00:00:02.500\" style=\"s1\">Hello &amp; welcome<br/>to <span>yt-blood</span></p>",
+        "<p begin=\"2.5s\" end=\"4s\">Literal &lt;b&gt; &amp;lt;tag&amp;gt; &quot;ok&quot; &#x1F600;</p>",
+        "<p begin=\"4000ms\" dur=\"1500ms\">Third <span><span>line</span></span></p>",
+        "<p begin=\"00:00:05.500\">Default dur</p>",
+        "</div></body></tt>",
+    ], "")
+
+    let vtt = std.text.join([
+        "\u{FEFF}WEBVTT - Sample cues\r\nKind: captions\r\nLanguage: en\r\n\r\n",
+        "NOTE comment block\r\nwith two lines\r\n\r\n",
+        "STYLE\r\n::cue { color: lime; }\r\n\r\n",
+        "REGION\r\nid:r1\r\nwidth:40%\r\n\r\n",
+        "cue-1\r\n",
+        "00:00.000 --> 00:02.500 align:start position:0% line:90%\r\n",
+        "Hello &amp; welcome\r\nto <c.colorE5E5E5>yt-blood</c>\r\n\r\n",
+        "00:00:02.500 --> 00:00:04.000 size:100%\r\n",
+        "<00:00:02.800><v Speaker>Literal &lt;b&gt; &amp;lt;tag&amp;gt; &quot;ok&quot; &#x1F600;</v>\r\n\r\n",
+        "00:00:04.0 --> 00:00:05.50 line:0\r\n",
+        "<b><i>Third</i></b> <u>line</u>\r\n\r\n",
+        "00:00:05.500 --> 00:00:10.500\r\n",
+        "Default dur\r\n",
+    ], "")
+
+    assert app.transcript.detect_transcript_format(ttml, .Unknown) == .Ttml
+    assert app.transcript.detect_transcript_format(vtt, .Unknown) == .Vtt
+
+    let ttml_segs = app.transcript.parse_transcript_payload(ttml, .Ttml)?
+    let vtt_segs = app.transcript.parse_transcript_payload(vtt, .Vtt)?
+    assert ttml_segs.len() == 4
+    assert ttml_segs == vtt_segs
+    assert ttml_segs[0].start_ms == 0
+    assert ttml_segs[0].duration_ms == 2500
+    assert ttml_segs[0].text == "Hello & welcome to yt-blood"
+    assert ttml_segs[1].start_ms == 2500
+    assert ttml_segs[1].duration_ms == 1500
+    assert ttml_segs[1].text == "Literal <b> &lt;tag&gt; \"ok\" 😀"
+    assert ttml_segs[2].start_ms == 4000
+    assert ttml_segs[2].duration_ms == 1500
+    assert ttml_segs[2].text == "Third line"
+    assert ttml_segs[3].start_ms == 5500
+    assert ttml_segs[3].duration_ms == app.transcript.DEFAULT_TIMEDTEXT_DURATION_MS
+    assert ttml_segs[3].text == "Default dur"
+
+    let ttml_doc = app.transcript.TranscriptDocument { language_code: "en", segments: ttml_segs }
+    let vtt_doc = app.transcript.TranscriptDocument { language_code: "en", segments: vtt_segs }
+    assert app.transcript.format_transcript(ttml_doc, .Srt) == app.transcript.format_transcript(vtt_doc, .Srt)
+    assert app.transcript.format_transcript(ttml_doc, .Json) == app.transcript.format_transcript(vtt_doc, .Json)
+
+    // Fetch end-to-end with fmt=ttml and fmt=vtt produces identical documents.
+    let src = fetch_source()
+    let sent_ttml: Vec<app.http.Request> = []
+    let sleeps_ttml: Vec<u64> = []
+    let fetched_ttml = app.transcript.fetch_transcript(
+        src,
+        selection_for(fetch_track("https://captions.example.test/api/timedtext?lang=en", .Ttml, true)),
+        app.transcript.TranscriptFetchOptions {},
+        { req => scripted_fetch(http_config(100000), req, [ok_exchange(200, ttml)], mut sent_ttml, mut sleeps_ttml) },
+    )?
+    let sent_vtt: Vec<app.http.Request> = []
+    let sleeps_vtt: Vec<u64> = []
+    let fetched_vtt = app.transcript.fetch_transcript(
+        src,
+        selection_for(fetch_track("https://captions.example.test/api/timedtext?lang=en", .Vtt, true)),
+        app.transcript.TranscriptFetchOptions {},
+        { req => scripted_fetch(http_config(100000), req, [ok_exchange(200, vtt)], mut sent_vtt, mut sleeps_vtt) },
+    )?
+    assert sent_ttml[0].url.contains("fmt=ttml")
+    assert sent_vtt[0].url.contains("fmt=vtt")
+    assert fetched_ttml == fetched_vtt
+    assert app.transcript.format_transcript(fetched_ttml, .Srt) == app.transcript.format_transcript(fetched_vtt, .Srt)
+    assert app.transcript.format_transcript(fetched_ttml, .Json) == app.transcript.format_transcript(fetched_vtt, .Json)
+}
+
+test "namespaced TTML offsets, empty payloads, and sidecar payload helper work" {
+    let ns_ttml = std.text.join([
+        "<tt:tt xmlns:tt=\"http://www.w3.org/ns/ttml\"><tt:body><tt:div>",
+        "<tt:p begin=\"1m\" end=\"1.5m\">Minute cue</tt:p>",
+        "<tt:p begin=\"0.5h\" dur=\"200ms\">Half hour<tt:br/>break</tt:p>",
+        "<tt:p begin=\"00:00:01.000\" end=\"00:00:02.000\"><![CDATA[Raw & <ok>]]></tt:p>",
+        "</tt:div></tt:body></tt:tt>",
+    ], "")
+    assert app.transcript.detect_transcript_format(ns_ttml, .Unknown) == .Ttml
+    let segs = app.transcript.parse_transcript_payload(ns_ttml, .Ttml)?
+    assert segs.len() == 3
+    assert segs[0].start_ms == 1000
+    assert segs[0].text == "Raw & <ok>"
+    assert segs[1].start_ms == 60000
+    assert segs[1].duration_ms == 30000
+    assert segs[1].text == "Minute cue"
+    assert segs[2].start_ms == 1800000
+    assert segs[2].duration_ms == 200
+    assert segs[2].text == "Half hour break"
+
+    assert app.transcript.parse_transcript_payload("<tt/>", .Ttml)?.is_empty()
+    assert app.transcript.parse_transcript_payload("<tt><body><p begin=\"0s\" end=\"1s\">  </p></body></tt>", .Ttml)?.is_empty()
+    assert app.transcript.parse_transcript_payload("WEBVTT", .Vtt)?.is_empty()
+    assert app.transcript.parse_transcript_payload("WEBVTT\n\nNOTE only comment\n", .Vtt)?.is_empty()
+
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-p15-sc")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let cfg = app.sidecars.SidecarConfig { output_root: ws.path() }
+        let sc = app.sidecars.plan_subtitle_from_payload(
+            cfg,
+            "video.mp4",
+            "en",
+            .None,
+            "WEBVTT\n\n00:00.000 --> 00:01.000\nNOTE inside cue\n",
+            .Unknown,
+            .Srt,
+        )?
+        assert sc.content == .Some("1\n00:00:00,000 --> 00:00:01,000\nNOTE inside cue\n")
+    }
+}
+
+test "TTML and WebVTT reject entity expansion, malformed syntax, and bound violations" {
+    // DTD / entity expansion / unknown & malformed entities
+    assert parse_error_kind("<!DOCTYPE tt [<!ENTITY lol \"ha\">]><tt/>", .Ttml) == .Some(.InvalidPayload)
+    assert parse_error_kind("<tt><body><p begin=\"0s\" end=\"1s\">&bogus;</p></body></tt>", .Ttml) == .Some(.InvalidPayload)
+    assert parse_error_kind("<tt><body><p begin=\"0s\" end=\"1s\">&#0;</p></body></tt>", .Ttml) == .Some(.InvalidPayload)
+    assert parse_error_kind("<tt><body><p begin=\"0s\" end=\"1s\">&#xD800;</p></body></tt>", .Ttml) == .Some(.InvalidPayload)
+    assert parse_error_kind("<tt><body><p begin=\"0s\" end=\"1s\">&#x110000;</p></body></tt>", .Ttml) == .Some(.InvalidPayload)
+    assert parse_error_kind("<tt><body><p begin=\"0s\" end=\"1s\">&abcdefghijklmnopq;</p></body></tt>", .Ttml) == .Some(.InvalidPayload)
+    assert parse_error_kind("WEBVTT\n\n00:00.000 --> 00:01.000\n&bogus;\n", .Vtt) == .Some(.InvalidPayload)
+    assert parse_error_kind("WEBVTT\n\n00:00.000 --> 00:01.000\n&#x110000;\n", .Vtt) == .Some(.InvalidPayload)
+
+    // TTML structural, timing, and depth bounds
+    assert parse_error_kind("<tt><body><p end=\"1s\">no begin</p></body></tt>", .Ttml) == .Some(.InvalidTiming)
+    assert parse_error_kind("<tt><body><p begin=\"2s\" end=\"1s\">reversed</p></body></tt>", .Ttml) == .Some(.InvalidTiming)
+    assert parse_error_kind("<tt><body><p begin=\"00:60:00.000\" end=\"00:61:00.000\">bad min</p></body></tt>", .Ttml) == .Some(.InvalidTiming)
+    assert parse_error_kind("<tt><body><p begin=\"00:00:60.000\" end=\"00:01:00.000\">bad sec</p></body></tt>", .Ttml) == .Some(.InvalidTiming)
+    assert parse_error_kind("<tt><body><p begin=\"bad\" end=\"1s\">x</p></body></tt>", .Ttml) == .Some(.InvalidTiming)
+    assert parse_error_kind("<tt><body><p begin=\"0s\" end=\"1s\">unclosed", .Ttml) == .Some(.InvalidPayload)
+    assert parse_error_kind("<tt><body>stray text</body></tt>", .Ttml) == .Some(.InvalidPayload)
+    assert parse_error_kind("<tt><body><p begin=\"0s\" end=\"1s\"><span>mismatch</p></span></body></tt>", .Ttml) == .Some(.InvalidPayload)
+    let deep_open = "<div>".repeat(65)
+    let deep_close = "</div>".repeat(65)
+    assert parse_error_kind("<tt>${deep_open}${deep_close}</tt>", .Ttml) == .Some(.InvalidPayload)
+
+    // WebVTT structural, timing, and inline-tag bounds
+    assert parse_error_kind("00:00.000 --> 00:01.000\nno header\n", .Vtt) == .Some(.InvalidPayload)
+    assert parse_error_kind("WEBVTTX\n\n00:00.000 --> 00:01.000\nbad header\n", .Vtt) == .Some(.InvalidPayload)
+    assert parse_error_kind("WEBVTT\n\nnot a cue\nwithout timing\n", .Vtt) == .Some(.InvalidPayload)
+    assert parse_error_kind("WEBVTT\n\n00:02.000 --> 00:01.000\nreversed\n", .Vtt) == .Some(.InvalidTiming)
+    assert parse_error_kind("WEBVTT\n\n00:00.1234 --> 00:01.000\ntoo many frac\n", .Vtt) == .Some(.InvalidTiming)
+    assert parse_error_kind("WEBVTT\n\n00:60.000 --> 01:01.000\nbad min\n", .Vtt) == .Some(.InvalidTiming)
+    assert parse_error_kind("WEBVTT\n\n00:00.000 --> 00:01.000\n<c.unterminated\n", .Vtt) == .Some(.InvalidPayload)
+    let cmp_segs = app.transcript.parse_transcript_payload(
+        "WEBVTT\n\n00:00.000 --> 00:01.000\nif (a < b and c > d)\n",
+        .Vtt,
+    )?
+    assert cmp_segs.len() == 1
+    assert cmp_segs[0].text == "if (a < b and c > d)"
+    let huge_tag = "<c.${"a".repeat(260)}>"
+    assert parse_error_kind("WEBVTT\n\n00:00.000 --> 00:01.000\n${huge_tag}x</c>\n", .Vtt) == .Some(.InvalidPayload)
+    let huge_cue = "x".repeat(app.transcript.MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES + 1)
+    assert parse_error_kind("WEBVTT\n\n00:00.000 --> 00:01.000\n${huge_cue}\n", .Vtt) == .Some(.InvalidPayload)
+    let huge_vtt = "WEBVTT\n${"x".repeat(app.transcript.MAX_TRANSCRIPT_BODY_BYTES)}"
+    assert parse_error_kind(huge_vtt, .Vtt) == .Some(.ResponseTooLarge)
+    assert parse_error_kind(huge_vtt, .Ttml) == .Some(.ResponseTooLarge)
+}
+
+test "prefix, wildcard, regex, and exclusion matching works for --lang and --sub-langs" {
+    let tracks: Vec<app.transcript.TranscriptTrack> = [
+        make_lang_track("chat", "live_chat", .Manual),
+        make_lang_track("a-en", "en-US", .Auto),
+        make_lang_track("m-en-orig", "en-orig", .Manual),
+        make_lang_track("m-en-gb", "en-GB", .Manual),
+        make_lang_track("m-de", "de-DE", .Manual),
+        make_lang_track("m-es", "es", .Manual),
+    ]
+    let src = app.transcript.TranscriptSource {
+        availability: .Available,
+        tracks: tracks,
+        translation_languages: [],
+    }
+
+    // Regex en.* matches manual English track; exclusion skips en-orig.
+    let en_regex = app.transcript.select_track(
+        src,
+        app.transcript.TranscriptSelectionOptions { languages: ["en.*"] },
+    )?
+    assert en_regex.track.id == .Some("m-en-orig")
+
+    let en_excl = app.transcript.select_track(
+        src,
+        app.transcript.TranscriptSelectionOptions { languages: ["en.*", "-en-orig"] },
+    )?
+    assert en_excl.track.id == .Some("m-en-gb")
+
+    // Prefix and wildcard matching.
+    let en_prefix = app.transcript.select_track(
+        src,
+        app.transcript.TranscriptSelectionOptions { languages: ["en-"] },
+    )?
+    assert en_prefix.track.id == .Some("m-en-orig")
+
+    let en_wild = app.transcript.select_track(
+        src,
+        app.transcript.TranscriptSelectionOptions { languages: ["en*"] },
+    )?
+    assert en_wild.track.id == .Some("m-en-orig")
+
+    // Anchored regex and alternation (full match, not substring).
+    let anchored = app.transcript.select_track(
+        src,
+        app.transcript.TranscriptSelectionOptions { languages: ["^en-[a-z]{2}$"] },
+    )?
+    assert anchored.track.id == .Some("m-en-gb")
+
+    let alt = app.transcript.select_track(
+        src,
+        app.transcript.TranscriptSelectionOptions { languages: ["es|fr"] },
+    )?
+    assert alt.track.id == .Some("m-es")
+
+    // Exclusion-only and all,-live_chat never select live_chat.
+    let no_chat = app.transcript.select_track(
+        src,
+        app.transcript.TranscriptSelectionOptions { languages: ["all", "-live_chat"] },
+    )?
+    assert no_chat.track.id == .Some("m-en-orig")
+
+    let excl_only = app.transcript.select_track(
+        src,
+        app.transcript.TranscriptSelectionOptions { languages: ["-live_chat"] },
+    )?
+    assert excl_only.track.id == .Some("m-en-orig")
+
+    assert select_lang_error(src, ["en.*", "-en.*"]) == .Some(.NoMatchingTrack)
+
+    // --sub-langs matching and -live_chat exclusions.
+    assert app.transcript.sub_lang_selected("en", .Some("en.*,-live_chat"))?
+    assert app.transcript.sub_lang_selected("en-US", .Some("en.*,-live_chat"))?
+    assert !app.transcript.sub_lang_selected("live_chat", .Some("en.*,-live_chat"))?
+    assert !app.transcript.sub_lang_selected("live_chat", .Some("all,-live_chat"))?
+    assert !app.transcript.sub_lang_selected("live-chat", .Some("all,-live_chat"))?
+    assert app.transcript.sub_lang_selected("de-DE", .Some("all,-live_chat"))?
+    assert app.transcript.sub_lang_selected("es", .Some("-live_chat"))?
+    assert !app.transcript.sub_lang_selected("live_chat", .Some("-live_chat"))?
+    assert app.transcript.sub_lang_selected("en-US", .Some("en-"))?
+    assert !app.transcript.sub_lang_selected("en", .Some("en-"))?
+    assert app.transcript.sub_lang_selected("en-US", .Some("en*"))?
+    assert !app.transcript.sub_lang_selected("en-US", .Some("en"))?
+    assert app.transcript.sub_lang_selected("en-US", .Some("^en(-[a-z]{2})?$"))?
+    assert !app.transcript.sub_lang_selected("en-orig", .Some("^en(-[a-z]{2})?$"))?
+    assert app.transcript.sub_lang_selected("en_US", .Some("(?i)en-us"))?
+
+    // Invalid regex and syntax rejected at boundary.
+    assert app.transcript.parse_language_preferences("en-[a-z]{2,4},es")?.len() == 2
+    assert app.transcript.parse_language_preferences("en(US,GB),es")?.len() == 2
+    assert app.transcript.sub_lang_selected("en-US", .Some("en-[a-z]{2,4},es"))?
+    assert app.transcript.sub_lang_selected("en-orig", .Some("en-[a-z]{2,4},es"))?
+    assert app.transcript.sub_lang_selected("es", .Some("en-[a-z]{2,4},es"))?
+    assert lang_pref_error("en\\") == .Some(.InvalidLanguagePreference)
+    assert lang_pref_error("en[") == .Some(.InvalidLanguagePreference)
+    assert lang_pref_error("(en") == .Some(.InvalidLanguagePreference)
+    assert lang_pref_error("-") == .Some(.InvalidLanguagePreference)
+    assert lang_pref_error("(?i)") == .Some(.InvalidLanguagePreference)
+    assert lang_pref_error("en$$US") == .Some(.InvalidLanguagePreference)
+    assert lang_pref_error("en!") == .Some(.InvalidLanguagePreference)
+    assert sub_lang_error("en", .Some("en[")) == .Some(.InvalidLanguagePreference)
+    assert sub_lang_error("en", .Some("BAD!")) == .Some(.InvalidLanguagePreference)
 }

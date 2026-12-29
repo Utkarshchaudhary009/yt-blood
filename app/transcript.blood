@@ -136,6 +136,95 @@ priv fn fold_language_code(text: str) -> str {
     out.to_str() ?? ""
 }
 
+priv enum LanguageMatcher {
+    All
+    Exact { code: str }
+    Prefix { prefix: str }
+    Regex { regex: app.regex.Regex }
+}
+
+priv struct LanguagePattern {
+    negated: bool
+    matcher: LanguageMatcher
+}
+
+pub struct LanguageMatcherSet {
+    patterns: Vec<LanguagePattern>
+    has_positive: bool
+}
+
+priv fn is_lang_literal_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn is_lang_regex_meta_byte(b: u8) -> bool {
+    b == '.' || b == '*' || b == '+' || b == '?' || b == '^' || b == '$'
+        || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+        || b == '|' || b == '\\'
+}
+
+priv fn is_pure_literal_lang(body: str) -> bool {
+    let i: u64 = 0
+    while i < body.len() {
+        if !is_lang_literal_byte(body.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    !body.is_empty()
+}
+
+priv fn validate_dollar_anchors(body: str) -> bool {
+    let in_class = false
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if in_class {
+            if b == ']' {
+                in_class = false
+            }
+            i += 1
+            continue
+        }
+        if b == '[' {
+            in_class = true
+            i += 1
+            continue
+        }
+        if b == '$' {
+            if i + 1 < body.len() {
+                let next = body.byte(i + 1)
+                if next != '|' && next != ')' {
+                    return false
+                }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn compile_lang_regex(body: str) -> app.regex.Regex fails { TranscriptSelectionError } {
+    let inner = if body.starts_with("(?i)") {
+        body[4..body.len()]
+    } else {
+        body
+    }
+    if inner.is_empty() {
+        fail selection_error(.InvalidLanguagePreference, "transcript language pattern is empty")
+    }
+    let wrapped = "(?i)^(?:${inner})$"
+    try {
+        app.regex.compile(wrapped)?
+    } catch {
+        e => fail selection_error(.InvalidLanguagePreference, "invalid transcript language pattern: ${e.message}"),
+    }
+}
+
 priv fn normalize_language_token(raw: str) -> str fails { TranscriptSelectionError } {
     if raw.is_empty() {
         fail selection_error(.InvalidLanguagePreference, "transcript language preference is empty")
@@ -143,24 +232,143 @@ priv fn normalize_language_token(raw: str) -> str fails { TranscriptSelectionErr
     if raw.len() > MAX_TRANSCRIPT_LANGUAGE_PREFERENCE_BYTES {
         fail selection_error(.InvalidLanguagePreference, "transcript language preference is too long")
     }
-    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let negated = raw.starts_with("-")
+    let body = if negated { raw[1..raw.len()] } else { raw }
+    if body.is_empty() {
+        fail selection_error(.InvalidLanguagePreference, "transcript language preference is empty")
+    }
+    let in_class = false
+    let brace_depth: u64 = 0
+    let paren_depth: u64 = 0
     let i: u64 = 0
-    while i < raw.len() {
-        let b = raw.byte(i)
-        let alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-        let digit = b >= '0' && b <= '9'
-        if !(alpha || digit || b == '-' || b == '_') {
-            fail selection_error(.InvalidLanguagePreference, "transcript language preference contains invalid characters")
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == '\\' {
+            if i + 1 < body.len() {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
         }
-        let lowered = ascii_lower_byte(b)
-        if lowered == '_' {
-            out.push_byte('-')
-        } else {
-            out.push_byte(lowered)
+        if in_class {
+            if b == ']' {
+                in_class = false
+            }
+        } else if b == '[' {
+            in_class = true
+        } else if b == '(' {
+            paren_depth += 1
+        } else if b == ')' && paren_depth > 0 {
+            paren_depth -= 1
+        } else if b == '{' {
+            brace_depth += 1
+        } else if b == '}' && brace_depth > 0 {
+            brace_depth -= 1
+        }
+        let comma_allowed = b == ',' && (in_class || brace_depth > 0 || paren_depth > 0)
+        if !(is_lang_literal_byte(b) || is_lang_regex_meta_byte(b) || comma_allowed) {
+            fail selection_error(.InvalidLanguagePreference, "transcript language preference contains invalid characters")
         }
         i += 1
     }
-    out.to_str() ?? ""
+    if !validate_dollar_anchors(body) {
+        fail selection_error(.InvalidLanguagePreference, "transcript language preference contains invalid characters")
+    }
+    if is_pure_literal_lang(body) {
+        let folded = fold_language_code(body)
+        return if negated { "-${folded}" } else { folded }
+    }
+    if body.len() > 1 && body.ends_with("*") && is_pure_literal_lang(body[..body.len() - 1]) {
+        let prefix = fold_language_code(body[..body.len() - 1])
+        return if negated { "-${prefix}*" } else { "${prefix}*" }
+    }
+    if body != "*" {
+        let _ = compile_lang_regex(body)?
+    }
+    if negated { "-${body}" } else { body.clone() }
+}
+
+priv fn compile_language_pattern(normalized: str) -> LanguagePattern fails { TranscriptSelectionError } {
+    let negated = normalized.starts_with("-")
+    let body = if negated { normalized[1..normalized.len()] } else { normalized }
+    if body.is_empty() {
+        fail selection_error(.InvalidLanguagePreference, "transcript language preference is empty")
+    }
+    if body == "*" || body == "all" {
+        return LanguagePattern { negated, matcher: .All }
+    }
+    if is_pure_literal_lang(body) {
+        let folded = fold_language_code(body)
+        if folded.ends_with("-") {
+            return LanguagePattern { negated, matcher: .Prefix { prefix: folded } }
+        }
+        return LanguagePattern { negated, matcher: .Exact { code: folded } }
+    }
+    if body.len() > 1 && body.ends_with("*") && is_pure_literal_lang(body[..body.len() - 1]) {
+        let prefix = fold_language_code(body[..body.len() - 1])
+        return LanguagePattern { negated, matcher: .Prefix { prefix } }
+    }
+    let regex = compile_lang_regex(body)?
+    LanguagePattern { negated, matcher: .Regex { regex } }
+}
+
+priv fn matcher_matches(matcher: LanguageMatcher, raw_code: str, folded_code: str) -> bool {
+    match matcher {
+        .All => true,
+        .Exact { code } => folded_code == code,
+        .Prefix { prefix } => folded_code.starts_with(prefix),
+        .Regex { regex } => app.regex.is_match(regex, folded_code) || app.regex.is_match(regex, raw_code),
+    }
+}
+
+priv fn compile_language_patterns(preferences: Vec<str>) -> Vec<LanguagePattern> fails { TranscriptSelectionError } {
+    let compiled: Vec<LanguagePattern> = Vec.with_capacity(preferences.len())
+    let i: u64 = 0
+    while i < preferences.len() {
+        compiled.push(compile_language_pattern(preferences[i])?)
+        i += 1
+    }
+    compiled
+}
+
+pub fn compile_sub_langs(raw_langs: Option<str>) -> LanguageMatcherSet fails { TranscriptSelectionError } {
+    let spec = raw_langs ?? "en"
+    let preferences = parse_language_preferences(spec)?
+    let patterns = compile_language_patterns(preferences)?
+    let has_positive = false
+    let i: u64 = 0
+    while i < patterns.len() {
+        if !patterns[i].negated {
+            has_positive = true
+            break
+        }
+        i += 1
+    }
+    LanguageMatcherSet { patterns, has_positive }
+}
+
+pub fn matches_language_set(code: str, set: LanguageMatcherSet) -> bool {
+    let folded_code = fold_language_code(code)
+    let matched = false
+    let i: u64 = 0
+    while i < set.patterns.len() {
+        let pat = set.patterns[i]
+        if pat.negated {
+            if matcher_matches(pat.matcher, code, folded_code) {
+                return false
+            }
+        } else if matcher_matches(pat.matcher, code, folded_code) {
+            matched = true
+        }
+        i += 1
+    }
+    if set.has_positive { matched } else { true }
+}
+
+pub fn sub_lang_selected(code: str, raw_langs: Option<str>) -> bool fails { TranscriptSelectionError } {
+    let set = compile_sub_langs(raw_langs)?
+    matches_language_set(code, set)
 }
 
 priv fn push_language_preference(token: str, mut out: Vec<str>) fails { TranscriptSelectionError } {
@@ -188,9 +396,44 @@ pub fn parse_language_preferences(raw: str) -> Vec<str> fails { TranscriptSelect
     }
     let out: Vec<str> = []
     let start: u64 = 0
+    let paren_depth: u64 = 0
+    let brace_depth: u64 = 0
+    let in_class = false
     let i: u64 = 0
     while i <= text.len() {
-        if i == text.len() || text.byte(i) == ',' {
+        let at_end = i == text.len()
+        let split_here = false
+        if at_end {
+            split_here = true
+        } else {
+            let b = text.byte(i)
+            if b == '\\' {
+                if i + 1 < text.len() {
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if in_class {
+                if b == ']' {
+                    in_class = false
+                }
+            } else if b == '[' {
+                in_class = true
+            } else if b == '(' {
+                paren_depth += 1
+            } else if b == ')' && paren_depth > 0 {
+                paren_depth -= 1
+            } else if b == '{' {
+                brace_depth += 1
+            } else if b == '}' && brace_depth > 0 {
+                brace_depth -= 1
+            } else if b == ',' && !in_class && paren_depth == 0 && brace_depth == 0 {
+                split_here = true
+            }
+        }
+        if split_here {
             let token = text[start..i].trim().clone()
             push_language_preference(token, mut out)?
             start = i + 1
@@ -298,15 +541,54 @@ pub fn select_track(
         fail selection_error(.EmptyCaptions, "video has no available caption tracks")
     }
     let preferences = normalize_selection_languages(options.languages)?
-    if preferences.is_empty() {
+    let patterns = compile_language_patterns(preferences)?
+    let folded_codes: Vec<str> = Vec.with_capacity(candidates.len())
+    let ci: u64 = 0
+    while ci < candidates.len() {
+        folded_codes.push(fold_language_code(candidates[ci].language_code))
+        ci += 1
+    }
+    let eligible: Vec<u64> = Vec.with_capacity(candidates.len())
+    let ei: u64 = 0
+    while ei < candidates.len() {
+        let excluded = false
+        let raw_code = candidates[ei].language_code
+        let folded_code = folded_codes[ei]
+        let pi: u64 = 0
+        while pi < patterns.len() {
+            if patterns[pi].negated && matcher_matches(patterns[pi].matcher, raw_code, folded_code) {
+                excluded = true
+                break
+            }
+            pi += 1
+        }
+        if !excluded {
+            eligible.push(ei)
+        }
+        ei += 1
+    }
+    if eligible.is_empty() {
+        fail selection_error(.NoMatchingTrack, "no transcript track matches the requested languages")
+    }
+    let has_positive = false
+    let pos_check: u64 = 0
+    while pos_check < patterns.len() {
+        if !patterns[pos_check].negated {
+            has_positive = true
+            break
+        }
+        pos_check += 1
+    }
+    if !has_positive {
         let found = false
         let best_index: u64 = 0
         let best_rank: u64 = 0
         let j: u64 = 0
-        while j < candidates.len() {
-            let rank = track_kind_rank(candidates[j].kind, options.prefer_auto)
+        while j < eligible.len() {
+            let idx = eligible[j]
+            let rank = track_kind_rank(candidates[idx].kind, options.prefer_auto)
             if !found || rank < best_rank {
-                best_index = j
+                best_index = idx
                 best_rank = rank
                 found = true
             }
@@ -326,20 +608,24 @@ pub fn select_track(
     let selected_index: u64 = 0
     let selected_preference: u64 = 0
     let p: u64 = 0
-    while p < preferences.len() {
+    while p < patterns.len() {
         if selected {
             break
         }
-        let wanted = preferences[p].clone()
+        if patterns[p].negated {
+            p += 1
+            continue
+        }
         let found = false
         let best_index: u64 = 0
         let best_rank: u64 = 0
         let j: u64 = 0
-        while j < candidates.len() {
-            if fold_language_code(candidates[j].language_code.clone()) == wanted {
-                let rank = track_kind_rank(candidates[j].kind, options.prefer_auto)
+        while j < eligible.len() {
+            let idx = eligible[j]
+            if matcher_matches(patterns[p].matcher, candidates[idx].language_code, folded_codes[idx]) {
+                let rank = track_kind_rank(candidates[idx].kind, options.prefer_auto)
                 if !found || rank < best_rank {
-                    best_index = j
+                    best_index = idx
                     best_rank = rank
                     found = true
                 }
