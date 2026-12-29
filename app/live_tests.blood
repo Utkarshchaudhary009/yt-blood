@@ -3125,3 +3125,132 @@ test "P12 external downloader errors, secret redaction, missing binary, and prot
         assert (std.sys.Fs.read_regular_bounded(hls_nat_out, 64)?.to_str() ?? "") == "TSDATA"
     }
 }
+
+priv fn fake_p14_multistream_player(_req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    let body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"Multi Demo\",\"lengthSeconds\":\"20\"},\"streamingData\":{\"adaptiveFormats\":[{\"itag\":398,\"url\":\"https://cdn.example.invalid/v398\",\"mimeType\":\"video/mp4; codecs=\\\"av01.0.05M.08\\\"\",\"width\":1280,\"height\":720,\"fps\":30,\"bitrate\":1200000,\"approxDurationMs\":\"20000\"},{\"itag\":251,\"url\":\"https://cdn.example.invalid/a251\",\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"bitrate\":160000,\"audioChannels\":2,\"audioTrack\":{\"id\":\"en.4\",\"displayName\":\"English\"},\"approxDurationMs\":\"20000\"},{\"itag\":140,\"url\":\"https://cdn.example.invalid/a140\",\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"bitrate\":128000,\"audioChannels\":2,\"audioTrack\":{\"id\":\"es-419.10\",\"displayName\":\"Spanish\"},\"approxDurationMs\":\"20000\"}]}}"
+    app.http.ExchangeResult.Response {
+        status: 200,
+        headers: [],
+        body,
+    }
+}
+
+test "Phase 14 -F --json expands fields, regex filter simulates, and --audio-multistreams merges single-pass" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_list = app.run_with_live(
+            ["-F", "--json", "dQw4w9WgXcQ"],
+            fake_p14_multistream_player,
+            fake_file_download_fail,
+        )
+        assert rc_list == app.EXIT_SUCCESS
+        let list_out = std.sys.Stdio.Capture.stdout_text()?
+        assert list_out.contains("\"aspect_ratio\":1.78")
+        assert list_out.contains("\"language\":\"en\"")
+        assert list_out.contains("\"language\":\"es-419\"")
+        assert list_out.contains("\"audio_channels\":2")
+        assert list_out.contains("\"filesize_approx\":3000000")
+        assert list_out.contains("\"dynamic_range\":")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_sim = app.run_with_live_tools(
+            ["-f", "bestvideo[vcodec~=^av01]+bestaudio[acodec~=opus]", "--simulate", "--json", "dQw4w9WgXcQ"],
+            fake_p14_multistream_player,
+            fake_file_download_fail,
+            app.live.offline_process_runner,
+        )
+        assert rc_sim == app.EXIT_SUCCESS
+        let sim_out = std.sys.Stdio.Capture.stdout_text()?
+        assert sim_out.contains("\"format_id\":\"398+251\"")
+
+        let ws = std.test.TempDir.with_prefix("yt-blood-p14")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let dir = ws.path()
+        let out_mkv = std.path.join(dir, "multi.mkv")
+        let captured_args: Vec<str> = []
+        let ffmpeg_calls: u64 = 0
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_merge = app.run_with_live_tools(
+            ["--audio-multistreams", "-f", "398+251+140", "-o", out_mkv.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_p14_multistream_player,
+            fake_file_download_ok,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    ffmpeg_calls += 1
+                    captured_args = req.args.clone()
+                    let temp = req.args[req.args.len() - 1].clone()
+                    let _ = std.sys.Fs.write(temp, std.bytes.of_str("MKVMULTI")) ?? ()
+                    app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )
+        assert rc_merge == app.EXIT_SUCCESS
+        assert ffmpeg_calls == 1
+        let input_count: u64 = 0
+        let saw_m0 = false
+        let saw_m1 = false
+        let saw_m2 = false
+        let ai: u64 = 0
+        while ai < captured_args.len() {
+            if captured_args[ai] == "-i" {
+                input_count += 1
+            }
+            if captured_args[ai] == "-map" && ai + 1 < captured_args.len() {
+                let target = captured_args[ai + 1]
+                if target == "0:v:0" { saw_m0 = true }
+                if target == "1:a:0" { saw_m1 = true }
+                if target == "2:a:0" { saw_m2 = true }
+            }
+            ai += 1
+        }
+        assert input_count == 3
+        assert saw_m0 && saw_m1 && saw_m2
+        assert std.sys.Fs.exists(out_mkv)?
+
+        // Single-pass multistream merge + embed metadata
+        let out_embed = std.path.join(dir, "multi-embed.mkv")
+        let embed_calls: u64 = 0
+        let embed_args: Vec<str> = []
+        let rc_embed = app.run_with_live_tools(
+            ["--audio-multistreams", "--embed-metadata", "-f", "398+251+140", "-o", out_embed.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_p14_multistream_player,
+            fake_file_download_ok,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    embed_calls += 1
+                    embed_args = req.args.clone()
+                    let temp = req.args[req.args.len() - 1].clone()
+                    let _ = std.sys.Fs.write(temp, std.bytes.of_str("MKVEMBED")) ?? ()
+                    app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )
+        assert rc_embed == app.EXIT_SUCCESS
+        assert embed_calls == 1
+        let e_inputs: u64 = 0
+        let em0 = false
+        let em1 = false
+        let em2 = false
+        let emeta = false
+        let ei: u64 = 0
+        while ei < embed_args.len() {
+            if embed_args[ei] == "-i" { e_inputs += 1 }
+            if embed_args[ei] == "-metadata" { emeta = true }
+            if embed_args[ei] == "-map" && ei + 1 < embed_args.len() {
+                let target = embed_args[ei + 1]
+                if target == "0:v:0" { em0 = true }
+                if target == "1:a:0" { em1 = true }
+                if target == "2:a:0" { em2 = true }
+            }
+            ei += 1
+        }
+        assert e_inputs == 3
+        assert em0 && em1 && em2 && emeta
+        assert std.sys.Fs.exists(out_embed)?
+    }
+}

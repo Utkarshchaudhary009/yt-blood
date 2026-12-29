@@ -366,3 +366,25 @@ test "P38 batch update aliases and presets parse into typed options" {
     assert bad.message.contains("unknown preset")
     assert !bad.message.contains("nope")
 }
+
+test "Phase 14 multistream flags parse and negate cleanly" {
+    let defaults = app.options.parse([])?
+    assert !defaults.allow_multiple_video_streams
+    assert !defaults.allow_multiple_audio_streams
+
+    let enabled = app.options.parse(["--video-multistreams", "--audio-multistreams"])?
+    assert enabled.allow_multiple_video_streams
+    assert enabled.allow_multiple_audio_streams
+
+    let toggled = app.options.parse([
+        "--video-multistreams",
+        "--audio-multistreams",
+        "--no-video-multistreams",
+        "--no-audio-multistreams",
+    ])?
+    assert !toggled.allow_multiple_video_streams
+    assert !toggled.allow_multiple_audio_streams
+
+    let attached = expect_error(["--audio-multistreams=true"])
+    assert attached.kind == .UnexpectedValue
+}

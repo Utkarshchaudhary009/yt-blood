@@ -48,6 +48,8 @@ pub struct Options {
     pub config_location: Option<str>
     pub output: Option<str>
     pub format: Option<str>
+    pub allow_multiple_video_streams: bool
+    pub allow_multiple_audio_streams: bool
     pub extract_audio: bool
     pub audio_format: Option<str>
     pub audio_quality: Option<u64>
@@ -197,6 +199,8 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let config_location: Option<str> = .None
     let output: Option<str> = .None
     let format: Option<str> = .None
+    let allow_multiple_video_streams = false
+    let allow_multiple_audio_streams = false
     let extract_audio = false
     let audio_format: Option<str> = .None
     let audio_quality: Option<u64> = .None
@@ -493,6 +497,34 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                     fail parse_error(.UnexpectedValue, "option ${name} does not take a value")
                 }
                 extract_audio = true
+                continue
+            }
+            if name == "--video-multistreams" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --video-multistreams does not take a value")
+                }
+                allow_multiple_video_streams = true
+                continue
+            }
+            if name == "--no-video-multistreams" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-video-multistreams does not take a value")
+                }
+                allow_multiple_video_streams = false
+                continue
+            }
+            if name == "--audio-multistreams" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --audio-multistreams does not take a value")
+                }
+                allow_multiple_audio_streams = true
+                continue
+            }
+            if name == "--no-audio-multistreams" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-audio-multistreams does not take a value")
+                }
+                allow_multiple_audio_streams = false
                 continue
             }
             if name == "--no-extract-audio" {
@@ -952,6 +984,8 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         config_location,
         output,
         format,
+        allow_multiple_video_streams,
+        allow_multiple_audio_streams,
         extract_audio,
         audio_format,
         audio_quality,

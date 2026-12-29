@@ -159,6 +159,27 @@ test "player_malformed fixture returns invalid payload" {
     }
 }
 
+test "Phase 14 youtube format populates language and rounded aspect_ratio" {
+    let body = "{\"videoDetails\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"Test\",\"lengthSeconds\":\"10\"},\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[{\"itag\":401,\"url\":\"https://media.example.test/v\",\"mimeType\":\"video/mp4; codecs=\\\"av01.0.12M.10\\\"\",\"width\":1920,\"height\":1080,\"bitrate\":4000000,\"approxDurationMs\":\"10000\"},{\"itag\":251,\"url\":\"https://media.example.test/a\",\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"bitrate\":160000,\"audioChannels\":2,\"audioTrack\":{\"id\":\"en-US.4\",\"displayName\":\"English\"},\"approxDurationMs\":\"10000\"}]}}"
+    let video = app.youtube.parse_player_response(body)?
+    assert video.formats.len() == 2
+    let v = video.formats[0]
+    assert v.aspect_ratio == .Some(1.78)
+    assert v.dynamic_range == .Some("HDR10")
+    assert v.filesize_approx == .Some(5000000)
+    let a = video.formats[1]
+    assert a.language == .Some("en-US")
+    assert a.audio_channels == .Some(2)
+    let gen_v = app.youtube.format_to_generic(v)
+    assert gen_v.aspect_ratio == .Some(1.78)
+    let gen_a = app.youtube.format_to_generic(a)
+    assert gen_a.language == .Some("en-US")
+
+    let fallback_body = "{\"videoDetails\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"Test\",\"lengthSeconds\":\"10\"},\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[{\"itag\":140,\"url\":\"https://media.example.test/a\",\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"audioTrack\":{\"id\":\".4\"},\"language\":\"fr\"}]}}"
+    let fallback_video = app.youtube.parse_player_response(fallback_body)?
+    assert fallback_video.formats[0].language == .Some("fr")
+}
+
 test "player_captions fixture maps manual, auto, unavailable tracks and translations" {
     provide { std.sys.Host } {
         let body = read_fixture("tests/fixtures/youtube/player_captions.json")?

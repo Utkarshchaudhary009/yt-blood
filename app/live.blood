@@ -2900,7 +2900,9 @@ priv fn format_info_from_youtube(fmt: app.youtube.YoutubeFormat) -> app.info.For
         filesize_approx: fmt.filesize_approx,
         asr: fmt.asr,
         audio_channels: fmt.audio_channels,
+        language: fmt.language.clone(),
         dynamic_range: fmt.dynamic_range.clone(),
+        aspect_ratio: fmt.aspect_ratio,
         quality: fmt.quality,
     }
 }
@@ -3655,6 +3657,7 @@ pub struct CombinedEmbedSpec {
     pub subtitle_paths: Vec<str>
     pub thumbnail_path: Option<str>
     pub is_merge_va: bool
+    pub stream_maps: Vec<str> = []
 }
 
 pub fn plan_combined_embed_args(spec: CombinedEmbedSpec) -> Vec<str> fails { app.errors.AppError } {
@@ -3678,6 +3681,13 @@ pub fn plan_combined_embed_args(spec: CombinedEmbedSpec) -> Vec<str> fails { app
     let embed_thumb = match spec.thumbnail_path {
         .Some(_) => spec.container_ext == "mp4" || spec.container_ext == "m4a" || spec.container_ext == "mp3",
         .None => false,
+    }
+    if spec.is_merge_va && !spec.stream_maps.is_empty() {
+        try {
+            app.media.validate_stream_maps(spec.stream_maps, spec.input_paths.len())?
+        } catch {
+            e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+        }
     }
     try {
         app.ffmpeg.argv_flag(mut args, "-hide_banner")?
@@ -3721,9 +3731,19 @@ pub fn plan_combined_embed_args(spec: CombinedEmbedSpec) -> Vec<str> fails { app
         } else {
             Option<u64>.None
         }
-        if spec.is_merge_va && spec.input_paths.len() >= 2 {
+        if spec.is_merge_va && !spec.stream_maps.is_empty() {
+            let smi: u64 = 0
+            while smi < spec.stream_maps.len() {
+                app.ffmpeg.argv_kv(mut args, "-map", spec.stream_maps[smi])?
+                smi += 1
+            }
+        } else if spec.is_merge_va && spec.input_paths.len() >= 2 {
             app.ffmpeg.argv_kv(mut args, "-map", "0:v:0")?
-            app.ffmpeg.argv_kv(mut args, "-map", "1:a:0")?
+            let mi: u64 = 1
+            while mi < spec.input_paths.len() {
+                app.ffmpeg.argv_kv(mut args, "-map", "${mi}:a:0")?
+                mi += 1
+            }
         } else {
             app.ffmpeg.argv_kv(mut args, "-map", "0")?
         }
@@ -3773,13 +3793,42 @@ pub fn plan_combined_embed_args(spec: CombinedEmbedSpec) -> Vec<str> fails { app
     args
 }
 
+priv struct DeferredMerge {
+    pub paths: Vec<str>
+    pub stream_maps: Vec<str>
+}
+
+priv fn remove_paths_quiet(paths: Vec<str>) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < paths.len() {
+        remove_part_quiet(paths[i])
+        i += 1
+    }
+}
+
+priv fn build_merge_stream_maps(formats: Vec<app.youtube.YoutubeFormat>) -> Vec<str> {
+    let maps: Vec<str> = []
+    let i: u64 = 0
+    while i < formats.len() {
+        let fmt = formats[i]
+        if fmt.vcodec != "none" {
+            maps.push("${i}:v:0")
+        }
+        if fmt.acodec != "none" {
+            maps.push("${i}:a:0")
+        }
+        i += 1
+    }
+    maps
+}
+
 priv fn run_phase4_post(
     video: app.youtube.YoutubeVideo,
     mut_info: app.info.MediaInfo,
     input_path: str,
     input_ext: str,
     input_bytes: u64,
-    merge_inputs: Option<(str, str)>,
+    merge_inputs: Option<DeferredMerge>,
     opts: app.options.Options,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
@@ -4102,9 +4151,9 @@ priv fn run_phase4_post(
             }
             meta_file_opt = Option<str>.Some(meta_file)
         }
-        let inputs: Vec<str> = match merge_inputs {
-            .Some((vp, ap)) => [vp.clone(), ap.clone()],
-            .None => [cur_path.clone()],
+        let (inputs, stream_maps): (Vec<str>, Vec<str>) = match merge_inputs {
+            .Some(dm) => (dm.paths.clone(), dm.stream_maps.clone()),
+            .None => ([cur_path.clone()], []),
         }
         let combined_out = replace_path_ext(cur_path, "post.${input_ext}")
         let embed_args_res: std.Result<Vec<str>, app.errors.AppError> = try {
@@ -4118,6 +4167,7 @@ priv fn run_phase4_post(
                     subtitle_paths: embed_sub_list,
                     thumbnail_path: embed_thumb_opt,
                     is_merge_va,
+                    stream_maps,
                 })?,
             }
         } catch {
@@ -4129,9 +4179,8 @@ priv fn run_phase4_post(
                 if meta_file_opt is .Some(mf) {
                     remove_part_quiet(mf)
                 }
-                if merge_inputs is .Some((vp, ap)) {
-                    remove_part_quiet(vp)
-                    remove_part_quiet(ap)
+                if merge_inputs is .Some(dm) {
+                    remove_paths_quiet(dm.paths)
                 }
                 fail e
             },
@@ -4157,9 +4206,8 @@ priv fn run_phase4_post(
             .Ok { .. } => {},
             .Err { error: e } => {
                 remove_part_quiet(combined_out)
-                if merge_inputs is .Some((vp, ap)) {
-                    remove_part_quiet(vp)
-                    remove_part_quiet(ap)
+                if merge_inputs is .Some(dm) {
+                    remove_paths_quiet(dm.paths)
                 }
                 if opts.embed_subs && !written_sub_paths.is_empty() && !opts.write_subs && !opts.write_auto_subs {
                     let ri: u64 = 0
@@ -4176,9 +4224,8 @@ priv fn run_phase4_post(
                 fail e
             },
         }
-        if merge_inputs is .Some((vp, ap)) {
-            remove_part_quiet(vp)
-            remove_part_quiet(ap)
+        if merge_inputs is .Some(dm) {
+            remove_paths_quiet(dm.paths)
         }
         cur_bytes = replace_file_atomic(combined_out, cur_path)?
     }
@@ -4235,9 +4282,10 @@ priv fn youtube_format_to_generic(fmt: app.youtube.YoutubeFormat) -> app.formats
         filesize_approx: fmt.filesize_approx,
         asr: fmt.asr,
         audio_channels: fmt.audio_channels,
-        language: Option<str>.None,
+        language: fmt.language.clone(),
         format_note: fmt.format_note.clone(),
         dynamic_range: fmt.dynamic_range.clone(),
+        aspect_ratio: fmt.aspect_ratio,
         preference: Option<i64>.None,
         quality: fmt.quality,
         source_preference: Option<i64>.None,
@@ -5168,6 +5216,35 @@ priv fn download_single_stream_mode(
     )?
 }
 
+priv fn run_merge_post_op(
+    inputs: Vec<str>,
+    stream_maps: Vec<str>,
+    target_path: str,
+    opts: app.options.Options,
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+    label: str,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    emit_dl_progress(opts, "[ffmpeg] ${label} -> ${sanitize_terminal_text(target_path)}")
+    let plan = try {
+        app.media.plan_merge_multi(inputs, stream_maps, target_path)?
+    } catch {
+        e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+    }
+    let runner_opts = app.ffmpeg.RunnerOptions {
+        ffmpeg_path: opts.ffmpeg_location.clone(),
+        ffprobe_path: Option<str>.None,
+        timeout_ms: app.ffmpeg.DEFAULT_FFMPEG_TIMEOUT_MS,
+        max_output_bytes: 4 * 1024 * 1024,
+        max_args: app.ffmpeg.DEFAULT_MAX_ARGS,
+    }
+    let result = try {
+        app.media.execute_plan(plan, app.media.default_options(), runner_opts, runner)?
+    } catch {
+        e => fail app.errors.make(.Postprocess, app.errors.redact(e.message)),
+    }
+    result.bytes_written
+}
+
 priv fn run_media_post_op(
     operation: app.media.MediaOperation,
     inputs: Vec<str>,
@@ -5341,10 +5418,18 @@ priv fn has_undeciphered_cipher_format(formats: Vec<app.youtube.YoutubeFormat>) 
     false
 }
 
+priv fn selection_options_from_opts(opts: app.options.Options) -> app.formats.SelectionOptions {
+    app.formats.SelectionOptions {
+        allow_multiple_video_streams: opts.allow_multiple_video_streams,
+        allow_multiple_audio_streams: opts.allow_multiple_audio_streams,
+    }
+}
+
 priv fn select_format_excluding(
     selector: str,
     ranked: Vec<app.youtube.YoutubeFormat>,
     excluded_ids: std.Set<str>,
+    sel_opts: app.formats.SelectionOptions,
 ) -> Option<app.formats.SelectedFormat> {
     let generic_formats: Vec<app.formats.Format> = []
     let i: u64 = 0
@@ -5358,7 +5443,7 @@ priv fn select_format_excluding(
         return Option<app.formats.SelectedFormat>.None
     }
     try {
-        let selections = app.formats.select_formats(selector, generic_formats)?
+        let selections = app.formats.select_formats_with_options(selector, generic_formats, sel_opts)?
         if selections.is_empty() {
             Option<app.formats.SelectedFormat>.None
         } else {
@@ -5664,8 +5749,9 @@ priv fn download_youtube_video_inner(
             generic_formats.push(youtube_format_to_generic(ranked[gi]))
             gi += 1
         }
+        let sel_opts = selection_options_from_opts(opts)
         let sel_res: std.Result<Vec<app.formats.SelectedFormat>, app.errors.AppError> = try {
-            .Ok { value: app.formats.select_formats(selector, generic_formats)? }
+            .Ok { value: app.formats.select_formats_with_options(selector, generic_formats, sel_opts)? }
         } catch {
             e => .Err { error: app.errors.make(.Selection, e.message) },
         }
@@ -5684,7 +5770,7 @@ priv fn download_youtube_video_inner(
                     }
                     if dec_res is .Ok { value: deciphered } {
                         ranked = rank_direct_formats(deciphered)
-                        let retry_sel = select_format_excluding(selector, ranked, std.Set.new())
+                        let retry_sel = select_format_excluding(selector, ranked, std.Set.new(), sel_opts)
                         if retry_sel.is_some() {
                             retry_sel
                         } else {
@@ -5777,7 +5863,7 @@ priv fn download_youtube_video_inner(
             }
             run_hooks_for_timing(app.postproc.HookTiming.BeforeDownload, before_ctx, opts, hook_env, hook_runner)?
             let downloaded_path = base_output_path.clone()
-            let deferred_merge: Option<(str, str)> = Option<(str, str)>.None
+            let deferred_merge: Option<DeferredMerge> = Option<DeferredMerge>.None
             let can_defer_merge = opts.exec_hooks.is_empty()
                 && !opts.extract_audio
                 && opts.remux_video.is_none()
@@ -5786,31 +5872,44 @@ priv fn download_youtube_video_inner(
                 && (opts.embed_metadata || opts.embed_chapters || opts.embed_subs || opts.embed_thumbnail)
             let pair_v_failed = false
             let pair_a_failed = false
+            let extra_failed_id: Option<str> = Option<str>.None
             let dl_res: std.Result<u64, app.errors.AppError> = if chosen.merged && chosen.formats.len() >= 2 {
-                let f_video = match find_youtube_format(ranked, chosen.formats[0].format_id) {
-                    .Some(f) => f,
-                    .None => fail app.errors.make(.Selection, "selected video format unavailable"),
+                if chosen.formats.len() > app.media.MAX_MERGE_INPUTS {
+                    fail app.errors.make(.Selection, "selected merge exceeds ${app.media.MAX_MERGE_INPUTS} inputs")
                 }
-                let f_audio = match find_youtube_format(ranked, chosen.formats[1].format_id) {
-                    .Some(f) => f,
-                    .None => fail app.errors.make(.Selection, "selected audio format unavailable"),
+                let chosen_yt: Vec<app.youtube.YoutubeFormat> = []
+                let stream_paths: Vec<str> = []
+                let seen_paths: std.Set<str> = std.Set.new()
+                let ci: u64 = 0
+                while ci < chosen.formats.len() {
+                    let f_yt = match find_youtube_format(ranked, chosen.formats[ci].format_id) {
+                        .Some(f) => f,
+                        .None => fail app.errors.make(.Selection, "selected format unavailable"),
+                    }
+                    let f_ext = safe_ext(f_yt.ext)
+                    let safe_id = sanitize_filename_component(f_yt.format_id)
+                    let final_stream_path = replace_path_ext(base_output_path, "f${safe_id}.${f_ext}")
+                    let suffix: u64 = ci
+                    while seen_paths.contains(final_stream_path) {
+                        final_stream_path = replace_path_ext(base_output_path, "f${safe_id}_${suffix}.${f_ext}")
+                        suffix += 1
+                    }
+                    seen_paths.insert(final_stream_path.clone())
+                    chosen_yt.push(f_yt)
+                    stream_paths.push(final_stream_path)
+                    ci += 1
                 }
-                let v_ext = safe_ext(f_video.ext)
-                let a_ext = safe_ext(f_audio.ext)
-                let v_path = replace_path_ext(base_output_path, "f${sanitize_filename_component(f_video.format_id)}.${v_ext}")
-                let a_path = replace_path_ext(base_output_path, "f${sanitize_filename_component(f_audio.format_id)}.${a_ext}")
-                let v_url = f_video.url ?? ""
-                let a_url = f_audio.url ?? ""
+                let stream_maps = build_merge_stream_maps(chosen_yt)
                 let pair_res: std.Result<(u64, u64), PairDownloadError> = try {
                     .Ok {
                         value: download_video_audio_pair(
                             StreamPairSpec {
-                                v_url,
-                                v_path: v_path.clone(),
-                                v_label: f_video.format_id.clone(),
-                                a_url,
-                                a_path: a_path.clone(),
-                                a_label: f_audio.format_id.clone(),
+                                v_url: chosen_yt[0].url.clone() ?? "",
+                                v_path: stream_paths[0].clone(),
+                                v_label: chosen_yt[0].format_id.clone(),
+                                a_url: chosen_yt[1].url.clone() ?? "",
+                                a_path: stream_paths[1].clone(),
+                                a_label: chosen_yt[1].format_id.clone(),
                             },
                             opts,
                             net,
@@ -5825,31 +5924,68 @@ priv fn download_youtube_video_inner(
                 }
                 match pair_res {
                     .Ok { .. } => {
-                        if can_defer_merge {
-                            deferred_merge = Option<(str, str)>.Some((v_path, a_path))
-                            .Ok { value: 0 }
-                        } else {
-                            let merge_res: std.Result<u64, app.errors.AppError> = try {
+                        let extra_err: Option<app.errors.AppError> = Option<app.errors.AppError>.None
+                        let ei: u64 = 2
+                        while ei < chosen_yt.len() {
+                            let s_res: std.Result<u64, app.errors.AppError> = try {
                                 .Ok {
-                                    value: run_media_post_op(
-                                        app.media.MediaOperation.Merge,
-                                        [v_path.clone(), a_path.clone()],
-                                        base_output_path,
+                                    value: download_single_stream(
+                                        chosen_yt[ei].url.clone() ?? "",
+                                        stream_paths[ei].clone(),
+                                        chosen_yt[ei].format_id.clone(),
                                         opts,
+                                        net,
+                                        download,
                                         runner,
-                                        "Merging formats ${f_video.format_id}+${f_audio.format_id}",
                                     )?,
                                 }
                             } catch {
-                                e => {
-                                    remove_part_quiet(v_path)
-                                    remove_part_quiet(a_path)
-                                    fail e
+                                e => .Err { error: e },
+                            }
+                            match s_res {
+                                .Ok { .. } => {},
+                                .Err { error: se } => {
+                                    extra_failed_id = Option<str>.Some(chosen_yt[ei].format_id.clone())
+                                    extra_err = Option<app.errors.AppError>.Some(se)
+                                    break
                                 },
                             }
-                            remove_part_quiet(v_path)
-                            remove_part_quiet(a_path)
-                            merge_res
+                            ei += 1
+                        }
+                        match extra_err {
+                            .Some(se) => {
+                                remove_paths_quiet(stream_paths)
+                                .Err { error: se }
+                            },
+                            .None => {
+                                if can_defer_merge {
+                                    deferred_merge = Option<DeferredMerge>.Some(DeferredMerge {
+                                        paths: stream_paths,
+                                        stream_maps,
+                                    })
+                                    .Ok { value: 0 }
+                                } else {
+                                    let merge_res: std.Result<u64, app.errors.AppError> = try {
+                                        .Ok {
+                                            value: run_merge_post_op(
+                                                stream_paths.clone(),
+                                                stream_maps,
+                                                base_output_path,
+                                                opts,
+                                                runner,
+                                                "Merging formats ${chosen.format_id}",
+                                            )?,
+                                        }
+                                    } catch {
+                                        e => {
+                                            remove_paths_quiet(stream_paths)
+                                            fail e
+                                        },
+                                    }
+                                    remove_paths_quiet(stream_paths)
+                                    merge_res
+                                }
+                            },
                         }
                     },
                     .Err { error: pe } => {
@@ -5882,6 +6018,8 @@ priv fn download_youtube_video_inner(
                     if !chosen.merged {
                         prev_single_format_id = Option<str>.Some(first_yt.format_id.clone())
                         excluded_ids.insert(first_yt.format_id.clone())
+                    } else if extra_failed_id is .Some(fid) {
+                        excluded_ids.insert(fid)
                     } else if pair_v_failed && !pair_a_failed {
                         excluded_ids.insert(chosen.formats[0].format_id.clone())
                     } else if pair_a_failed && !pair_v_failed && chosen.formats.len() >= 2 {
@@ -5907,7 +6045,7 @@ priv fn download_youtube_video_inner(
                             ranked = rank_direct_formats(deciphered)
                         }
                     }
-                    let next_choice = select_format_excluding(selector, ranked, excluded_ids)
+                    let next_choice = select_format_excluding(selector, ranked, excluded_ids, sel_opts)
                     if next_choice.is_none() {
                         break
                     }
@@ -6081,9 +6219,8 @@ priv fn download_youtube_video_inner(
             let (out_final_path, out_final_bytes) = match p4_res {
                 .Ok { value } => value,
                 .Err { error: e } => {
-                    if deferred_merge is .Some((vp, ap)) {
-                        remove_part_quiet(vp)
-                        remove_part_quiet(ap)
+                    if deferred_merge is .Some(dm) {
+                        remove_paths_quiet(dm.paths)
                     }
                     fail e
                 },
@@ -6172,6 +6309,11 @@ pub struct FormatListItem {
     pub acodec: str
     pub tbr: Option<f64>
     pub filesize: Option<u64>
+    pub filesize_approx: Option<u64> = .None
+    pub audio_channels: Option<u64> = .None
+    pub language: Option<str> = .None
+    pub dynamic_range: Option<str> = .None
+    pub aspect_ratio: Option<f64> = .None
     pub note: Option<str>
     pub progressive: bool
     pub has_url: bool
@@ -6336,6 +6478,11 @@ pub fn list_formats_youtube(
             acodec: fmt.acodec.clone(),
             tbr: fmt.tbr,
             filesize: size,
+            filesize_approx: fmt.filesize_approx,
+            audio_channels: fmt.audio_channels,
+            language: fmt.language.clone(),
+            dynamic_range: fmt.dynamic_range.clone(),
+            aspect_ratio: fmt.aspect_ratio,
             note: fmt.format_note.clone(),
             progressive: fmt.vcodec != "none" && fmt.acodec != "none",
             has_url,

@@ -1,0 +1,924 @@
+namespace app.regex
+
+@derive(Copy, Eq, Show)
+pub enum RegexErrorKind {
+    EmptyPattern
+    PatternTooLong
+    TooComplex
+    TooDeep
+    InvalidSyntax
+    InvalidEscape
+    InvalidClass
+    InvalidQuantifier
+    InputTooLong
+}
+
+@derive(Eq, Show)
+pub struct RegexError {
+    pub kind: RegexErrorKind
+    pub message: str
+}
+
+pub const MAX_PATTERN_BYTES: u64 = 256
+pub const MAX_STATES: u64 = 512
+pub const MAX_GROUP_DEPTH: u64 = 16
+pub const MAX_REPEAT_BOUND: u64 = 64
+pub const MAX_CLASS_RANGES: u64 = 64
+pub const MAX_INPUT_BYTES: u64 = 16384
+
+priv const NO_STATE: u64 = 18446744073709551615
+
+@derive(Copy, Eq, Show)
+priv struct CharRange {
+    lo: u32
+    hi: u32
+}
+
+@derive(Eq, Show)
+priv struct CharClass {
+    ranges: Vec<CharRange>
+    negated: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum StateKind {
+    Match
+    Char
+    Any
+    Class
+    AnchorStart
+    AnchorEnd
+    Split
+}
+
+@derive(Copy, Eq, Show)
+priv struct State {
+    kind: StateKind
+    ch: u32
+    class_idx: u64
+    out: u64
+    alt: u64
+}
+
+@derive(Eq, Show)
+pub struct Regex {
+    pattern: str
+    start: u64
+    case_insensitive: bool
+    states: Vec<State>
+    classes: Vec<CharClass>
+}
+
+@derive(Copy, Eq, Show)
+priv struct Patch {
+    state: u64
+    is_alt: bool
+}
+
+priv struct Frag {
+    start: u64
+    outs: Vec<Patch>
+}
+
+priv struct Compiler {
+    pattern: str
+    pos: u64
+    depth: u64
+    case_insensitive: bool
+    states: Vec<State>
+    classes: Vec<CharClass>
+}
+
+priv fn regex_error(kind: RegexErrorKind, message: str) -> RegexError {
+    RegexError { kind, message: message.clone() }
+}
+
+priv fn ascii_lower_cp(cp: u32) -> u32 {
+    if cp >= 65 && cp <= 90 {
+        cp + 32
+    } else {
+        cp
+    }
+}
+
+priv fn decode_utf8_at(text: str, pos: u64) -> (u32, u64) {
+    let b0 = text.byte(pos).to_u32()
+    if b0 < 0x80 {
+        return (b0, pos + 1)
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF && pos + 1 < text.len() {
+        let b1 = text.byte(pos + 1).to_u32()
+        if (b1 & 0xC0) == 0x80 {
+            let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            return (cp, pos + 2)
+        }
+    } else if b0 >= 0xE0 && b0 <= 0xEF && pos + 2 < text.len() {
+        let b1 = text.byte(pos + 1).to_u32()
+        let b2 = text.byte(pos + 2).to_u32()
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+            let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            return (cp, pos + 3)
+        }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && pos + 3 < text.len() {
+        let b1 = text.byte(pos + 1).to_u32()
+        let b2 = text.byte(pos + 2).to_u32()
+        let b3 = text.byte(pos + 3).to_u32()
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+            let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+            return (cp, pos + 4)
+        }
+    }
+    (b0, pos + 1)
+}
+
+priv fn push_state(mut c: Compiler, state: State) -> u64 fails { RegexError } {
+    if c.states.len() >= MAX_STATES {
+        fail regex_error(.TooComplex, "regex exceeds ${MAX_STATES} NFA states")
+    }
+    let idx = c.states.len()
+    c.states.push(state)
+    idx
+}
+
+priv fn patch_outs(mut c: Compiler, outs: Vec<Patch>, target: u64) {
+    let i: u64 = 0
+    while i < outs.len() {
+        let p = outs[i]
+        if p.is_alt {
+            c.states[p.state].alt = target
+        } else {
+            c.states[p.state].out = target
+        }
+        i += 1
+    }
+}
+
+priv fn append_patches(mut dst: Vec<Patch>, src: Vec<Patch>) {
+    let i: u64 = 0
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1
+    }
+}
+
+priv fn is_digit_cp(cp: u32) -> bool {
+    cp >= 48 && cp <= 57
+}
+
+priv fn is_word_cp(cp: u32) -> bool {
+    (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95
+}
+
+priv fn is_space_cp(cp: u32) -> bool {
+    cp == 32 || cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13
+}
+
+priv fn class_contains_raw(ranges: Vec<CharRange>, ch: u32) -> bool {
+    let i: u64 = 0
+    while i < ranges.len() {
+        let r = ranges[i]
+        if ch >= r.lo && ch <= r.hi {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn class_matches(cls: CharClass, ch: u32, case_insensitive: bool) -> bool {
+    let matched = if case_insensitive {
+        let lo = ascii_lower_cp(ch)
+        let hi = if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+        class_contains_raw(cls.ranges, ch)
+            || class_contains_raw(cls.ranges, lo)
+            || class_contains_raw(cls.ranges, hi)
+    } else {
+        class_contains_raw(cls.ranges, ch)
+    }
+    if cls.negated {
+        !matched
+    } else {
+        matched
+    }
+}
+
+priv fn add_class_range(mut ranges: Vec<CharRange>, lo: u32, hi: u32) fails { RegexError } {
+    if ranges.len() >= MAX_CLASS_RANGES {
+        fail regex_error(.TooComplex, "regex character class exceeds ${MAX_CLASS_RANGES} ranges")
+    }
+    ranges.push(CharRange { lo, hi })
+}
+
+priv fn add_shorthand_ranges(mut ranges: Vec<CharRange>, code: u8) -> bool fails { RegexError } {
+    if code == 'd' {
+        add_class_range(mut ranges, 48, 57)?
+        return true
+    }
+    if code == 'w' {
+        add_class_range(mut ranges, 48, 57)?
+        add_class_range(mut ranges, 65, 90)?
+        add_class_range(mut ranges, 97, 122)?
+        add_class_range(mut ranges, 95, 95)?
+        return true
+    }
+    if code == 's' {
+        add_class_range(mut ranges, 9, 13)?
+        add_class_range(mut ranges, 32, 32)?
+        return true
+    }
+    false
+}
+
+priv fn make_shorthand_class(mut c: Compiler, code: u8) -> u64 fails { RegexError } {
+    let negated = code == 'D' || code == 'W' || code == 'S'
+    let base: u8 = if code == 'D' {
+        'd'
+    } else if code == 'W' {
+        'w'
+    } else if code == 'S' {
+        's'
+    } else {
+        code
+    }
+    let ranges: Vec<CharRange> = []
+    let _ = add_shorthand_ranges(mut ranges, base)?
+    if c.classes.len() >= MAX_STATES {
+        fail regex_error(.TooComplex, "regex exceeds ${MAX_STATES} character classes")
+    }
+    let idx = c.classes.len()
+    c.classes.push(CharClass { ranges, negated })
+    idx
+}
+
+priv fn decode_simple_escape(esc: u8) -> Option<u32> {
+    if esc == 'n' {
+        return .Some(10)
+    }
+    if esc == 'r' {
+        return .Some(13)
+    }
+    if esc == 't' {
+        return .Some(9)
+    }
+    if esc == '\\' || esc == '.' || esc == '^' || esc == '$' || esc == '*'
+        || esc == '+' || esc == '?' || esc == '(' || esc == ')' || esc == '['
+        || esc == ']' || esc == '{' || esc == '}' || esc == '|' || esc == '-'
+        || esc == '/' || esc == '"' || esc == '\''
+    {
+        return .Some(esc.to_u32())
+    }
+    .None
+}
+
+priv fn parse_class_atom(mut c: Compiler) -> (u32, bool, u8) fails { RegexError } {
+    if c.pos >= c.pattern.len() {
+        fail regex_error(.InvalidClass, "unclosed character class in regex")
+    }
+    let b = c.pattern.byte(c.pos)
+    if b == '\\' {
+        c.pos += 1
+        if c.pos >= c.pattern.len() {
+            fail regex_error(.InvalidEscape, "trailing backslash in regex character class")
+        }
+        let esc = c.pattern.byte(c.pos)
+        c.pos += 1
+        if esc == 'd' || esc == 'w' || esc == 's' {
+            return (0, true, esc)
+        }
+        match decode_simple_escape(esc) {
+            .Some(cp) => return (cp, false, 0),
+            .None => fail regex_error(.InvalidEscape, "unsupported escape in regex character class"),
+        }
+    }
+    let (cp, next) = decode_utf8_at(c.pattern, c.pos)
+    c.pos = next
+    (cp, false, 0)
+}
+
+priv fn parse_char_class(mut c: Compiler) -> Frag fails { RegexError } {
+    c.pos += 1
+    if c.pos >= c.pattern.len() {
+        fail regex_error(.InvalidClass, "unclosed character class in regex")
+    }
+    let negated = false
+    if c.pattern.byte(c.pos) == '^' {
+        negated = true
+        c.pos += 1
+    }
+    let ranges: Vec<CharRange> = []
+    let first = true
+    let closed = false
+    while c.pos < c.pattern.len() {
+        if !first && c.pattern.byte(c.pos) == ']' {
+            c.pos += 1
+            closed = true
+            break
+        }
+        first = false
+        let (lo, is_short, short_code) = parse_class_atom(mut c)?
+        if is_short {
+            let _ = add_shorthand_ranges(mut ranges, short_code)?
+            continue
+        }
+        if c.pos + 1 < c.pattern.len() && c.pattern.byte(c.pos) == '-' && c.pattern.byte(c.pos + 1) != ']' {
+            c.pos += 1
+            let (hi, hi_short, _) = parse_class_atom(mut c)?
+            if hi_short {
+                fail regex_error(.InvalidClass, "cannot use shorthand escape as range end in regex")
+            }
+            if hi < lo {
+                fail regex_error(.InvalidClass, "character class range end precedes start in regex")
+            }
+            add_class_range(mut ranges, lo, hi)?
+        } else {
+            add_class_range(mut ranges, lo, lo)?
+        }
+    }
+    if !closed {
+        fail regex_error(.InvalidClass, "unclosed character class in regex")
+    }
+    if c.classes.len() >= MAX_STATES {
+        fail regex_error(.TooComplex, "regex exceeds ${MAX_STATES} character classes")
+    }
+    let idx = c.classes.len()
+    c.classes.push(CharClass { ranges, negated })
+    let s = push_state(mut c, State {
+        kind: .Class,
+        ch: 0,
+        class_idx: idx,
+        out: NO_STATE,
+        alt: NO_STATE,
+    })?
+    Frag { start: s, outs: [Patch { state: s, is_alt: false }] }
+}
+
+priv fn clone_snapshot(mut c: Compiler, template: Vec<State>, base_start: u64, base_end: u64, orig_start: u64, orig_outs: Vec<Patch>) -> Frag fails { RegexError } {
+    let count = template.len()
+    if c.states.len() + count > MAX_STATES {
+        fail regex_error(.TooComplex, "regex exceeds ${MAX_STATES} NFA states")
+    }
+    let new_base = c.states.len()
+    let i: u64 = 0
+    while i < count {
+        let st = template[i]
+        let mapped_out = if st.out >= base_start && st.out < base_end {
+            new_base + (st.out - base_start)
+        } else {
+            st.out
+        }
+        let mapped_alt = if st.alt >= base_start && st.alt < base_end {
+            new_base + (st.alt - base_start)
+        } else {
+            st.alt
+        }
+        c.states.push(State {
+            kind: st.kind,
+            ch: st.ch,
+            class_idx: st.class_idx,
+            out: mapped_out,
+            alt: mapped_alt,
+        })
+        i += 1
+    }
+    let new_outs: Vec<Patch> = []
+    let oi: u64 = 0
+    while oi < orig_outs.len() {
+        let p = orig_outs[oi]
+        new_outs.push(Patch {
+            state: new_base + (p.state - base_start),
+            is_alt: p.is_alt,
+        })
+        oi += 1
+    }
+    let new_start = new_base + (orig_start - base_start)
+    Frag { start: new_start, outs: new_outs }
+}
+
+priv fn read_repeat_digits(mut c: Compiler) -> Option<str> {
+    let start = c.pos
+    while c.pos < c.pattern.len() && c.pattern.byte(c.pos) >= '0' && c.pattern.byte(c.pos) <= '9' {
+        c.pos += 1
+    }
+    if c.pos == start {
+        return .None
+    }
+    .Some(c.pattern[start..c.pos].clone())
+}
+
+priv fn parse_repeat_bound(raw: str) -> u64 fails { RegexError } {
+    let value = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => fail regex_error(.InvalidQuantifier, "regex quantifier bound is out of range"),
+    }
+    if value > MAX_REPEAT_BOUND {
+        fail regex_error(.TooComplex, "regex quantifier bound exceeds ${MAX_REPEAT_BOUND}")
+    }
+    value
+}
+
+priv fn parse_brace_quantifier(mut c: Compiler) -> Option<(u64, Option<u64>)> fails { RegexError } {
+    let save = c.pos
+    c.pos += 1
+    let min_raw = match read_repeat_digits(mut c) {
+        .Some(v) => v,
+        .None => {
+            c.pos = save
+            return .None
+        },
+    }
+    if c.pos >= c.pattern.len() {
+        c.pos = save
+        return .None
+    }
+    let sep = c.pattern.byte(c.pos)
+    if sep == '}' {
+        c.pos += 1
+        let min_val = parse_repeat_bound(min_raw)?
+        return .Some((min_val, .Some(min_val)))
+    }
+    if sep == ',' {
+        c.pos += 1
+        let max_raw = read_repeat_digits(mut c)
+        if c.pos >= c.pattern.len() || c.pattern.byte(c.pos) != '}' {
+            c.pos = save
+            return .None
+        }
+        c.pos += 1
+        let min_val = parse_repeat_bound(min_raw)?
+        let max_opt: Option<u64> = match max_raw {
+            .Some(raw) => .Some(parse_repeat_bound(raw)?),
+            .None => .None,
+        }
+        if max_opt is .Some(max_val) {
+            if max_val < min_val {
+                fail regex_error(.InvalidQuantifier, "regex quantifier max is less than min")
+            }
+        }
+        return .Some((min_val, max_opt))
+    }
+    c.pos = save
+    .None
+}
+
+priv fn make_optional(mut c: Compiler, frag: Frag) -> Frag fails { RegexError } {
+    let s = push_state(mut c, State {
+        kind: .Split,
+        ch: 0,
+        class_idx: 0,
+        out: frag.start,
+        alt: NO_STATE,
+    })?
+    let outs: Vec<Patch> = []
+    append_patches(mut outs, frag.outs)
+    outs.push(Patch { state: s, is_alt: true })
+    Frag { start: s, outs }
+}
+
+priv fn make_star(mut c: Compiler, frag: Frag) -> Frag fails { RegexError } {
+    let s = push_state(mut c, State {
+        kind: .Split,
+        ch: 0,
+        class_idx: 0,
+        out: frag.start,
+        alt: NO_STATE,
+    })?
+    patch_outs(mut c, frag.outs, s)
+    Frag { start: s, outs: [Patch { state: s, is_alt: true }] }
+}
+
+priv fn make_plus(mut c: Compiler, frag: Frag) -> Frag fails { RegexError } {
+    let s = push_state(mut c, State {
+        kind: .Split,
+        ch: 0,
+        class_idx: 0,
+        out: frag.start,
+        alt: NO_STATE,
+    })?
+    patch_outs(mut c, frag.outs, s)
+    Frag { start: frag.start, outs: [Patch { state: s, is_alt: true }] }
+}
+
+priv fn make_empty(mut c: Compiler) -> Frag fails { RegexError } {
+    let s = push_state(mut c, State {
+        kind: .Split,
+        ch: 0,
+        class_idx: 0,
+        out: NO_STATE,
+        alt: NO_STATE,
+    })?
+    Frag { start: s, outs: [Patch { state: s, is_alt: false }] }
+}
+
+priv fn concat_frags(mut c: Compiler, left: Frag, right: Frag) -> Frag {
+    patch_outs(mut c, left.outs, right.start)
+    Frag { start: left.start, outs: right.outs.clone() }
+}
+
+priv fn parse_atom(mut c: Compiler) -> Frag fails { RegexError } {
+    let b = c.pattern.byte(c.pos)
+    if b == '(' {
+        c.depth += 1
+        if c.depth > MAX_GROUP_DEPTH {
+            fail regex_error(.TooDeep, "regex group nesting exceeds ${MAX_GROUP_DEPTH} levels")
+        }
+        c.pos += 1
+        if c.pos + 1 < c.pattern.len() && c.pattern.byte(c.pos) == '?' && c.pattern.byte(c.pos + 1) == ':' {
+            c.pos += 2
+        } else if c.pos < c.pattern.len() && c.pattern.byte(c.pos) == '?' {
+            fail regex_error(.InvalidSyntax, "unsupported regex group modifier")
+        }
+        let inner = parse_alternation(mut c)?
+        if c.pos >= c.pattern.len() || c.pattern.byte(c.pos) != ')' {
+            fail regex_error(.InvalidSyntax, "unclosed '(' in regex")
+        }
+        c.pos += 1
+        c.depth -= 1
+        return inner
+    }
+    if b == '[' {
+        return parse_char_class(mut c)?
+    }
+    if b == '.' {
+        c.pos += 1
+        let s = push_state(mut c, State {
+            kind: .Any,
+            ch: 0,
+            class_idx: 0,
+            out: NO_STATE,
+            alt: NO_STATE,
+        })?
+        return Frag { start: s, outs: [Patch { state: s, is_alt: false }] }
+    }
+    if b == '^' {
+        c.pos += 1
+        let s = push_state(mut c, State {
+            kind: .AnchorStart,
+            ch: 0,
+            class_idx: 0,
+            out: NO_STATE,
+            alt: NO_STATE,
+        })?
+        return Frag { start: s, outs: [Patch { state: s, is_alt: false }] }
+    }
+    if b == '$' {
+        c.pos += 1
+        let s = push_state(mut c, State {
+            kind: .AnchorEnd,
+            ch: 0,
+            class_idx: 0,
+            out: NO_STATE,
+            alt: NO_STATE,
+        })?
+        return Frag { start: s, outs: [Patch { state: s, is_alt: false }] }
+    }
+    if b == '\\' {
+        c.pos += 1
+        if c.pos >= c.pattern.len() {
+            fail regex_error(.InvalidEscape, "trailing backslash in regex")
+        }
+        let esc = c.pattern.byte(c.pos)
+        c.pos += 1
+        if esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S' {
+            let idx = make_shorthand_class(mut c, esc)?
+            let s = push_state(mut c, State {
+                kind: .Class,
+                ch: 0,
+                class_idx: idx,
+                out: NO_STATE,
+                alt: NO_STATE,
+            })?
+            return Frag { start: s, outs: [Patch { state: s, is_alt: false }] }
+        }
+        let cp = match decode_simple_escape(esc) {
+            .Some(v) => v,
+            .None => fail regex_error(.InvalidEscape, "unsupported escape sequence in regex"),
+        }
+        let lit = if c.case_insensitive { ascii_lower_cp(cp) } else { cp }
+        let s = push_state(mut c, State {
+            kind: .Char,
+            ch: lit,
+            class_idx: 0,
+            out: NO_STATE,
+            alt: NO_STATE,
+        })?
+        return Frag { start: s, outs: [Patch { state: s, is_alt: false }] }
+    }
+    if b == '*' || b == '+' || b == '?' {
+        fail regex_error(.InvalidQuantifier, "quantifier has nothing to repeat in regex")
+    }
+    let (cp, next) = decode_utf8_at(c.pattern, c.pos)
+    c.pos = next
+    let lit = if c.case_insensitive { ascii_lower_cp(cp) } else { cp }
+    let s = push_state(mut c, State {
+        kind: .Char,
+        ch: lit,
+        class_idx: 0,
+        out: NO_STATE,
+        alt: NO_STATE,
+    })?
+    Frag { start: s, outs: [Patch { state: s, is_alt: false }] }
+}
+
+priv fn parse_piece(mut c: Compiler) -> Frag fails { RegexError } {
+    let base_start = c.states.len()
+    let atom = parse_atom(mut c)?
+    let base_end = c.states.len()
+    if c.pos >= c.pattern.len() {
+        return atom
+    }
+    let b = c.pattern.byte(c.pos)
+    if b == '?' {
+        c.pos += 1
+        if c.pos < c.pattern.len() && c.pattern.byte(c.pos) == '?' {
+            c.pos += 1
+        }
+        return make_optional(mut c, atom)?
+    }
+    if b == '*' {
+        c.pos += 1
+        if c.pos < c.pattern.len() && c.pattern.byte(c.pos) == '?' {
+            c.pos += 1
+        }
+        return make_star(mut c, atom)?
+    }
+    if b == '+' {
+        c.pos += 1
+        if c.pos < c.pattern.len() && c.pattern.byte(c.pos) == '?' {
+            c.pos += 1
+        }
+        return make_plus(mut c, atom)?
+    }
+    if b == '{' {
+        match parse_brace_quantifier(mut c)? {
+            .None => return atom,
+            .Some((min_val, max_opt)) => {
+                if c.pos < c.pattern.len() && c.pattern.byte(c.pos) == '?' {
+                    c.pos += 1
+                }
+                let orig_start = atom.start
+                let orig_outs = atom.outs.clone()
+                if min_val == 0 && max_opt is .Some(0) {
+                    return make_empty(mut c)?
+                }
+                let template: Vec<State> = []
+                let ti = base_start
+                while ti < base_end {
+                    template.push(c.states[ti])
+                    ti += 1
+                }
+                let acc = Option<Frag>.None
+                let i: u64 = 0
+                while i < min_val {
+                    let copy = if i == 0 {
+                        Frag { start: orig_start, outs: orig_outs.clone() }
+                    } else {
+                        clone_snapshot(mut c, template, base_start, base_end, orig_start, orig_outs.clone())?
+                    }
+                    acc = match acc {
+                        .None => .Some(copy),
+                        .Some(prev) => .Some(concat_frags(mut c, prev, copy)),
+                    }
+                    i += 1
+                }
+                match max_opt {
+                    .None => {
+                        let star_atom = if min_val == 0 {
+                            Frag { start: orig_start, outs: orig_outs.clone() }
+                        } else {
+                            clone_snapshot(mut c, template, base_start, base_end, orig_start, orig_outs.clone())?
+                        }
+                        let star_frag = make_star(mut c, star_atom)?
+                        acc = match acc {
+                            .None => .Some(star_frag),
+                            .Some(prev) => .Some(concat_frags(mut c, prev, star_frag)),
+                        }
+                    },
+                    .Some(max_val) => {
+                        let opt_count = max_val - min_val
+                        let oi: u64 = 0
+                        while oi < opt_count {
+                            let copy = if min_val == 0 && oi == 0 {
+                                Frag { start: orig_start, outs: orig_outs.clone() }
+                            } else {
+                                clone_snapshot(mut c, template, base_start, base_end, orig_start, orig_outs.clone())?
+                            }
+                            let opt_frag = make_optional(mut c, copy)?
+                            acc = match acc {
+                                .None => .Some(opt_frag),
+                                .Some(prev) => .Some(concat_frags(mut c, prev, opt_frag)),
+                            }
+                            oi += 1
+                        }
+                    },
+                }
+                return match acc {
+                    .Some(f) => f,
+                    .None => make_empty(mut c)?,
+                }
+            },
+        }
+    }
+    atom
+}
+
+priv fn parse_concat(mut c: Compiler) -> Frag fails { RegexError } {
+    let acc = Option<Frag>.None
+    while c.pos < c.pattern.len() {
+        let b = c.pattern.byte(c.pos)
+        if b == '|' || b == ')' {
+            break
+        }
+        let piece = parse_piece(mut c)?
+        acc = match acc {
+            .None => .Some(piece),
+            .Some(prev) => .Some(concat_frags(mut c, prev, piece)),
+        }
+    }
+    match acc {
+        .Some(f) => f,
+        .None => make_empty(mut c)?,
+    }
+}
+
+priv fn parse_alternation(mut c: Compiler) -> Frag fails { RegexError } {
+    let left = parse_concat(mut c)?
+    while c.pos < c.pattern.len() && c.pattern.byte(c.pos) == '|' {
+        c.pos += 1
+        let right = parse_concat(mut c)?
+        let s = push_state(mut c, State {
+            kind: .Split,
+            ch: 0,
+            class_idx: 0,
+            out: left.start,
+            alt: right.start,
+        })?
+        let outs: Vec<Patch> = []
+        append_patches(mut outs, left.outs)
+        append_patches(mut outs, right.outs)
+        left = Frag { start: s, outs }
+    }
+    left
+}
+
+pub fn compile(pattern: str) -> Regex fails { RegexError } {
+    if pattern.is_empty() {
+        fail regex_error(.EmptyPattern, "regex pattern is empty")
+    }
+    if pattern.len() > MAX_PATTERN_BYTES {
+        fail regex_error(.PatternTooLong, "regex pattern exceeds ${MAX_PATTERN_BYTES} bytes")
+    }
+    let start_pos: u64 = 0
+    let case_insensitive = false
+    if pattern.starts_with("(?i)") {
+        case_insensitive = true
+        start_pos = 4
+        if start_pos >= pattern.len() {
+            fail regex_error(.EmptyPattern, "regex pattern is empty after inline flags")
+        }
+    }
+    let c = Compiler {
+        pattern: pattern.clone(),
+        pos: start_pos,
+        depth: 0,
+        case_insensitive,
+        states: [],
+        classes: [],
+    }
+    let body = parse_alternation(mut c)?
+    if c.pos != c.pattern.len() {
+        fail regex_error(.InvalidSyntax, "unexpected ')' in regex")
+    }
+    let match_state = push_state(mut c, State {
+        kind: .Match,
+        ch: 0,
+        class_idx: 0,
+        out: NO_STATE,
+        alt: NO_STATE,
+    })?
+    patch_outs(mut c, body.outs, match_state)
+    Regex {
+        pattern: pattern.clone(),
+        start: body.start,
+        case_insensitive,
+        states: c.states,
+        classes: c.classes,
+    }
+}
+
+priv fn add_state_closure(
+    regex: Regex,
+    start_state: u64,
+    at_start: bool,
+    at_end: bool,
+    mut list: Vec<u64>,
+    mut visited: Vec<u64>,
+    gen: u64,
+) -> bool {
+    if start_state == NO_STATE {
+        return false
+    }
+    let stack: Vec<u64> = [start_state]
+    while !stack.is_empty() {
+        let s = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if s == NO_STATE || visited[s] == gen {
+            continue
+        }
+        visited[s] = gen
+        let st = regex.states[s]
+        match st.kind {
+            .Match => return true,
+            .Split => {
+                if st.out != NO_STATE {
+                    stack.push(st.out)
+                }
+                if st.alt != NO_STATE {
+                    stack.push(st.alt)
+                }
+            },
+            .AnchorStart => {
+                if at_start && st.out != NO_STATE {
+                    stack.push(st.out)
+                }
+            },
+            .AnchorEnd => {
+                if at_end && st.out != NO_STATE {
+                    stack.push(st.out)
+                }
+            },
+            _ => list.push(s),
+        }
+    }
+    false
+}
+
+pub fn is_match_checked(regex: Regex, text: str) -> bool fails { RegexError } {
+    if text.len() > MAX_INPUT_BYTES {
+        fail regex_error(.InputTooLong, "regex input exceeds ${MAX_INPUT_BYTES} bytes")
+    }
+    let nstates = regex.states.len()
+    let visited: Vec<u64> = Vec.with_capacity(nstates)
+    let vi: u64 = 0
+    while vi < nstates {
+        visited.push(0)
+        vi += 1
+    }
+    let current: Vec<u64> = []
+    let next_list: Vec<u64> = []
+    let gen: u64 = 1
+    let pos: u64 = 0
+    while true {
+        let at_start = pos == 0
+        let at_end = pos == text.len()
+        if add_state_closure(regex, regex.start, at_start, at_end, mut current, mut visited, gen) {
+            return true
+        }
+        if at_end {
+            break
+        }
+        let (raw_cp, next_pos) = decode_utf8_at(text, pos)
+        let cp = if regex.case_insensitive { ascii_lower_cp(raw_cp) } else { raw_cp }
+        gen += 1
+        next_list.clear()
+        let next_at_start = next_pos == 0
+        let next_at_end = next_pos == text.len()
+        let ci: u64 = 0
+        while ci < current.len() {
+            let s = current[ci]
+            let st = regex.states[s]
+            let hit = match st.kind {
+                .Char => st.ch == cp,
+                .Any => raw_cp != 10,
+                .Class => class_matches(regex.classes[st.class_idx], raw_cp, regex.case_insensitive),
+                _ => false,
+            }
+            if hit {
+                if add_state_closure(regex, st.out, next_at_start, next_at_end, mut next_list, mut visited, gen) {
+                    return true
+                }
+            }
+            ci += 1
+        }
+        let tmp = current
+        current = next_list
+        next_list = tmp
+        pos = next_pos
+    }
+    false
+}
+
+pub fn is_match(regex: Regex, text: str) -> bool {
+    if text.len() > MAX_INPUT_BYTES {
+        return false
+    }
+    try {
+        is_match_checked(regex, text)?
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn matches(pattern: str, text: str) -> bool fails { RegexError } {
+    let compiled = compile(pattern)?
+    is_match_checked(compiled, text)?
+}

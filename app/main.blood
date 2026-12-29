@@ -105,6 +105,10 @@ priv fn capabilities_report() -> CapabilityReport {
             "--output",
             "-f",
             "--format",
+            "--video-multistreams",
+            "--no-video-multistreams",
+            "--audio-multistreams",
+            "--no-audio-multistreams",
             "-x",
             "--extract-audio",
             "--no-extract-audio",
@@ -288,6 +292,10 @@ Global options:
       --ignore-config        Ignore default config files
   -o, --output PATH          Output path or template (e.g. "%(uploader)s - %(title)s [%(id)s].%(ext)s")
   -f, --format SELECTOR      Format selector (e.g. bestvideo[height<=720]+bestaudio/best)
+      --video-multistreams   Allow multiple video streams to be merged into one file
+      --no-video-multistreams  Allow at most one video stream (default)
+      --audio-multistreams   Allow multiple audio streams to be merged into one file
+      --no-audio-multistreams  Allow at most one audio stream (default)
   -x, --extract-audio        Extract audio track using ffmpeg
       --no-extract-audio     Disable audio extraction (default)
       --audio-format FMT     Audio format: best, mp3, m4a, aac, opus

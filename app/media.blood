@@ -58,6 +58,7 @@ pub struct MediaPlan {
     pub temp_path: str
     pub concat_list_path: Option<str> = .None
     pub concat_list_content: Option<str> = .None
+    pub stream_maps: Vec<str> = []
     pub args: Vec<str>
 }
 
@@ -70,6 +71,7 @@ pub struct MediaResult {
 }
 
 pub const DEFAULT_MAX_COLLISION_SUFFIX: u64 = 1000
+pub const MAX_MERGE_INPUTS: u64 = 64
 pub const MAX_CONCAT_INPUTS: u64 = 256
 pub const AUDIO_BITRATE_MIN_KBPS: u64 = 8
 pub const AUDIO_BITRATE_MAX_KBPS: u64 = 512
@@ -194,11 +196,63 @@ priv fn resolve_concat_input(path: str) -> str needs { std.sys.Fs } fails { Medi
     }
 }
 
-priv fn validate_operation_inputs(operation: MediaOperation, inputs: [str]) fails { MediaError } {
+priv fn parse_ascii_u64(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1
+    }
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn validate_stream_maps(stream_maps: [str], input_count: u64) fails { MediaError } {
+    for spec in stream_maps {
+        let parts = spec.split(":")
+        if parts.len() == 0 || parts.len() > 3 {
+            fail media_error(.InvalidPlan, "invalid stream map specifier")
+        }
+        let idx = match parse_ascii_u64(parts[0]) {
+            .Some(v) => v,
+            .None => fail media_error(.InvalidPlan, "invalid input index in stream map specifier"),
+        }
+        if idx >= input_count {
+            fail media_error(.InvalidPlan, "stream map input index out of range")
+        }
+        if parts.len() >= 2 {
+            let kind = parts[1]
+            if kind != "v" && kind != "a" && kind != "s" {
+                fail media_error(.InvalidPlan, "invalid stream type in stream map specifier")
+            }
+        }
+        if parts.len() == 3 {
+            if parse_ascii_u64(parts[2]).is_none() {
+                fail media_error(.InvalidPlan, "invalid stream index in stream map specifier")
+            }
+        }
+    }
+}
+
+priv fn validate_operation_inputs(operation: MediaOperation, inputs: [str], stream_maps: [str]) fails { MediaError } {
     match operation {
         .Merge => {
-            if inputs.len() != 2 {
-                fail media_error(.InvalidPlan, "merge requires exactly two inputs (video and audio)")
+            if inputs.len() < 2 {
+                fail media_error(.InvalidPlan, "merge requires at least two inputs")
+            }
+            if inputs.len() > MAX_MERGE_INPUTS {
+                fail media_error(.InvalidPlan, "merge input count exceeds limit ${MAX_MERGE_INPUTS}")
+            }
+            if !stream_maps.is_empty() {
+                validate_stream_maps(stream_maps, inputs.len())?
             }
         },
         .Concat => {
@@ -252,6 +306,7 @@ priv fn build_args(
     inputs: [str],
     temp_path: str,
     list_path: Option<str>,
+    stream_maps: [str],
 ) -> Vec<str> fails { app.ffmpeg.FfmpegError } {
     let args = app.ffmpeg.argv_new()
     app.ffmpeg.argv_flag(mut args, "-hide_banner")?
@@ -259,11 +314,28 @@ priv fn build_args(
     app.ffmpeg.argv_flag(mut args, "-y")?
     match operation {
         .Merge => {
-            app.ffmpeg.argv_input(mut args, inputs[0])?
-            app.ffmpeg.argv_input(mut args, inputs[1])?
+            let ii: u64 = 0
+            while ii < inputs.len() {
+                app.ffmpeg.argv_input(mut args, inputs[ii])?
+                ii += 1
+            }
             app.ffmpeg.argv_kv(mut args, "-c", "copy")?
-            app.ffmpeg.argv_kv(mut args, "-map", "0:v:0")?
-            app.ffmpeg.argv_kv(mut args, "-map", "1:a:0")?
+            if !stream_maps.is_empty() {
+                let mi: u64 = 0
+                while mi < stream_maps.len() {
+                    app.ffmpeg.argv_kv(mut args, "-map", stream_maps[mi])?
+                    mi += 1
+                }
+            } else if inputs.len() == 2 {
+                app.ffmpeg.argv_kv(mut args, "-map", "0:v:0")?
+                app.ffmpeg.argv_kv(mut args, "-map", "1:a:0")?
+            } else {
+                let mi: u64 = 0
+                while mi < inputs.len() {
+                    app.ffmpeg.argv_kv(mut args, "-map", "${mi}")?
+                    mi += 1
+                }
+            }
         },
         .Concat => {
             let path = list_path ?? ""
@@ -300,13 +372,18 @@ priv fn build_plan_with_content(
     input_paths: [str],
     output_path: str,
     list_content: Option<str>,
+    stream_maps: [str],
 ) -> MediaPlan fails { MediaError } {
     let safe_output = validate_plan_path(output_path, "output")?
     let safe_inputs: Vec<str> = Vec.with_capacity(input_paths.len())
     for input in input_paths {
         safe_inputs.push(validate_plan_path(input, "input")?)
     }
-    validate_operation_inputs(operation, safe_inputs)?
+    validate_operation_inputs(operation, safe_inputs, stream_maps)?
+    let safe_maps: Vec<str> = Vec.with_capacity(stream_maps.len())
+    for m in stream_maps {
+        safe_maps.push(m.clone())
+    }
     let normalized_output = std.path.normalize(safe_output)
     for input in safe_inputs {
         if std.path.normalize(input) == normalized_output {
@@ -345,7 +422,7 @@ priv fn build_plan_with_content(
         _ => .None,
     }
     let args = try {
-        build_args(operation, safe_inputs, temp_path, list_path)?
+        build_args(operation, safe_inputs, temp_path, list_path, safe_maps)?
     } catch {
         e => fail map_ffmpeg_error(e),
     }
@@ -357,6 +434,7 @@ priv fn build_plan_with_content(
         temp_path,
         concat_list_path: list_path.clone(),
         concat_list_content: list_content.clone(),
+        stream_maps: safe_maps,
         args,
     }
 }
@@ -379,7 +457,7 @@ pub fn build_plan(
         .Concat => .Some(resolve_concat_list_content(input_paths)?),
         _ => .None,
     }
-    build_plan_with_content(operation, input_paths, output_path, content)?
+    build_plan_with_content(operation, input_paths, output_path, content, [])?
 }
 
 pub fn plan_merge(
@@ -387,7 +465,15 @@ pub fn plan_merge(
     audio_path: str,
     output_path: str,
 ) -> MediaPlan fails { MediaError } {
-    build_plan_with_content(.Merge, [video_path.clone(), audio_path.clone()], output_path, .None)?
+    build_plan_with_content(.Merge, [video_path.clone(), audio_path.clone()], output_path, .None, [])?
+}
+
+pub fn plan_merge_multi(
+    input_paths: [str],
+    stream_maps: [str],
+    output_path: str,
+) -> MediaPlan fails { MediaError } {
+    build_plan_with_content(.Merge, input_paths, output_path, .None, stream_maps)?
 }
 
 pub fn plan_concat(
@@ -398,7 +484,7 @@ pub fn plan_concat(
 }
 
 pub fn plan_remux(input_path: str, output_path: str) -> MediaPlan fails { MediaError } {
-    build_plan_with_content(.Remux, [input_path.clone()], output_path, .None)?
+    build_plan_with_content(.Remux, [input_path.clone()], output_path, .None, [])?
 }
 
 pub fn plan_recode(
@@ -412,6 +498,7 @@ pub fn plan_recode(
         [input_path.clone()],
         output_path,
         .None,
+        [],
     )?
 }
 
@@ -426,6 +513,7 @@ pub fn plan_extract_audio(
         [input_path.clone()],
         output_path,
         .None,
+        [],
     )?
 }
 
@@ -592,8 +680,12 @@ pub fn execute_plan(
     runner: (app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome,
 ) -> MediaResult needs { std.sys.Fs } fails { MediaError } {
     validate_options(options)?
-    let requested = build_plan(plan.operation, plan.inputs, plan.output_path)?
+    let content: Option<str> = match plan.operation {
+        .Concat => .Some(resolve_concat_list_content(plan.inputs)?),
+        _ => .None,
+    }
+    let requested = build_plan_with_content(plan.operation, plan.inputs, plan.output_path, content, plan.stream_maps)?
     let final_path = choose_final_path(requested.output_path, options)?
-    let effective = build_plan(plan.operation, plan.inputs, final_path)?
+    let effective = build_plan_with_content(plan.operation, plan.inputs, final_path, content, plan.stream_maps)?
     execute_effective(effective, runner_options, runner)?
 }
