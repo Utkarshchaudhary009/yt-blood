@@ -600,3 +600,123 @@ test "byte ranges propagate, key fetches retry, and pre-existing .part files are
         assert std.sys.Fs.read_text("/staged.ts.frag-assembly.part")? == "busy"
     }
 }
+
+priv fn aes128_cbc_encrypt_for_test(key: [u8], iv: [u8], plaintext: [u8]) -> Vec<u8> fails { FragmentError } {
+    let pad = 16 - (plaintext.len() % 16)
+    let padded: Vec<u8> = Vec.with_capacity(plaintext.len() + pad)
+    let i: u64 = 0
+    while i < plaintext.len() {
+        padded.push(plaintext[i])
+        i += 1
+    }
+    let p: u64 = 0
+    while p < pad {
+        padded.push(pad.to_u8())
+        p += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(padded.len())
+    let prev: [u8; 16] = [
+        iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7],
+        iv[8], iv[9], iv[10], iv[11], iv[12], iv[13], iv[14], iv[15],
+    ]
+    let off: u64 = 0
+    while off < padded.len() {
+        let block: [u8; 16] = [
+            padded[off] ^ prev[0], padded[off + 1] ^ prev[1], padded[off + 2] ^ prev[2], padded[off + 3] ^ prev[3],
+            padded[off + 4] ^ prev[4], padded[off + 5] ^ prev[5], padded[off + 6] ^ prev[6], padded[off + 7] ^ prev[7],
+            padded[off + 8] ^ prev[8], padded[off + 9] ^ prev[9], padded[off + 10] ^ prev[10], padded[off + 11] ^ prev[11],
+            padded[off + 12] ^ prev[12], padded[off + 13] ^ prev[13], padded[off + 14] ^ prev[14], padded[off + 15] ^ prev[15],
+        ]
+        let enc = aes128_encrypt_block(key, block)?
+        let k: u64 = 0
+        while k < 16 {
+            out.push(enc[k])
+            prev[k] = enc[k]
+            k += 1
+        }
+        off += 16
+    }
+    out
+}
+
+test "AES-128-CBC decrypt round-trips all padding lengths, rejects bad padding, and handles large buffers" {
+    let key: [u8; 16] = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+    let iv: [u8; 16] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f]
+
+    // Exercise every PKCS#7 padding length 1..=16 (including full 16-byte pad block)
+    let pt_len: u64 = 16
+    while pt_len <= 32 {
+        let pt: Vec<u8> = Vec.with_capacity(pt_len)
+        let i: u64 = 0
+        while i < pt_len {
+            pt.push(((i * 73 + pt_len * 19 + 5) & 0xff).to_u8())
+            i += 1
+        }
+        let ct = aes128_cbc_encrypt_for_test(key, iv, pt)?
+        let dec = aes128_cbc_decrypt(key, iv, ct)?
+        assert dec == pt
+        pt_len += 1
+    }
+
+    // Empty plaintext encrypts to a single 16-byte block of 0x10 padding
+    let empty_pt: Vec<u8> = []
+    let empty_ct = aes128_cbc_encrypt_for_test(key, iv, empty_pt)?
+    assert empty_ct.len() == 16
+    let empty_dec = aes128_cbc_decrypt(key, iv, empty_ct)?
+    assert empty_dec.is_empty()
+
+    // Invalid pad byte (0x00) and mismatched trailing pad bytes fail
+    let bad_zero: [u8; 16] = [0; 16]
+    let prev_zero: [u8; 16] = iv
+    let zero_ct = aes128_encrypt_block(key, [
+        bad_zero[0] ^ prev_zero[0], bad_zero[1] ^ prev_zero[1], bad_zero[2] ^ prev_zero[2], bad_zero[3] ^ prev_zero[3],
+        bad_zero[4] ^ prev_zero[4], bad_zero[5] ^ prev_zero[5], bad_zero[6] ^ prev_zero[6], bad_zero[7] ^ prev_zero[7],
+        bad_zero[8] ^ prev_zero[8], bad_zero[9] ^ prev_zero[9], bad_zero[10] ^ prev_zero[10], bad_zero[11] ^ prev_zero[11],
+        bad_zero[12] ^ prev_zero[12], bad_zero[13] ^ prev_zero[13], bad_zero[14] ^ prev_zero[14], bad_zero[15] ^ prev_zero[15],
+    ])?
+    let zero_failed = try {
+        let _ = aes128_cbc_decrypt(key, iv, zero_ct)?
+        false
+    } catch {
+        e => e.kind == .DecryptFailed,
+    }
+    assert zero_failed
+
+    let bad_iv = iv
+    bad_iv[0] = bad_iv[0] ^ 0x01
+    let mismatch_failed = try {
+        let _ = aes128_cbc_decrypt(key, bad_iv, empty_ct)?
+        false
+    } catch {
+        e => e.kind == .DecryptFailed,
+    }
+    assert mismatch_failed
+
+    // Explicit pad > 16 (0x11) fails PKCS#7 validation
+    let bad_gt16: [u8; 16] = [0x11; 16]
+    let gt16_ct = aes128_encrypt_block(key, [
+        bad_gt16[0] ^ prev_zero[0], bad_gt16[1] ^ prev_zero[1], bad_gt16[2] ^ prev_zero[2], bad_gt16[3] ^ prev_zero[3],
+        bad_gt16[4] ^ prev_zero[4], bad_gt16[5] ^ prev_zero[5], bad_gt16[6] ^ prev_zero[6], bad_gt16[7] ^ prev_zero[7],
+        bad_gt16[8] ^ prev_zero[8], bad_gt16[9] ^ prev_zero[9], bad_gt16[10] ^ prev_zero[10], bad_gt16[11] ^ prev_zero[11],
+        bad_gt16[12] ^ prev_zero[12], bad_gt16[13] ^ prev_zero[13], bad_gt16[14] ^ prev_zero[14], bad_gt16[15] ^ prev_zero[15],
+    ])?
+    let gt16_failed = try {
+        let _ = aes128_cbc_decrypt(key, iv, gt16_ct)?
+        false
+    } catch {
+        e => e.kind == .DecryptFailed,
+    }
+    assert gt16_failed
+
+    // Multi-block buffer (64 KB + 7 bytes) round-trip
+    let big_len: u64 = 65543
+    let big_pt: Vec<u8> = Vec.with_capacity(big_len)
+    let bi: u64 = 0
+    while bi < big_len {
+        big_pt.push(((bi * 41 + 13) & 0xff).to_u8())
+        bi += 1
+    }
+    let big_ct = aes128_cbc_encrypt_for_test(key, iv, big_pt)?
+    let big_dec = aes128_cbc_decrypt(key, iv, big_ct)?
+    assert big_dec == big_pt
+}
