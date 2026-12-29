@@ -1174,12 +1174,20 @@ pub fn run_with_live_batch(
                     }
                     if opts.dump_json || !print_specs.is_empty() {
                         let pl_ids: Vec<str> = []
+                        let pl_indices: Vec<u64> = []
                         let ii: u64 = 0
                         while ii < pl_data.entries.len() {
                             pl_ids.push(pl_data.entries[ii].id.clone())
+                            pl_indices.push(pl_data.entries[ii].index)
                             ii += 1
                         }
-                        return run_inspect_targets(pl_ids, opts, print_specs, send, use_send_batch, send_batch)
+                        let pl_ctx = Option<PlaylistInspectMeta>.Some(PlaylistInspectMeta {
+                            playlist_id: pl_data.id.clone(),
+                            playlist_title: pl_data.title.clone(),
+                            playlist_count: pl_data.total_count,
+                            indices: pl_indices,
+                        })
+                        return run_inspect_targets_with_playlist(pl_ids, pl_ctx, opts, print_specs, send, use_send_batch, send_batch)
                     }
                     let pl_prefetch_ids: Vec<str> = []
                     if use_send_batch && pl_data.entries.len() > 1 {
@@ -1310,6 +1318,15 @@ pub fn run_with_live_batch(
                         e => return emit_error(e, opts.json),
                     }
                     if maybe_info is .Some(info) {
+                        info.epoch = app.live.wall_epoch_secs()
+                        if opts.output is .Some(raw_out) {
+                            let fname = try {
+                                app.live.resolve_output_path_for_video(raw_out, info)?
+                            } catch {
+                                e => return emit_error(e, opts.json),
+                            }
+                            info.filename = Option<str>.Some(fname)
+                        }
                         let out_buf = std.bytes.Bytes.with_capacity(256)
                         if opts.dump_json {
                             let line = try {
@@ -1616,6 +1633,13 @@ priv fn run_flat_playlist_targets(
     if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
 }
 
+priv struct PlaylistInspectMeta {
+    playlist_id: str
+    playlist_title: str
+    playlist_count: u64
+    indices: Vec<u64>
+}
+
 priv fn run_inspect_targets(
     targets: Vec<str>,
     opts: app.options.Options,
@@ -1623,11 +1647,24 @@ priv fn run_inspect_targets(
     send: app.live.TransportRequest -> app.http.ExchangeResult,
     use_send_batch: bool,
     send_batch: app.live.SendBatchRequest -> Vec<app.http.ExchangeResult>,
-) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    run_inspect_targets_with_playlist(targets, Option<PlaylistInspectMeta>.None, opts, print_specs, send, use_send_batch, send_batch)
+}
+
+priv fn run_inspect_targets_with_playlist(
+    targets: Vec<str>,
+    playlist_meta: Option<PlaylistInspectMeta>,
+    opts: app.options.Options,
+    print_specs: Vec<app.info.PrintSpec>,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+    use_send_batch: bool,
+    send_batch: app.live.SendBatchRequest -> Vec<app.http.ExchangeResult>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let player_cache = prefetch_cache_for_targets(targets, opts, true, use_send_batch, send_batch)
     let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
     let failed: u64 = 0
     let ti: u64 = 0
+    let epoch_secs = app.live.wall_epoch_secs()
     while ti < targets.len() {
         let tgt = targets[ti].clone()
         let cached_opt: Option<std.Result<(str, std.json.Value), app.errors.AppError>> = if use_send_batch && targets.len() > 1 {
@@ -1655,6 +1692,33 @@ priv fn run_inspect_targets(
         match res {
             .Ok { value: maybe_info } => {
                 if maybe_info is .Some(info) {
+                    info.epoch = epoch_secs
+                    if playlist_meta is .Some(pm) {
+                        info.playlist_id = Option<str>.Some(pm.playlist_id.clone())
+                        info.playlist_title = Option<str>.Some(pm.playlist_title.clone())
+                        if pm.playlist_count > 0 {
+                            info.playlist_count = Option<u64>.Some(pm.playlist_count)
+                        }
+                        if ti < pm.indices.len() && pm.indices[ti] > 0 {
+                            info.playlist_index = Option<u64>.Some(pm.indices[ti])
+                        }
+                    }
+                    if opts.output is .Some(raw_out) {
+                        let fname_res: std.Result<str, app.errors.AppError> = try {
+                            .Ok { value: app.live.resolve_output_path_for_video(raw_out, info)? }
+                        } catch {
+                            e => .Err { error: e },
+                        }
+                        match fname_res {
+                            .Ok { value: fname } => info.filename = Option<str>.Some(fname),
+                            .Err { error: err } => {
+                                failed += 1
+                                std.sys.Stdio.eprintln("${tgt}: ${app.errors.render_human(err)}")
+                                ti += 1
+                                continue
+                            },
+                        }
+                    }
                     if opts.dump_json {
                         let line_res: std.Result<str, app.info.InfoError> = try {
                             .Ok { value: app.info.dump_json_line(info)? }

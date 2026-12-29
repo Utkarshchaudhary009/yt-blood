@@ -52,6 +52,43 @@ pub struct TemplateContext {
     pub collection: Option<str> = .None
     pub collection_index: Option<str> = .None
     pub collection_count: Option<str> = .None
+    pub fulltitle: Option<str> = .None
+    pub description: Option<str> = .None
+    pub channel: Option<str> = .None
+    pub channel_id: Option<str> = .None
+    pub channel_url: Option<str> = .None
+    pub uploader_id: Option<str> = .None
+    pub uploader_url: Option<str> = .None
+    pub timestamp: Option<str> = .None
+    pub duration_string: Option<str> = .None
+    pub thumbnail: Option<str> = .None
+    pub live_status: Option<str> = .None
+    pub is_live: Option<str> = .None
+    pub was_live: Option<str> = .None
+    pub age_limit: Option<str> = .None
+    pub availability: Option<str> = .None
+    pub like_count: Option<str> = .None
+    pub comment_count: Option<str> = .None
+    pub format_id: Option<str> = .None
+    pub format: Option<str> = .None
+    pub resolution: Option<str> = .None
+    pub width: Option<str> = .None
+    pub height: Option<str> = .None
+    pub fps: Option<str> = .None
+    pub vcodec: Option<str> = .None
+    pub acodec: Option<str> = .None
+    pub abr: Option<str> = .None
+    pub vbr: Option<str> = .None
+    pub tbr: Option<str> = .None
+    pub protocol: Option<str> = .None
+    pub epoch: Option<str> = .None
+    pub filename: Option<str> = .None
+    pub filepath: Option<str> = .None
+    pub extractor: Option<str> = .None
+    pub webpage_url: Option<str> = .None
+    pub view_count: Option<str> = .None
+    pub filesize: Option<str> = .None
+    pub nested_json: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -80,10 +117,46 @@ pub const MAX_FIELD_ALTERNATIVES: u64 = 8
 pub const MAX_REPLACEMENT_BYTES: u64 = 256
 pub const MAX_FIELD_VALUE_BYTES: u64 = 65536
 pub const MAX_FIELD_NAME_BYTES: u64 = 64
+pub const MAX_NESTED_DEPTH: u64 = 8
+pub const MAX_FORMAT_WIDTH: u64 = 256
+pub const MAX_STRFTIME_BYTES: u64 = 256
+
+@derive(Copy, Eq, Show)
+priv struct SliceSpec {
+    start: Option<i64>
+    end: Option<i64>
+    step: Option<i64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct FormatSpec {
+    left_align: bool
+    zero_pad: bool
+    plus_sign: bool
+    space_sign: bool
+    width: Option<u64>
+    precision: Option<u64>
+    spec: u8
+}
+
+priv struct FieldChoice {
+    segments: Vec<str>
+    arith_op: Option<u8>
+    arith_rhs_int: Option<i64>
+    arith_rhs_float: Option<f64>
+    slice: Option<SliceSpec>
+    strftime: Option<str>
+}
 
 priv enum Part {
     Literal { text: str }
-    Field { choices: Vec<str>, replacement: Option<str>, default: Option<str> }
+    Field {
+        choices: Vec<FieldChoice>,
+        replacement: Option<str>,
+        default: Option<str>,
+        format: FormatSpec,
+        post_slice: Option<SliceSpec>,
+    }
 }
 
 priv fn template_error(kind: TemplateErrorKind, message: str) -> TemplateError {
@@ -109,6 +182,14 @@ priv fn is_field_byte(b: u8) -> bool {
         || b == '_'
 }
 
+priv fn is_segment_byte(b: u8) -> bool {
+    is_field_byte(b) || b == '-'
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
 priv fn valid_field_name(name: str) -> bool {
     if name.is_empty() || name.len() > MAX_FIELD_NAME_BYTES {
         return false
@@ -123,29 +204,276 @@ priv fn valid_field_name(name: str) -> bool {
     true
 }
 
-priv fn parse_choice_name(raw: str) -> str fails { TemplateError } {
-    if raw.is_empty() {
-        fail template_error(.EmptyAlternative, "template field alternative is empty")
+priv fn valid_segment_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_FIELD_NAME_BYTES {
+        return false
     }
-    if !valid_field_name(raw) {
-        fail template_error(.InvalidFieldName, "invalid template field name: ${raw}")
+    let i: u64 = 0
+    while i < name.len() {
+        if !is_segment_byte(name.byte(i)) {
+            return false
+        }
+        i += 1
     }
-    if !known_field(raw) {
-        fail template_error(.UnknownField, "unsupported template field: ${raw}")
-    }
-    raw.clone()
+    true
 }
 
-priv fn parse_field_expression(content: str) -> (Vec<str>, Option<str>, Option<str>) fails { TemplateError } {
-    let backslash = content.find("\\") ?? content.len()
-    if backslash < content.len() {
-        fail template_error(.UnsupportedSyntax, "escaped template delimiters are not supported")
+priv fn parse_i64_slice_bound(raw: str) -> Option<i64> {
+    if raw.is_empty() {
+        return .None
     }
-    let pipe = content.find("|") ?? content.len()
+    try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn is_slice_text(raw: str) -> bool {
+    if raw.is_empty() || !raw.contains(":") {
+        return false
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if !is_digit_byte(b) && b != '-' && b != ':' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_slice_spec(raw: str) -> SliceSpec fails { TemplateError } {
+    if !is_slice_text(raw) {
+        fail template_error(.UnsupportedSyntax, "invalid template slice: ${raw}")
+    }
+    let parts = raw.split(":")
+    if parts.len() < 2 || parts.len() > 3 {
+        fail template_error(.UnsupportedSyntax, "invalid template slice: ${raw}")
+    }
+    let start: Option<i64> = if parts[0].is_empty() {
+        .None
+    } else {
+        match parse_i64_slice_bound(parts[0]) {
+            .Some(v) => .Some(v),
+            .None => fail template_error(.UnsupportedSyntax, "invalid slice start: ${parts[0]}"),
+        }
+    }
+    let end: Option<i64> = if parts[1].is_empty() {
+        .None
+    } else {
+        match parse_i64_slice_bound(parts[1]) {
+            .Some(v) => .Some(v),
+            .None => fail template_error(.UnsupportedSyntax, "invalid slice end: ${parts[1]}"),
+        }
+    }
+    let step: Option<i64> = if parts.len() == 3 && !parts[2].is_empty() {
+        match parse_i64_slice_bound(parts[2]) {
+            .Some(v) => {
+                if v == 0 {
+                    fail template_error(.UnsupportedSyntax, "slice step must not be zero")
+                }
+                .Some(v)
+            },
+            .None => fail template_error(.UnsupportedSyntax, "invalid slice step: ${parts[2]}"),
+        }
+    } else {
+        .None
+    }
+    SliceSpec { start, end, step }
+}
+
+priv fn unescape_template_text(raw: str) -> str fails { TemplateError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' {
+            if i + 1 >= raw.len() {
+                fail template_error(.UnsupportedSyntax, "trailing backslash in template expression")
+            }
+            let next = raw.byte(i + 1)
+            if next == 'n' {
+                out.push_byte('\n')
+            } else if next == 't' {
+                out.push_byte('\t')
+            } else if next == 'r' {
+                out.push_byte('\r')
+            } else {
+                out.push_byte(next)
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_unescaped_byte(text: str, target: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn split_unescaped_byte(text: str, target: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == target {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+priv fn is_unsigned_number_text(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    let saw_dot = false
+    let saw_digit = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if is_digit_byte(b) {
+            saw_digit = true
+        } else if b == '.' && !saw_dot {
+            saw_dot = true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    saw_digit
+}
+
+priv fn find_last_byte(text: str, target: u8) -> Option<u64> {
+    let i: u64 = 0
+    let found: Option<u64> = .None
+    while i < text.len() {
+        if text.byte(i) == target {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn parse_choice_name(raw_in: str, strftime_opt: Option<str>) -> FieldChoice fails { TemplateError } {
+    if raw_in.is_empty() {
+        fail template_error(.EmptyAlternative, "template field alternative is empty")
+    }
+    let base = raw_in.clone()
+    let slice: Option<SliceSpec> = .None
+    if find_last_byte(base, '.') is .Some(dot) {
+        let tail = base[dot + 1..].clone()
+        if is_slice_text(tail) {
+            slice = .Some(parse_slice_spec(tail)?)
+            base = base[..dot].clone()
+        }
+    }
+    let arith_op: Option<u8> = .None
+    let arith_rhs_int: Option<i64> = .None
+    let arith_rhs_float: Option<f64> = .None
+    let op_idx: Option<u64> = .None
+    let scan: u64 = 1
+    while scan < base.len() {
+        let b = base.byte(scan)
+        if (b == '+' || b == '-') && base.byte(scan - 1) != '.' && is_unsigned_number_text(base[scan + 1..].clone()) {
+            op_idx = .Some(scan)
+        }
+        scan += 1
+    }
+    if op_idx is .Some(idx) {
+        let op = base.byte(idx)
+        let rhs_text = base[idx + 1..].clone()
+        if rhs_text.contains(".") {
+            let fv = try {
+                std.num.parse_f64(rhs_text)?
+            } catch {
+                std.Malformed { .. } => fail template_error(.UnsupportedSyntax, "invalid arithmetic operand: ${rhs_text}"),
+            }
+            arith_op = .Some(op)
+            arith_rhs_float = .Some(fv)
+        } else {
+            let iv = try {
+                std.num.parse_i64(rhs_text)?
+            } catch {
+                std.Malformed { .. } => fail template_error(.UnsupportedSyntax, "invalid arithmetic operand: ${rhs_text}"),
+                std.Overflow { .. } => fail template_error(.TooComplex, "arithmetic operand out of range: ${rhs_text}"),
+            }
+            arith_op = .Some(op)
+            arith_rhs_int = .Some(iv)
+            arith_rhs_float = .Some(iv.to_f64())
+        }
+        base = base[..idx].clone()
+    }
+    if base.is_empty() {
+        fail template_error(.EmptyField, "template field name is empty")
+    }
+    let raw_segments = base.split(".")
+    if raw_segments.len() > MAX_NESTED_DEPTH {
+        fail template_error(.TooComplex, "template field nesting exceeds ${MAX_NESTED_DEPTH} levels")
+    }
+    let segments: Vec<str> = []
+    let si: u64 = 0
+    while si < raw_segments.len() {
+        let seg = raw_segments[si].clone()
+        if seg.is_empty() {
+            fail template_error(.InvalidFieldName, "invalid template field name: ${base}")
+        }
+        if si == 0 {
+            if !valid_field_name(seg) {
+                fail template_error(.InvalidFieldName, "invalid template field name: ${seg}")
+            }
+            if !known_field(seg) {
+                fail template_error(.UnknownField, "unsupported template field: ${seg}")
+            }
+        } else if !valid_segment_name(seg) {
+            fail template_error(.InvalidFieldName, "invalid nested field segment: ${seg}")
+        }
+        segments.push(seg)
+        si += 1
+    }
+    FieldChoice {
+        segments,
+        arith_op,
+        arith_rhs_int,
+        arith_rhs_float,
+        slice,
+        strftime: strftime_opt.clone(),
+    }
+}
+
+priv fn parse_field_expression(content: str) -> (Vec<FieldChoice>, Option<str>, Option<str>) fails { TemplateError } {
+    let pipe = find_unescaped_byte(content, '|') ?? content.len()
     let has_pipe = pipe < content.len()
     let before_default = if has_pipe { content[..pipe].clone() } else { content.clone() }
     let default: Option<str> = if has_pipe {
-        let value = content[pipe + 1 ..].clone()
+        let value = unescape_template_text(content[pipe + 1..].clone())?
         if value.len() > MAX_REPLACEMENT_BYTES {
             fail template_error(.TooComplex, "template default exceeds ${MAX_REPLACEMENT_BYTES} bytes")
         }
@@ -153,13 +481,28 @@ priv fn parse_field_expression(content: str) -> (Vec<str>, Option<str>, Option<s
     } else {
         .None
     }
-    let amp = before_default.find("&") ?? before_default.len()
+    let amp = find_unescaped_byte(before_default, '&') ?? before_default.len()
     let has_amp = amp < before_default.len()
-    let expression = if has_amp { before_default[..amp].clone() } else { before_default.clone() }
+    let before_amp = if has_amp { before_default[..amp].clone() } else { before_default.clone() }
     let replacement: Option<str> = if has_amp {
-        let value = before_default[amp + 1 ..].clone()
+        let value = unescape_template_text(before_default[amp + 1..].clone())?
         if value.len() > MAX_REPLACEMENT_BYTES {
             fail template_error(.TooComplex, "template replacement exceeds ${MAX_REPLACEMENT_BYTES} bytes")
+        }
+        .Some(value)
+    } else {
+        .None
+    }
+    let gt = find_unescaped_byte(before_amp, '>') ?? before_amp.len()
+    let has_gt = gt < before_amp.len()
+    let expression = if has_gt { before_amp[..gt].clone() } else { before_amp.clone() }
+    let strftime: Option<str> = if has_gt {
+        let value = unescape_template_text(before_amp[gt + 1..].clone())?
+        if value.is_empty() {
+            fail template_error(.UnsupportedSyntax, "strftime format after '>' must not be empty")
+        }
+        if value.len() > MAX_STRFTIME_BYTES {
+            fail template_error(.TooComplex, "strftime format exceeds ${MAX_STRFTIME_BYTES} bytes")
         }
         .Some(value)
     } else {
@@ -168,15 +511,108 @@ priv fn parse_field_expression(content: str) -> (Vec<str>, Option<str>, Option<s
     if expression.is_empty() {
         fail template_error(.EmptyField, "template field expression is empty")
     }
-    let raw_choices = expression.split(",")
+    let raw_choices = split_unescaped_byte(expression, ',')
     if raw_choices.len() > MAX_FIELD_ALTERNATIVES {
         fail template_error(.TooComplex, "template field has more than ${MAX_FIELD_ALTERNATIVES} alternatives")
     }
-    let choices: Vec<str> = []
+    let choices: Vec<FieldChoice> = []
     for raw_choice in raw_choices {
-        choices.push(parse_choice_name(raw_choice)?)
+        choices.push(parse_choice_name(raw_choice, strftime)?)
     }
     (choices, replacement, default)
+}
+
+priv fn parse_format_spec(template: str, start: u64, first_name: str) -> (FormatSpec, u64) fails { TemplateError } {
+    let i = start
+    if i >= template.len() {
+        fail template_error(.UnclosedField, "template field ${first_name} is missing a format specifier")
+    }
+    let left_align = false
+    let zero_pad = false
+    let plus_sign = false
+    let space_sign = false
+    while i < template.len() {
+        let b = template.byte(i)
+        if b == '-' {
+            left_align = true
+        } else if b == '0' {
+            zero_pad = true
+        } else if b == '+' {
+            plus_sign = true
+        } else if b == ' ' {
+            space_sign = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    let width: Option<u64> = .None
+    let w_start = i
+    while i < template.len() && is_digit_byte(template.byte(i)) {
+        i += 1
+    }
+    if i > w_start {
+        let w_text = template[w_start..i].clone()
+        let w_val = try {
+            std.num.parse_u64(w_text)?
+        } catch {
+            std.Malformed { .. } => fail template_error(.UnsupportedSpec, "invalid format width for field ${first_name}"),
+            std.Overflow { .. } => fail template_error(.TooComplex, "format width exceeds ${MAX_FORMAT_WIDTH} for field ${first_name}"),
+        }
+        if w_val > MAX_FORMAT_WIDTH {
+            fail template_error(.TooComplex, "format width exceeds ${MAX_FORMAT_WIDTH} for field ${first_name}")
+        }
+        width = .Some(w_val)
+    }
+    let precision: Option<u64> = .None
+    if i < template.len() && template.byte(i) == '.' {
+        i += 1
+        let p_start = i
+        while i < template.len() && is_digit_byte(template.byte(i)) {
+            i += 1
+        }
+        let p_val: u64 = if i > p_start {
+            let p_text = template[p_start..i].clone()
+            try {
+                std.num.parse_u64(p_text)?
+            } catch {
+                std.Malformed { .. } => fail template_error(.UnsupportedSpec, "invalid format precision for field ${first_name}"),
+                std.Overflow { .. } => fail template_error(.TooComplex, "format precision exceeds ${MAX_FORMAT_WIDTH} for field ${first_name}"),
+            }
+        } else {
+            0
+        }
+        if p_val > MAX_FORMAT_WIDTH {
+            fail template_error(.TooComplex, "format precision exceeds ${MAX_FORMAT_WIDTH} for field ${first_name}")
+        }
+        precision = .Some(p_val)
+    }
+    if i >= template.len() {
+        fail template_error(.UnclosedField, "template field ${first_name} is missing a format specifier")
+    }
+    let spec = template.byte(i)
+    if spec != 's' && spec != 'd' && spec != 'i' && spec != 'f' {
+        fail template_error(.UnsupportedSpec, "unsupported format specifier for field ${first_name}; supported: s, d, i, f")
+    }
+    (FormatSpec { left_align, zero_pad, plus_sign, space_sign, width, precision, spec }, i + 1)
+}
+
+priv fn parse_post_slice(template: str, start: u64) -> (Option<SliceSpec>, u64) fails { TemplateError } {
+    if start >= template.len() || template.byte(start) != '[' {
+        return (.None, start)
+    }
+    let close = start + 1
+    while close < template.len() && template.byte(close) != ']' {
+        close += 1
+    }
+    if close >= template.len() {
+        return (.None, start)
+    }
+    let inner = template[start + 1..close].clone()
+    if !is_slice_text(inner) {
+        return (.None, start)
+    }
+    (.Some(parse_slice_spec(inner)?), close + 1)
 }
 
 priv fn parse_template(template: str) -> Vec<Part> fails { TemplateError } {
@@ -210,7 +646,15 @@ priv fn parse_template(template: str) -> Vec<Part> fails { TemplateError } {
         }
         let name_start = i + 2
         let close: u64 = name_start
-        while close < template.len() && template.byte(close) != ')' {
+        while close < template.len() {
+            let b = template.byte(close)
+            if b == '\\' {
+                close += 2
+                continue
+            }
+            if b == ')' {
+                break
+            }
             close += 1
         }
         if close >= template.len() {
@@ -221,17 +665,11 @@ priv fn parse_template(template: str) -> Vec<Part> fails { TemplateError } {
             fail template_error(.EmptyField, "template field name is empty")
         }
         let (choices, replacement, default) = parse_field_expression(content)?
-        let first_name = choices[0].clone()
-        let spec_index = close + 1
-        if spec_index >= template.len() {
-            fail template_error(.UnclosedField, "template field ${first_name} is missing a format specifier")
-        }
-        let spec = template.byte(spec_index)
-        if spec != 's' {
-            fail template_error(.UnsupportedSpec, "unsupported format specifier for field ${first_name}; only s is supported")
-        }
-        parts.push(.Field { choices, replacement, default })
-        i = spec_index + 1
+        let first_name = choices[0].segments[0].clone()
+        let (format, after_spec) = parse_format_spec(template, close + 1, first_name)?
+        let (post_slice, next_i) = parse_post_slice(template, after_spec)?
+        parts.push(.Field { choices, replacement, default, format, post_slice })
+        i = next_i
         lit_start = i
     }
     if lit_start < template.len() {
@@ -419,6 +857,42 @@ priv fn field_value(context: TemplateContext, name: str) -> Option<str> {
         "collection" => context.collection.clone(),
         "collection_index" => context.collection_index.clone(),
         "collection_count" => context.collection_count.clone(),
+        "fulltitle" => context.fulltitle.clone(),
+        "description" => context.description.clone(),
+        "channel" => context.channel.clone(),
+        "channel_id" => context.channel_id.clone(),
+        "channel_url" => context.channel_url.clone(),
+        "uploader_id" => context.uploader_id.clone(),
+        "uploader_url" => context.uploader_url.clone(),
+        "timestamp" => context.timestamp.clone(),
+        "duration_string" => context.duration_string.clone(),
+        "thumbnail" => context.thumbnail.clone(),
+        "live_status" => context.live_status.clone(),
+        "is_live" => context.is_live.clone(),
+        "was_live" => context.was_live.clone(),
+        "age_limit" => context.age_limit.clone(),
+        "availability" => context.availability.clone(),
+        "like_count" => context.like_count.clone(),
+        "comment_count" => context.comment_count.clone(),
+        "format_id" => context.format_id.clone(),
+        "format" => context.format.clone(),
+        "resolution" => context.resolution.clone(),
+        "width" => context.width.clone(),
+        "height" => context.height.clone(),
+        "fps" => context.fps.clone(),
+        "vcodec" => context.vcodec.clone(),
+        "acodec" => context.acodec.clone(),
+        "abr" => context.abr.clone(),
+        "vbr" => context.vbr.clone(),
+        "tbr" => context.tbr.clone(),
+        "protocol" => context.protocol.clone(),
+        "epoch" => context.epoch.clone(),
+        "filename" => context.filename.clone(),
+        "filepath" => context.filepath.clone(),
+        "extractor" => context.extractor.clone(),
+        "webpage_url" => context.webpage_url.clone(),
+        "view_count" => context.view_count.clone(),
+        "filesize" => context.filesize.clone(),
         _ => .None,
     }
 }
@@ -438,6 +912,678 @@ priv fn known_field(name: str) -> bool {
         || name == "collection"
         || name == "collection_index"
         || name == "collection_count"
+        || name == "fulltitle"
+        || name == "description"
+        || name == "channel"
+        || name == "channel_id"
+        || name == "channel_url"
+        || name == "uploader_id"
+        || name == "uploader_url"
+        || name == "timestamp"
+        || name == "duration_string"
+        || name == "thumbnail"
+        || name == "thumbnails"
+        || name == "categories"
+        || name == "tags"
+        || name == "live_status"
+        || name == "is_live"
+        || name == "was_live"
+        || name == "age_limit"
+        || name == "availability"
+        || name == "like_count"
+        || name == "comment_count"
+        || name == "format_id"
+        || name == "format"
+        || name == "resolution"
+        || name == "width"
+        || name == "height"
+        || name == "fps"
+        || name == "vcodec"
+        || name == "acodec"
+        || name == "abr"
+        || name == "vbr"
+        || name == "tbr"
+        || name == "protocol"
+        || name == "formats"
+        || name == "requested_subtitles"
+        || name == "chapters"
+        || name == "epoch"
+        || name == "filename"
+        || name == "filepath"
+        || name == "extractor"
+        || name == "webpage_url"
+        || name == "view_count"
+        || name == "filesize"
+}
+
+priv fn is_container_field(name: str) -> bool {
+    name == "thumbnails"
+        || name == "categories"
+        || name == "tags"
+        || name == "formats"
+        || name == "requested_subtitles"
+        || name == "chapters"
+}
+
+priv fn json_value_to_text(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: s } => if s.is_empty() { .None } else { .Some(s.clone()) },
+        .Number { value: n } => .Some(n.text.clone()),
+        .Bool { value: b } => .Some(if b { "true" } else { "false" }),
+        .List { .. } => .Some(std.json.encode(value)),
+        .Object { .. } => .Some(std.json.encode(value)),
+        .Null => .None,
+    }
+}
+
+priv fn lookup_nested_json(root_opt: Option<std.json.Value>, segments: Vec<str>) -> Option<str> {
+    let cur = match root_opt {
+        .Some(v) => v.clone(),
+        .None => return .None,
+    }
+    let si: u64 = 0
+    while si < segments.len() {
+        let seg = segments[si].clone()
+        match cur {
+            .Object { keys, values } => {
+                let found: Option<std.json.Value> = .None
+                let ki: u64 = 0
+                while ki < keys.len() {
+                    if keys[ki] == seg {
+                        found = .Some(values[ki].clone())
+                        break
+                    }
+                    ki += 1
+                }
+                match found {
+                    .Some(next_v) => cur = next_v,
+                    .None => return .None,
+                }
+            },
+            .List { items } => {
+                let idx = match parse_i64_slice_bound(seg) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                let len_i = items.len().to_i64()
+                let resolved = if idx < 0 { len_i + idx } else { idx }
+                if resolved < 0 || resolved >= len_i {
+                    return .None
+                }
+                cur = items[resolved.to_u64()].clone()
+            },
+            _ => return .None,
+        }
+        si += 1
+    }
+    json_value_to_text(cur)
+}
+
+priv fn needs_nested_json(parts: Vec<Part>) -> bool {
+    for part in parts {
+        if part is .Field { choices, .. } {
+            for choice in choices {
+                if choice.segments.len() > 1 || is_container_field(choice.segments[0]) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_nested_json_if_needed(parts: Vec<Part>, context: TemplateContext) -> Option<std.json.Value> {
+    if !needs_nested_json(parts) {
+        return .None
+    }
+    match context.nested_json {
+        .Some(raw) => try {
+            .Some(std.json.Value.parse(raw)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn resolve_choice_raw(
+    context: TemplateContext,
+    nested_root: Option<std.json.Value>,
+    choice: FieldChoice,
+) -> Option<str> {
+    if choice.segments.len() == 1 {
+        let name = choice.segments[0].clone()
+        match field_value(context, name) {
+            .Some(v) => if !v.is_empty() { return .Some(v) },
+            .None => {},
+        }
+        return lookup_nested_json(nested_root, choice.segments)
+    }
+    lookup_nested_json(nested_root, choice.segments)
+}
+
+priv fn char_offsets(text: str) -> Vec<u64> {
+    let offsets: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < text.len() {
+        offsets.push(pos)
+        let d = std.text.decode_char(text, pos)
+        pos += d.len
+    }
+    offsets.push(text.len())
+    offsets
+}
+
+priv fn apply_slice(text: str, spec: SliceSpec) -> str {
+    let offsets = char_offsets(text)
+    let count = (offsets.len() - 1).to_i64()
+    if count <= 0 {
+        return ""
+    }
+    let step = spec.step ?? 1
+    if step == 0 {
+        return ""
+    }
+    if step > 0 {
+        let s = match spec.start {
+            .Some(v) => if v < 0 { count + v } else { v },
+            .None => 0,
+        }
+        let e = match spec.end {
+            .Some(v) => if v < 0 { count + v } else { v },
+            .None => count,
+        }
+        if s < 0 { s = 0 }
+        if s > count { s = count }
+        if e < 0 { e = 0 }
+        if e > count { e = count }
+        if step == 1 {
+            if s >= e {
+                return ""
+            }
+            return text[offsets[s.to_u64()]..offsets[e.to_u64()]].clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(text.len())
+        let idx = s
+        while idx < e {
+            let b0 = offsets[idx.to_u64()]
+            let b1 = offsets[(idx + 1).to_u64()]
+            out.push_str(text[b0..b1])
+            if e - idx <= step {
+                break
+            }
+            idx += step
+        }
+        return out.to_str() ?? ""
+    }
+    let s = match spec.start {
+        .Some(v) => if v < 0 { count + v } else { v },
+        .None => count - 1,
+    }
+    let e = match spec.end {
+        .Some(v) => if v < 0 { count + v } else { v },
+        .None => -1,
+    }
+    if s >= count { s = count - 1 }
+    if e < -1 { e = -1 }
+    let neg_step: i64 = if step <= -(count + 1) { count + 1 } else { -step }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let idx = s
+    while idx > e && idx >= 0 {
+        let b0 = offsets[idx.to_u64()]
+        let b1 = offsets[(idx + 1).to_u64()]
+        out.push_str(text[b0..b1])
+        if idx - e <= neg_step {
+            break
+        }
+        idx -= neg_step
+    }
+    out.to_str() ?? ""
+}
+
+priv fn truncate_chars(text: str, max_chars: u64) -> str {
+    let offsets = char_offsets(text)
+    let count = offsets.len() - 1
+    if count <= max_chars {
+        return text.clone()
+    }
+    text[..offsets[max_chars]].clone()
+}
+
+priv fn push_pad2(mut out: std.bytes.Bytes, value: u64) {
+    let v = value % 100
+    out.push_byte('0' + (v / 10).to_u8())
+    out.push_byte('0' + (v % 10).to_u8())
+}
+
+priv fn push_pad3(mut out: std.bytes.Bytes, value: u64) {
+    let v = value % 1000
+    out.push_byte('0' + (v / 100).to_u8())
+    out.push_byte('0' + ((v / 10) % 10).to_u8())
+    out.push_byte('0' + (v % 10).to_u8())
+}
+
+priv fn push_pad4(mut out: std.bytes.Bytes, value: u64) {
+    let v = value % 10000
+    out.push_byte('0' + (v / 1000).to_u8())
+    out.push_byte('0' + ((v / 100) % 10).to_u8())
+    out.push_byte('0' + ((v / 10) % 10).to_u8())
+    out.push_byte('0' + (v % 10).to_u8())
+}
+
+priv fn month_from_u8(m: u8) -> std.time.Month {
+    if m < 1 { 1 } else if m > 12 { 12 } else { m }
+}
+
+priv fn day_from_u8(d: u8) -> std.time.Day {
+    if d < 1 { 1 } else if d > 31 { 31 } else { d }
+}
+
+priv fn weekday_sunday_zero(w: std.time.Weekday) -> u64 {
+    match w {
+        .Sun => 0,
+        .Mon => 1,
+        .Tue => 2,
+        .Wed => 3,
+        .Thu => 4,
+        .Fri => 5,
+        .Sat => 6,
+    }
+}
+
+priv fn weekday_monday_one(w: std.time.Weekday) -> u64 {
+    match w {
+        .Mon => 1,
+        .Tue => 2,
+        .Wed => 3,
+        .Thu => 4,
+        .Fri => 5,
+        .Sat => 6,
+        .Sun => 7,
+    }
+}
+
+priv fn parse_datetime_value(raw: str) -> Option<std.time.DateTime> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 8 {
+        let all_digits = true
+        let i: u64 = 0
+        while i < 8 {
+            if !is_digit_byte(trimmed.byte(i)) {
+                all_digits = false
+                break
+            }
+            i += 1
+        }
+        if all_digits {
+            let y = try { std.num.parse_i64(trimmed[..4])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            let m = try { std.num.parse_u64(trimmed[4..6])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            let d = try { std.num.parse_u64(trimmed[6..8])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            if m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+                let date = try {
+                    std.time.date(y.to_i32(), month_from_u8(m.to_u8()), day_from_u8(d.to_u8()))?
+                } catch {
+                    std.Malformed { .. } => return .None,
+                }
+                return .Some(std.time.DateTime {
+                    date,
+                    time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 },
+                })
+            }
+            return .None
+        }
+    }
+    if !trimmed.is_empty() && (trimmed.contains("T") || trimmed.contains("t")) {
+        let normalized_dt = trimmed.replace("t", "T")
+        let ts = try {
+            std.time.parse_rfc3339(normalized_dt)?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        return .Some(std.time.utc(ts))
+    }
+    if !trimmed.is_empty() {
+        let secs = try {
+            std.num.parse_i64(trimmed)?
+        } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if secs >= -9223372036 && secs <= 9223372036 {
+            return .Some(std.time.utc(std.time.Timestamp { ns: secs * 1_000_000_000 }))
+        }
+    }
+    .None
+}
+
+priv fn format_strftime(dt: std.time.DateTime, fmt: str) -> str {
+    let year_i = dt.date.year.to_i64()
+    let year_neg = year_i < 0
+    let year_u = if year_neg { (-year_i).to_u64() } else { year_i.to_u64() }
+    let month_u = dt.date.month.to_u64()
+    let day_u = dt.date.day.to_u64()
+    let hour_u = dt.time.hour.to_u64()
+    let min_u = dt.time.minute.to_u64()
+    let sec_u = dt.time.second.to_u64()
+    let wday = std.time.weekday(dt.date)
+    let jan1 = try {
+        std.time.date(dt.date.year, 1, 1)?
+    } catch {
+        std.Malformed { .. } => dt.date,
+    }
+    let doy = (std.time.days_from_civil(dt.date) - std.time.days_from_civil(jan1) + 1).to_u64()
+    let out = std.bytes.Bytes.with_capacity(fmt.len() + 32)
+    let i: u64 = 0
+    while i < fmt.len() {
+        let b = fmt.byte(i)
+        if b != '%' || i + 1 >= fmt.len() {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let code = fmt.byte(i + 1)
+        if code == '%' {
+            out.push_byte('%')
+        } else if code == 'Y' {
+            if year_neg {
+                out.push_byte('-')
+            }
+            push_pad4(mut out, year_u)
+        } else if code == 'y' {
+            push_pad2(mut out, year_u % 100)
+        } else if code == 'm' {
+            push_pad2(mut out, month_u)
+        } else if code == 'd' {
+            push_pad2(mut out, day_u)
+        } else if code == 'e' {
+            if day_u < 10 {
+                out.push_byte(' ')
+                out.push_byte('0' + day_u.to_u8())
+            } else {
+                push_pad2(mut out, day_u)
+            }
+        } else if code == 'j' {
+            push_pad3(mut out, doy)
+        } else if code == 'H' {
+            push_pad2(mut out, hour_u)
+        } else if code == 'I' {
+            let h12 = hour_u % 12
+            push_pad2(mut out, if h12 == 0 { 12 } else { h12 })
+        } else if code == 'M' {
+            push_pad2(mut out, min_u)
+        } else if code == 'S' {
+            push_pad2(mut out, sec_u)
+        } else if code == 'p' {
+            out.push_str(if hour_u < 12 { "AM" } else { "PM" })
+        } else if code == 'a' {
+            out.push_str(std.time.weekday_short(wday))
+        } else if code == 'A' {
+            out.push_str(std.time.weekday_long(wday))
+        } else if code == 'b' || code == 'h' {
+            out.push_str(std.time.month_short(dt.date.month))
+        } else if code == 'B' {
+            out.push_str(std.time.month_long(dt.date.month))
+        } else if code == 'w' {
+            out.push_byte('0' + weekday_sunday_zero(wday).to_u8())
+        } else if code == 'u' {
+            out.push_byte('0' + weekday_monday_one(wday).to_u8())
+        } else if code == 'F' {
+            push_pad4(mut out, year_u)
+            out.push_byte('-')
+            push_pad2(mut out, month_u)
+            out.push_byte('-')
+            push_pad2(mut out, day_u)
+        } else if code == 'T' {
+            push_pad2(mut out, hour_u)
+            out.push_byte(':')
+            push_pad2(mut out, min_u)
+            out.push_byte(':')
+            push_pad2(mut out, sec_u)
+        } else {
+            out.push_byte('%')
+            out.push_byte(code)
+        }
+        i += 2
+    }
+    out.to_str() ?? ""
+}
+
+priv fn checked_i64_add(lhs: i64, rhs: i64) -> i64 fails { TemplateError } {
+    if rhs > 0 && lhs > 9223372036854775807 - rhs {
+        fail template_error(.TooComplex, "template arithmetic overflow")
+    }
+    if rhs < 0 && lhs < -9223372036854775807 - 1 - rhs {
+        fail template_error(.TooComplex, "template arithmetic overflow")
+    }
+    lhs + rhs
+}
+
+priv fn checked_i64_sub(lhs: i64, rhs: i64) -> i64 fails { TemplateError } {
+    if rhs < 0 && lhs > 9223372036854775807 + rhs {
+        fail template_error(.TooComplex, "template arithmetic overflow")
+    }
+    if rhs > 0 && lhs < -9223372036854775807 - 1 + rhs {
+        fail template_error(.TooComplex, "template arithmetic overflow")
+    }
+    lhs - rhs
+}
+
+priv fn is_finite_f64(val: f64) -> bool {
+    val == val && (val - val) == 0.0
+}
+
+priv fn format_f64_fixed(val: f64, prec: u64) -> str fails { TemplateError } {
+    if !is_finite_f64(val) {
+        fail template_error(.UnsupportedSpec, "float format specifier requires a finite number")
+    }
+    let neg = val < 0.0
+    let abs_v = if neg { -val } else { val }
+    let capped_prec = if prec > 12 { 12 } else { prec }
+    let scale: u64 = 1
+    let p: u64 = 0
+    while p < capped_prec {
+        scale *= 10
+        p += 1
+    }
+    let scaled_f = abs_v * scale.to_f64() + 0.5
+    if !is_finite_f64(scaled_f) || scaled_f >= 9.0e18 {
+        fail template_error(.TooComplex, "float value exceeds supported formatting range")
+    }
+    let scaled_i = scaled_f.to_u64()
+    let int_part = scaled_i / scale
+    let frac_part = scaled_i % scale
+    let out = std.bytes.Bytes.with_capacity(32 + prec)
+    if neg && scaled_i != 0 {
+        out.push_byte('-')
+    }
+    out.push_str("${int_part}")
+    if prec > 0 {
+        out.push_byte('.')
+        let frac_text = "${frac_part}"
+        let lead_zeros = if capped_prec > frac_text.len() { capped_prec - frac_text.len() } else { 0 }
+        let z: u64 = 0
+        while z < lead_zeros {
+            out.push_byte('0')
+            z += 1
+        }
+        out.push_str(frac_text)
+        let extra = if prec > capped_prec { prec - capped_prec } else { 0 }
+        let e: u64 = 0
+        while e < extra {
+            out.push_byte('0')
+            e += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn apply_arithmetic_text(raw: str, choice: FieldChoice) -> str fails { TemplateError } {
+    let op = match choice.arith_op {
+        .Some(o) => o,
+        .None => return raw.clone(),
+    }
+    let trimmed = raw.trim()
+    if choice.arith_rhs_int is .Some(rhs_i) {
+        let lhs_res: Option<i64> = try {
+            .Some(std.num.parse_i64(trimmed)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if lhs_res is .Some(lhs_i) {
+            let res = if op == '+' { checked_i64_add(lhs_i, rhs_i)? } else { checked_i64_sub(lhs_i, rhs_i)? }
+            return "${res}"
+        }
+    }
+    let rhs_f = choice.arith_rhs_float ?? 0.0
+    if !is_finite_f64(rhs_f) {
+        fail template_error(.UnsupportedSpec, "arithmetic operand must be finite")
+    }
+    let lhs_f = try {
+        std.num.parse_f64(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail template_error(.UnsupportedSpec, "arithmetic modifier requires a numeric value"),
+    }
+    if !is_finite_f64(lhs_f) {
+        fail template_error(.UnsupportedSpec, "arithmetic modifier requires a finite value")
+    }
+    let out_f = if op == '+' { lhs_f + rhs_f } else { lhs_f - rhs_f }
+    if !is_finite_f64(out_f) {
+        fail template_error(.TooComplex, "template arithmetic overflow")
+    }
+    "${out_f}"
+}
+
+priv fn pad_with_sign(sign: str, digits: str, fmt: FormatSpec) -> str {
+    let total_len = sign.len() + digits.len()
+    let width = fmt.width ?? 0
+    if width <= total_len {
+        return "${sign}${digits}"
+    }
+    let pad = width - total_len
+    let out = std.bytes.Bytes.with_capacity(width)
+    if fmt.left_align {
+        out.push_str(sign)
+        out.push_str(digits)
+        let i: u64 = 0
+        while i < pad {
+            out.push_byte(' ')
+            i += 1
+        }
+    } else if fmt.zero_pad {
+        out.push_str(sign)
+        let i: u64 = 0
+        while i < pad {
+            out.push_byte('0')
+            i += 1
+        }
+        out.push_str(digits)
+    } else {
+        let i: u64 = 0
+        while i < pad {
+            out.push_byte(' ')
+            i += 1
+        }
+        out.push_str(sign)
+        out.push_str(digits)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn apply_format_spec(raw: str, fmt: FormatSpec, field_name: str) -> str fails { TemplateError } {
+    if fmt.spec == 's' {
+        let s = match fmt.precision {
+            .Some(max_chars) => truncate_chars(raw, max_chars),
+            .None => raw.clone(),
+        }
+        let width = fmt.width ?? 0
+        if width == 0 {
+            return s
+        }
+        let cur_chars = char_offsets(s).len() - 1
+        if width <= cur_chars {
+            return s
+        }
+        let pad = width - cur_chars
+        let out = std.bytes.Bytes.with_capacity(s.len() + pad)
+        if fmt.left_align {
+            out.push_str(s)
+            let i: u64 = 0
+            while i < pad {
+                out.push_byte(' ')
+                i += 1
+            }
+        } else {
+            let fill: u8 = if fmt.zero_pad { '0' } else { ' ' }
+            let i: u64 = 0
+            while i < pad {
+                out.push_byte(fill)
+                i += 1
+            }
+            out.push_str(s)
+        }
+        return out.to_str() ?? ""
+    }
+    if fmt.spec == 'd' || fmt.spec == 'i' {
+        let trimmed = raw.trim()
+        let iv_opt: Option<i64> = try {
+            .Some(std.num.parse_i64(trimmed)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let iv = match iv_opt {
+            .Some(v) => v,
+            .None => {
+                let fv = try {
+                    std.num.parse_f64(trimmed)?
+                } catch {
+                    std.Malformed { .. } => fail template_error(.UnsupportedSpec, "numeric format specifier requires a number for field ${field_name}"),
+                }
+                if !is_finite_f64(fv) || fv < -9.223372036854775e18 || fv >= 9.223372036854775e18 {
+                    fail template_error(.TooComplex, "numeric value exceeds integer range for field ${field_name}")
+                }
+                fv.to_i64()
+            },
+        }
+        let sign = if iv < 0 {
+            "-"
+        } else if fmt.plus_sign {
+            "+"
+        } else if fmt.space_sign {
+            " "
+        } else {
+            ""
+        }
+        let i64_min = -9223372036854775807 - 1
+        let digits = if iv == i64_min {
+            "9223372036854775808"
+        } else if iv < 0 {
+            "${0 - iv}"
+        } else {
+            "${iv}"
+        }
+        return pad_with_sign(sign, digits, fmt)
+    }
+    let trimmed = raw.trim()
+    let fv = try {
+        std.num.parse_f64(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail template_error(.UnsupportedSpec, "float format specifier requires a number for field ${field_name}"),
+    }
+    let prec = fmt.precision ?? 6
+    let formatted = format_f64_fixed(fv, prec)?
+    let sign = if formatted.starts_with("-") {
+        "-"
+    } else if fmt.plus_sign {
+        "+"
+    } else if fmt.space_sign {
+        " "
+    } else {
+        ""
+    }
+    let mag = if formatted.starts_with("-") { formatted[1..].clone() } else { formatted }
+    pad_with_sign(sign, mag, fmt)
 }
 
 priv fn bounded_field_text(raw: str, max_bytes: u64) -> str {
@@ -491,25 +1637,47 @@ priv fn replacement_fits(value_len: u64, replacement: str, count: u64, limit: u6
 
 priv fn resolve_field_value(
     context: TemplateContext,
-    choices: Vec<str>,
+    nested_root: Option<std.json.Value>,
+    choices: Vec<FieldChoice>,
     replacement: Option<str>,
     default: Option<str>,
+    format: FormatSpec,
+    post_slice: Option<SliceSpec>,
     missing: MissingFieldPolicy,
     sanitize: bool,
 ) -> str fails { TemplateError } {
-    let selected: Option<str> = .None
-    for name in choices {
-        let value = field_value(context, name)
+    let selected_raw: Option<str> = .None
+    let selected_idx: Option<u64> = .None
+    let ci: u64 = 0
+    while ci < choices.len() {
+        let value = resolve_choice_raw(context, nested_root, choices[ci])
         if value is .Some(raw) {
             if !raw.is_empty() {
-                selected = .Some(raw)
+                selected_raw = .Some(raw)
+                selected_idx = .Some(ci)
                 break
             }
         }
+        ci += 1
     }
-    if selected is .Some(raw) {
+    if selected_raw is .Some(raw) && selected_idx is .Some(idx) {
+        let choice = choices[idx]
         let bounded = bounded_field_text(raw, MAX_FIELD_VALUE_BYTES)
-        let value = if sanitize { sanitize_text(bounded) } else { bounded }
+        let transformed = apply_arithmetic_text(bounded, choice)?
+        if choice.strftime is .Some(dt_fmt) {
+            if parse_datetime_value(transformed) is .Some(dt) {
+                transformed = format_strftime(dt, dt_fmt)
+            }
+        }
+        if choice.slice is .Some(s_spec) {
+            transformed = apply_slice(transformed, s_spec)
+        }
+        let field_name = choice.segments[0].clone()
+        transformed = apply_format_spec(transformed, format, field_name)?
+        if post_slice is .Some(p_spec) {
+            transformed = apply_slice(transformed, p_spec)
+        }
+        let value = if sanitize { sanitize_text(transformed) } else { transformed }
         if replacement is .Some(template_text) {
             let count = count_placeholders(template_text)
             if count > 0
@@ -524,7 +1692,7 @@ priv fn resolve_field_value(
     if default is .Some(text) {
         return if sanitize { sanitize_text(text) } else { text.clone() }
     }
-    let first_name = choices[0].clone()
+    let first_name = choices[0].segments[0].clone()
     match missing {
         .Error => fail template_error(.MissingField, "missing template field: ${first_name}"),
         .Empty => "",
@@ -534,22 +1702,28 @@ priv fn resolve_field_value(
 
 priv fn resolve_field(
     context: TemplateContext,
-    choices: Vec<str>,
+    nested_root: Option<std.json.Value>,
+    choices: Vec<FieldChoice>,
     replacement: Option<str>,
     default: Option<str>,
+    format: FormatSpec,
+    post_slice: Option<SliceSpec>,
     config: TemplateConfig,
 ) -> str fails { TemplateError } {
-    resolve_field_value(context, choices, replacement, default, config.missing, true)?
+    resolve_field_value(context, nested_root, choices, replacement, default, format, post_slice, config.missing, true)?
 }
 
 priv fn resolve_text_field(
     context: TemplateContext,
-    choices: Vec<str>,
+    nested_root: Option<std.json.Value>,
+    choices: Vec<FieldChoice>,
     replacement: Option<str>,
     default: Option<str>,
+    format: FormatSpec,
+    post_slice: Option<SliceSpec>,
     missing: MissingFieldPolicy,
 ) -> str fails { TemplateError } {
-    resolve_field_value(context, choices, replacement, default, missing, false)?
+    resolve_field_value(context, nested_root, choices, replacement, default, format, post_slice, missing, false)?
 }
 
 pub fn validate_template(template: str) -> () fails { TemplateError } {
@@ -566,14 +1740,15 @@ pub fn validate_template(template: str) -> () fails { TemplateError } {
 
 pub fn render_text(template: str, context: TemplateContext, missing: MissingFieldPolicy) -> str fails { TemplateError } {
     let parts = parse_template(template)?
+    let nested_root = parse_nested_json_if_needed(parts, context)
     let rendered = std.bytes.Bytes.with_capacity(template.len())
     for part in parts {
         match part {
             .Literal { text } => {
                 rendered.push_str(text)
             },
-            .Field { choices, replacement, default } => {
-                let value = resolve_text_field(context, choices, replacement, default, missing)?
+            .Field { choices, replacement, default, format, post_slice } => {
+                let value = resolve_text_field(context, nested_root, choices, replacement, default, format, post_slice, missing)?
                 rendered.push_str(value)
             },
         }
@@ -620,14 +1795,15 @@ priv fn resolved_path(path: str) -> str needs { std.sys.Fs } fails { TemplateErr
 
 pub fn render_path(template: str, context: TemplateContext, config: TemplateConfig) -> RenderedPath needs { std.sys.Fs } fails { TemplateError } {
     let parts = parse_template(template)?
+    let nested_root = parse_nested_json_if_needed(parts, context)
     let rendered = std.bytes.Bytes.with_capacity(template.len())
     for part in parts {
         match part {
             .Literal { text } => {
                 rendered.push_str(text)
             },
-            .Field { choices, replacement, default } => {
-                let value = resolve_field(context, choices, replacement, default, config)?
+            .Field { choices, replacement, default, format, post_slice } => {
+                let value = resolve_field(context, nested_root, choices, replacement, default, format, post_slice, config)?
                 rendered.push_str(value)
             },
         }

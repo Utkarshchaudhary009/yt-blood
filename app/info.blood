@@ -1,5 +1,49 @@
 namespace app.info
 
+@derive(Eq, Show, std.Json)
+pub struct ThumbnailInfo {
+    pub url: str
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FormatInfo {
+    pub format_id: str
+    pub format_note: Option<str> = .None
+    pub ext: str
+    pub protocol: str
+    pub vcodec: str
+    pub acodec: str
+    pub resolution: str
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub fps: Option<f64> = .None
+    pub tbr: Option<f64> = .None
+    pub abr: Option<f64> = .None
+    pub vbr: Option<f64> = .None
+    pub filesize: Option<u64> = .None
+    pub filesize_approx: Option<u64> = .None
+    pub asr: Option<u64> = .None
+    pub audio_channels: Option<u64> = .None
+    pub dynamic_range: Option<str> = .None
+    pub quality: Option<i64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SubtitleInfo {
+    pub ext: str
+    pub name: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ChapterInfo {
+    pub start_time: f64
+    pub end_time: f64
+    pub title: str
+}
+
 @derive(Eq, Show)
 pub struct MediaInfo {
     pub id: str
@@ -16,6 +60,43 @@ pub struct MediaInfo {
     pub playlist_title: Option<str> = .None
     pub playlist_index: Option<u64> = .None
     pub playlist_count: Option<u64> = .None
+    pub fulltitle: Option<str> = .None
+    pub description: Option<str> = .None
+    pub channel: Option<str> = .None
+    pub channel_id: Option<str> = .None
+    pub channel_url: Option<str> = .None
+    pub uploader_id: Option<str> = .None
+    pub uploader_url: Option<str> = .None
+    pub timestamp: Option<u64> = .None
+    pub duration_string: Option<str> = .None
+    pub thumbnail: Option<str> = .None
+    pub thumbnails: Vec<ThumbnailInfo> = []
+    pub categories: Vec<str> = []
+    pub tags: Vec<str> = []
+    pub live_status: Option<str> = .None
+    pub is_live: Option<bool> = .None
+    pub was_live: Option<bool> = .None
+    pub age_limit: Option<u64> = .None
+    pub availability: Option<str> = .None
+    pub like_count: Option<u64> = .None
+    pub comment_count: Option<u64> = .None
+    pub format_id: Option<str> = .None
+    pub format: Option<str> = .None
+    pub resolution: Option<str> = .None
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub fps: Option<f64> = .None
+    pub vcodec: Option<str> = .None
+    pub acodec: Option<str> = .None
+    pub abr: Option<f64> = .None
+    pub vbr: Option<f64> = .None
+    pub tbr: Option<f64> = .None
+    pub protocol: Option<str> = .None
+    pub formats: Vec<FormatInfo> = []
+    pub requested_subtitles: Option<std.Map<str, SubtitleInfo>> = .None
+    pub chapters: Vec<ChapterInfo> = []
+    pub epoch: Option<u64> = .None
+    pub filename: Option<str> = .None
 }
 
 @derive(Eq, std.Json)
@@ -34,6 +115,43 @@ pub struct InfoProjection {
     pub playlist_title: Option<str>
     pub playlist_index: Option<u64>
     pub playlist_count: Option<u64>
+    pub fulltitle: Option<str>
+    pub description: Option<str>
+    pub channel: Option<str>
+    pub channel_id: Option<str>
+    pub channel_url: Option<str>
+    pub uploader_id: Option<str>
+    pub uploader_url: Option<str>
+    pub timestamp: Option<u64>
+    pub duration_string: Option<str>
+    pub thumbnail: Option<str>
+    pub thumbnails: Vec<ThumbnailInfo>
+    pub categories: Vec<str>
+    pub tags: Vec<str>
+    pub live_status: Option<str>
+    pub is_live: Option<bool>
+    pub was_live: Option<bool>
+    pub age_limit: Option<u64>
+    pub availability: Option<str>
+    pub like_count: Option<u64>
+    pub comment_count: Option<u64>
+    pub format_id: Option<str>
+    pub format: Option<str>
+    pub resolution: Option<str>
+    pub width: Option<u64>
+    pub height: Option<u64>
+    pub fps: Option<f64>
+    pub vcodec: Option<str>
+    pub acodec: Option<str>
+    pub abr: Option<f64>
+    pub vbr: Option<f64>
+    pub tbr: Option<f64>
+    pub protocol: Option<str>
+    pub formats: Vec<FormatInfo>
+    pub requested_subtitles: Option<std.Map<str, SubtitleInfo>>
+    pub chapters: Vec<ChapterInfo>
+    pub epoch: Option<u64>
+    pub filename: Option<str>
 }
 
 @derive(Copy, Eq, Show)
@@ -105,9 +223,18 @@ pub struct SimulationResult {
 pub const MAX_ID_BYTES: u64 = 256
 pub const MAX_EXTRACTOR_BYTES: u64 = 128
 pub const MAX_TITLE_BYTES: u64 = 4096
+pub const MAX_DESCRIPTION_BYTES: u64 = 16384
 pub const MAX_UPLOADER_BYTES: u64 = 4096
-pub const MAX_URL_BYTES: u64 = 2048
+pub const MAX_URL_BYTES: u64 = 4096
 pub const MAX_EXT_BYTES: u64 = 64
+pub const MAX_THUMBNAILS: u64 = 128
+pub const MAX_CATEGORIES: u64 = 32
+pub const MAX_TAGS: u64 = 256
+pub const MAX_TAG_BYTES: u64 = 256
+pub const MAX_FORMATS: u64 = 512
+pub const MAX_SUBTITLES: u64 = 256
+pub const MAX_CHAPTERS: u64 = 256
+pub const MAX_FILENAME_BYTES: u64 = 1024
 pub const MAX_ARCHIVE_BYTES: u64 = 1048576
 pub const MAX_ARCHIVE_ENTRIES: u64 = 10000
 pub const MAX_ARCHIVE_LINE_BYTES: u64 = 512
@@ -292,16 +419,203 @@ priv fn validate_playlist_numbers(index: Option<u64>, count: Option<u64>) -> () 
     }
 }
 
+pub fn format_duration_string(seconds: Option<u64>) -> Option<str> {
+    let total = match seconds {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let hours = total / 3600
+    let mins = (total % 3600) / 60
+    let secs = total % 60
+    let sec_text = if secs < 10 { "0${secs}" } else { "${secs}" }
+    if hours > 0 {
+        let min_text = if mins < 10 { "0${mins}" } else { "${mins}" }
+        .Some("${hours}:${min_text}:${sec_text}")
+    } else if mins > 0 {
+        .Some("${mins}:${sec_text}")
+    } else {
+        .Some("${secs}")
+    }
+}
+
+priv fn sanitize_optional_url(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(raw) => .Some(app.errors.redact(raw)),
+        .None => .None,
+    }
+}
+
+priv fn sanitize_thumbnails(items: Vec<ThumbnailInfo>) -> Vec<ThumbnailInfo> fails { InfoError } {
+    if items.len() > MAX_THUMBNAILS {
+        fail info_error(.FieldTooLong, "thumbnails exceeds ${MAX_THUMBNAILS} entries")
+    }
+    let out: Vec<ThumbnailInfo> = []
+    for item in items {
+        validate_optional_text(.Some(item.url.clone()), MAX_URL_BYTES, "thumbnail.url")?
+        validate_optional_text(item.id, MAX_ID_BYTES, "thumbnail.id")?
+        out.push(ThumbnailInfo {
+            url: app.errors.redact(item.url),
+            width: item.width,
+            height: item.height,
+            id: item.id.clone(),
+        })
+    }
+    out
+}
+
+priv fn sanitize_string_list(items: Vec<str>, max_items: u64, max_bytes: u64, label: str) -> Vec<str> fails { InfoError } {
+    if items.len() > max_items {
+        fail info_error(.FieldTooLong, "${label} exceeds ${max_items} entries")
+    }
+    let out: Vec<str> = []
+    for item in items {
+        validate_optional_text(.Some(item.clone()), max_bytes, label)?
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn validate_text(text: str, max_bytes: u64, label: str) -> () fails { InfoError } {
+    if text.len() > max_bytes {
+        fail info_error(.FieldTooLong, "${label} exceeds ${max_bytes} bytes")
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 0 {
+            fail info_error(.InvalidMetadata, "${label} must not contain NUL bytes")
+        }
+        i += 1
+    }
+}
+
+priv fn validate_optional_finite(value: Option<f64>, label: str) -> () fails { InfoError } {
+    if value is .Some(v) {
+        if !(v == v && (v - v) == 0.0) {
+            fail info_error(.InvalidMetadata, "${label} must be finite")
+        }
+    }
+}
+
+priv fn project_formats(items: Vec<FormatInfo>) -> Vec<FormatInfo> fails { InfoError } {
+    if items.len() > MAX_FORMATS {
+        fail info_error(.FieldTooLong, "formats exceeds ${MAX_FORMATS} entries")
+    }
+    let out: Vec<FormatInfo> = []
+    for item in items {
+        validate_text(item.format_id, MAX_ID_BYTES, "format_id")?
+        validate_optional_text(item.format_note, MAX_TITLE_BYTES, "format_note")?
+        validate_text(item.ext, MAX_EXT_BYTES, "format.ext")?
+        validate_text(item.protocol, MAX_ID_BYTES, "format.protocol")?
+        validate_text(item.vcodec, MAX_ID_BYTES, "format.vcodec")?
+        validate_text(item.acodec, MAX_ID_BYTES, "format.acodec")?
+        validate_text(item.resolution, MAX_ID_BYTES, "format.resolution")?
+        validate_optional_text(item.dynamic_range, MAX_ID_BYTES, "format.dynamic_range")?
+        validate_optional_finite(item.fps, "format.fps")?
+        validate_optional_finite(item.tbr, "format.tbr")?
+        validate_optional_finite(item.abr, "format.abr")?
+        validate_optional_finite(item.vbr, "format.vbr")?
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn project_chapters(items: Vec<ChapterInfo>) -> Vec<ChapterInfo> fails { InfoError } {
+    if items.len() > MAX_CHAPTERS {
+        fail info_error(.FieldTooLong, "chapters exceeds ${MAX_CHAPTERS} entries")
+    }
+    let out: Vec<ChapterInfo> = []
+    for item in items {
+        validate_text(item.title, MAX_TITLE_BYTES, "chapter.title")?
+        validate_optional_finite(.Some(item.start_time), "chapter.start_time")?
+        validate_optional_finite(.Some(item.end_time), "chapter.end_time")?
+        if item.start_time < 0.0 || item.end_time < 0.0 {
+            fail info_error(.InvalidMetadata, "chapter times must be non-negative")
+        }
+        if item.end_time < item.start_time {
+            fail info_error(.InvalidMetadata, "chapter.end_time must be >= chapter.start_time")
+        }
+        out.push(item.clone())
+    }
+    out
+}
+
 priv fn project_info(info: MediaInfo) -> InfoProjection fails { InfoError } {
     validate_identity(info.id, info.extractor)?
     validate_optional_text(info.title, MAX_TITLE_BYTES, "title")?
+    validate_optional_text(info.fulltitle, MAX_TITLE_BYTES, "fulltitle")?
+    validate_optional_text(info.description, MAX_DESCRIPTION_BYTES, "description")?
     validate_optional_text(info.uploader, MAX_UPLOADER_BYTES, "uploader")?
+    validate_optional_text(info.channel, MAX_UPLOADER_BYTES, "channel")?
+    validate_optional_text(info.channel_id, MAX_ID_BYTES, "channel_id")?
+    validate_optional_text(info.channel_url, MAX_URL_BYTES, "channel_url")?
+    validate_optional_text(info.uploader_id, MAX_ID_BYTES, "uploader_id")?
+    validate_optional_text(info.uploader_url, MAX_URL_BYTES, "uploader_url")?
     validate_optional_text(info.ext, MAX_EXT_BYTES, "ext")?
     validate_optional_text(info.webpage_url, MAX_URL_BYTES, "webpage_url")?
+    validate_optional_text(info.thumbnail, MAX_URL_BYTES, "thumbnail")?
     validate_optional_text(info.playlist_id, MAX_ID_BYTES, "playlist_id")?
     validate_optional_text(info.playlist_title, MAX_TITLE_BYTES, "playlist_title")?
+    validate_optional_text(info.duration_string, MAX_ID_BYTES, "duration_string")?
+    validate_optional_text(info.live_status, MAX_ID_BYTES, "live_status")?
+    validate_optional_text(info.availability, MAX_ID_BYTES, "availability")?
+    validate_optional_text(info.format_id, MAX_ID_BYTES, "format_id")?
+    validate_optional_text(info.format, MAX_TITLE_BYTES, "format")?
+    validate_optional_text(info.resolution, MAX_ID_BYTES, "resolution")?
+    validate_optional_text(info.vcodec, MAX_ID_BYTES, "vcodec")?
+    validate_optional_text(info.acodec, MAX_ID_BYTES, "acodec")?
+    validate_optional_text(info.protocol, MAX_ID_BYTES, "protocol")?
+    validate_optional_text(info.filename, MAX_FILENAME_BYTES, "filename")?
     validate_upload_date(info.upload_date)?
     validate_playlist_numbers(info.playlist_index, info.playlist_count)?
+    let fulltitle: Option<str> = match info.fulltitle {
+        .Some(v) => .Some(v.clone()),
+        .None => info.title.clone(),
+    }
+    let duration_string: Option<str> = match info.duration_string {
+        .Some(v) => .Some(v.clone()),
+        .None => format_duration_string(info.duration),
+    }
+    let thumbnails = sanitize_thumbnails(info.thumbnails)?
+    let categories = sanitize_string_list(info.categories, MAX_CATEGORIES, MAX_TAG_BYTES, "categories")?
+    let tags = sanitize_string_list(info.tags, MAX_TAGS, MAX_TAG_BYTES, "tags")?
+    let formats = project_formats(info.formats)?
+    let chapters = project_chapters(info.chapters)?
+    let requested_subtitles: Option<std.Map<str, SubtitleInfo>> = match info.requested_subtitles {
+        .Some(m) => {
+            if m.len() > MAX_SUBTITLES {
+                fail info_error(.FieldTooLong, "requested_subtitles exceeds ${MAX_SUBTITLES} entries")
+            }
+            let sorted_keys: Vec<str> = []
+            let ks = m.keys_view()
+            let ki: u64 = 0
+            while ki < ks.len() {
+                sorted_keys.push(ks[ki].clone())
+                ki += 1
+            }
+            sorted_keys.sort()
+            let clean: std.Map<str, SubtitleInfo> = std.Map.new()
+            let si: u64 = 0
+            while si < sorted_keys.len() {
+                let k = sorted_keys[si].clone()
+                validate_text(k, MAX_ID_BYTES, "requested_subtitles key")?
+                if m.get_cloned(k) is .Some(sub) {
+                    validate_text(sub.ext, MAX_EXT_BYTES, "subtitle.ext")?
+                    validate_optional_text(sub.name, MAX_ID_BYTES, "subtitle.name")?
+                    clean.insert(k, SubtitleInfo {
+                        ext: sub.ext.clone(),
+                        name: sub.name.clone(),
+                    })
+                }
+                si += 1
+            }
+            .Some(clean)
+        },
+        .None => .None,
+    }
+    let sanitized_filename: Option<str> = match info.filename {
+        .Some(f) => .Some(app.errors.redact(f)),
+        .None => .None,
+    }
     InfoProjection {
         id: info.id.clone(),
         extractor: info.extractor.clone(),
@@ -312,11 +626,48 @@ priv fn project_info(info: MediaInfo) -> InfoProjection fails { InfoError } {
         view_count: info.view_count,
         filesize: info.filesize,
         ext: info.ext.clone(),
-        webpage_url: info.webpage_url.clone(),
+        webpage_url: sanitize_optional_url(info.webpage_url),
         playlist_id: info.playlist_id.clone(),
         playlist_title: info.playlist_title.clone(),
         playlist_index: info.playlist_index,
         playlist_count: info.playlist_count,
+        fulltitle,
+        description: info.description.clone(),
+        channel: info.channel.clone(),
+        channel_id: info.channel_id.clone(),
+        channel_url: sanitize_optional_url(info.channel_url),
+        uploader_id: info.uploader_id.clone(),
+        uploader_url: sanitize_optional_url(info.uploader_url),
+        timestamp: info.timestamp,
+        duration_string,
+        thumbnail: sanitize_optional_url(info.thumbnail),
+        thumbnails,
+        categories,
+        tags,
+        live_status: info.live_status.clone(),
+        is_live: info.is_live,
+        was_live: info.was_live,
+        age_limit: info.age_limit,
+        availability: info.availability.clone(),
+        like_count: info.like_count,
+        comment_count: info.comment_count,
+        format_id: info.format_id.clone(),
+        format: info.format.clone(),
+        resolution: info.resolution.clone(),
+        width: info.width,
+        height: info.height,
+        fps: info.fps,
+        vcodec: info.vcodec.clone(),
+        acodec: info.acodec.clone(),
+        abr: info.abr,
+        vbr: info.vbr,
+        tbr: info.tbr,
+        protocol: info.protocol.clone(),
+        formats,
+        requested_subtitles,
+        chapters,
+        epoch: info.epoch,
+        filename: sanitized_filename,
     }
 }
 
@@ -335,8 +686,23 @@ priv fn uint_option_text(value: Option<u64>) -> Option<str> {
     }
 }
 
+priv fn float_option_text(value: Option<f64>) -> Option<str> {
+    match value {
+        .Some(number) => .Some("${number}"),
+        .None => .None,
+    }
+}
+
+priv fn bool_option_text(value: Option<bool>) -> Option<str> {
+    match value {
+        .Some(flag) => .Some(if flag { "true" } else { "false" }),
+        .None => .None,
+    }
+}
+
 pub fn template_context(info: MediaInfo) -> app.template.TemplateContext fails { InfoError } {
     let p = project_info(info)?
+    let nested_json = std.json.encode(p.clone())
     app.template.TemplateContext {
         id: .Some(p.id.clone()),
         title: p.title.clone(),
@@ -352,6 +718,43 @@ pub fn template_context(info: MediaInfo) -> app.template.TemplateContext fails {
         collection: .None,
         collection_index: .None,
         collection_count: .None,
+        fulltitle: p.fulltitle.clone(),
+        description: p.description.clone(),
+        channel: p.channel.clone(),
+        channel_id: p.channel_id.clone(),
+        channel_url: p.channel_url.clone(),
+        uploader_id: p.uploader_id.clone(),
+        uploader_url: p.uploader_url.clone(),
+        timestamp: uint_option_text(p.timestamp),
+        duration_string: p.duration_string.clone(),
+        thumbnail: p.thumbnail.clone(),
+        live_status: p.live_status.clone(),
+        is_live: bool_option_text(p.is_live),
+        was_live: bool_option_text(p.was_live),
+        age_limit: uint_option_text(p.age_limit),
+        availability: p.availability.clone(),
+        like_count: uint_option_text(p.like_count),
+        comment_count: uint_option_text(p.comment_count),
+        format_id: p.format_id.clone(),
+        format: p.format.clone(),
+        resolution: p.resolution.clone(),
+        width: uint_option_text(p.width),
+        height: uint_option_text(p.height),
+        fps: float_option_text(p.fps),
+        vcodec: p.vcodec.clone(),
+        acodec: p.acodec.clone(),
+        abr: float_option_text(p.abr),
+        vbr: float_option_text(p.vbr),
+        tbr: float_option_text(p.tbr),
+        protocol: p.protocol.clone(),
+        epoch: uint_option_text(p.epoch),
+        filename: p.filename.clone(),
+        filepath: p.filename.clone(),
+        extractor: .Some(p.extractor.clone()),
+        webpage_url: p.webpage_url.clone(),
+        view_count: uint_option_text(p.view_count),
+        filesize: uint_option_text(p.filesize),
+        nested_json: .Some(nested_json),
     }
 }
 

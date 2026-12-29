@@ -2859,6 +2859,68 @@ priv fn select_info_format(video: app.youtube.YoutubeVideo) -> Option<app.youtub
     }
 }
 
+pub fn wall_epoch_secs() -> Option<u64> needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns >= 0 {
+        Option<u64>.Some((ns / 1_000_000_000).to_u64())
+    } else {
+        Option<u64>.None
+    }
+}
+
+priv fn format_label_for(fmt: app.youtube.YoutubeFormat, res: str) -> str {
+    match fmt.format_note {
+        .Some(note) => {
+            if note.is_empty() {
+                "${fmt.format_id} - ${res}"
+            } else {
+                "${fmt.format_id} - ${res} (${note})"
+            }
+        },
+        .None => "${fmt.format_id} - ${res}",
+    }
+}
+
+priv fn format_info_from_youtube(fmt: app.youtube.YoutubeFormat) -> app.info.FormatInfo {
+    app.info.FormatInfo {
+        format_id: fmt.format_id.clone(),
+        format_note: fmt.format_note.clone(),
+        ext: safe_ext(fmt.ext),
+        protocol: fmt.protocol.clone(),
+        vcodec: fmt.vcodec.clone(),
+        acodec: fmt.acodec.clone(),
+        resolution: format_resolution(fmt),
+        width: fmt.width,
+        height: fmt.height,
+        fps: fmt.fps,
+        tbr: fmt.tbr,
+        abr: fmt.abr,
+        vbr: fmt.vbr,
+        filesize: fmt.filesize,
+        filesize_approx: fmt.filesize_approx,
+        asr: fmt.asr,
+        audio_channels: fmt.audio_channels,
+        dynamic_range: fmt.dynamic_range.clone(),
+        quality: fmt.quality,
+    }
+}
+
+priv fn chapters_info_from_video(video: app.youtube.YoutubeVideo) -> Vec<app.info.ChapterInfo> {
+    let parsed = parse_description_chapters(video.description, video.duration)
+    let out: Vec<app.info.ChapterInfo> = []
+    let i: u64 = 0
+    while i < parsed.len() && out.len() < app.info.MAX_CHAPTERS {
+        let ch = parsed[i].clone()
+        out.push(app.info.ChapterInfo {
+            start_time: ch.start_ms.to_f64() / 1000.0,
+            end_time: ch.end_ms.to_f64() / 1000.0,
+            title: ch.title.clone(),
+        })
+        i += 1
+    }
+    out
+}
+
 pub fn media_info_from_video(
     video: app.youtube.YoutubeVideo,
     fmt: Option<app.youtube.YoutubeFormat>,
@@ -2873,6 +2935,56 @@ pub fn media_info_from_video(
         },
         .None => (Option<str>.None, Option<u64>.None),
     }
+    let format_id: Option<str> = Option<str>.None
+    let format_str: Option<str> = Option<str>.None
+    let resolution: Option<str> = Option<str>.None
+    let width: Option<u64> = Option<u64>.None
+    let height: Option<u64> = Option<u64>.None
+    let fps: Option<f64> = Option<f64>.None
+    let vcodec: Option<str> = Option<str>.None
+    let acodec: Option<str> = Option<str>.None
+    let abr: Option<f64> = Option<f64>.None
+    let vbr: Option<f64> = Option<f64>.None
+    let tbr: Option<f64> = Option<f64>.None
+    let protocol: Option<str> = Option<str>.None
+    if fmt is .Some(selected) {
+        let res = format_resolution(selected)
+        format_id = Option<str>.Some(selected.format_id.clone())
+        format_str = Option<str>.Some(format_label_for(selected, res))
+        resolution = Option<str>.Some(res)
+        width = selected.width
+        height = selected.height
+        fps = selected.fps
+        vcodec = Option<str>.Some(selected.vcodec.clone())
+        acodec = Option<str>.Some(selected.acodec.clone())
+        abr = selected.abr
+        vbr = selected.vbr
+        tbr = selected.tbr
+        protocol = Option<str>.Some(selected.protocol.clone())
+    }
+    let thumbnails: Vec<app.info.ThumbnailInfo> = []
+    let ti: u64 = 0
+    while ti < video.thumbnails.len() && thumbnails.len() < app.info.MAX_THUMBNAILS {
+        let th = video.thumbnails[ti].clone()
+        thumbnails.push(app.info.ThumbnailInfo {
+            url: app.errors.redact(th.url),
+            width: th.width,
+            height: th.height,
+            id: th.id.clone(),
+        })
+        ti += 1
+    }
+    let formats: Vec<app.info.FormatInfo> = []
+    let fi: u64 = 0
+    while fi < video.formats.len() && formats.len() < app.info.MAX_FORMATS {
+        formats.push(format_info_from_youtube(video.formats[fi]))
+        fi += 1
+    }
+    let chapters = chapters_info_from_video(video)
+    let filename: Option<str> = match ext {
+        .Some(e) => Option<str>.Some("${sanitize_filename_component(video.title)} [${video.id}].${e}"),
+        .None => Option<str>.None,
+    }
     app.info.MediaInfo {
         id: video.id.clone(),
         extractor: "youtube",
@@ -2883,11 +2995,57 @@ pub fn media_info_from_video(
         view_count: video.view_count,
         filesize,
         ext,
-        webpage_url: Option<str>.Some(video.webpage_url.clone()),
+        webpage_url: Option<str>.Some(app.errors.redact(video.webpage_url)),
         playlist_id: Option<str>.None,
         playlist_title: Option<str>.None,
         playlist_index: Option<u64>.None,
         playlist_count: Option<u64>.None,
+        fulltitle: Option<str>.Some(video.title.clone()),
+        description: video.description.clone(),
+        channel: video.channel.clone(),
+        channel_id: video.channel_id.clone(),
+        channel_url: match video.channel_url {
+            .Some(u) => Option<str>.Some(app.errors.redact(u)),
+            .None => Option<str>.None,
+        },
+        uploader_id: video.uploader_id.clone(),
+        uploader_url: match video.uploader_url {
+            .Some(u) => Option<str>.Some(app.errors.redact(u)),
+            .None => Option<str>.None,
+        },
+        timestamp: video.timestamp,
+        duration_string: app.info.format_duration_string(video.duration),
+        thumbnail: match video.thumbnail_url {
+            .Some(u) => Option<str>.Some(app.errors.redact(u)),
+            .None => Option<str>.None,
+        },
+        thumbnails,
+        categories: video.categories.clone(),
+        tags: video.tags.clone(),
+        live_status: video.live_status.clone(),
+        is_live: Option<bool>.Some(video.is_live),
+        was_live: Option<bool>.Some(video.was_live),
+        age_limit: video.age_limit,
+        availability: video.availability.clone(),
+        like_count: video.like_count,
+        comment_count: video.comment_count,
+        format_id,
+        format: format_str,
+        resolution,
+        width,
+        height,
+        fps,
+        vcodec,
+        acodec,
+        abr,
+        vbr,
+        tbr,
+        protocol,
+        formats,
+        requested_subtitles: Option<std.Map<str, app.info.SubtitleInfo>>.None,
+        chapters,
+        epoch: Option<u64>.None,
+        filename,
     }
 }
 
@@ -3054,7 +3212,8 @@ pub fn inspect_youtube_metadata_with_cache(
         fail app.errors.make(.Extraction, "player response video ID did not match target")
     }
     let fmt = select_info_format(video)
-    Option<app.info.MediaInfo>.Some(media_info_from_video(video, fmt))
+    let info = media_info_from_video(video, fmt)
+    Option<app.info.MediaInfo>.Some(info)
 }
 
 priv fn is_valid_mn_label(label: str) -> bool {
@@ -5564,23 +5723,8 @@ priv fn download_youtube_video_inner(
                 .Some(f) => f,
                 .None => fail app.errors.make(.Selection, "selected format unavailable"),
             }
-            let media_info = media_info_from_video(video, Option<app.youtube.YoutubeFormat>.Some(first_yt.clone()))
-            let mut_info = app.info.MediaInfo {
-                id: media_info.id.clone(),
-                extractor: media_info.extractor.clone(),
-                title: media_info.title.clone(),
-                uploader: media_info.uploader.clone(),
-                upload_date: media_info.upload_date.clone(),
-                duration: media_info.duration,
-                view_count: media_info.view_count,
-                filesize: media_info.filesize,
-                ext: Option<str>.Some(base_ext.clone()),
-                webpage_url: media_info.webpage_url.clone(),
-                playlist_id: media_info.playlist_id.clone(),
-                playlist_title: media_info.playlist_title.clone(),
-                playlist_index: media_info.playlist_index,
-                playlist_count: media_info.playlist_count,
-            }
+            let mut_info = media_info_from_video(video, Option<app.youtube.YoutubeFormat>.Some(first_yt.clone()))
+            mut_info.ext = Option<str>.Some(base_ext.clone())
             let base_output_path = match opts.output {
                 .Some(raw_out) => resolve_output_path_for_video(raw_out, mut_info)?,
                 .None => safe_output_path("${sanitize_filename_component(video.title)} [${video.id}].${base_ext}")?,

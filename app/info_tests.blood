@@ -80,7 +80,7 @@ test "metadata JSON golden is stable and typed" {
         assert (projection.duration ?? 0) == 213
         assert (projection.playlist_index ?? 0) == 2
         let minimal = MediaInfo { id: "abc", extractor: "Generic" }
-        assert encode_info(minimal)? == "{\"id\":\"abc\",\"extractor\":\"Generic\",\"title\":null,\"uploader\":null,\"upload_date\":null,\"duration\":null,\"view_count\":null,\"filesize\":null,\"ext\":null,\"webpage_url\":null,\"playlist_id\":null,\"playlist_title\":null,\"playlist_index\":null,\"playlist_count\":null}"
+        assert encode_info(minimal)? == "{\"id\":\"abc\",\"extractor\":\"Generic\",\"title\":null,\"uploader\":null,\"upload_date\":null,\"duration\":null,\"view_count\":null,\"filesize\":null,\"ext\":null,\"webpage_url\":null,\"playlist_id\":null,\"playlist_title\":null,\"playlist_index\":null,\"playlist_count\":null,\"fulltitle\":null,\"description\":null,\"channel\":null,\"channel_id\":null,\"channel_url\":null,\"uploader_id\":null,\"uploader_url\":null,\"timestamp\":null,\"duration_string\":null,\"thumbnail\":null,\"thumbnails\":[],\"categories\":[],\"tags\":[],\"live_status\":null,\"is_live\":null,\"was_live\":null,\"age_limit\":null,\"availability\":null,\"like_count\":null,\"comment_count\":null,\"format_id\":null,\"format\":null,\"resolution\":null,\"width\":null,\"height\":null,\"fps\":null,\"vcodec\":null,\"acodec\":null,\"abr\":null,\"vbr\":null,\"tbr\":null,\"protocol\":null,\"formats\":[],\"requested_subtitles\":null,\"chapters\":[],\"epoch\":null,\"filename\":null}"
     }
 }
 
@@ -414,4 +414,293 @@ test "simulation does not write when archive directory and file are read-only" {
         defer std.sys.Fs.close_quiet(move restore_file)
         std.sys.set_file_mode(restore_file, 0o644)?
     }
+}
+
+priv fn rich_sample_info() -> MediaInfo {
+    let subs: std.Map<str, SubtitleInfo> = std.Map.new()
+    subs.insert("en", SubtitleInfo { ext: "vtt", name: .Some("English") })
+    MediaInfo {
+        id: "dQw4w9WgXcQ",
+        extractor: "youtube",
+        title: .Some("Rick Astley - Never Gonna Give You Up"),
+        uploader: .Some("Rick Astley"),
+        upload_date: .Some("20091025"),
+        duration: .Some(213),
+        view_count: .Some(1849965109),
+        filesize: .Some(11829048),
+        ext: .Some("mp4"),
+        webpage_url: .Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+        playlist_id: .Some("PL123"),
+        playlist_title: .Some("Hits"),
+        playlist_index: .Some(1),
+        playlist_count: .Some(10),
+        fulltitle: .Some("Rick Astley - Never Gonna Give You Up"),
+        description: .Some("0:00 Intro\n1:00 Verse"),
+        channel: .Some("Rick Astley"),
+        channel_id: .Some("UCuAXFkgsw1L7xaCfnd5JJOw"),
+        channel_url: .Some("https://www.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw"),
+        uploader_id: .Some("@RickAstleyYT"),
+        uploader_url: .Some("https://www.youtube.com/@RickAstleyYT"),
+        timestamp: .Some(1256453853),
+        duration_string: .None,
+        thumbnail: .Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"),
+        thumbnails: [ThumbnailInfo {
+            url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg",
+            width: .Some(120),
+            height: .Some(90),
+            id: .Some("0"),
+        }],
+        categories: ["Music"],
+        tags: ["rick astley", "80s"],
+        live_status: .Some("not_live"),
+        is_live: .Some(false),
+        was_live: .Some(false),
+        age_limit: .Some(0),
+        availability: .Some("public"),
+        like_count: .Some(19600233),
+        comment_count: .Some(2500000),
+        format_id: .Some("18"),
+        format: .Some("18 - 640x360 (360p)"),
+        resolution: .Some("640x360"),
+        width: .Some(640),
+        height: .Some(360),
+        fps: .Some(25.0),
+        vcodec: .Some("avc1.42001E"),
+        acodec: .Some("mp4a.40.2"),
+        abr: .None,
+        vbr: .None,
+        tbr: .Some(444.226),
+        protocol: .Some("https"),
+        formats: [FormatInfo {
+            format_id: "18",
+            format_note: .Some("360p"),
+            ext: "mp4",
+            protocol: "https",
+            vcodec: "avc1.42001E",
+            acodec: "mp4a.40.2",
+            resolution: "640x360",
+            width: .Some(640),
+            height: .Some(360),
+            fps: .Some(25.0),
+            tbr: .Some(444.226),
+            abr: .None,
+            vbr: .None,
+            filesize: .Some(11829048),
+            filesize_approx: .Some(11829000),
+            asr: .Some(44100),
+            audio_channels: .Some(2),
+            dynamic_range: .Some("SDR"),
+            quality: .Some(6),
+        }],
+        requested_subtitles: .Some(subs),
+        chapters: [
+            ChapterInfo { start_time: 0.0, end_time: 60.0, title: "Intro" },
+            ChapterInfo { start_time: 60.0, end_time: 213.0, title: "Verse" },
+        ],
+        epoch: .Some(1766980000),
+        filename: .Some("Rick Astley [dQw4w9WgXcQ].mp4"),
+    }
+}
+
+test "expanded metadata JSON is deterministic, typed, and preserves original 14 keys" {
+    let first = encode_info(rich_sample_info())?
+    let second = encode_info(rich_sample_info())?
+    assert first == second
+    let parsed = std.json.Value.parse(first)?
+    match parsed {
+        .Object { keys, values } => {
+            assert keys.len() == 51
+            assert keys[0] == "id"
+            assert keys[1] == "extractor"
+            assert keys[2] == "title"
+            assert keys[3] == "uploader"
+            assert keys[4] == "upload_date"
+            assert keys[5] == "duration"
+            assert keys[6] == "view_count"
+            assert keys[7] == "filesize"
+            assert keys[8] == "ext"
+            assert keys[9] == "webpage_url"
+            assert keys[10] == "playlist_id"
+            assert keys[11] == "playlist_title"
+            assert keys[12] == "playlist_index"
+            assert keys[13] == "playlist_count"
+            assert keys[14] == "fulltitle"
+            assert keys[22] == "duration_string"
+            assert values[22] == .Str { value: "3:33" }
+            assert keys[28] == "is_live"
+            assert values[28] == .Bool { value: false }
+            assert keys[29] == "was_live"
+            assert values[29] == .Bool { value: false }
+            assert keys[46] == "formats"
+            assert keys[47] == "requested_subtitles"
+            assert keys[48] == "chapters"
+            assert keys[49] == "epoch"
+            assert keys[50] == "filename"
+            if values[46] is .List { items } {
+                assert items.len() == 1
+                if items[0] is .Object { keys: fkeys, .. } {
+                    let fki: u64 = 0
+                    while fki < fkeys.len() {
+                        let fk = fkeys[fki].clone()
+                        assert fk != "url"
+                        assert fk != "signature_cipher"
+                        assert fk != "cipher"
+                        assert fk != "cookie"
+                        assert fk != "authorization"
+                        fki += 1
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        },
+        _ => assert false,
+    }
+    assert format_duration_string(.Some(0)) == .Some("0")
+    assert format_duration_string(.Some(45)) == .Some("45")
+    assert format_duration_string(.Some(213)) == .Some("3:33")
+    assert format_duration_string(.Some(3661)) == .Some("1:01:01")
+    assert format_duration_string(.None) == .None
+}
+
+test "metadata JSON redacts secrets in URLs and filename" {
+    let info = MediaInfo {
+        id: "sec123",
+        extractor: "youtube",
+        title: .Some("Safe Title"),
+        webpage_url: .Some("https://user:s3cr3tpass@www.youtube.com/watch?v=sec123&token=TOKVAL&sig=SIGVAL"),
+        channel_url: .Some("https://www.youtube.com/channel/UC123?api_key=KEYVAL"),
+        uploader_url: .Some("https://www.youtube.com/@demo?password=PWVAL"),
+        thumbnail: .Some("https://i.ytimg.com/vi/sec123/default.jpg?signature=THUMBSIG"),
+        thumbnails: [ThumbnailInfo {
+            url: "https://i.ytimg.com/vi/sec123/hq.jpg?token=THMTOK",
+            width: .Some(480),
+            height: .Some(360),
+        }],
+        filename: .Some("clip.mp4?authorization=BEARERVAL"),
+    }
+    let encoded = encode_info(info)?
+    assert !encoded.contains("s3cr3tpass")
+    assert !encoded.contains("TOKVAL")
+    assert !encoded.contains("SIGVAL")
+    assert !encoded.contains("KEYVAL")
+    assert !encoded.contains("PWVAL")
+    assert !encoded.contains("THUMBSIG")
+    assert !encoded.contains("THMTOK")
+    assert !encoded.contains("BEARERVAL")
+    assert encoded.contains("[REDACTED]")
+    assert encoded.contains("v=sec123")
+}
+
+test "template context exposes expanded flat fields and nested JSON" {
+    let info = rich_sample_info()
+    let ctx = template_context(info)?
+    assert app.template.render_text("%(playlist_index)03d | %(upload_date>%Y-%m-%d)s | %(title.0:11)s", ctx, .NA)? == "001 | 2009-10-25 | Rick Astley"
+    assert app.template.render_text("%(chapters.0.title)s -> %(chapters.1.title)s", ctx, .NA)? == "Intro -> Verse"
+    assert app.template.render_text("%(formats.0.format_id)s %(categories.0)s %(tags.1)s", ctx, .NA)? == "18 Music 80s"
+    assert app.template.render_text("%(playlist_index+1)03d %(duration)05.1f", ctx, .NA)? == "002 213.0"
+}
+
+test "expanded metadata bounds reject oversized lists" {
+    let tags: Vec<str> = []
+    let i: u64 = 0
+    while i <= MAX_TAGS {
+        tags.push("t${i}")
+        i += 1
+    }
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", tags }) == .Some(.FieldTooLong)
+    let thumbs: Vec<ThumbnailInfo> = []
+    let j: u64 = 0
+    while j <= MAX_THUMBNAILS {
+        thumbs.push(ThumbnailInfo { url: "https://example.com/${j}.jpg" })
+        j += 1
+    }
+    assert info_error_kind(MediaInfo { id: "ok", extractor: "Generic", thumbnails: thumbs }) == .Some(.FieldTooLong)
+}
+
+test "requested_subtitles key ordering is deterministic and invalid format fields are rejected" {
+    let subs_a: std.Map<str, SubtitleInfo> = std.Map.new()
+    subs_a.insert("fr", SubtitleInfo { ext: "vtt", name: .Some("French") })
+    subs_a.insert("en", SubtitleInfo { ext: "vtt", name: .Some("English") })
+    let subs_b: std.Map<str, SubtitleInfo> = std.Map.new()
+    subs_b.insert("en", SubtitleInfo { ext: "vtt", name: .Some("English") })
+    subs_b.insert("fr", SubtitleInfo { ext: "vtt", name: .Some("French") })
+    let enc_a = encode_info(MediaInfo { id: "ok", extractor: "Generic", requested_subtitles: .Some(subs_a) })?
+    let enc_b = encode_info(MediaInfo { id: "ok", extractor: "Generic", requested_subtitles: .Some(subs_b) })?
+    assert enc_a == enc_b
+    assert info_error_kind(MediaInfo {
+        id: "ok",
+        extractor: "Generic",
+        formats: [FormatInfo {
+            format_id: "18",
+            ext: "mp4",
+            protocol: "https",
+            vcodec: "avc1",
+            acodec: "mp4a",
+            resolution: "640x360",
+            fps: .Some(1.0e308 * 2.0),
+        }],
+    }) == .Some(.InvalidMetadata)
+}
+
+test "metadata validation uses true finiteness and rejects invalid chapter ranges" {
+    let pos_inf: f64 = 1.0e308 * 2.0
+    let neg_inf: f64 = -1.0e308 * 2.0
+    let nan: f64 = pos_inf - pos_inf
+    let bad_fps_values: [f64; 3] = [pos_inf, neg_inf, nan]
+    for bad_fps in bad_fps_values {
+        assert info_error_kind(MediaInfo {
+            id: "ok",
+            extractor: "Generic",
+            formats: [FormatInfo {
+                format_id: "18",
+                ext: "mp4",
+                protocol: "https",
+                vcodec: "avc1",
+                acodec: "mp4a",
+                resolution: "640x360",
+                fps: .Some(bad_fps),
+            }],
+        }) == .Some(.InvalidMetadata)
+    }
+
+    let large_finite_values: [f64; 2] = [1.5e308, -1.5e308]
+    for large_fps in large_finite_values {
+        assert info_error_kind(MediaInfo {
+            id: "ok",
+            extractor: "Generic",
+            formats: [FormatInfo {
+                format_id: "18",
+                ext: "mp4",
+                protocol: "https",
+                vcodec: "avc1",
+                acodec: "mp4a",
+                resolution: "640x360",
+                fps: .Some(large_fps),
+            }],
+        }) == .None
+    }
+
+    assert info_error_kind(MediaInfo {
+        id: "ok",
+        extractor: "Generic",
+        chapters: [ChapterInfo { start_time: 0.0, end_time: 0.0, title: "Point" }],
+    }) == .None
+    assert info_error_kind(MediaInfo {
+        id: "ok",
+        extractor: "Generic",
+        chapters: [ChapterInfo { start_time: -1.0, end_time: 5.0, title: "Neg start" }],
+    }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo {
+        id: "ok",
+        extractor: "Generic",
+        chapters: [ChapterInfo { start_time: 0.0, end_time: -1.0, title: "Neg end" }],
+    }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo {
+        id: "ok",
+        extractor: "Generic",
+        chapters: [ChapterInfo { start_time: 10.0, end_time: 5.0, title: "Reversed" }],
+    }) == .Some(.InvalidMetadata)
 }

@@ -704,3 +704,268 @@ test "replacement expansion is bounded independently of path truncation" {
     }
     assert rejected
 }
+
+priv fn context_phase13() -> TemplateContext {
+    TemplateContext {
+        id: .Some("dQw4w9WgXcQ"),
+        title: .Some("Café Résumé — Official Video"),
+        ext: .Some("mp4"),
+        uploader: .Some("Rick Astley"),
+        upload_date: .Some("20091025"),
+        duration: .Some("90"),
+        playlist: .Some("Hits"),
+        playlist_index: .Some("2"),
+        playlist_count: .Some("10"),
+        channel: .Some("Rick Astley"),
+        timestamp: .Some("1256453853"),
+        nested_json: .Some("{\"channel\":{\"name\":\"Nested Rick\"},\"chapters\":[{\"title\":\"Intro\",\"start_time\":0},{\"title\":\"Chorus\",\"start_time\":45}],\"thumbnails\":[{\"url\":\"https://i.ytimg.example/0.jpg\"}]}"),
+    }
+}
+
+test "phase 13 escaped delimiters work in text and path modes" {
+    let ctx = context_phase13()
+    assert render_text("100%% %(duration|a\\|b)s %(title&x\\&y)s %(title&a\\)b)s", ctx, .NA)? == "100% 90 x&y a)b"
+    assert render_text("%(collection|a\\|b\\&c\\,d\\>e)s", ctx, .NA)? == "a|b&c,d>e"
+    assert render_text("%(collection|line1\\nline2\\tend)s", ctx, .NA)? == "line1\nline2\tend"
+    assert render_text("%(collection|slash\\\\ok)s", ctx, .NA)? == "slash\\ok"
+    let p = render_path_fs("%(collection|a\\|b)s.%(ext)s", ctx, default_config("/out"))?
+    assert p.relative == "a_b.mp4"
+    let trailing_bs = try {
+        let _ = render_text("%(collection|bad\\)s", ctx, .NA)?
+        false
+    } catch {
+        e => e.kind == .UnclosedField
+    }
+    assert trailing_bs
+}
+
+test "phase 13 nested field lookup and fallback chains" {
+    let ctx = context_phase13()
+    assert render_text("%(channel.name)s", ctx, .NA)? == "Nested Rick"
+    assert render_text("%(chapters.0.title)s / %(chapters.1.title)s / %(chapters.-1.title)s", ctx, .NA)? == "Intro / Chorus / Chorus"
+    assert render_text("%(thumbnails.0.url)s", ctx, .NA)? == "https://i.ytimg.example/0.jpg"
+    assert render_text("%(chapters.99.title|Fallback)s", ctx, .NA)? == "Fallback"
+    assert render_text("%(chapters.99.title,uploader,channel|Unknown)s", ctx, .NA)? == "Rick Astley"
+    assert render_text("%(channel.missing,channel.name|Unknown)s", ctx, .NA)? == "Nested Rick"
+    let unknown_root = try {
+        let _ = render_text("%(bogus.name)s", ctx, .NA)?
+        false
+    } catch {
+        e => e.kind == .UnknownField
+    }
+    assert unknown_root
+    let too_deep = try {
+        let _ = render_text("%(chapters.0.a.b.c.d.e.f.g)s", ctx, .NA)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert too_deep
+}
+
+test "phase 13 slicing handles dot, precision, post-spec, and UTF-8 safely" {
+    let ctx = context_phase13()
+    assert render_text("%(title).4s", ctx, .NA)? == "Café"
+    assert render_text("%(title).40s", ctx, .NA)? == "Café Résumé — Official Video"
+    assert render_text("%(title.0:11)s", ctx, .NA)? == "Café Résumé"
+    assert render_text("%(title.:4)s", ctx, .NA)? == "Café"
+    assert render_text("%(title.-5:)s", ctx, .NA)? == "Video"
+    assert render_text("%(id)s[0:4]", ctx, .NA)? == "dQw4"
+    assert render_text("%(id)s[-3:]", ctx, .NA)? == "XcQ"
+    assert render_text("%(id.0:6:2)s", ctx, .NA)? == "dww"
+    assert render_text("%(id)s[hd]", ctx, .NA)? == "dQw4w9WgXcQ[hd]"
+    assert render_text("%(chapters.0.title.0:3)s", ctx, .NA)? == "Int"
+    let bad_step = try {
+        let _ = render_text("%(id.0:4:0)s", ctx, .NA)?
+        false
+    } catch {
+        e => e.kind == .UnsupportedSyntax
+    }
+    assert bad_step
+}
+
+test "phase 13 width, precision, zero-padding, and arithmetic modifiers" {
+    let ctx = context_phase13()
+    assert render_text("%(playlist_index)03d", ctx, .NA)? == "002"
+    assert render_text("%(playlist_index)5d", ctx, .NA)? == "    2"
+    assert render_text("%(playlist_index)-5d", ctx, .NA)? == "2    "
+    assert render_text("%(playlist_index)+04d", ctx, .NA)? == "+002"
+    assert render_text("%(duration)05.1f", ctx, .NA)? == "090.0"
+    assert render_text("%(duration).2f", ctx, .NA)? == "90.00"
+    assert render_text("%(id)14s", ctx, .NA)? == "   dQw4w9WgXcQ"
+    assert render_text("%(id)-14s", ctx, .NA)? == "dQw4w9WgXcQ   "
+    assert render_text("%(id)6.3s", ctx, .NA)? == "   dQw"
+    assert render_text("%(playlist_index+1)d", ctx, .NA)? == "3"
+    assert render_text("%(playlist_index+1)03d", ctx, .NA)? == "003"
+    assert render_text("%(playlist_index-1)03d", ctx, .NA)? == "001"
+    assert render_text("%(duration+30)d", ctx, .NA)? == "120"
+    assert render_text("%(duration-10.5)05.1f", ctx, .NA)? == "079.5"
+    assert render_text("%(collection+1,playlist_index)03d", ctx, .NA)? == "002"
+    assert render_text("%(collection)03d", ctx, .NA)? == "NA"
+    let too_wide = try {
+        let _ = render_text("%(id)999s", ctx, .NA)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert too_wide
+    let non_numeric = try {
+        let _ = render_text("%(title)03d", ctx, .NA)?
+        false
+    } catch {
+        e => e.kind == .UnsupportedSpec
+    }
+    assert non_numeric
+    let non_numeric_arith = try {
+        let _ = render_text("%(title+1)d", ctx, .NA)?
+        false
+    } catch {
+        e => e.kind == .UnsupportedSpec
+    }
+    assert non_numeric_arith
+}
+
+test "phase 13 strftime formatting handles dates, epochs, and path sanitization" {
+    let ctx = context_phase13()
+    assert render_text("%(upload_date>%Y-%m-%d)s", ctx, .NA)? == "2009-10-25"
+    assert render_text("%(upload_date>%F)s", ctx, .NA)? == "2009-10-25"
+    assert render_text("%(upload_date>%Y/%m/%d)s", ctx, .NA)? == "2009/10/25"
+    assert render_text("%(upload_date>%a, %b %d, %Y)s", ctx, .NA)? == "Sun, Oct 25, 2009"
+    assert render_text("%(upload_date>%%Y=%Y)s", ctx, .NA)? == "%Y=2009"
+    assert render_text("%(timestamp>%Y-%m-%d_%H-%M-%S)s", ctx, .NA)? == "2009-10-25_06-57-33"
+    assert render_text("%(collection>%Y-%m-%d|Unknown)s", ctx, .NA)? == "Unknown"
+    let safe_path = render_path_fs("%(upload_date>%Y/%m/%d)s-%(id)s.%(ext)s", ctx, default_config("/out"))?
+    assert safe_path.relative == "2009_10_25-dQw4w9WgXcQ.mp4"
+}
+
+test "phase 13 modifiers preserve strict traversal rejection" {
+    let ctx = TemplateContext {
+        id: .Some("abc..def"),
+        title: .Some(".."),
+        ext: .Some("mp4"),
+        uploader: .None,
+        upload_date: .Some("20091025"),
+        duration: .None,
+    }
+    let config = default_config("/out")
+    let sliced_dotdot = try {
+        let _ = render_path_fs("%(id.3:5)s", ctx, config)?
+        false
+    } catch {
+        e => e.kind == .UnsafePath
+    }
+    assert sliced_dotdot
+    let post_sliced_dotdot = try {
+        let _ = render_path_fs("%(id)s[3:5]", ctx, config)?
+        false
+    } catch {
+        e => e.kind == .UnsafePath
+    }
+    assert post_sliced_dotdot
+    let precision_dotdot = try {
+        let _ = render_path_fs("%(title).2s", ctx, config)?
+        false
+    } catch {
+        e => e.kind == .UnsafePath
+    }
+    assert precision_dotdot
+    let default_slash = render_path_fs("%(duration|a\\/b)s.%(ext)s", ctx, config)?
+    assert default_slash.relative == "a_b.mp4"
+    let default_dotdot = try {
+        let _ = render_path_fs("%(duration|..)s", ctx, config)?
+        false
+    } catch {
+        e => e.kind == .UnsafePath
+    }
+    assert default_dotdot
+}
+
+test "phase 13 review regression guards handle extreme numbers, negative indices, and containers" {
+    let ctx = context_phase13()
+    let tagged = TemplateContext {
+        id: .Some("abc"),
+        title: .Some("t"),
+        ext: .Some("mp4"),
+        uploader: .None,
+        upload_date: .None,
+        duration: .Some("-0.0"),
+        playlist_index: .Some("-9223372036854775808"),
+        timestamp: .Some("99999999999999"),
+        nested_json: .Some("{\"tags\":[\"a\",\"b\"],\"chapters\":[{\"title\":\"One\"}]}"),
+    }
+    assert render_text("%(id.1:3:9223372036854775807)s", tagged, .NA)? == "b"
+    assert render_text("%(id.2:0:-9223372036854775808)s", tagged, .NA)? == "c"
+    assert render_text("%(playlist_index)d", tagged, .NA)? == "-9223372036854775808"
+    assert render_text("%(duration).2f", tagged, .NA)? == "0.00"
+    assert render_text("%(tags.-1)s", tagged, .NA)? == "b"
+    assert render_text("%(tags)s", tagged, .NA)? == "[\"a\",\"b\"]"
+    assert render_text("%(timestamp>%Y-%m-%d|OutOfRange)s", tagged, .NA)? == "99999999999999"
+    assert render_text("%(timestamp>%Y-%m-%d)s", ctx, .NA)? == "2009-10-25"
+    let nan_ctx = TemplateContext {
+        id: .None,
+        title: .None,
+        ext: .None,
+        uploader: .None,
+        upload_date: .None,
+        duration: .Some("NaN"),
+    }
+    let nan_err = try {
+        let _ = render_text("%(duration).1f", nan_ctx, .NA)?
+        false
+    } catch {
+        e => e.kind == .UnsupportedSpec
+    }
+    assert nan_err
+    let huge_ctx = TemplateContext {
+        id: .None,
+        title: .None,
+        ext: .None,
+        uploader: .None,
+        upload_date: .None,
+        duration: .Some("1e20"),
+    }
+    let huge_err = try {
+        let _ = render_text("%(duration).1f", huge_ctx, .NA)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert huge_err
+}
+
+test "is_finite_f64 accepts large finite values and rejects Inf and NaN" {
+    for non_finite in ["Inf", "-Inf", "NaN"] {
+        let ctx = TemplateContext {
+            id: .None,
+            title: .None,
+            ext: .None,
+            uploader: .None,
+            upload_date: .None,
+            duration: .Some(non_finite.clone()),
+        }
+        let err_ok = try {
+            let _ = render_text("%(duration).1f", ctx, .NA)?
+            false
+        } catch {
+            e => e.kind == .UnsupportedSpec
+        }
+        assert err_ok
+    }
+    for large_finite in ["1.5e308", "-1.5e308"] {
+        let ctx = TemplateContext {
+            id: .None,
+            title: .None,
+            ext: .None,
+            uploader: .None,
+            upload_date: .None,
+            duration: .Some(large_finite.clone()),
+        }
+        let err_ok = try {
+            let _ = render_text("%(duration).1f", ctx, .NA)?
+            false
+        } catch {
+            e => e.kind == .TooComplex
+        }
+        assert err_ok
+    }
+}
