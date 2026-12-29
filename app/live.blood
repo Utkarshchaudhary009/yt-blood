@@ -8086,16 +8086,30 @@ priv fn download_manifest_segments_pair(
                         remove_part_quiet(a_part)
                         fail app.errors.make(.Download, "DASH download exceeded max filesize (${max_total} bytes)")
                     }
-                    try {
-                        let _ = std.sys.Fs.write_all(if is_video { v_fd } else { a_fd }, dec[0..dec.len()])?
-                    } catch {
-                        std.sys.IoError { .. } => {
-                            std.sys.Fs.close_quiet(move v_fd)
-                            std.sys.Fs.close_quiet(move a_fd)
-                            remove_part_quiet(v_part)
-                            remove_part_quiet(a_part)
-                            fail app.errors.make(.Download, if is_video { "failed writing DASH video segment" } else { "failed writing DASH audio segment" })
-                        },
+                    if is_video {
+                        try {
+                            let _ = std.sys.Fs.write_all(v_fd, dec[0..dec.len()])?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Fs.close_quiet(move v_fd)
+                                std.sys.Fs.close_quiet(move a_fd)
+                                remove_part_quiet(v_part)
+                                remove_part_quiet(a_part)
+                                fail app.errors.make(.Download, "failed writing DASH video segment")
+                            },
+                        }
+                    } else {
+                        try {
+                            let _ = std.sys.Fs.write_all(a_fd, dec[0..dec.len()])?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Fs.close_quiet(move v_fd)
+                                std.sys.Fs.close_quiet(move a_fd)
+                                remove_part_quiet(v_part)
+                                remove_part_quiet(a_part)
+                                fail app.errors.make(.Download, "failed writing DASH audio segment")
+                            },
+                        }
                     }
                     dec.len()
                 },
@@ -8107,16 +8121,30 @@ priv fn download_manifest_segments_pair(
                         remove_part_quiet(a_part)
                         fail app.errors.make(.Download, "DASH download exceeded max filesize (${max_total} bytes)")
                     }
-                    try {
-                        let _ = std.sys.Fs.write_all(if is_video { v_fd } else { a_fd }, raw_slice)?
-                    } catch {
-                        std.sys.IoError { .. } => {
-                            std.sys.Fs.close_quiet(move v_fd)
-                            std.sys.Fs.close_quiet(move a_fd)
-                            remove_part_quiet(v_part)
-                            remove_part_quiet(a_part)
-                            fail app.errors.make(.Download, if is_video { "failed writing DASH video segment" } else { "failed writing DASH audio segment" })
-                        },
+                    if is_video {
+                        try {
+                            let _ = std.sys.Fs.write_all(v_fd, raw_slice)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Fs.close_quiet(move v_fd)
+                                std.sys.Fs.close_quiet(move a_fd)
+                                remove_part_quiet(v_part)
+                                remove_part_quiet(a_part)
+                                fail app.errors.make(.Download, "failed writing DASH video segment")
+                            },
+                        }
+                    } else {
+                        try {
+                            let _ = std.sys.Fs.write_all(a_fd, raw_slice)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Fs.close_quiet(move v_fd)
+                                std.sys.Fs.close_quiet(move a_fd)
+                                remove_part_quiet(v_part)
+                                remove_part_quiet(a_part)
+                                fail app.errors.make(.Download, "failed writing DASH audio segment")
+                            },
+                        }
                     }
                     raw_slice.len()
                 },
