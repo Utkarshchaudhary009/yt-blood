@@ -1102,7 +1102,20 @@ pub fn run_with_live_batch(
                     opts.concurrent_fragments,
                 )?
             } catch {
-                e => return usage_error(e.message, opts.json),
+                e => {
+                    if e.kind == app.downloaders.DownloaderErrorKind.InvalidSpec
+                        && e.message.starts_with("unknown downloader '")
+                    {
+                        return emit_error(
+                            app.errors.make(
+                                .Download,
+                                "${e.message}; supported downloaders are native, aria2c, curl, wget, httpie, axel (or pass an explicit executable path)",
+                            ),
+                            opts.json,
+                        )
+                    }
+                    return usage_error(e.message, opts.json)
+                },
             }
             if opts.list_formats && opts.list_subs {
                 return usage_error("options --list-formats and --list-subs cannot be combined", opts.json)

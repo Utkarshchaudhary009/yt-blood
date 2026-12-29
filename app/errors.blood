@@ -200,6 +200,24 @@ priv fn redact_pairs(line: str) -> str {
     out.to_str() ?? line.clone()
 }
 
+priv fn redact_header_value_after(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == ':' {
+            let ks = i
+            while ks > 0 && is_key_char(line.byte(ks - 1)) {
+                ks -= 1
+            }
+            if ks < i && is_sensitive_name(line[ks..i]) {
+                let prefix = line[..i + 1].clone()
+                return "${prefix} [REDACTED]"
+            }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
 priv fn redact_line(line: str) -> str {
     let c: u64 = 0
     while c < line.len() {
@@ -214,7 +232,8 @@ priv fn redact_line(line: str) -> str {
             return "${name}: [REDACTED]"
         }
     }
-    let with_userinfo = redact_userinfo(line)
+    let with_hdr = redact_header_value_after(line)
+    let with_userinfo = redact_userinfo(with_hdr)
     redact_pairs(with_userinfo)
 }
 

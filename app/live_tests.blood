@@ -2597,3 +2597,531 @@ test "Phase 11 HLS AES-128 transient 503 retry and DASH SegmentTemplate duration
         ]
     }
 }
+
+priv fn fake_p12_manifest_transport(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.ends_with(".m3u8") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nhttps://hls.example.invalid/seg1.ts\n#EXT-X-ENDLIST\n",
+        }
+    }
+    if req.url.ends_with(".mpd") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"<MPD mediaPresentationDuration="PT4S"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v1"><SegmentTemplate timescale="1" duration="4" startNumber="1" initialization="https://dash.example.invalid/init.mp4" media="https://dash.example.invalid/seg-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn write_ext_part_from_args(args: Vec<str>, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let dir = ""
+    let out_name = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--dir=") {
+            dir = a[6..].clone()
+        } else if a.starts_with("--out=") {
+            out_name = a[6..].clone()
+        } else if (a == "--output" || a == "--output-document") && i + 1 < args.len() {
+            out_name = args[i + 1].clone()
+            i += 1
+        }
+        i += 1
+    }
+    let path = if !dir.is_empty() && !out_name.is_empty() {
+        std.path.join(dir, out_name)
+    } else {
+        out_name
+    }
+    if path.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "P12 external downloader live wiring: exact argv, v+a merge, and shell-free args" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-p12-ext")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let dir = ws.path()
+        let out_path = std.path.join(dir, "direct.mp4")
+
+        // 1. Direct HTTP with aria2c forwards headers, proxy, cookies, -4, --downloader-args, and .part resume
+        let seen_program = ""
+        let seen_args: Vec<str> = []
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_aria = app.run_with_live_tools(
+            [
+                "--downloader", "aria2c",
+                "--downloader-args", "aria2c:--max-connection-per-server=4 --user-agent \"a; b\"",
+                "-H", "X-Custom: val; echo nope",
+                "--proxy", "http://127.0.0.1:8888",
+                "--cookies", "/tmp/cookies.txt",
+                "-4",
+                "--retries", "2",
+                "--max-filesize", "1024",
+                "-o", out_path.clone(),
+                "--json",
+                "https://media.example.invalid/direct.mp4",
+            ],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    seen_program = req.program.clone()
+                    seen_args = req.args.clone()
+                    let _ = write_ext_part_from_args(req.args, [1, 2, 3, 4, 5, 6, 7, 8])
+                    app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )
+        assert rc_aria == app.EXIT_SUCCESS
+        assert seen_program == "aria2c"
+        assert seen_args == [
+            "--console-log-level=warn",
+            "--summary-interval=0",
+            "--download-result=hide",
+            "--file-allocation=none",
+            "--allow-overwrite=true",
+            "--always-resume=false",
+            "--auto-file-renaming=false",
+            "--force-save=false",
+            "--max-connection-per-server=4",
+            "--user-agent",
+            "a; b",
+            "--connect-timeout=300",
+            "--timeout=300",
+            "--max-tries=3",
+            "--disable-ipv6=true",
+            "--all-proxy=http://127.0.0.1:8888",
+            "--load-cookies=/tmp/cookies.txt",
+            "--header=X-Custom: val; echo nope",
+            "--dir=${dir}",
+            "--out=direct.mp4.part",
+            "--continue=true",
+            "--",
+            "https://media.example.invalid/direct.mp4",
+        ]
+        assert std.sys.Fs.stat(out_path)?.len == 8
+
+        // 2. Direct HTTP with wget forwards IPv6, proxy, cookies, header, and --no-continue omits --continue
+        let wget_out = std.path.join(dir, "w.mp4")
+        let wget_program = ""
+        let wget_args: Vec<str> = []
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_wget = app.run_with_live_tools(
+            [
+                "--downloader", "wget",
+                "--no-continue",
+                "-H", "X-Test: one",
+                "--proxy", "http://127.0.0.1:8080",
+                "--cookies", "/tmp/c.txt",
+                "-6",
+                "--retries", "0",
+                "-o", wget_out.clone(),
+                "https://media.example.invalid/w.mp4",
+            ],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    wget_program = req.program.clone()
+                    wget_args = req.args.clone()
+                    let _ = write_ext_part_from_args(req.args, [9, 8, 7, 6])
+                    app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )
+        assert rc_wget == app.EXIT_SUCCESS
+        assert wget_program == "wget"
+        assert wget_args.len() == 16
+        assert wget_args[0] == "--no-verbose"
+        assert wget_args[1] == "--compression=auto"
+        assert wget_args[2] == "--timeout=300"
+        assert wget_args[3] == "--tries=1"
+        assert wget_args[4] == "--max-redirect=10"
+        assert wget_args[5] == "--inet6-only"
+        assert wget_args[6] == "--execute=use_proxy=yes"
+        assert wget_args[7] == "--execute=http_proxy=http://127.0.0.1:8080"
+        assert wget_args[8] == "--execute=https_proxy=http://127.0.0.1:8080"
+        assert wget_args[9] == "--execute=ftp_proxy=http://127.0.0.1:8080"
+        assert wget_args[10] == "--load-cookies=/tmp/c.txt"
+        assert wget_args[11] == "--header=X-Test: one"
+        assert wget_args[12] == "--output-document"
+        assert wget_args[13].starts_with("${wget_out}.yt-blood-") && wget_args[13].ends_with(".part")
+        assert wget_args[14] == "--"
+        assert wget_args[15] == "https://media.example.invalid/w.mp4"
+
+        // 3. Direct HTTP with httpie and axel invoke exact programs and argv
+        let httpie_out = std.path.join(dir, "h.mp4")
+        let httpie_program = ""
+        let httpie_args: Vec<str> = []
+        let rc_httpie = app.run_with_live_tools(
+            ["--downloader", "httpie", "-o", httpie_out.clone(), "https://media.example.invalid/h.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    httpie_program = req.program.clone()
+                    httpie_args = req.args.clone()
+                    let _ = write_ext_part_from_args(req.args, [1, 2])
+                    app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )
+        assert rc_httpie == app.EXIT_SUCCESS
+        assert httpie_program == "http"
+        assert httpie_args == [
+            "--download",
+            "--timeout=300",
+            "--max-redirects=10",
+            "--output",
+            "${httpie_out}.part",
+            "--continue",
+            "--",
+            "https://media.example.invalid/h.mp4",
+        ]
+
+        let axel_out = std.path.join(dir, "a.mp4")
+        let axel_program = ""
+        let axel_args: Vec<str> = []
+        let axel_part_preexisted = false
+        let rc_axel = app.run_with_live_tools(
+            ["--downloader", "axel", "-H", "X-Axel: ok", "-4", "-o", axel_out.clone(), "https://media.example.invalid/a.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    axel_program = req.program.clone()
+                    axel_args = req.args.clone()
+                    let exists_res = try {
+                        std.sys.Fs.exists("${axel_out}.part")?
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    axel_part_preexisted = exists_res
+                    let _ = write_ext_part_from_args(req.args, [3, 4])
+                    app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )
+        assert rc_axel == app.EXIT_SUCCESS
+        assert !axel_part_preexisted
+        assert axel_program == "axel"
+        assert axel_args == [
+            "--timeout=300",
+            "--ipv4",
+            "--header=X-Axel: ok",
+            "--output",
+            "${axel_out}.part",
+            "--",
+            "https://media.example.invalid/a.mp4",
+        ]
+
+        // 4. Separate YouTube v+a merge uses aria2c for both streams, then ffmpeg to merge
+        let programs: Vec<str> = []
+        let merge_out = std.path.join(dir, "yt_merge.%(ext)s")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_merge = app.run_with_live_pair(
+            ["--downloader", "aria2c", "-f", "bestvideo[height<=720]+bestaudio/best", "-o", merge_out, "--json", "dQw4w9WgXcQ"],
+            fake_adaptive_player,
+            fake_file_download_fail,
+            true,
+            { _v, _a => (
+                app.live.FileDownloadOutcome.Network { message: "native pair must not be called" },
+                app.live.FileDownloadOutcome.Network { message: "native pair must not be called" },
+            ) },
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    programs.push(req.program.clone())
+                    if req.program == "aria2c" {
+                        let _ = write_ext_part_from_args(req.args, [1, 2, 3, 4, 5])
+                        app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                    } else {
+                        fake_ffmpeg_writer(app.ffmpeg.ProcessOp.Run { req: req.clone() })
+                    }
+                },
+            } },
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert rc_merge == app.EXIT_SUCCESS
+        assert programs == ["aria2c", "aria2c", "ffmpeg"]
+
+        // 5. Progressive YouTube download uses aria2c
+        let prog_calls: Vec<str> = []
+        let prog_out = std.path.join(dir, "yt_prog.mp4")
+        let rc_prog = app.run_with_live_tools(
+            ["--downloader", "aria2c", "-f", "18", "-o", prog_out.clone(), "dQw4w9WgXcQ"],
+            fake_download_player,
+            fake_file_download_fail,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    prog_calls.push(req.program.clone())
+                    let _ = write_ext_part_from_args(req.args, [0, 1, 2, 3, 4, 5, 6, 7])
+                    app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )
+        assert rc_prog == app.EXIT_SUCCESS
+        assert prog_calls == ["aria2c"]
+        assert std.sys.Fs.stat(prog_out)?.len == 8
+
+        // 6. Default path (no --downloader) never invokes runner for direct downloads
+        let default_calls: u64 = 0
+        let default_out = std.path.join(dir, "default.mp4")
+        let rc_def = app.run_with_live_tools(
+            ["-o", default_out.clone(), "https://media.example.invalid/default.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_ok,
+            { _op => {
+                default_calls += 1
+                app.ffmpeg.ProcessOutcome.Exited { status: 1, stdout: "", stderr: "unexpected" }
+            } },
+        )
+        assert rc_def == app.EXIT_SUCCESS
+        assert default_calls == 0
+    }
+}
+
+test "P12 external downloader errors, secret redaction, missing binary, and protocol selection" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-p12-err")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let dir = ws.path()
+        let out_path = std.path.join(dir, "err.mp4")
+
+        // 1. Secret redaction on non-zero exit in BOTH human stderr and --json stdout
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_red_human = app.run_with_live_tools(
+            ["--downloader", "aria2c", "-o", out_path.clone(), "https://media.example.invalid/s.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { .. } => app.ffmpeg.ProcessOutcome.Exited {
+                    status: 22,
+                    stdout: "",
+                    stderr: "Authorization: Bearer SECRET_BEARER\nGET https://user:SECRET_PW@media.example.invalid/s.mp4?token=SECRET_TOK&sig=SECRET_SIG\n",
+                },
+            } },
+        )
+        assert rc_red_human == app.EXIT_RUNTIME
+        let err_human = std.sys.Stdio.Capture.stderr_text()?
+        assert !err_human.contains("SECRET_BEARER")
+        assert !err_human.contains("SECRET_PW")
+        assert !err_human.contains("SECRET_TOK")
+        assert !err_human.contains("SECRET_SIG")
+        assert err_human.contains("[REDACTED]")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_red_json = app.run_with_live_tools(
+            ["--downloader", "aria2c", "--json", "-o", out_path.clone(), "https://media.example.invalid/s.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { .. } => app.ffmpeg.ProcessOutcome.Exited {
+                    status: 22,
+                    stdout: "",
+                    stderr: "Authorization: Bearer SECRET_JSON\nhttps://media.example.invalid/s.mp4?sig=SECRET_JSIG\n",
+                },
+            } },
+        )
+        assert rc_red_json == app.EXIT_RUNTIME
+        let err_json = std.sys.Stdio.Capture.stdout_text()?
+        assert !err_json.contains("SECRET_JSON")
+        assert !err_json.contains("SECRET_JSIG")
+        assert err_json.contains("\"exit_code\":1")
+
+        // 2. Missing binary returns exit 1 with actionable message and no native fallback
+        let native_called = false
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_missing = app.run_with_live_tools(
+            ["--downloader", "aria2c:/no/such/aria2c", "-o", out_path.clone(), "https://media.example.invalid/m.mp4"],
+            fake_p12_manifest_transport,
+            { _req => {
+                native_called = true
+                app.live.FileDownloadOutcome.Network { message: "must not fall back" }
+            } },
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { .. } => app.ffmpeg.ProcessOutcome.NotFound,
+            } },
+        )
+        assert rc_missing == app.EXIT_RUNTIME
+        assert !native_called
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("executable not found")
+
+        // 3. Unknown downloader name exits 1 with actionable message and zero secret leak
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_unknown = app.run_with_live_tools(
+            ["--downloader", "nonexistent", "https://media.example.invalid/m.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            app.live.offline_process_runner,
+        )
+        assert rc_unknown == app.EXIT_RUNTIME
+        let unk_err = std.sys.Stdio.Capture.stderr_text()?
+        assert unk_err.contains("unknown downloader 'nonexistent'")
+        assert unk_err.contains("aria2c")
+
+        // 4. Max-filesize enforced after external downloader completes
+        let big_out = std.path.join(dir, "big.mp4")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_big = app.run_with_live_tools(
+            ["--downloader", "aria2c", "--max-filesize", "4", "-o", big_out.clone(), "https://media.example.invalid/big.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    let _ = write_ext_part_from_args(req.args, [1, 2, 3, 4, 5, 6, 7, 8])
+                    app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )
+        assert rc_big == app.EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("max-filesize")
+        assert !std.sys.Fs.exists(big_out)?
+
+        // 5. Unsupported forwarded options fail with actionable exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live_tools(
+            ["--downloader", "httpie", "-H", "X-Test: 1", "-o", out_path.clone(), "https://media.example.invalid/h.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            app.live.offline_process_runner,
+        ) == app.EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not support forwarded --header")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live_tools(
+            ["--downloader", "aria2c", "-6", "-o", out_path.clone(), "https://media.example.invalid/v6.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            app.live.offline_process_runner,
+        ) == app.EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("IPv6-only")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live_tools(
+            ["--downloader", "axel", "--proxy", "http://127.0.0.1:8080", "-o", out_path.clone(), "https://media.example.invalid/p.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            app.live.offline_process_runner,
+        ) == app.EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not support --proxy")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live_tools(
+            ["--downloader", "aria2c", "--proxy", "socks5://127.0.0.1:9050", "-o", out_path.clone(), "https://media.example.invalid/s5.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            app.live.offline_process_runner,
+        ) == app.EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not support SOCKS proxies")
+
+        // 6. Protocol selection: http:wget skips https; https:native chooses native; aria2c rejects m3u8/dash
+        let proto_runner_calls: u64 = 0
+        let proto_out = std.path.join(dir, "proto.mp4")
+        let rc_http_only = app.run_with_live_tools(
+            ["--downloader", "http:wget", "-o", proto_out.clone(), "https://media.example.invalid/p.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_ok,
+            { _op => {
+                proto_runner_calls += 1
+                app.ffmpeg.ProcessOutcome.Exited { status: 1, stdout: "", stderr: "unexpected" }
+            } },
+        )
+        assert rc_http_only == app.EXIT_SUCCESS
+        assert proto_runner_calls == 0
+
+        let nat_out = std.path.join(dir, "nat.mp4")
+        let rc_explicit_native = app.run_with_live_tools(
+            ["--downloader", "aria2c", "--downloader", "https:native", "-o", nat_out.clone(), "https://media.example.invalid/p.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_ok,
+            { _op => {
+                proto_runner_calls += 1
+                app.ffmpeg.ProcessOutcome.Exited { status: 1, stdout: "", stderr: "unexpected" }
+            } },
+        )
+        assert rc_explicit_native == app.EXIT_SUCCESS
+        assert proto_runner_calls == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_m3u8 = app.run_with_live_tools(
+            ["--downloader", "aria2c", "-o", std.path.join(dir, "m.ts"), "https://hls.example.invalid/master.m3u8"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            app.live.offline_process_runner,
+        )
+        assert rc_m3u8 == app.EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not support protocol 'm3u8'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_dash = app.run_with_live_tools(
+            ["--downloader", "wget", "-o", std.path.join(dir, "d.mp4"), "https://dash.example.invalid/manifest.mpd"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            app.live.offline_process_runner,
+        )
+        assert rc_dash == app.EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not support protocol 'dash'")
+
+        // Explicit --downloader native permits HLS manifest download
+        let hls_nat_out = std.path.join(dir, "m_nat.ts")
+        let rc_m3u8_nat = app.run_with_live_all(
+            ["--downloader", "native", "-o", hls_nat_out.clone(), "https://hls.example.invalid/master.m3u8"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            { batch =>
+                let outs: Vec<app.fragments.FragmentFetchOutcome> = []
+                let i: u64 = 0
+                while i < batch.requests.len() {
+                    outs.push(app.fragments.FragmentFetchOutcome.Ok {
+                        status: 200,
+                        body: std.bytes.of_str("TSDATA"),
+                        retry_after_ms: Option<u64>.None,
+                    })
+                    i += 1
+                }
+                outs
+            },
+        )
+        assert rc_m3u8_nat == app.EXIT_SUCCESS
+        assert (std.sys.Fs.read_regular_bounded(hls_nat_out, 64)?.to_str() ?? "") == "TSDATA"
+    }
+}
