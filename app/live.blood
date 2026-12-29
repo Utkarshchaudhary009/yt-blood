@@ -7022,7 +7022,7 @@ priv fn enrich_playlist_upload_dates(
     opts: app.options.Options,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
-) -> (Vec<app.playlist.PlaylistEntry>, bool) {
+) -> Vec<app.playlist.PlaylistEntry> fails { app.errors.AppError } {
     let config = app.http.ClientConfig {
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
         max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
@@ -7042,21 +7042,24 @@ priv fn enrich_playlist_upload_dates(
             ci += 1
         }
     }
+    let needing_lookup: u64 = 0
+    let li: u64 = 0
+    while li < entries.len() {
+        let is_candidate = !has_candidates || candidates.contains(li + 1)
+        if is_candidate && entries[li].upload_date.is_none() && is_video_id(entries[li].id) {
+            needing_lookup += 1
+        }
+        li += 1
+    }
+    if needing_lookup > MAX_DATE_ENRICH_ENTRIES {
+        fail app.errors.usage("date filtering requires upload-date lookups for ${needing_lookup} entries (limit ${MAX_DATE_ENRICH_ENTRIES}); narrow the selection with -I/--playlist-items")
+    }
     let out: Vec<app.playlist.PlaylistEntry> = Vec.with_capacity(entries.len())
-    let fetched_count: u64 = 0
-    let capped = false
     let i: u64 = 0
     while i < entries.len() {
         let entry = entries[i].clone()
         let is_candidate = !has_candidates || candidates.contains(i + 1)
         if is_candidate && entry.upload_date.is_none() && is_video_id(entry.id) {
-            if fetched_count >= MAX_DATE_ENRICH_ENTRIES {
-                capped = true
-                out.push(entry)
-                i += 1
-                continue
-            }
-            fetched_count += 1
             let fetched: Option<u64> = try {
                 let (_, root) = fetch_youtube_player_with_raw_net(entry.id, config, net, send)?
                 let video = try {
@@ -7083,7 +7086,7 @@ priv fn enrich_playlist_upload_dates(
         }
         i += 1
     }
-    (out, capped)
+    out
 }
 
 pub fn search_data_to_playlist_flat(data: SearchJsonData) -> PlaylistFlatData {
@@ -7426,11 +7429,7 @@ pub fn fetch_youtube_playlist_with_today(
         }
     }
     if has_date_filter && !opts.flat_playlist {
-        let (enriched, enrich_capped) = enrich_playlist_upload_dates(collected, pl_opts, opts, net, send)
-        collected = enriched
-        if enrich_capped {
-            truncated = true
-        }
+        collected = enrich_playlist_upload_dates(collected, pl_opts, opts, net, send)?
     }
     let total_count = collected.len()
     let selection = try {

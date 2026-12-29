@@ -3524,6 +3524,44 @@ test "Phase 16 channel tabs, search filter/print, max-pages, lazy dates, and med
         assert !saw_old
         assert saw_new
 
+        // >100 candidate entries requiring upload-date lookup fails fast with EXIT_USAGE
+        let many_items = std.bytes.Bytes.new()
+        let mi: u64 = 0
+        while mi < 101 {
+            if mi > 0 {
+                many_items.push_str(",")
+            }
+            let id_suffix = if mi < 10 {
+                "00${mi}"
+            } else if mi < 100 {
+                "0${mi}"
+            } else {
+                "${mi}"
+            }
+            many_items.push_str("{\"playlistVideoRenderer\":{\"videoId\":\"vidDate0${id_suffix}\",\"title\":{\"simpleText\":\"V${mi}\"}}}")
+            mi += 1
+        }
+        let many_items_str = many_items.to_str()?
+        let many_json = "{\"metadata\":{\"playlistMetadataRenderer\":{\"title\":\"Big Date List\",\"androidAppindexingLink\":\"android-app://com.google.android.youtube/http/www.youtube.com/playlist?list=PLbigdt00001\"}},\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"playlistVideoListRenderer\":{\"contents\":[${many_items_str}]}}]}}]}}}}]}}}"
+        let player_called_big = false
+        let rc_big_date = app.run_with_live_tools(
+            ["--dateafter", "20240101", "-O", "%(id)s", "https://www.youtube.com/playlist?list=PLbigdt00001"],
+            { req =>
+                if req.url.contains("/youtubei/v1/player") {
+                    player_called_big = true
+                    return app.http.ExchangeResult.Response { status: 500, headers: [], body: "" }
+                }
+                if req.url.contains("/youtubei/v1/browse") {
+                    return app.http.ExchangeResult.Response { status: 200, headers: [], body: many_json.clone() }
+                }
+                app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+            },
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert rc_big_date == app.EXIT_USAGE
+        assert !player_called_big
+
         let ws = std.test.TempDir.with_prefix("yt-blood-p16-media")?
         defer std.test.TempDir.close_quiet(move ws)
         let out_mp4 = std.path.join(ws.path(), "out.mp4")

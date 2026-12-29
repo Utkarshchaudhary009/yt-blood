@@ -781,7 +781,7 @@ priv fn count_suffix_factor(suffix_raw: str) -> Option<f64> {
     .None
 }
 
-priv fn count_is_decimal_sep(text: str, pos: u64, end_pos: u64, has_suffix: bool) -> bool {
+priv fn count_is_decimal_sep(text: str, pos: u64, end_pos: u64) -> bool {
     let sep = text.byte(pos)
     let digits_after: u64 = 0
     let j = pos + 1
@@ -821,9 +821,6 @@ priv fn count_is_decimal_sep(text: str, pos: u64, end_pos: u64, has_suffix: bool
         }
         k += 1
     }
-    if has_suffix {
-        return true
-    }
     digits_after <= 2
 }
 
@@ -856,15 +853,6 @@ priv fn scan_decimal(text: str, start: u64) -> Option<CountScan> {
     if !saw_digit {
         return .None
     }
-    let j = num_end
-    while j < text.len() {
-        if is_thousands_sep_at(text, j) is .Some(w) {
-            j += w
-        } else {
-            break
-        }
-    }
-    let has_suffix = count_suffix_factor(text[j..].clone()).is_some()
     let decimal_pos: Option<u64> = .None
     let sep_i = start
     let last_sep: Option<u64> = .None
@@ -884,7 +872,7 @@ priv fn scan_decimal(text: str, start: u64) -> Option<CountScan> {
     if saw_dot && saw_comma {
         decimal_pos = last_sep
     } else if last_sep is .Some(lp) {
-        if count_is_decimal_sep(text, lp, num_end, has_suffix) {
+        if count_is_decimal_sep(text, lp, num_end) {
             decimal_pos = .Some(lp)
         }
     }
