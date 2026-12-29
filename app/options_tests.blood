@@ -367,6 +367,39 @@ test "P38 batch update aliases and presets parse into typed options" {
     assert !bad.message.contains("nope")
 }
 
+test "Phase 17 update subcommand and flags parse cleanly" {
+    let defaults = app.options.parse([])?
+    assert !defaults.update
+    assert !defaults.check_update
+    assert defaults.update_channel.is_none()
+    assert defaults.update_version.is_none()
+
+    let sub = app.options.parse(["update", "--check", "--update-channel", "stable", "--update-version", "v0.2.0"])?
+    assert sub.command == .Update
+    assert sub.check_update
+    assert sub.update_channel == .Some("stable")
+    assert sub.update_version == .Some("v0.2.0")
+
+    let global_check = app.options.parse(["-U", "--check-update", "--update-channel=NIGHTLY"])?
+    assert global_check.update
+    assert global_check.check_update
+    assert global_check.update_channel == .Some("nightly")
+
+    let negated = app.options.parse(["--check-update", "--no-check-update"])?
+    assert !negated.check_update
+
+    let check_outside = expect_error(["--check", "https://example.com/v"])
+    assert check_outside.kind == .UnknownOption
+
+    let bad_channel = expect_error(["--update-channel", "canary"])
+    assert bad_channel.kind == .InvalidValue
+    assert !bad_channel.message.contains("canary")
+
+    let bad_version = expect_error(["--update-version", "../secret"])
+    assert bad_version.kind == .InvalidValue
+    assert !bad_version.message.contains("secret")
+}
+
 test "Phase 14 multistream flags parse and negate cleanly" {
     let defaults = app.options.parse([])?
     assert !defaults.allow_multiple_video_streams

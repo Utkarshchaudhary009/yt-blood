@@ -13,16 +13,17 @@ test "P38 library info exposes stable package and automation surface" {
     let info = app.library.info()
     assert info.name == "yt-blood"
     assert info.version == "0.1.0"
-    assert info.commands.len() == 3
+    assert info.commands.len() == 4
     assert info.commands[0] == "capabilities"
     assert info.commands[1] == "download"
     assert info.commands[2] == "transcript"
+    assert info.commands[3] == "update"
     assert info.presets.len() == 5
     assert info.presets.contains("agent")
-    assert !info.self_update
+    assert info.self_update
     let json = std.json.encode(info)
     assert json.contains("\"name\":\"yt-blood\"")
-    assert json.contains("\"self_update\":false")
+    assert json.contains("\"self_update\":true")
 }
 
 test "P38 library plan normalizes args presets and batch inputs" {
@@ -60,7 +61,10 @@ test "P38 library plan reports argument batch and update errors" {
         assert invalid == .Some(.InvalidArguments)
         let update_args: Vec<str> = []
         update_args.push("--update")
-        assert library_error_kind(update_args, []) == .Some(.Update)
+        assert library_error_kind(update_args, []).is_none()
+        let update_cmd: Vec<str> = []
+        update_cmd.push("update")
+        assert library_error_kind(update_cmd, []).is_none()
         let input_args: Vec<str> = []
         input_args.push("https://example.com/v")
         assert library_error_kind(input_args, []).is_none()
@@ -72,6 +76,9 @@ test "P38 library plan reports argument batch and update errors" {
         let batch: Vec<str> = []
         batch.push("https://example.com/v\n")
         assert library_error_kind(update_cli, batch) == .Some(.InvalidArguments)
+        let check_cli: Vec<str> = []
+        check_cli.push("--check-update")
+        assert library_error_kind(check_cli, batch) == .Some(.InvalidArguments)
     }
 }
 

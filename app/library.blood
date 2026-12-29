@@ -39,6 +39,7 @@ pub fn info() -> LibraryInfo {
     commands.push("capabilities")
     commands.push("download")
     commands.push("transcript")
+    commands.push("update")
     LibraryInfo {
         name: PACKAGE_NAME.clone(),
         version: PACKAGE_VERSION.clone(),
@@ -55,8 +56,9 @@ pub fn plan_request(args: Vec<str>, batch_texts: Vec<str>) -> RequestPlan needs 
         e => fail LibraryError { kind: .InvalidArguments, message: e.message.clone() },
     }
     let has_inputs = !opts.targets.is_empty() || !opts.batch_files.is_empty() || !batch_texts.is_empty()
+    let update_requested = opts.command == .Update || opts.update || opts.check_update
     try {
-        app.update.check_self_update(app.update.UpdateRequest { requested: opts.update, has_inputs })?
+        app.update.check_self_update(app.update.UpdateRequest { requested: update_requested, has_inputs })?
     } catch {
         e => fail LibraryError {
             kind: if e.kind == .UnexpectedInputs { .InvalidArguments } else { .Update },

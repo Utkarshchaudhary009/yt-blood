@@ -61,6 +61,7 @@ pub fn option_takes_value(name: str) -> bool {
         || name == "--search-sort" || name == "--search-type"
         || name == "--search-date" || name == "--search-duration"
         || name == "--video-crf" || name == "--video-preset"
+        || name == "--update-channel" || name == "--update-version"
         || name == "-a" || name == "--batch-file"
 }
 
@@ -175,6 +176,9 @@ pub fn expand_presets(args: [str]) -> Vec<str> fails { CompatError } {
                 explicit_search = true
                 command_slot_open = false
             } else if token == "capabilities" {
+                explicit_capabilities = true
+                command_slot_open = false
+            } else if token == "update" {
                 explicit_capabilities = true
                 command_slot_open = false
             } else {
