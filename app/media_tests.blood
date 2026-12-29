@@ -764,3 +764,81 @@ test "Phase 14 multistream merge plans emit multiple inputs and validated maps" 
         assert multi_exec.bytes_written == 3
     }
 }
+
+test "Phase 16 recode crf and preset validation and shell-free argv" {
+    assert app.media.is_valid_video_preset("ultrafast")
+    assert app.media.is_valid_video_preset("Medium")
+    assert app.media.is_valid_video_preset("veryslow")
+    assert !app.media.is_valid_video_preset("fast; rm -rf /")
+    assert !app.media.is_valid_video_preset("")
+
+    let plan = app.media.plan_recode_with_options(
+        "/in/src.webm",
+        "/out/dst.mp4",
+        .H264,
+        .Aac,
+        app.media.RecodeOptions { crf: .Some(20), preset: .Some("SLOW") },
+    )?
+    assert plan.args == [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/in/src.webm",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "20",
+        "-preset",
+        "slow",
+        "-c:a",
+        "aac",
+        "/out/dst.mp4.yt-blood.work/output.mp4",
+    ]
+
+    let bad_crf: std.Result<app.media.MediaPlan, app.media.MediaError> = try {
+        .Ok {
+            value: app.media.plan_recode_with_options(
+                "/in/src.webm",
+                "/out/dst.mp4",
+                .H264,
+                .Aac,
+                app.media.RecodeOptions { crf: .Some(52), preset: .None },
+            )?,
+        }
+    } catch {
+        e => .Err { error: e },
+    }
+    assert bad_crf is .Err { .. }
+
+    let bad_preset: std.Result<app.media.MediaPlan, app.media.MediaError> = try {
+        .Ok {
+            value: app.media.plan_recode_with_options(
+                "/in/src.webm",
+                "/out/dst.mp4",
+                .H264,
+                .Aac,
+                app.media.RecodeOptions { crf: .None, preset: .Some("fast;id") },
+            )?,
+        }
+    } catch {
+        e => .Err { error: e },
+    }
+    assert bad_preset is .Err { .. }
+
+    let copy_crf: std.Result<app.media.MediaPlan, app.media.MediaError> = try {
+        .Ok {
+            value: app.media.plan_recode_with_options(
+                "/in/src.mp4",
+                "/out/dst.mp4",
+                .Copy,
+                .Copy,
+                app.media.RecodeOptions { crf: .Some(23), preset: .None },
+            )?,
+        }
+    } catch {
+        e => .Err { error: e },
+    }
+    assert copy_crf is .Err { .. }
+}

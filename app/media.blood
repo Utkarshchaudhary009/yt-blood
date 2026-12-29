@@ -50,6 +50,12 @@ pub struct MediaOptions {
 }
 
 @derive(Eq, Show)
+pub struct RecodeOptions {
+    pub crf: Option<u64> = .None
+    pub preset: Option<str> = .None
+}
+
+@derive(Eq, Show)
 pub struct MediaPlan {
     pub operation: MediaOperation
     pub inputs: Vec<str>
@@ -59,6 +65,7 @@ pub struct MediaPlan {
     pub concat_list_path: Option<str> = .None
     pub concat_list_content: Option<str> = .None
     pub stream_maps: Vec<str> = []
+    pub recode_options: Option<RecodeOptions> = .None
     pub args: Vec<str>
 }
 
@@ -75,6 +82,50 @@ pub const MAX_MERGE_INPUTS: u64 = 64
 pub const MAX_CONCAT_INPUTS: u64 = 256
 pub const AUDIO_BITRATE_MIN_KBPS: u64 = 8
 pub const AUDIO_BITRATE_MAX_KBPS: u64 = 512
+pub const VIDEO_CRF_MAX: u64 = 51
+
+pub fn is_valid_video_preset(preset: str) -> bool {
+    let lower = ascii_lower(preset)
+    lower == "ultrafast"
+        || lower == "superfast"
+        || lower == "veryfast"
+        || lower == "faster"
+        || lower == "fast"
+        || lower == "medium"
+        || lower == "slow"
+        || lower == "slower"
+        || lower == "veryslow"
+        || lower == "placebo"
+}
+
+priv fn validate_recode_options(
+    video_codec: VideoCodec,
+    recode_options: Option<RecodeOptions>,
+) fails { MediaError } {
+    let opts = match recode_options {
+        .Some(v) => v,
+        .None => return,
+    }
+    if opts.crf is .Some(crf) {
+        if video_codec == .Copy {
+            fail media_error(.InvalidPlan, "--video-crf cannot be combined with video copy")
+        }
+        if crf > VIDEO_CRF_MAX {
+            fail media_error(.InvalidPlan, "--video-crf must be between 0 and ${VIDEO_CRF_MAX}")
+        }
+    }
+    if opts.preset is .Some(preset) {
+        if video_codec == .Copy {
+            fail media_error(.InvalidPlan, "--video-preset cannot be combined with video copy")
+        }
+        if !is_valid_video_preset(preset) {
+            fail media_error(
+                .InvalidPlan,
+                "--video-preset must be one of: ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow, placebo",
+            )
+        }
+    }
+}
 
 pub fn default_options() -> MediaOptions {
     MediaOptions {
@@ -308,6 +359,7 @@ priv fn build_args(
     temp_path: str,
     list_path: Option<str>,
     stream_maps: [str],
+    recode_options: Option<RecodeOptions>,
 ) -> Vec<str> fails { app.ffmpeg.FfmpegError } {
     let args = app.ffmpeg.argv_new()
     app.ffmpeg.argv_flag(mut args, "-hide_banner")?
@@ -353,6 +405,14 @@ priv fn build_args(
         .Recode { video_codec, audio_codec } => {
             app.ffmpeg.argv_input(mut args, inputs[0])?
             app.ffmpeg.argv_kv(mut args, "-c:v", video_encoder(video_codec))?
+            if recode_options is .Some(ro) {
+                if ro.crf is .Some(crf) {
+                    app.ffmpeg.argv_kv(mut args, "-crf", "${crf}")?
+                }
+                if ro.preset is .Some(preset) {
+                    app.ffmpeg.argv_kv(mut args, "-preset", ascii_lower(preset))?
+                }
+            }
             app.ffmpeg.argv_kv(mut args, "-c:a", audio_encoder(audio_codec))?
         },
         .ExtractAudio { audio_codec, bitrate_kbps } => {
@@ -374,6 +434,7 @@ priv fn build_plan_with_content(
     output_path: str,
     list_content: Option<str>,
     stream_maps: [str],
+    recode_options: Option<RecodeOptions>,
 ) -> MediaPlan fails { MediaError } {
     let safe_output = validate_plan_path(output_path, "output")?
     let safe_inputs: Vec<str> = Vec.with_capacity(input_paths.len())
@@ -381,6 +442,16 @@ priv fn build_plan_with_content(
         safe_inputs.push(validate_plan_path(input, "input")?)
     }
     validate_operation_inputs(operation, safe_inputs, stream_maps)?
+    match operation {
+        .Recode { video_codec, .. } => validate_recode_options(video_codec, recode_options)?,
+        _ => {
+            if recode_options is .Some(ro) {
+                if ro.crf.is_some() || ro.preset.is_some() {
+                    fail media_error(.InvalidPlan, "--video-crf/--video-preset only apply to recode operations")
+                }
+            }
+        },
+    }
     let safe_maps: Vec<str> = Vec.with_capacity(stream_maps.len())
     for m in stream_maps {
         safe_maps.push(m.clone())
@@ -423,7 +494,7 @@ priv fn build_plan_with_content(
         _ => .None,
     }
     let args = try {
-        build_args(operation, safe_inputs, temp_path, list_path, safe_maps)?
+        build_args(operation, safe_inputs, temp_path, list_path, safe_maps, recode_options)?
     } catch {
         e => fail map_ffmpeg_error(e),
     }
@@ -436,6 +507,7 @@ priv fn build_plan_with_content(
         concat_list_path: list_path.clone(),
         concat_list_content: list_content.clone(),
         stream_maps: safe_maps,
+        recode_options: recode_options.clone(),
         args,
     }
 }
@@ -458,7 +530,7 @@ pub fn build_plan(
         .Concat => .Some(resolve_concat_list_content(input_paths)?),
         _ => .None,
     }
-    build_plan_with_content(operation, input_paths, output_path, content, [])?
+    build_plan_with_content(operation, input_paths, output_path, content, [], .None)?
 }
 
 pub fn plan_merge(
@@ -466,7 +538,7 @@ pub fn plan_merge(
     audio_path: str,
     output_path: str,
 ) -> MediaPlan fails { MediaError } {
-    build_plan_with_content(.Merge, [video_path.clone(), audio_path.clone()], output_path, .None, [])?
+    build_plan_with_content(.Merge, [video_path.clone(), audio_path.clone()], output_path, .None, [], .None)?
 }
 
 pub fn plan_merge_multi(
@@ -474,7 +546,7 @@ pub fn plan_merge_multi(
     stream_maps: [str],
     output_path: str,
 ) -> MediaPlan fails { MediaError } {
-    build_plan_with_content(.Merge, input_paths, output_path, .None, stream_maps)?
+    build_plan_with_content(.Merge, input_paths, output_path, .None, stream_maps, .None)?
 }
 
 pub fn plan_concat(
@@ -485,7 +557,7 @@ pub fn plan_concat(
 }
 
 pub fn plan_remux(input_path: str, output_path: str) -> MediaPlan fails { MediaError } {
-    build_plan_with_content(.Remux, [input_path.clone()], output_path, .None, [])?
+    build_plan_with_content(.Remux, [input_path.clone()], output_path, .None, [], .None)?
 }
 
 pub fn plan_recode(
@@ -500,6 +572,24 @@ pub fn plan_recode(
         output_path,
         .None,
         [],
+        .None,
+    )?
+}
+
+pub fn plan_recode_with_options(
+    input_path: str,
+    output_path: str,
+    video_codec: VideoCodec,
+    audio_codec: AudioCodec,
+    recode_options: RecodeOptions,
+) -> MediaPlan fails { MediaError } {
+    build_plan_with_content(
+        .Recode { video_codec, audio_codec },
+        [input_path.clone()],
+        output_path,
+        .None,
+        [],
+        .Some(recode_options.clone()),
     )?
 }
 
@@ -515,6 +605,7 @@ pub fn plan_extract_audio(
         output_path,
         .None,
         [],
+        .None,
     )?
 }
 
@@ -685,8 +776,8 @@ pub fn execute_plan(
         .Concat => .Some(resolve_concat_list_content(plan.inputs)?),
         _ => .None,
     }
-    let requested = build_plan_with_content(plan.operation, plan.inputs, plan.output_path, content, plan.stream_maps)?
+    let requested = build_plan_with_content(plan.operation, plan.inputs, plan.output_path, content, plan.stream_maps, plan.recode_options)?
     let final_path = choose_final_path(requested.output_path, options)?
-    let effective = build_plan_with_content(plan.operation, plan.inputs, final_path, content, plan.stream_maps)?
+    let effective = build_plan_with_content(plan.operation, plan.inputs, final_path, content, plan.stream_maps, plan.recode_options)?
     execute_effective(effective, runner_options, runner)?
 }

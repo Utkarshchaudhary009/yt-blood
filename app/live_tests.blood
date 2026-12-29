@@ -1113,35 +1113,35 @@ test "Phase 5 review fixes: reject date filters and non-videos tabs, inspect pla
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let db = app.run_with_live_tools(
-            ["--datebefore", "20240101", pl_url.clone()],
+            ["--flat-playlist", "--datebefore", "20240101", pl_url.clone()],
             fake_no_network_playlist,
             fake_file_download_fail,
             fake_ffmpeg_writer,
         )
         assert db == app.EXIT_USAGE
 
-        // Non-/videos channel tabs fail cleanly instead of serving UU uploads
+        // Unsupported channel tabs fail cleanly instead of serving UU uploads
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        let shorts = app.run_with_live_tools(
-            ["--flat-playlist", "https://www.youtube.com/@jawed/shorts"],
+        let about = app.run_with_live_tools(
+            ["--flat-playlist", "https://www.youtube.com/@jawed/about"],
             fake_no_network_playlist,
             fake_file_download_fail,
             fake_ffmpeg_writer,
         )
-        assert shorts == app.EXIT_USAGE
-        assert (std.sys.Stdio.Capture.stderr_text()?).contains("/shorts")
+        assert about == app.EXIT_USAGE
+        assert !(std.sys.Stdio.Capture.stderr_text()?).is_empty()
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        let ch_pl = app.run_with_live_tools(
-            ["--flat-playlist", "https://www.youtube.com/channel/UC4QobU6STFB0P71PMvOGN5A/playlists"],
+        let community = app.run_with_live_tools(
+            ["--flat-playlist", "https://www.youtube.com/channel/UC4QobU6STFB0P71PMvOGN5A/community"],
             fake_no_network_playlist,
             fake_file_download_fail,
             fake_ffmpeg_writer,
         )
-        assert ch_pl == app.EXIT_USAGE
-        assert (std.sys.Stdio.Capture.stderr_text()?).contains("/playlists")
+        assert community == app.EXIT_USAGE
+        assert !(std.sys.Stdio.Capture.stderr_text()?).is_empty()
 
         // --list-formats / --list-subs rejected on playlist without downloading
         std.sys.Stdio.Capture.clear_stdout()
@@ -1205,7 +1205,7 @@ test "Phase 5 review fixes: reject date filters and non-videos tabs, inspect pla
         assert fdj_env.command == "playlist"
         assert !fdj_env.data.truncated
 
-        // --flat-playlist -O is rejected
+        // --flat-playlist -O succeeds (Phase 16)
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let fpr = app.run_with_live_tools(
@@ -1214,7 +1214,8 @@ test "Phase 5 review fixes: reject date filters and non-videos tabs, inspect pla
             fake_file_download_fail,
             fake_ffmpeg_writer,
         )
-        assert fpr == app.EXIT_USAGE
+        assert fpr == app.EXIT_SUCCESS
+        assert !(std.sys.Stdio.Capture.stdout_text()?).is_empty()
 
         // Pagination cap sets truncated = true in JSON and annotates human output
         std.sys.Stdio.Capture.clear_stdout()
@@ -2009,10 +2010,11 @@ test "Phase 7 retry resume, format/client fallback, parallel pair, batch flat-pl
         assert bp_env.data.succeeded == 3
         assert bp_env.data.failed == 0
 
-        // Conflict with -O/--print in batch mode stays EXIT_USAGE
+        // -O/--print with --flat-playlist in batch mode succeeds (Phase 16)
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        assert app.run_with_live_tools(["--flat-playlist", "-a", batch_file, "-O", "%(id)s"], fake_p7_flat_playlist_batch, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
+        assert app.run_with_live_tools(["--flat-playlist", "-a", batch_file, "-O", "%(id)s"], fake_p7_flat_playlist_batch, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_SUCCESS
+        assert (std.sys.Stdio.Capture.stdout_text()?).contains("M7lc1UVf-VE")
 
         // 7. Exact final extension works cleanly for -x, --remux-video, and --recode-video
         let exact_mp3 = std.path.join(ws.path(), "out.mp3")
@@ -2068,10 +2070,10 @@ test "Phase 7 retry resume, format/client fallback, parallel pair, batch flat-pl
         assert std.sys.Fs.exists("${noext}.mp4")?
         assert !std.sys.Fs.exists(noext)?
 
-        // --flat-playlist rejects ytsearch: in batch mode as usage error
+        // --flat-playlist accepts ytsearch: in multi-target mode (Phase 16)
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        assert app.run_with_live_tools(["--flat-playlist", "ytsearch2:music", "M7lc1UVf-VE"], fake_p7_flat_playlist_batch, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
+        assert app.run_with_live_tools(["--flat-playlist", "ytsearch2:music", "M7lc1UVf-VE"], fake_p7_flat_playlist_batch, fake_resume_download, fake_ffmpeg_writer) != app.EXIT_USAGE
     }
 }
 
@@ -3252,5 +3254,341 @@ test "Phase 14 -F --json expands fields, regex filter simulates, and --audio-mul
         assert e_inputs == 3
         assert em0 && em1 && em2 && emeta
         assert std.sys.Fs.exists(out_embed)?
+    }
+}
+
+priv fn fake_p16_channel_tabs_and_search(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    let body = req.body ?? ""
+    if req.url == app.live.YOUTUBE_RESOLVE_URL {
+        if body.contains("/shorts") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"endpoint":{"browseEndpoint":{"browseId":"UCuAXFkgsw1L7xaCfnd5JJOw","params":"EgZzaG9ydHM="}}}"#,
+            }
+        }
+        if body.contains("/playlists") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"endpoint":{"browseEndpoint":{"browseId":"UCuAXFkgsw1L7xaCfnd5JJOw"}}}"#,
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"endpoint":{"browseEndpoint":{"browseId":"UCuAXFkgsw1L7xaCfnd5JJOw","params":"EghmZWF0dXJlZA=="}}}"#,
+        }
+    }
+    if req.url == app.live.YOUTUBE_BROWSE_URL {
+        if body.contains("\"params\":\"EgZzaG9ydHM=\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"metadata":{"channelMetadataRenderer":{"externalId":"UCuAXFkgsw1L7xaCfnd5JJOw","title":"Rick Astley"}},"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"title":"Shorts","selected":true,"content":{"richGridRenderer":{"contents":[{"richItemRenderer":{"content":{"shortsLockupViewModel":{"entityId":"shorts-shelf-item-sh0rtVid001","overlayMetadata":{"primaryText":{"content":"Short One"},"secondRow":{"metadataParts":[{"text":{"content":"20K views"}}]}}}}}}]}}}}]}}}"#,
+            }
+        }
+        if body.contains("\"params\":\"EglwbGF5bGlzdHM=\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"metadata":{"channelMetadataRenderer":{"externalId":"UCuAXFkgsw1L7xaCfnd5JJOw","title":"Rick Astley"}},"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"title":"Playlists","selected":true,"content":{"sectionListRenderer":{"contents":[{"lockupViewModel":{"contentId":"PLrickList01","contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST","metadata":{"lockupMetadataViewModel":{"title":{"content":"Best Hits"}}}}}]}}}}]}}}"#,
+            }
+        }
+        if body.contains("\"browseId\":\"VLPLdates00001\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"metadata":{"playlistMetadataRenderer":{"title":"Date Filter List","androidAppindexingLink":"android-app://com.google.android.youtube/http/www.youtube.com/playlist?list=PLdates00001"}},"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"playlistVideoListRenderer":{"contents":[{"playlistVideoRenderer":{"videoId":"oldVid00001","title":{"simpleText":"Old Video"}}},{"playlistVideoRenderer":{"videoId":"newVid00001","title":{"simpleText":"New Video"}}}]}}]}}]}}}}]}}}"#,
+            }
+        }
+        if body.contains("\"browseId\":\"VLPLpages00001\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"metadata":{"playlistMetadataRenderer":{"title":"Paged List","androidAppindexingLink":"android-app://com.google.android.youtube/http/www.youtube.com/playlist?list=PLpages00001"}},"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"playlistVideoListRenderer":{"contents":[{"playlistVideoRenderer":{"videoId":"pg1Vid00001","title":{"simpleText":"Page One"}}},{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"tok_page_2"}}}}]}}]}}]}}}}]}}}"#,
+            }
+        }
+        if body.contains("\"continuation\":\"tok_page_2\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[{"playlistVideoRenderer":{"videoId":"pg2Vid00001","title":{"simpleText":"Page Two"}}}]}}]}"#,
+            }
+        }
+        // Channel root browse fallback for /playlists without params in resolve_url
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"metadata":{"channelMetadataRenderer":{"externalId":"UCuAXFkgsw1L7xaCfnd5JJOw","title":"Rick Astley"}},"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"title":"Playlists","endpoint":{"browseEndpoint":{"params":"EglwbGF5bGlzdHM="},"commandMetadata":{"webCommandMetadata":{"url":"/@RickAstleyYT/playlists"}}}}}]}}}"#,
+        }
+    }
+    if req.url == app.live.YOUTUBE_PLAYER_URL {
+        if body.contains("oldVid00001") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"oldVid00001","title":"Old Video","lengthSeconds":"10"},"microformat":{"playerMicroformatRenderer":{"uploadDate":"2020-01-15"}},"streamingData":{"formats":[{"itag":18,"url":"https://rr1.googlevideo.com/videoplayback?itag=18","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","qualityLabel":"360p","contentLength":"10"}]}}"#,
+            }
+        }
+        if body.contains("newVid00001") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"newVid00001","title":"New Video","lengthSeconds":"10"},"microformat":{"playerMicroformatRenderer":{"uploadDate":"2025-05-01"}},"streamingData":{"formats":[{"itag":18,"url":"https://rr1.googlevideo.com/videoplayback?itag=18","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","qualityLabel":"360p","contentLength":"10"}]}}"#,
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Recode Test","lengthSeconds":"10"},"streamingData":{"formats":[{"itag":18,"url":"https://rr1.googlevideo.com/videoplayback?itag=18","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","qualityLabel":"360p","contentLength":"10"}]}}"#,
+        }
+    }
+    if req.url == app.live.YOUTUBE_SEARCH_URL {
+        let label = if body.contains("\"params\":\"CAM=\"") { "ByViews" } else { "Default" }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"jNQXAC9IVRw\",\"title\":{\"runs\":[{\"text\":\"${label} Me at the zoo\"}]}}}]}}]}}}}}",
+        }
+    }
+    app.http.ExchangeResult.Network { message: "unexpected url ${req.url}" }
+}
+
+test "Phase 16 channel tabs, search filter/print, max-pages, lazy dates, and media flags" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        assert app.live.epoch_secs_to_yyyymmdd(0) == 19700101
+        assert app.live.epoch_secs_to_yyyymmdd(1709164800) == 20240229
+        assert app.live.epoch_secs_to_yyyymmdd(1798502400) == 20261229
+
+        let ep = app.live.resolve_channel_endpoint_from_resolve_url_json(
+            r#"{"endpoint":{"browseEndpoint":{"browseId":"UCuAXFkgsw1L7xaCfnd5JJOw","params":"EgZzaG9ydHM="}}}"#,
+        )
+        assert ep == .Some(("UCuAXFkgsw1L7xaCfnd5JJOw", .Some("EgZzaG9ydHM=")))
+        assert app.live.resolve_channel_endpoint_from_resolve_url_json("bad").is_none()
+
+        // /shorts directly via resolve_url browseEndpoint params
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_sh = app.run_with_live_tools(
+            ["--flat-playlist", "--json", "https://www.youtube.com/@RickAstleyYT/shorts"],
+            fake_p16_channel_tabs_and_search,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert rc_sh == app.EXIT_SUCCESS
+        let sh_out = std.sys.Stdio.Capture.stdout_text()?
+        assert sh_out.contains("sh0rtVid001")
+        assert sh_out.contains("Short One")
+
+        // /playlists via root browse tab discovery fallback (when resolve_url omits params)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_pl = app.run_with_live_tools(
+            ["--flat-playlist", "--json", "https://www.youtube.com/@RickAstleyYT/playlists"],
+            fake_p16_channel_tabs_and_search,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert rc_pl == app.EXIT_SUCCESS
+        let pl_out = std.sys.Stdio.Capture.stdout_text()?
+        assert pl_out.contains("PLrickList01")
+        assert pl_out.contains("https://www.youtube.com/playlist?list=PLrickList01")
+
+        // --flat-playlist + -O + ytsearch:
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_print = app.run_with_live_tools(
+            ["--flat-playlist", "--search-sort", "views", "-O", "%(playlist_index)s | %(id)s | %(title)s", "ytsearch3:me at the zoo"],
+            fake_p16_channel_tabs_and_search,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert rc_print == app.EXIT_SUCCESS
+        let print_out = std.sys.Stdio.Capture.stdout_text()?
+        assert print_out.contains("1 | jNQXAC9IVRw | ByViews Me at the zoo")
+
+        // --max-pages bounds & truncation
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live_tools(
+            ["--max-pages", "0", "--flat-playlist", "https://www.youtube.com/playlist?list=PLpages00001"],
+            fake_p16_channel_tabs_and_search,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        ) == app.EXIT_USAGE
+        assert app.run_with_live_tools(
+            ["--max-pages", "101", "--flat-playlist", "https://www.youtube.com/playlist?list=PLpages00001"],
+            fake_p16_channel_tabs_and_search,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        ) == app.EXIT_USAGE
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_mp1 = app.run_with_live_tools(
+            ["--max-pages", "1", "--flat-playlist", "--json", "https://www.youtube.com/playlist?list=PLpages00001"],
+            fake_p16_channel_tabs_and_search,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert rc_mp1 == app.EXIT_SUCCESS
+        let mp1_out = std.sys.Stdio.Capture.stdout_text()?
+        assert mp1_out.contains("pg1Vid00001")
+        assert !mp1_out.contains("pg2Vid00001")
+        assert mp1_out.contains("\"truncated\":true")
+
+        // Non-flat lazy --dateafter filtering
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_date = app.run_with_live_tools(
+            ["--dateafter", "20240101", "-O", "%(id)s", "https://www.youtube.com/playlist?list=PLdates00001"],
+            fake_p16_channel_tabs_and_search,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert rc_date == app.EXIT_SUCCESS
+        let date_out = std.sys.Stdio.Capture.stdout_text()?
+        assert !date_out.contains("oldVid00001")
+        assert date_out.contains("newVid00001")
+
+        // Invalid date syntax fails fast with EXIT_USAGE without network
+        let rc_bad_date = app.run_with_live_tools(
+            ["--dateafter", "not-a-date", "https://www.youtube.com/playlist?list=PLdates00001"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert rc_bad_date == app.EXIT_USAGE
+
+        // Media flags validation & ffmpeg argv wiring
+        assert app.run_with_live_tools(
+            ["--video-crf", "52", "dQw4w9WgXcQ"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        ) == app.EXIT_USAGE
+        assert app.run_with_live_tools(
+            ["--video-preset", "fast;rm", "dQw4w9WgXcQ"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        ) == app.EXIT_USAGE
+        assert app.run_with_live_tools(
+            ["--video-crf", "22", "dQw4w9WgXcQ"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        ) == app.EXIT_USAGE
+        assert app.run_with_live_tools(
+            ["--remux-video", "mp4", "--video-preset", "fast", "dQw4w9WgXcQ"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        ) == app.EXIT_USAGE
+        assert app.run_with_live_tools(
+            ["--extract-audio", "--video-crf", "20", "dQw4w9WgXcQ"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        ) == app.EXIT_USAGE
+
+        // -I candidate window bounds lazy upload-date enrichment and early-stop paging
+        let player_ids_seen: Vec<str> = []
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_date_i = app.run_with_live_tools(
+            ["-I", "2", "--dateafter", "20240101", "-O", "%(id)s", "https://www.youtube.com/playlist?list=PLdates00001"],
+            { req =>
+                if req.url.contains("/youtubei/v1/player") {
+                    let b = req.body ?? ""
+                    if b.contains("oldVid00001") {
+                        player_ids_seen.push("oldVid00001")
+                    }
+                    if b.contains("newVid00001") {
+                        player_ids_seen.push("newVid00001")
+                    }
+                }
+                fake_p16_channel_tabs_and_search(req)
+            },
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert rc_date_i == app.EXIT_SUCCESS
+        let saw_old = false
+        let saw_new = false
+        let pi: u64 = 0
+        while pi < player_ids_seen.len() {
+            if player_ids_seen[pi] == "oldVid00001" { saw_old = true }
+            if player_ids_seen[pi] == "newVid00001" { saw_new = true }
+            pi += 1
+        }
+        assert !saw_old
+        assert saw_new
+
+        // >100 candidate entries requiring upload-date lookup fails fast with EXIT_USAGE
+        let many_items = std.bytes.Bytes.new()
+        let mi: u64 = 0
+        while mi < 101 {
+            if mi > 0 {
+                many_items.push_str(",")
+            }
+            let id_suffix = if mi < 10 {
+                "00${mi}"
+            } else if mi < 100 {
+                "0${mi}"
+            } else {
+                "${mi}"
+            }
+            many_items.push_str("{\"playlistVideoRenderer\":{\"videoId\":\"vidDate0${id_suffix}\",\"title\":{\"simpleText\":\"V${mi}\"}}}")
+            mi += 1
+        }
+        let many_items_str = many_items.to_str()?
+        let many_json = "{\"metadata\":{\"playlistMetadataRenderer\":{\"title\":\"Big Date List\",\"androidAppindexingLink\":\"android-app://com.google.android.youtube/http/www.youtube.com/playlist?list=PLbigdt00001\"}},\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"playlistVideoListRenderer\":{\"contents\":[${many_items_str}]}}]}}]}}}}]}}}"
+        let player_called_big = false
+        let rc_big_date = app.run_with_live_tools(
+            ["--dateafter", "20240101", "-O", "%(id)s", "https://www.youtube.com/playlist?list=PLbigdt00001"],
+            { req =>
+                if req.url.contains("/youtubei/v1/player") {
+                    player_called_big = true
+                    return app.http.ExchangeResult.Response { status: 500, headers: [], body: "" }
+                }
+                if req.url.contains("/youtubei/v1/browse") {
+                    return app.http.ExchangeResult.Response { status: 200, headers: [], body: many_json.clone() }
+                }
+                app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+            },
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert rc_big_date == app.EXIT_USAGE
+        assert !player_called_big
+
+        let ws = std.test.TempDir.with_prefix("yt-blood-p16-media")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let out_mp4 = std.path.join(ws.path(), "out.mp4")
+        let recode_args: Vec<str> = []
+        let rc_recode = app.run_with_live_tools(
+            ["--recode-video", "mp4", "--video-crf", "22", "--video-preset", "veryfast", "-f", "18", "-o", out_mp4.clone(), "dQw4w9WgXcQ"],
+            fake_p16_channel_tabs_and_search,
+            fake_file_download_ok,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    recode_args = req.args.clone()
+                    let temp = req.args[req.args.len() - 1].clone()
+                    let _ = std.sys.Fs.write(temp, std.bytes.of_str("MP4RECODE")) ?? ()
+                    app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )
+        assert rc_recode == app.EXIT_SUCCESS
+        let saw_crf = false
+        let saw_preset = false
+        let ri: u64 = 0
+        while ri + 1 < recode_args.len() {
+            if recode_args[ri] == "-crf" && recode_args[ri + 1] == "22" { saw_crf = true }
+            if recode_args[ri] == "-preset" && recode_args[ri + 1] == "veryfast" { saw_preset = true }
+            ri += 1
+        }
+        assert saw_crf && saw_preset
     }
 }

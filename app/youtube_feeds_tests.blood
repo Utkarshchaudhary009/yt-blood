@@ -366,3 +366,129 @@ test "alternate renderers preserve metadata and choose first continuation" {
         assert classic.thumbnails[0].url == "https://i.ytimg.example.test/classicvid1.jpg"
     }
 }
+
+test "Phase 16 shortsLockupViewModel, gridPlaylistRenderer, localized counts, tab params, and search sp" {
+    let channel_json = r#"{
+        "metadata":{"channelMetadataRenderer":{"externalId":"UCuAXFkgsw1L7xaCfnd5JJOw","title":"Rick Astley"}},
+        "contents":{"twoColumnBrowseResultsRenderer":{"tabs":[
+            {"tabRenderer":{"title":"Home","endpoint":{"browseEndpoint":{"params":"EghmZWF0dXJlZA=="},"commandMetadata":{"webCommandMetadata":{"url":"/@RickAstleyYT/featured"}}}}},
+            {"tabRenderer":{"title":"Shorts","endpoint":{"browseEndpoint":{"params":"EgZzaG9ydHM="},"commandMetadata":{"webCommandMetadata":{"url":"/@RickAstleyYT/shorts"}}}}},
+            {"tabRenderer":{"title":"Live","endpoint":{"browseEndpoint":{"params":"EgdzdHJlYW1z"},"commandMetadata":{"webCommandMetadata":{"url":"/@RickAstleyYT/streams"}}}}},
+            {"tabRenderer":{"title":"Playlists","endpoint":{"browseEndpoint":{"params":"EglwbGF5bGlzdHM="},"commandMetadata":{"webCommandMetadata":{"url":"/@RickAstleyYT/playlists"}}}}},
+            {"tabRenderer":{"title":"Shorts","selected":true,"content":{"richGridRenderer":{"contents":[
+                {"richItemRenderer":{"content":{"shortsLockupViewModel":{
+                    "entityId":"shorts-shelf-item-685V77JiHCg",
+                    "overlayMetadata":{"primaryText":{"content":"Holiday Short"},"secondRow":{"metadataParts":[{"text":{"content":"20K views"}}]}},
+                    "onTap":{"innertubeCommand":{"reelWatchEndpoint":{"videoId":"685V77JiHCg","thumbnail":{"thumbnails":[{"url":"https://i.ytimg.example.test/s1.jpg"}]}}}},
+                    "thumbnailViewModel":{"thumbnailViewModel":{"image":{"sources":[{"url":"https://i.ytimg.example.test/s1-vm.jpg"}]}}}
+                }}}},
+                {"richItemRenderer":{"content":{"shortsLockupViewModel":{
+                    "entityId":"shorts-shelf-item-abcdefghijk",
+                    "overlayMetadata":{"primaryText":{"content":"Euro Count Short"},"secondaryText":{"content":"1,5 Mio. Aufrufe"}}
+                }}}},
+                {"richItemRenderer":{"content":{"gridPlaylistRenderer":{
+                    "playlistId":"PLgrid0001",
+                    "title":{"simpleText":"Grid Hits"},
+                    "videoCountText":{"simpleText":"12,3 Tsd. videos"},
+                    "viewCountText":{"simpleText":"2,4 Mrd. views"},
+                    "thumbnails":[{"thumbnails":[{"url":"https://i.ytimg.example.test/gp1.jpg"}]}]
+                }}}},
+                {"richItemRenderer":{"content":{"videoRenderer":{
+                    "videoId":"spaced00001",
+                    "title":{"simpleText":"Spaced Count"},
+                    "viewCountText":{"simpleText":"1 234 567 views"}
+                }}}},
+                {"richItemRenderer":{"content":{"videoRenderer":{
+                    "videoId":"nbsp0000001",
+                    "title":{"simpleText":"NBSP Count"},
+                    "viewCountText":{"simpleText":"1\u00A0234\u00A0567 views"}
+                }}}},
+                {"richItemRenderer":{"content":{"videoRenderer":{
+                    "videoId":"comma000001",
+                    "title":{"simpleText":"Comma Decimal"},
+                    "viewCountText":{"simpleText":"1,2M views"}
+                }}}},
+                {"richItemRenderer":{"content":{"videoRenderer":{
+                    "videoId":"dots0000001",
+                    "title":{"simpleText":"Multi Dot"},
+                    "viewCountText":{"simpleText":"1.234.567 views"}
+                }}}},
+                {"richItemRenderer":{"content":{"videoRenderer":{
+                    "videoId":"dotk0000001",
+                    "title":{"simpleText":"Grouped Dot K"},
+                    "viewCountText":{"simpleText":"1.234.567K views"}
+                }}}},
+                {"richItemRenderer":{"content":{"videoRenderer":{
+                    "videoId":"commak00001",
+                    "title":{"simpleText":"Grouped Comma K"},
+                    "viewCountText":{"simpleText":"1,234,567K views"}
+                }}}},
+                {"richItemRenderer":{"content":{"videoRenderer":{
+                    "videoId":"gcomma10001",
+                    "title":{"simpleText":"Single Group Comma K"},
+                    "viewCountText":{"simpleText":"1,234K views"}
+                }}}},
+                {"richItemRenderer":{"content":{"videoRenderer":{
+                    "videoId":"gcomma20001",
+                    "title":{"simpleText":"Two Digit Group Comma K"},
+                    "viewCountText":{"simpleText":"12,345K views"}
+                }}}}
+            ]}}}}
+        ]}}
+    }"#
+
+    let ch = app.youtube.parse_channel_response(channel_json)?
+    assert ch.id == "UCuAXFkgsw1L7xaCfnd5JJOw"
+    assert ch.title == .Some("Rick Astley")
+    assert ch.page.entries.len() == 11
+
+    let s1 = ch.page.entries[0]
+    assert s1.id == "685V77JiHCg"
+    assert s1.title == "Holiday Short"
+    assert s1.view_count == .Some(20000)
+    assert s1.thumbnails.len() == 1
+    assert s1.thumbnails[0].url == "https://i.ytimg.example.test/s1-vm.jpg"
+
+    let s2 = ch.page.entries[1]
+    assert s2.id == "abcdefghijk"
+    assert s2.view_count == .Some(1500000)
+
+    let gp = ch.page.entries[2]
+    assert gp.id == "PLgrid0001"
+    assert gp.kind == .Playlist
+    assert gp.video_count == .Some(12300)
+    assert gp.view_count == .Some(2400000000)
+
+    assert ch.page.entries[3].view_count == .Some(1234567)
+    assert ch.page.entries[4].view_count == .Some(1234567)
+    assert ch.page.entries[5].view_count == .Some(1200000)
+    assert ch.page.entries[6].view_count == .Some(1234567)
+    assert ch.page.entries[7].view_count == .Some(1234567000)
+    assert ch.page.entries[8].view_count == .Some(1234567000)
+    assert ch.page.entries[9].view_count == .Some(1234000)
+    assert ch.page.entries[10].view_count == .Some(12345000)
+
+    assert app.youtube.find_channel_tab_params(channel_json, "featured") == .Some("EghmZWF0dXJlZA==")
+    assert app.youtube.find_channel_tab_params(channel_json, "shorts") == .Some("EgZzaG9ydHM=")
+    assert app.youtube.find_channel_tab_params(channel_json, "streams") == .Some("EgdzdHJlYW1z")
+    assert app.youtube.find_channel_tab_params(channel_json, "playlists") == .Some("EglwbGF5bGlzdHM=")
+    assert app.youtube.find_channel_tab_params(channel_json, "missing").is_none()
+    assert app.youtube.find_channel_tab_params("{bad json", "shorts").is_none()
+
+    assert app.youtube.encode_search_params(.Some(.Date), .None, .None, .None) == .Some("CAI=")
+    assert app.youtube.encode_search_params(.Some(.Views), .None, .None, .None) == .Some("CAM=")
+    assert app.youtube.encode_search_params(.Some(.Rating), .None, .None, .None) == .Some("CAE=")
+    assert app.youtube.encode_search_params(.Some(.Relevance), .None, .None, .None).is_none()
+    assert app.youtube.encode_search_params(.None, .Some(.Video), .None, .None) == .Some("EgIQAQ==")
+    assert app.youtube.encode_search_params(.None, .Some(.Channel), .None, .None) == .Some("EgIQAg==")
+    assert app.youtube.encode_search_params(.None, .Some(.Playlist), .None, .None) == .Some("EgIQAw==")
+    assert app.youtube.encode_search_params(.None, .Some(.Shorts), .None, .None) == .Some("EgIQCQ==")
+    assert app.youtube.encode_search_params(.None, .None, .Some(.Week), .None) == .Some("EgIIAw==")
+    assert app.youtube.encode_search_params(.None, .None, .None, .Some(.Long)) == .Some("EgIYAg==")
+    assert app.youtube.encode_search_params(.Some(.Views), .Some(.Video), .Some(.Week), .Some(.Long)) == .Some("CAMSBggDEAEYAg==")
+    assert app.youtube.parse_search_sort("upload_date") == .Some(.Date)
+    assert app.youtube.parse_search_sort("invalid").is_none()
+    assert app.youtube.parse_search_type("playlists") == .Some(.Playlist)
+    assert app.youtube.parse_search_date("day") == .Some(.Today)
+    assert app.youtube.parse_search_duration("medium") == .Some(.Medium)
+}
