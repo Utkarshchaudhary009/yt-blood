@@ -1436,6 +1436,16 @@ pub fn parse_player_response(text: str) -> YoutubeVideo fails { YoutubeError } {
         fail youtube_error(.PayloadTooLarge, "player response exceeds ${MAX_PLAYER_BYTES} bytes")
     }
     let root = parse_json_object(text, "player")?
+    parse_player_response_value(root, text.len())?
+}
+
+pub fn parse_player_response_value(root: std.json.Value, raw_len: u64) -> YoutubeVideo fails { YoutubeError } {
+    if raw_len > MAX_PLAYER_BYTES {
+        fail youtube_error(.PayloadTooLarge, "player response exceeds ${MAX_PLAYER_BYTES} bytes")
+    }
+    if !root.is_object() {
+        fail youtube_error(.InvalidPayload, "player JSON payload must be an object")
+    }
     check_playability(root)?
     let details = match field(root, "videoDetails") {
         .Some(value) => {

@@ -1,0 +1,106 @@
+namespace app.live
+
+priv fn make_test_fmt(
+    id: str,
+    vcodec: str,
+    acodec: str,
+    height: Option<u64>,
+    fps: Option<f64>,
+    tbr: Option<f64>,
+    protocol: str,
+    cipher: Option<str>,
+    deciphered: bool,
+) -> app.youtube.YoutubeFormat {
+    app.youtube.YoutubeFormat {
+        format_id: id.clone(),
+        url: .Some("https://rr1---sn-test.googlevideo.com/videoplayback?id=test&itag=${id}"),
+        signature_cipher: .None,
+        cipher: cipher.clone(),
+        mime_type: "video/mp4",
+        ext: "mp4",
+        protocol: protocol.clone(),
+        vcodec: vcodec.clone(),
+        acodec: acodec.clone(),
+        height,
+        fps,
+        tbr,
+        deciphered,
+    }
+}
+
+priv fn ref_insertion_rank_direct_formats(formats: Vec<app.youtube.YoutubeFormat>) -> Vec<str> {
+    let direct: Vec<app.youtube.YoutubeFormat> = []
+    let i: u64 = 0
+    while i < formats.len() {
+        if is_direct_downloadable_format(formats[i]) {
+            direct.push(formats[i].clone())
+        }
+        i += 1
+    }
+    let sorted: Vec<app.youtube.YoutubeFormat> = []
+    let si: u64 = 0
+    while si < direct.len() {
+        let candidate = direct[si].clone()
+        let pos: u64 = 0
+        while pos < sorted.len() && format_rank_better(candidate, sorted[pos]) {
+            pos += 1
+        }
+        sorted.push(candidate)
+        let k = sorted.len() - 1
+        while k > pos {
+            let tmp = sorted[k - 1].clone()
+            sorted[k - 1] = sorted[k].clone()
+            sorted[k] = tmp
+            k -= 1
+        }
+        si += 1
+    }
+    let ids: Vec<str> = []
+    let j: u64 = 0
+    while j < sorted.len() {
+        ids.push(sorted[j].format_id.clone())
+        j += 1
+    }
+    ids
+}
+
+test "Phase 9 raw header status parsing and rank_direct_formats ordering equivalence" {
+    assert parse_http_status_from_headers([]) is .None
+    assert parse_http_status_from_headers(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")) == .Some(200)
+    assert parse_http_status_from_headers(std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: https://a/\r\n\r\nHTTP/2 206\r\n")) == .Some(206)
+    assert parse_http_status_from_headers(std.bytes.of_str("  HTTP/2 200  ")) == .Some(200)
+    assert parse_http_status_from_headers(std.bytes.of_str("HTTP/1.1 20")) is .None
+    assert parse_http_status_from_headers(std.bytes.of_str("HTTP/1.1 099 Bad\r\n")) is .None
+    assert parse_http_status_from_headers(std.bytes.of_str("HTTP/1.1 600 Bad\r\n")) is .None
+    assert parse_http_status_from_headers(std.bytes.of_str("HTTP/1.1 abc OK\r\n")) is .None
+    let non_utf8: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 OK\r\nX-Raw: ")
+    non_utf8.push(0xff)
+    non_utf8.push(0xfe)
+    non_utf8.push('\r')
+    non_utf8.push('\n')
+    assert parse_http_status_from_headers(non_utf8) == .Some(200)
+
+    let fmts: Vec<app.youtube.YoutubeFormat> = [
+        make_test_fmt("tie_a", "avc1", "mp4a", .Some(720), .Some(30.0), .Some(1500.0), "https", .None, false),
+        make_test_fmt("low_v", "avc1", "none", .Some(360), .Some(30.0), .Some(400.0), "https", .None, false),
+        make_test_fmt("hls_skip", "avc1", "mp4a", .Some(1080), .Some(60.0), .Some(5000.0), "m3u8_native", .None, false),
+        make_test_fmt("cipher_skip", "avc1", "mp4a", .Some(1080), .Some(60.0), .Some(5000.0), "https", .Some("s=abc"), false),
+        make_test_fmt("cipher_ok", "avc1", "mp4a", .Some(1080), .Some(60.0), .Some(4000.0), "https", .Some("s=abc"), true),
+        make_test_fmt("tie_b", "avc1", "mp4a", .Some(720), .Some(30.0), .Some(1500.0), "https", .None, false),
+        make_test_fmt("audio_hi", "none", "opus", .None, .None, .Some(160.0), "https", .None, false),
+        make_test_fmt("audio_lo", "none", "mp4a", .None, .None, .Some(128.0), "https", .None, false),
+        make_test_fmt("v_720_60", "avc1", "none", .Some(720), .Some(60.0), .Some(2500.0), "https", .None, false),
+        make_test_fmt("tie_c", "avc1", "mp4a", .Some(720), .Some(30.0), .Some(1500.0), "https", .None, false),
+    ]
+    let got = rank_direct_formats(fmts)
+    let got_ids: Vec<str> = []
+    let gi: u64 = 0
+    while gi < got.len() {
+        got_ids.push(got[gi].format_id.clone())
+        gi += 1
+    }
+    let expected_ids = ref_insertion_rank_direct_formats(fmts)
+    assert got_ids == expected_ids
+    assert got_ids.len() == 8
+    assert got_ids[got_ids.len() - 1] == "cipher_ok"
+}

@@ -436,3 +436,29 @@ test "inline playability payloads classify age, region, login, and live errors" 
         .None => assert false,
     }
 }
+
+test "parse_player_response_value matches parse_player_response and enforces bounds" {
+    let body = provide { std.sys.Host } {
+        std.sys.Fs.read_text("tests/fixtures/youtube/player_video.json")?
+    }
+    let parsed = std.json.Value.parse(body)?
+    let from_text = app.youtube.parse_player_response(body)?
+    let from_value = app.youtube.parse_player_response_value(parsed, body.len())?
+    assert from_value == from_text
+
+    let too_large = try {
+        let _ = app.youtube.parse_player_response_value(parsed, app.youtube.MAX_PLAYER_BYTES + 1)?
+        false
+    } catch {
+        e => e.kind == .PayloadTooLarge,
+    }
+    assert too_large
+
+    let not_obj = try {
+        let _ = app.youtube.parse_player_response_value(std.json.Value.Null, 4)?
+        false
+    } catch {
+        e => e.kind == .InvalidPayload,
+    }
+    assert not_obj
+}

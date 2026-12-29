@@ -666,7 +666,7 @@ pub fn curl_parallel_send_batch(
             } catch {
                 std.sys.IoError { .. } => std.bytes.Bytes.new(),
             }
-            let status = parse_http_status_from_headers(std.bytes.Bytes.into_vec(move hdr_buf)) ?? 0
+            let status = parse_http_status_from_headers(hdr_buf.view_of()) ?? 0
             if status == 0 {
                 if timed_out {
                     outcomes.push(app.http.ExchangeResult.Timeout)
@@ -3041,12 +3041,12 @@ pub fn inspect_youtube_metadata_with_cache(
         backoff_cap_ms: 0,
         retry_after_cap_ms: 0,
     }
-    let (raw_player, _root) = match prefetched_player {
+    let (raw_player, root) = match prefetched_player {
         .Some(pair) => pair.clone(),
         .None => fetch_youtube_player_with_raw_net(target.id, config, net, send)?,
     }
     let video = try {
-        app.youtube.parse_player_response(raw_player)?
+        app.youtube.parse_player_response_value(root, raw_player.len())?
     } catch {
         e => fail app.errors.make(.Extraction, e.message),
     }
@@ -4168,34 +4168,35 @@ pub fn format_rank_better(a: app.youtube.YoutubeFormat, b: app.youtube.YoutubeFo
 }
 
 priv fn rank_direct_formats(formats: Vec<app.youtube.YoutubeFormat>) -> Vec<app.youtube.YoutubeFormat> {
-    let direct: Vec<app.youtube.YoutubeFormat> = []
+    let indices: Vec<u64> = []
     let i: u64 = 0
     while i < formats.len() {
         if is_direct_downloadable_format(formats[i]) {
-            direct.push(formats[i].clone())
+            indices.push(i)
         }
         i += 1
     }
-    let n = direct.len()
-    let sorted: Vec<app.youtube.YoutubeFormat> = []
+    // app.formats.select_formats preserves supplied order and expects
+    // worst-to-best ordering (matching upstream FormatSorter) so `best*`
+    // selects the last matching entry. Preserve the exact insertion-sort
+    // tie-breaking: for tied formats, later input indices appear earlier.
+    indices.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if format_rank_better(formats[b], formats[a]) {
+            std.Ordering.Less
+        } else if format_rank_better(formats[a], formats[b]) {
+            std.Ordering.Greater
+        } else if a > b {
+            std.Ordering.Less
+        } else if a < b {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let sorted: Vec<app.youtube.YoutubeFormat> = Vec.with_capacity(indices.len())
     let si: u64 = 0
-    while si < n {
-        let candidate = direct[si].clone()
-        let pos: u64 = 0
-        // app.formats.select_formats preserves supplied order and expects
-        // worst-to-best ordering (matching upstream FormatSorter) so `best*`
-        // selects the last matching entry.
-        while pos < sorted.len() && format_rank_better(candidate, sorted[pos]) {
-            pos += 1
-        }
-        sorted.push(candidate)
-        let k = sorted.len() - 1
-        while k > pos {
-            let tmp = sorted[k - 1].clone()
-            sorted[k - 1] = sorted[k].clone()
-            sorted[k] = tmp
-            k -= 1
-        }
+    while si < indices.len() {
+        sorted.push(formats[indices[si]].clone())
         si += 1
     }
     sorted
@@ -4992,8 +4993,8 @@ priv fn download_youtube_video_inner(
                 e => .Err { error: e },
             }
         }
-        let raw_player = match player_res {
-            .Ok { value: (raw, _root) } => raw,
+        let (raw_player, root) = match player_res {
+            .Ok { value: (raw, parsed) } => (raw, parsed),
             .Err { error: e } => {
                 if e.message.contains("request cancelled") {
                     fail e
@@ -5009,7 +5010,7 @@ priv fn download_youtube_video_inner(
             },
         }
         let video = try {
-            app.youtube.parse_player_response(raw_player)?
+            app.youtube.parse_player_response_value(root, raw_player.len())?
         } catch {
             e => {
                 last_err = Option<app.errors.AppError>.Some(app.errors.make(.Extraction, e.message))
@@ -5723,9 +5724,9 @@ pub fn list_formats_youtube(
         backoff_cap_ms: app.http.DEFAULT_BACKOFF_CAP_MS,
         retry_after_cap_ms: app.http.DEFAULT_RETRY_AFTER_CAP_MS,
     }
-    let (raw_player, _parsed) = fetch_youtube_player_with_raw_net(video_id, config, net, send)?
+    let (raw_player, parsed) = fetch_youtube_player_with_raw_net(video_id, config, net, send)?
     let video = try {
-        app.youtube.parse_player_response(raw_player)?
+        app.youtube.parse_player_response_value(parsed, raw_player.len())?
     } catch {
         e => fail app.errors.make(.Extraction, e.message),
     }
@@ -7414,29 +7415,52 @@ priv fn filename_stem_from_url(url: str) -> str {
     if clean.is_empty() { "media" } else { clean }
 }
 
-priv fn parse_http_status_from_headers(raw: Vec<u8>) -> Option<u16> {
-    let text = decode_bytes_lossy(raw)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11 || b == 12
+}
+
+priv fn parse_http_status_from_headers(raw: [u8]) -> Option<u16> {
     let last_code = Option<u16>.None
-    let lines = text.split("\n")
-    for line in lines {
-        let t = line.trim()
-        if t.starts_with("HTTP/") {
-            let sp = t.find(" ") ?? t.len()
-            if sp + 4 <= t.len() {
-                let code_str = t[sp + 1..sp + 4]
-                if is_ascii_digit(code_str.byte(0)) && is_ascii_digit(code_str.byte(1)) && is_ascii_digit(code_str.byte(2)) {
-                    let parsed = try {
-                        std.num.parse_u64(code_str)?
-                    } catch {
-                        std.Malformed { .. } => 0,
-                        std.Overflow { .. } => 0,
-                    }
-                    if parsed >= 100 && parsed <= 599 {
-                        last_code = Option<u16>.Some(parsed.to_u16())
-                    }
+    let pos: u64 = 0
+    let n = raw.len()
+    while pos < n {
+        let line_end = pos
+        while line_end < n && raw[line_end] != '\n' {
+            line_end += 1
+        }
+        let start = pos
+        let end = line_end
+        while start < end && is_ascii_ws(raw[start]) {
+            start += 1
+        }
+        while end > start && is_ascii_ws(raw[end - 1]) {
+            end -= 1
+        }
+        if end - start >= 9
+            && raw[start] == 'H'
+            && raw[start + 1] == 'T'
+            && raw[start + 2] == 'T'
+            && raw[start + 3] == 'P'
+            && raw[start + 4] == '/'
+        {
+            let sp = start + 5
+            while sp < end && raw[sp] != ' ' {
+                sp += 1
+            }
+            if sp + 4 <= end
+                && is_ascii_digit(raw[sp + 1])
+                && is_ascii_digit(raw[sp + 2])
+                && is_ascii_digit(raw[sp + 3])
+            {
+                let code = ((raw[sp + 1] - '0').to_u16() * 100)
+                    + ((raw[sp + 2] - '0').to_u16() * 10)
+                    + (raw[sp + 3] - '0').to_u16()
+                if code >= 100 && code <= 599 {
+                    last_code = Option<u16>.Some(code)
                 }
             }
         }
+        pos = line_end + 1
     }
     last_code
 }
@@ -7604,7 +7628,7 @@ pub fn curl_parallel_fragment_batch(
         } catch {
             std.sys.IoError { .. } => std.bytes.Bytes.new(),
         }
-        let status = parse_http_status_from_headers(std.bytes.Bytes.into_vec(move hdr_buf)) ?? 0
+        let status = parse_http_status_from_headers(hdr_buf.view_of()) ?? 0
         let stat_ok = try {
             std.sys.Fs.stat(bin_paths[k])?.len
         } catch {
@@ -7616,13 +7640,7 @@ pub fn curl_parallel_fragment_batch(
             } catch {
                 std.sys.IoError { .. } => std.bytes.Bytes.new(),
             }
-            let body_slice = body_buf.view_of()
-            let body: Vec<u8> = Vec.with_capacity(body_slice.len())
-            let bi: u64 = 0
-            while bi < body_slice.len() {
-                body.push(body_slice[bi])
-                bi += 1
-            }
+            let body = std.bytes.Bytes.into_vec(move body_buf)
             outcomes.push(app.fragments.FragmentFetchOutcome.Ok {
                 status,
                 body,
@@ -7686,12 +7704,12 @@ pub fn manifest_window_size(remaining: u64, max_parallel: u64) -> u64 {
 
 priv fn decrypt_manifest_segment_payload(
     seg: app.manifest.ManifestSegment,
-    raw_bytes: Vec<u8>,
+    raw_bytes: [u8],
     opts: app.options.Options,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
     mut key_cache: Vec<(str, Vec<u8>)>,
-) -> Vec<u8> fails { app.errors.AppError } {
+) -> Option<Vec<u8>> fails { app.errors.AppError } {
     match seg.key {
         .Some(k) => {
             if k.method == .Aes128 {
@@ -7746,16 +7764,17 @@ priv fn decrypt_manifest_segment_payload(
                     },
                     .None => app.fragments.sequence_iv(seg.sequence),
                 }
-                try {
-                    app.fragments.aes128_cbc_decrypt(key_bytes[0..key_bytes.len()], iv[0..16], raw_bytes[0..raw_bytes.len()])?
+                let dec = try {
+                    app.fragments.aes128_cbc_decrypt(key_bytes[0..key_bytes.len()], iv[0..16], raw_bytes)?
                 } catch {
                     e => fail app.errors.make(.Download, e.message),
                 }
+                Option<Vec<u8>>.Some(dec)
             } else {
-                raw_bytes
+                Option<Vec<u8>>.None
             }
         },
-        .None => raw_bytes,
+        .None => Option<Vec<u8>>.None,
     }
 }
 
@@ -7827,8 +7846,8 @@ priv fn download_manifest_segments(
         let oi: u64 = 0
         while oi < outs.len() {
             let seg = segments[idx + oi]
-            let raw_bytes: Vec<u8> = match outs[oi] {
-                .Ok { body, .. } => body.clone(),
+            let raw_slice: [u8] = match outs[oi] {
+                .Ok { body, .. } => body[0..body.len()],
                 .TransientError { message } => {
                     std.sys.Fs.close_quiet(move fd)
                     remove_part_quiet(part_path)
@@ -7845,12 +7864,12 @@ priv fn download_manifest_segments(
                     fail app.errors.make(.Download, "fragment download cancelled")
                 },
             }
-            let payload_res: std.Result<Vec<u8>, app.errors.AppError> = try {
-                .Ok { value: decrypt_manifest_segment_payload(seg, raw_bytes, opts, net, send, mut key_cache)? }
+            let payload_res: std.Result<Option<Vec<u8>>, app.errors.AppError> = try {
+                .Ok { value: decrypt_manifest_segment_payload(seg, raw_slice, opts, net, send, mut key_cache)? }
             } catch {
                 e => .Err { error: e },
             }
-            let payload: Vec<u8> = match payload_res {
+            let decrypted_opt: Option<Vec<u8>> = match payload_res {
                 .Ok { value } => value,
                 .Err { error: e } => {
                     std.sys.Fs.close_quiet(move fd)
@@ -7858,21 +7877,43 @@ priv fn download_manifest_segments(
                     fail e
                 },
             }
-            if written + payload.len() > max_total {
-                std.sys.Fs.close_quiet(move fd)
-                remove_part_quiet(part_path)
-                fail app.errors.make(.Download, "manifest download exceeded max filesize (${max_total} bytes)")
-            }
-            try {
-                let _ = std.sys.Fs.write_all(fd, payload[0..payload.len()])?
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Fs.close_quiet(move fd)
-                    remove_part_quiet(part_path)
-                    fail app.errors.make(.Download, "failed writing assembled manifest segment")
+            let seg_len: u64 = match decrypted_opt {
+                .Some(dec) => {
+                    if written + dec.len() > max_total {
+                        std.sys.Fs.close_quiet(move fd)
+                        remove_part_quiet(part_path)
+                        fail app.errors.make(.Download, "manifest download exceeded max filesize (${max_total} bytes)")
+                    }
+                    try {
+                        let _ = std.sys.Fs.write_all(fd, dec[0..dec.len()])?
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Fs.close_quiet(move fd)
+                            remove_part_quiet(part_path)
+                            fail app.errors.make(.Download, "failed writing assembled manifest segment")
+                        },
+                    }
+                    dec.len()
+                },
+                .None => {
+                    if written + raw_slice.len() > max_total {
+                        std.sys.Fs.close_quiet(move fd)
+                        remove_part_quiet(part_path)
+                        fail app.errors.make(.Download, "manifest download exceeded max filesize (${max_total} bytes)")
+                    }
+                    try {
+                        let _ = std.sys.Fs.write_all(fd, raw_slice)?
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Fs.close_quiet(move fd)
+                            remove_part_quiet(part_path)
+                            fail app.errors.make(.Download, "failed writing assembled manifest segment")
+                        },
+                    }
+                    raw_slice.len()
                 },
             }
-            written += payload.len()
+            written += seg_len
             oi += 1
         }
         idx = batch_end
@@ -7997,8 +8038,8 @@ priv fn download_manifest_segments_pair(
         while oi < outs.len() {
             let is_video = oi < v_take
             let seg = if is_video { v_segments[v_idx + oi] } else { a_segments[a_idx + (oi - v_take)] }
-            let raw_bytes: Vec<u8> = match outs[oi] {
-                .Ok { body, .. } => body.clone(),
+            let raw_slice: [u8] = match outs[oi] {
+                .Ok { body, .. } => body[0..body.len()],
                 .TransientError { message } => {
                     std.sys.Fs.close_quiet(move v_fd)
                     std.sys.Fs.close_quiet(move a_fd)
@@ -8021,12 +8062,12 @@ priv fn download_manifest_segments_pair(
                     fail app.errors.make(.Download, "DASH fragment download cancelled")
                 },
             }
-            let payload_res: std.Result<Vec<u8>, app.errors.AppError> = try {
-                .Ok { value: decrypt_manifest_segment_payload(seg, raw_bytes, opts, net, send, mut key_cache)? }
+            let payload_res: std.Result<Option<Vec<u8>>, app.errors.AppError> = try {
+                .Ok { value: decrypt_manifest_segment_payload(seg, raw_slice, opts, net, send, mut key_cache)? }
             } catch {
                 e => .Err { error: e },
             }
-            let payload: Vec<u8> = match payload_res {
+            let decrypted_opt: Option<Vec<u8>> = match payload_res {
                 .Ok { value } => value,
                 .Err { error: e } => {
                     std.sys.Fs.close_quiet(move v_fd)
@@ -8036,46 +8077,54 @@ priv fn download_manifest_segments_pair(
                     fail e
                 },
             }
+            let seg_len: u64 = match decrypted_opt {
+                .Some(dec) => {
+                    if v_written + a_written + dec.len() > max_total {
+                        std.sys.Fs.close_quiet(move v_fd)
+                        std.sys.Fs.close_quiet(move a_fd)
+                        remove_part_quiet(v_part)
+                        remove_part_quiet(a_part)
+                        fail app.errors.make(.Download, "DASH download exceeded max filesize (${max_total} bytes)")
+                    }
+                    try {
+                        let _ = std.sys.Fs.write_all(if is_video { v_fd } else { a_fd }, dec[0..dec.len()])?
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Fs.close_quiet(move v_fd)
+                            std.sys.Fs.close_quiet(move a_fd)
+                            remove_part_quiet(v_part)
+                            remove_part_quiet(a_part)
+                            fail app.errors.make(.Download, if is_video { "failed writing DASH video segment" } else { "failed writing DASH audio segment" })
+                        },
+                    }
+                    dec.len()
+                },
+                .None => {
+                    if v_written + a_written + raw_slice.len() > max_total {
+                        std.sys.Fs.close_quiet(move v_fd)
+                        std.sys.Fs.close_quiet(move a_fd)
+                        remove_part_quiet(v_part)
+                        remove_part_quiet(a_part)
+                        fail app.errors.make(.Download, "DASH download exceeded max filesize (${max_total} bytes)")
+                    }
+                    try {
+                        let _ = std.sys.Fs.write_all(if is_video { v_fd } else { a_fd }, raw_slice)?
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Fs.close_quiet(move v_fd)
+                            std.sys.Fs.close_quiet(move a_fd)
+                            remove_part_quiet(v_part)
+                            remove_part_quiet(a_part)
+                            fail app.errors.make(.Download, if is_video { "failed writing DASH video segment" } else { "failed writing DASH audio segment" })
+                        },
+                    }
+                    raw_slice.len()
+                },
+            }
             if is_video {
-                if v_written + a_written + payload.len() > max_total {
-                    std.sys.Fs.close_quiet(move v_fd)
-                    std.sys.Fs.close_quiet(move a_fd)
-                    remove_part_quiet(v_part)
-                    remove_part_quiet(a_part)
-                    fail app.errors.make(.Download, "DASH download exceeded max filesize (${max_total} bytes)")
-                }
-                try {
-                    let _ = std.sys.Fs.write_all(v_fd, payload[0..payload.len()])?
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Fs.close_quiet(move v_fd)
-                        std.sys.Fs.close_quiet(move a_fd)
-                        remove_part_quiet(v_part)
-                        remove_part_quiet(a_part)
-                        fail app.errors.make(.Download, "failed writing DASH video segment")
-                    },
-                }
-                v_written += payload.len()
+                v_written += seg_len
             } else {
-                if v_written + a_written + payload.len() > max_total {
-                    std.sys.Fs.close_quiet(move v_fd)
-                    std.sys.Fs.close_quiet(move a_fd)
-                    remove_part_quiet(v_part)
-                    remove_part_quiet(a_part)
-                    fail app.errors.make(.Download, "DASH download exceeded max filesize (${max_total} bytes)")
-                }
-                try {
-                    let _ = std.sys.Fs.write_all(a_fd, payload[0..payload.len()])?
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Fs.close_quiet(move v_fd)
-                        std.sys.Fs.close_quiet(move a_fd)
-                        remove_part_quiet(v_part)
-                        remove_part_quiet(a_part)
-                        fail app.errors.make(.Download, "failed writing DASH audio segment")
-                    },
-                }
-                a_written += payload.len()
+                a_written += seg_len
             }
             oi += 1
         }
