@@ -673,7 +673,7 @@ priv fn parse_piece(mut c: Compiler) -> Frag fails { RegexError } {
                     let copy = if i == 0 {
                         Frag { start: orig_start, outs: orig_outs.clone() }
                     } else {
-                        clone_snapshot(mut c, template, base_start, base_end, orig_start, orig_outs.clone())?
+                        clone_snapshot(mut c, template, base_start, base_end, orig_start, orig_outs)?
                     }
                     acc = match acc {
                         .None => .Some(copy),
@@ -686,7 +686,7 @@ priv fn parse_piece(mut c: Compiler) -> Frag fails { RegexError } {
                         let star_atom = if min_val == 0 {
                             Frag { start: orig_start, outs: orig_outs.clone() }
                         } else {
-                            clone_snapshot(mut c, template, base_start, base_end, orig_start, orig_outs.clone())?
+                            clone_snapshot(mut c, template, base_start, base_end, orig_start, orig_outs)?
                         }
                         let star_frag = make_star(mut c, star_atom)?
                         acc = match acc {
@@ -701,7 +701,7 @@ priv fn parse_piece(mut c: Compiler) -> Frag fails { RegexError } {
                             let copy = if min_val == 0 && oi == 0 {
                                 Frag { start: orig_start, outs: orig_outs.clone() }
                             } else {
-                                clone_snapshot(mut c, template, base_start, base_end, orig_start, orig_outs.clone())?
+                                clone_snapshot(mut c, template, base_start, base_end, orig_start, orig_outs)?
                             }
                             let opt_frag = make_optional(mut c, copy)?
                             acc = match acc {
@@ -852,10 +852,7 @@ priv fn add_state_closure(
     false
 }
 
-pub fn is_match_checked(regex: Regex, text: str) -> bool fails { RegexError } {
-    if text.len() > MAX_INPUT_BYTES {
-        fail regex_error(.InputTooLong, "regex input exceeds ${MAX_INPUT_BYTES} bytes")
-    }
+priv fn is_match_inner(regex: Regex, text: str) -> bool {
     let nstates = regex.states.len()
     let visited: Vec<u64> = Vec.with_capacity(nstates)
     let vi: u64 = 0
@@ -907,15 +904,18 @@ pub fn is_match_checked(regex: Regex, text: str) -> bool fails { RegexError } {
     false
 }
 
+pub fn is_match_checked(regex: Regex, text: str) -> bool fails { RegexError } {
+    if text.len() > MAX_INPUT_BYTES {
+        fail regex_error(.InputTooLong, "regex input exceeds ${MAX_INPUT_BYTES} bytes")
+    }
+    is_match_inner(regex, text)
+}
+
 pub fn is_match(regex: Regex, text: str) -> bool {
     if text.len() > MAX_INPUT_BYTES {
         return false
     }
-    try {
-        is_match_checked(regex, text)?
-    } catch {
-        _ => false,
-    }
+    is_match_inner(regex, text)
 }
 
 pub fn matches(pattern: str, text: str) -> bool fails { RegexError } {

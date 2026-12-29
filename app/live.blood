@@ -5968,7 +5968,7 @@ priv fn download_youtube_video_inner(
                                     let merge_res: std.Result<u64, app.errors.AppError> = try {
                                         .Ok {
                                             value: run_merge_post_op(
-                                                stream_paths.clone(),
+                                                stream_paths,
                                                 stream_maps,
                                                 base_output_path,
                                                 opts,

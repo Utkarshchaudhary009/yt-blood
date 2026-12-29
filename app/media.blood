@@ -211,7 +211,8 @@ priv fn parse_ascii_u64(text: str) -> Option<u64> {
     try {
         .Some(std.num.parse_u64(text)?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
     }
 }
 
