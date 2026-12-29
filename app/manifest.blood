@@ -1250,6 +1250,162 @@ priv fn empty_template() -> DashTemplate {
     }
 }
 
+priv fn parse_iso_duration_ms(raw: str, label: str) -> u64 fails { ManifestError } {
+    let text = raw.trim().clone()
+    if text.len() < 2 || text.byte(0) != 'P' {
+        fail manifest_error(.MalformedManifest, "${label} must be an ISO-8601 duration starting with 'P'")
+    }
+    let i: u64 = 1
+    let in_time = false
+    let saw_component = false
+    let total_ms: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 'T' {
+            if in_time {
+                fail manifest_error(.MalformedManifest, "${label} contains duplicate 'T' designator")
+            }
+            in_time = true
+            i += 1
+            if i >= text.len() {
+                fail manifest_error(.MalformedManifest, "${label} has empty time section")
+            }
+            continue
+        }
+        let num_start = i
+        let has_dot = false
+        while i < text.len() && (is_digit(text.byte(i)) || text.byte(i) == '.') {
+            if text.byte(i) == '.' {
+                if has_dot {
+                    fail manifest_error(.MalformedManifest, "${label} has malformed decimal component")
+                }
+                has_dot = true
+            }
+            i += 1
+        }
+        if i == num_start || i >= text.len() {
+            fail manifest_error(.MalformedManifest, "${label} has malformed ISO-8601 component")
+        }
+        let num_str = text[num_start..i].clone()
+        let unit = text.byte(i)
+        i += 1
+        saw_component = true
+        if !in_time {
+            if has_dot {
+                fail manifest_error(.MalformedManifest, "${label} fractional date components are invalid")
+            }
+            let val = parse_u64_strict(num_str, label, .MalformedManifest)?
+            if unit == 'Y' || unit == 'M' {
+                if val != 0 {
+                    fail manifest_error(.UnsupportedFeature, "${label} non-zero year/month durations are not supported")
+                }
+            } else if unit == 'D' {
+                let day_ms: u64 = 86400 * 1000
+                if val > u64.MAX / day_ms {
+                    fail manifest_error(.MalformedManifest, "${label} overflows")
+                }
+                let add_ms = val * day_ms
+                if add_ms > u64.MAX - total_ms {
+                    fail manifest_error(.MalformedManifest, "${label} overflows")
+                }
+                total_ms += add_ms
+            } else {
+                fail manifest_error(.MalformedManifest, "${label} has unsupported date unit")
+            }
+        } else {
+            let add_ms: u64 = if unit == 'H' {
+                if has_dot {
+                    fail manifest_error(.MalformedManifest, "${label} fractional hours are invalid")
+                }
+                let val = parse_u64_strict(num_str, label, .MalformedManifest)?
+                let hr_ms: u64 = 3600 * 1000
+                if val > u64.MAX / hr_ms {
+                    fail manifest_error(.MalformedManifest, "${label} overflows")
+                }
+                val * hr_ms
+            } else if unit == 'M' {
+                if has_dot {
+                    fail manifest_error(.MalformedManifest, "${label} fractional minutes are invalid")
+                }
+                let val = parse_u64_strict(num_str, label, .MalformedManifest)?
+                let min_ms: u64 = 60 * 1000
+                if val > u64.MAX / min_ms {
+                    fail manifest_error(.MalformedManifest, "${label} overflows")
+                }
+                val * min_ms
+            } else if unit == 'S' {
+                parse_seconds_to_ms(num_str, label)?
+            } else {
+                fail manifest_error(.MalformedManifest, "${label} has unsupported time unit")
+            }
+            if add_ms > u64.MAX - total_ms {
+                fail manifest_error(.MalformedManifest, "${label} overflows")
+            }
+            total_ms += add_ms
+        }
+    }
+    if !saw_component {
+        fail manifest_error(.MalformedManifest, "${label} has no duration components")
+    }
+    total_ms
+}
+
+priv fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let a_lo = a & 0xFFFFFFFF
+    let a_hi = a >> 32
+    let b_lo = b & 0xFFFFFFFF
+    let b_hi = b >> 32
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32) + (p1 & 0xFFFFFFFF) + (p2 & 0xFFFFFFFF)
+    let lo = (p0 & 0xFFFFFFFF) | ((mid & 0xFFFFFFFF) << 32)
+    let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    (hi, lo)
+}
+
+priv fn k_den_ge_num(k: u64, d_hi: u64, d_lo: u64, n_hi: u64, n_lo: u64) -> bool {
+    let (carry, lo) = mul_u64_wide(k, d_lo)
+    if k > 0 && d_hi > (u64.MAX - carry) / k {
+        return true
+    }
+    let hi = k * d_hi + carry
+    if hi != n_hi {
+        hi > n_hi
+    } else {
+        lo >= n_lo
+    }
+}
+
+priv fn compute_duration_segment_count(total_ms: u64, seg_dur: u64, timescale: u64) -> u64 fails { ManifestError } {
+    if seg_dur == 0 {
+        fail manifest_error(.MalformedManifest, "DASH SegmentTemplate duration must be positive")
+    }
+    if timescale == 0 {
+        fail manifest_error(.MalformedManifest, "DASH timescale must be positive")
+    }
+    if total_ms == 0 {
+        fail manifest_error(.MalformedManifest, "DASH presentation duration must be positive")
+    }
+    let (n_hi, n_lo) = mul_u64_wide(total_ms, timescale)
+    let (d_hi, d_lo) = mul_u64_wide(seg_dur, 1000)
+    if !k_den_ge_num(MAX_MANIFEST_SEGMENTS, d_hi, d_lo, n_hi, n_lo) {
+        fail manifest_error(.TooManySegments, "manifest exceeds ${MAX_MANIFEST_SEGMENTS} segments")
+    }
+    let lo: u64 = 1
+    let hi: u64 = MAX_MANIFEST_SEGMENTS
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if k_den_ge_num(mid, d_hi, d_lo, n_hi, n_lo) {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
 priv fn ticks_to_ms(ticks: u64, timescale: u64) -> u64 fails { ManifestError } {
     if timescale == 0 {
         fail manifest_error(.MalformedManifest, "DASH timescale must be positive")
@@ -1281,9 +1437,14 @@ priv fn build_template_segments(
     rep_base: str,
     rep_id: str,
     bandwidth: Option<u64>,
+    total_duration_ms: Option<u64>,
+    remaining_budget: u64,
 ) -> Vec<ManifestSegment> fails { ManifestError } {
     let segs: Vec<ManifestSegment> = []
     if tmpl.init_tmpl is .Some(init_raw) {
+        if remaining_budget == 0 {
+            fail manifest_error(.TooManySegments, "manifest exceeds ${MAX_MANIFEST_SEGMENTS} segments")
+        }
         let expanded = expand_dash_template(init_raw, rep_id, bandwidth, tmpl.start_number, 0)?
         segs.push(ManifestSegment {
             sequence: tmpl.start_number,
@@ -1296,7 +1457,53 @@ priv fn build_template_segments(
     }
     if tmpl.media_tmpl is .Some(media_raw) {
         if tmpl.timeline.is_empty() {
-            fail manifest_error(.UnsupportedFeature, "DASH SegmentTemplate without SegmentTimeline is not supported yet")
+            let seg_dur = match tmpl.duration {
+                .Some(d) => d,
+                .None => fail manifest_error(.MalformedManifest, "DASH SegmentTemplate requires SegmentTimeline or duration"),
+            }
+            let total_ms = match total_duration_ms {
+                .Some(d) => d,
+                .None => fail manifest_error(.MalformedManifest, "DASH duration-based SegmentTemplate requires MPD mediaPresentationDuration or Period duration"),
+            }
+            let count = compute_duration_segment_count(total_ms, seg_dur, tmpl.timescale)?
+            if segs.len() > remaining_budget || count > remaining_budget - segs.len() {
+                fail manifest_error(.TooManySegments, "manifest exceeds ${MAX_MANIFEST_SEGMENTS} segments")
+            }
+            let last_offset = count - 1
+            if last_offset > u64.MAX - tmpl.start_number {
+                fail manifest_error(.MalformedManifest, "DASH segment sequence overflows")
+            }
+            if last_offset > u64.MAX / seg_dur {
+                fail manifest_error(.MalformedManifest, "DASH segment time overflows")
+            }
+            let full_dur_ms = ticks_to_ms(seg_dur, tmpl.timescale)?
+            let seq = tmpl.start_number
+            let cur_time: u64 = 0
+            let j: u64 = 0
+            while j < count {
+                let elapsed_ms = ticks_to_ms(cur_time, tmpl.timescale)?
+                let seg_dur_ms = if j + 1 == count && total_ms > elapsed_ms {
+                    let rem = total_ms - elapsed_ms
+                    if rem < full_dur_ms { rem } else { full_dur_ms }
+                } else {
+                    full_dur_ms
+                }
+                let expanded = expand_dash_template(media_raw, rep_id, bandwidth, seq, cur_time)?
+                segs.push(ManifestSegment {
+                    sequence: seq,
+                    url: resolve_url(rep_base, expanded)?,
+                    duration_ms: .Some(seg_dur_ms),
+                    byte_range: .None,
+                    key: .None,
+                    is_init: false,
+                })
+                if j + 1 < count {
+                    seq += 1
+                    cur_time += seg_dur
+                }
+                j += 1
+            }
+            return segs
         }
         let seq = tmpl.start_number
         let cur_time: u64 = 0
@@ -1418,11 +1625,17 @@ priv fn finalize_dash_representation(
     rep_has_template: bool,
     rep_template: DashTemplate,
     rep_segments: Vec<ManifestSegment>,
+    total_duration_ms: Option<u64>,
     mut total_segments: u64,
     mut variants: Vec<ManifestVariant>,
 ) fails { ManifestError } {
     let final_segs = if rep_has_template {
-        build_template_segments(rep_template, rep_base, rep_id, rep_bw)?
+        let remaining_budget = if total_segments >= MAX_MANIFEST_SEGMENTS {
+            0
+        } else {
+            MAX_MANIFEST_SEGMENTS - total_segments
+        }
+        build_template_segments(rep_template, rep_base, rep_id, rep_bw, total_duration_ms, remaining_budget)?
     } else if !rep_segments.is_empty() {
         let segs = rep_segments.clone()
         let has_media = false
@@ -1507,6 +1720,8 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
     let period_base = root_base.clone()
     let aset_base = root_base.clone()
     let rep_base = root_base.clone()
+    let mpd_duration_ms: Option<u64> = .None
+    let period_duration_ms: Option<u64> = .None
 
     let aset_mime: Option<str> = .None
     let aset_codecs: Option<str> = .None
@@ -1627,6 +1842,10 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
                     rep_has_template,
                     rep_template,
                     rep_segments,
+                    match period_duration_ms {
+                        .Some(d) => .Some(d),
+                        .None => mpd_duration_ms,
+                    },
                     mut total_segments,
                     mut variants,
                 )?
@@ -1645,6 +1864,7 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
                 aset_base = period_base.clone()
             } else if lname == "Period" {
                 period_base = mpd_base.clone()
+                period_duration_ms = .None
             }
             stack = stack.slice(0, stack.len() - 1)
             if stack.is_empty() {
@@ -1666,6 +1886,9 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
             if attr_lookup(tag.attrs, "type") is .Some(t) {
                 is_live = ascii_lower(t.trim()) == "dynamic"
             }
+            if attr_lookup(tag.attrs, "mediaPresentationDuration") is .Some(d) {
+                mpd_duration_ms = .Some(parse_iso_duration_ms(d, "MPD mediaPresentationDuration")?)
+            }
             if tag.self_closing {
                 root_closed = true
             } else {
@@ -1686,6 +1909,10 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
             period_base = mpd_base.clone()
             aset_base = mpd_base.clone()
             rep_base = mpd_base.clone()
+            period_duration_ms = match attr_lookup(tag.attrs, "duration") {
+                .Some(d) => .Some(parse_iso_duration_ms(d, "Period duration")?),
+                .None => .None,
+            }
         } else if lname == "AdaptationSet" {
             aset_base = period_base.clone()
             rep_base = period_base.clone()
@@ -1743,6 +1970,10 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
                     rep_has_template,
                     rep_template,
                     rep_segments,
+                    match period_duration_ms {
+                        .Some(d) => .Some(d),
+                        .None => mpd_duration_ms,
+                    },
                     mut total_segments,
                     mut variants,
                 )?

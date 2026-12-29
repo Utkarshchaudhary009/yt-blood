@@ -315,6 +315,14 @@ priv fn is_retryable_status(status: u16) -> bool {
     status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)
 }
 
+pub fn is_retryable_http_status(status: u16) -> bool {
+    is_retryable_status(status)
+}
+
+pub fn backoff_delay_ms(options: FragmentOptions, attempt: u64, retry_after_ms: Option<u64>) -> u64 {
+    retry_delay_ms(options, attempt, retry_after_ms)
+}
+
 priv fn retry_delay_ms(options: FragmentOptions, attempt: u64, retry_after_ms: Option<u64>) -> u64 {
     if retry_after_ms is .Some(ra) {
         if ra > options.backoff_cap_ms {

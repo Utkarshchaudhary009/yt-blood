@@ -228,3 +228,68 @@ test "DRM, unsupported encryption, malformed manifests, and bounds fail clearly"
     let huge = "x".repeat(app.manifest.MAX_MANIFEST_BYTES + 1)
     assert parse_error_kind(huge, base) == .Some(.ManifestTooLarge)
 }
+
+test "DASH duration-based SegmentTemplate expands Number, Time, RepresentationID and enforces bounds" {
+    let base = "https://cdn.example.test/dash/manifest.mpd"
+
+    // 1. MPD mediaPresentationDuration with $RepresentationID$, $Number$, $Number%03d$, $Time$, partial trailing segment
+    let mpd_num = r#"<MPD type="static" mediaPresentationDuration="PT10.5S"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1000" duration="3000" startNumber="5" initialization="$RepresentationID$/init.mp4" media="$RepresentationID$/s-$Number%03d$-$Number$-$Time$.m4s"/><Representation id="v1" bandwidth="1000"/></AdaptationSet></Period></MPD>"#
+    let p_num = app.manifest.parse_dash(mpd_num, base)?
+    assert p_num.kind == .DashMpd
+    assert !p_num.is_live
+    assert p_num.variants.len() == 1
+    let segs = p_num.variants[0].segments.clone()
+    assert segs.len() == 5
+    assert segs[0].is_init
+    assert segs[0].sequence == 5
+    assert segs[0].url == "https://cdn.example.test/dash/v1/init.mp4"
+    assert segs[1].sequence == 5
+    assert segs[1].url == "https://cdn.example.test/dash/v1/s-005-5-0.m4s"
+    assert segs[1].duration_ms == .Some(3000)
+    assert segs[2].sequence == 6
+    assert segs[2].url == "https://cdn.example.test/dash/v1/s-006-6-3000.m4s"
+    assert segs[2].duration_ms == .Some(3000)
+    assert segs[3].sequence == 7
+    assert segs[3].url == "https://cdn.example.test/dash/v1/s-007-7-6000.m4s"
+    assert segs[3].duration_ms == .Some(3000)
+    assert segs[4].sequence == 8
+    assert segs[4].url == "https://cdn.example.test/dash/v1/s-008-8-9000.m4s"
+    assert segs[4].duration_ms == .Some(1500)
+
+    // 2. Period duration overrides MPD mediaPresentationDuration; zero Y/M date prefix accepted
+    let mpd_period = r#"<MPD type="static" mediaPresentationDuration="P0Y0M0DT0H1M0S"><Period duration="PT4S"><AdaptationSet mimeType="audio/mp4"><Representation id="a1" bandwidth="128000"><SegmentTemplate timescale="2" duration="4" startNumber="1" media="$RepresentationID$-$Time$.m4s"/></Representation></AdaptationSet></Period></MPD>"#
+    let p_period = app.manifest.parse_dash(mpd_period, base)?
+    assert p_period.variants[0].segments.len() == 2
+    assert p_period.variants[0].segments[0].url == "https://cdn.example.test/dash/a1-0.m4s"
+    assert p_period.variants[0].segments[0].duration_ms == .Some(2000)
+    assert p_period.variants[0].segments[1].url == "https://cdn.example.test/dash/a1-4.m4s"
+    assert p_period.variants[0].segments[1].duration_ms == .Some(2000)
+
+    // 3. Multi-unit ISO-8601 duration (days + hours + minutes + fractional seconds)
+    let mpd_frac = r#"<MPD mediaPresentationDuration="P0DT0H0M10S"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v2" bandwidth="500"><SegmentTemplate timescale="30000" duration="1001" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#
+    let p_frac = app.manifest.parse_dash(mpd_frac, base)?
+    // ceil(10 * 30000 / 1001) = ceil(299.700...) = 300
+    assert p_frac.variants[0].segments.len() == 300
+
+    // 4. Missing template @duration or missing MPD/Period duration fails cleanly
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT10S"><Period><AdaptationSet><Representation id="r"><SegmentTemplate media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.MalformedManifest)
+    assert dash_error_kind(r#"<MPD><Period><AdaptationSet><Representation id="r"><SegmentTemplate timescale="1" duration="2" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.MalformedManifest)
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT10S"><Period><AdaptationSet><Representation id="r"><SegmentTemplate timescale="1" duration="0" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.MalformedManifest)
+
+    // 5. Invalid or unsupported ISO-8601 duration strings
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="10S"><Period><AdaptationSet><Representation id="r"><SegmentTemplate duration="2" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.MalformedManifest)
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT"><Period><AdaptationSet><Representation id="r"><SegmentTemplate duration="2" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.MalformedManifest)
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="P1M"><Period><AdaptationSet><Representation id="r"><SegmentTemplate duration="2" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.UnsupportedFeature)
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="P1Y"><Period><AdaptationSet><Representation id="r"><SegmentTemplate duration="2" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.UnsupportedFeature)
+
+    // 6. Segment cap enforced (100001 segments and 100000 + init segment)
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT100001S"><Period><AdaptationSet><Representation id="r"><SegmentTemplate timescale="1" duration="1" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.TooManySegments)
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT100000S"><Period><AdaptationSet><Representation id="r"><SegmentTemplate timescale="1" duration="1" initialization="init.mp4" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.TooManySegments)
+
+    // 7. Sequence, time, and ISO-8601 duration overflow guards + PT0S + cross-representation budget
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT4S"><Period><AdaptationSet><Representation id="r"><SegmentTemplate timescale="1" duration="2" startNumber="18446744073709551615" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.MalformedManifest)
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT4S"><Period><AdaptationSet><Representation id="r"><SegmentTemplate timescale="18446744073709551615" duration="18446744073709551615" media="$Time$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.MalformedManifest)
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT99999999999999999999S"><Period><AdaptationSet><Representation id="r"><SegmentTemplate timescale="1" duration="2" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.MalformedManifest)
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT0S"><Period><AdaptationSet><Representation id="r"><SegmentTemplate timescale="1" duration="2" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.MalformedManifest)
+    assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT60000S"><Period><AdaptationSet><Representation id="r1"><SegmentTemplate timescale="1" duration="1" media="$Number$.m4s"/></Representation><Representation id="r2"><SegmentTemplate timescale="1" duration="1" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.TooManySegments)
+}

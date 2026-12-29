@@ -1,7 +1,7 @@
 namespace app
 
 test "help prints self-explanatory pipeline to stdout" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--help"])
@@ -38,7 +38,7 @@ test "help prints self-explanatory pipeline to stdout" {
 }
 
 test "short help matches long help" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         assert run(["--help"]) == EXIT_SUCCESS
@@ -53,7 +53,7 @@ test "short help matches long help" {
 }
 
 test "version prints cleanly to stdout" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--version"])
@@ -64,7 +64,7 @@ test "version prints cleanly to stdout" {
 }
 
 test "no arguments is a usage error on stderr" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(Vec.new())
@@ -78,7 +78,7 @@ test "no arguments is a usage error on stderr" {
 }
 
 test "unknown command is a usage error without echoing argv" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["frobnicate"])
@@ -92,7 +92,7 @@ test "unknown command is a usage error without echoing argv" {
 }
 
 test "unknown option is a usage error without echoing argv" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--nope"])
@@ -106,7 +106,7 @@ test "unknown option is a usage error without echoing argv" {
 }
 
 test "usage errors never leak argv values or control lines" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--token=SECRET123"])
@@ -133,7 +133,7 @@ test "usage errors never leak argv values or control lines" {
 }
 
 test "capabilities --json is deterministic typed JSON" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["capabilities", "--json"])
@@ -189,7 +189,7 @@ test "capabilities --json is deterministic typed JSON" {
 }
 
 test "capabilities human output is concise and honest" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["capabilities"])
@@ -205,7 +205,7 @@ test "capabilities human output is concise and honest" {
 }
 
 test "capabilities rejects extra arguments" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["capabilities", "extra"])
@@ -218,7 +218,7 @@ test "capabilities rejects extra arguments" {
 }
 
 test "transcript help is specific to the transcript mode" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["transcript", "--help"])
@@ -243,7 +243,7 @@ test "transcript help is specific to the transcript mode" {
 }
 
 test "transcript without targets is a usage error" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["transcript"])
@@ -255,7 +255,7 @@ test "transcript without targets is a usage error" {
 }
 
 test "unimplemented pipelines fail clearly with runtime exit" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
@@ -272,7 +272,7 @@ test "unimplemented pipelines fail clearly with runtime exit" {
 }
 
 test "P16 flags validate prints before reaching the pipeline gap" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let bad = run(["--print", "%(nope)s", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
@@ -304,7 +304,7 @@ test "P16 flags validate prints before reaching the pipeline gap" {
 }
 
 test "double dash treats following tokens as targets" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--", "dQw4w9WgXcQ"])
@@ -320,7 +320,7 @@ test "double dash treats following tokens as targets" {
 }
 
 test "malformed targets fail as usage errors before pipeline gaps" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["https://www.youtube.com/watch?v=short"])
@@ -336,7 +336,7 @@ test "malformed targets fail as usage errors before pipeline gaps" {
 }
 
 test "malformed target JSON usage errors are structured" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--json", "https://www.youtube.com/playlist?list=bad"])
@@ -350,7 +350,7 @@ test "malformed target JSON usage errors are structured" {
 }
 
 test "main reads arguments from env without a program name" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Env.Test.clear_args()
         std.sys.Env.Test.push_arg("--version")
         std.sys.Stdio.Capture.clear_stdout()
@@ -363,7 +363,7 @@ test "main reads arguments from env without a program name" {
 }
 
 test "option parser failures exit 2 on stderr without leaking values" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let missing = run(["--output"])
@@ -388,7 +388,7 @@ test "option parser failures exit 2 on stderr without leaking values" {
 }
 
 test "invalid extractor args fail before pipeline with redacted values" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--extractor-args", "authfixture:consent=SECRET_CHOICE", "https://example.com/v"])
@@ -408,7 +408,7 @@ test "invalid extractor args fail before pipeline with redacted values" {
 }
 
 test "typed options flow into mode routing" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--no-progress", "--header", "X-Test: 1", "transcript", "dQw4w9WgXcQ"])
@@ -418,7 +418,7 @@ test "typed options flow into mode routing" {
 }
 
 test "json usage errors stay structured and redact secret arguments" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--json", "--retries=SECRET123"])
@@ -436,7 +436,7 @@ test "json usage errors stay structured and redact secret arguments" {
 }
 
 test "json unknown option errors omit the token" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--json", "--token=SECRET456", "https://example.com/v"])
@@ -450,7 +450,7 @@ test "json unknown option errors omit the token" {
 }
 
 test "json download gap uses download category and exit 1" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--json", "https://example.com/v?token=SECRET789&sig=SIG123"])
@@ -469,7 +469,7 @@ test "json download gap uses download category and exit 1" {
 }
 
 test "json transcript gap uses transcript category and exit 1" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["transcript", "--json", "https://example.com/watch?v=abc12345678"])
@@ -484,7 +484,7 @@ test "json transcript gap uses transcript category and exit 1" {
 }
 
 test "json hint turns off on --no-json parse failure" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--json", "--no-json", "--retries=-1"])
@@ -507,7 +507,7 @@ priv fn write_config(root: str, name: str, text: str) needs { std.sys.Fs } fails
 }
 
 test "config file, env, and CLI precedence reach CLI behavior" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = config_workspace("yt-blood-config-precedence")?
         defer std.test.TempDir.close_quiet(move ws)
         let root = ws.path().clone()
@@ -535,7 +535,7 @@ test "config file, env, and CLI precedence reach CLI behavior" {
 }
 
 test "default config discovery uses HOME and missing defaults are ignored" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = config_workspace("yt-blood-config-home")?
         defer std.test.TempDir.close_quiet(move ws)
         let root = ws.path().clone()
@@ -558,7 +558,7 @@ test "default config discovery uses HOME and missing defaults are ignored" {
 }
 
 test "config env location selects the file and ignore-config skips it" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = config_workspace("yt-blood-config-env")?
         defer std.test.TempDir.close_quiet(move ws)
         let root = ws.path().clone()
@@ -580,7 +580,7 @@ test "config env location selects the file and ignore-config skips it" {
 }
 
 test "missing explicit config and invalid config fail as redacted config errors" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = config_workspace("yt-blood-config-errors")?
         defer std.test.TempDir.close_quiet(move ws)
         let root = ws.path().clone()
@@ -628,7 +628,7 @@ test "missing explicit config and invalid config fail as redacted config errors"
 }
 
 test "transcript CLI options validate format, json conflicts, languages, translation, and config layering" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = config_workspace("yt-blood-transcript-cli")?
         defer std.test.TempDir.close_quiet(move ws)
         let root = ws.path().clone()
@@ -710,7 +710,7 @@ test "transcript CLI options validate format, json conflicts, languages, transla
 }
 
 test "P32 postprocessing flags validate before the download gap" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         assert run(["--help"]) == EXIT_SUCCESS
@@ -754,7 +754,7 @@ test "P32 postprocessing flags validate before the download gap" {
 }
 
 test "P33 downloader flags validate before the download gap" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         assert run(["--help"]) == EXIT_SUCCESS
@@ -807,7 +807,7 @@ test "P33 downloader flags validate before the download gap" {
 }
 
 test "P34 browser cookie flags validate before gaps and never echo values" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let bad_browser = run(["--cookies-from-browser", "netscape", "https://example.com/v"])
@@ -842,7 +842,7 @@ test "P34 browser cookie flags validate before gaps and never echo values" {
 }
 
 test "P38 help and capabilities document automation surfaces" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         assert run(["--help"]) == EXIT_SUCCESS
@@ -873,7 +873,7 @@ test "P38 help and capabilities document automation surfaces" {
 }
 
 test "P38 self-update refuses deterministically without side effects" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--update"])
@@ -918,7 +918,7 @@ test "P38 self-update refuses deterministically without side effects" {
 }
 
 test "P38 presets select compatible CLI modes" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--preset", "agent", "capabilities"])
@@ -947,7 +947,7 @@ test "P38 presets select compatible CLI modes" {
 }
 
 test "P38 transcript preset stays idempotent with config env and explicit command" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = config_workspace("yt-blood-transcript-preset")?
         defer std.test.TempDir.close_quiet(move ws)
         let root = ws.path().clone()
@@ -994,7 +994,7 @@ test "P38 transcript preset stays idempotent with config env and explicit comman
 }
 
 test "P38 batch file flags drive CLI targets and report line errors" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = config_workspace("yt-blood-batch-cli")?
         defer std.test.TempDir.close_quiet(move ws)
         let root = ws.path().clone()
