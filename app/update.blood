@@ -955,11 +955,36 @@ pub fn curl_download_file(url: str, dest_path: str, timeout_secs: u64, max_bytes
     }
 }
 
-pub fn system_extract_archive(archive_path: str, dest_dir: str, platform: Platform) -> () needs { std.sys.Process } fails { UpdateError } {
-    let list_flag = if platform.archive_ext == "zip" { "-tf" } else { "-tzf" }
-    let list_cmd = std.sys.Command {
-        program: "tar",
-        args: [list_flag, archive_path.clone()],
+@derive(Copy, Eq, Show)
+pub enum ArchiveTool {
+    Unzip
+    Tar
+}
+
+pub fn archive_tool_program(tool: ArchiveTool) -> str {
+    if tool == .Unzip { "unzip" } else { "tar" }
+}
+
+pub fn archive_list_args(archive_ext: str, tool: ArchiveTool, archive_path: str) -> Vec<str> {
+    if tool == .Unzip {
+        return ["-Z1", "--", archive_path.clone()]
+    }
+    let list_flag = if archive_ext == "zip" { "-tf" } else { "-tzf" }
+    [list_flag, archive_path.clone()]
+}
+
+pub fn archive_extract_args(archive_ext: str, tool: ArchiveTool, archive_path: str, dest_dir: str) -> Vec<str> {
+    if tool == .Unzip {
+        return ["-q", "-o", "--", archive_path.clone(), "-d", dest_dir.clone()]
+    }
+    let extract_flag = if archive_ext == "zip" { "-xf" } else { "-xzf" }
+    [extract_flag, archive_path.clone(), "-C", dest_dir.clone()]
+}
+
+priv fn archive_command(program: str, move args: Vec<str>) -> std.sys.Command {
+    std.sys.Command {
+        program: program.clone(),
+        args,
         cwd: "",
         env: Option<Vec<str>>.None,
         stdout: std.sys.Stream.Capture,
@@ -967,47 +992,65 @@ pub fn system_extract_archive(archive_path: str, dest_dir: str, platform: Platfo
         timeout_ns: ARCHIVE_TIMEOUT_NS,
         raw_win_args: Option<str>.None,
     }
+}
+
+pub fn system_extract_archive(archive_path: str, dest_dir: str, platform: Platform) -> () needs { std.sys.Process } fails { UpdateError } {
+    let is_zip = platform.archive_ext == "zip"
+    let tool = if is_zip { ArchiveTool.Unzip } else { ArchiveTool.Tar }
+    let list_cmd = archive_command(
+        archive_tool_program(tool),
+        archive_list_args(platform.archive_ext, tool, archive_path),
+    )
     let list_out = try {
         std.sys.run_bytes(list_cmd, 65536)?
     } catch {
         err => {
-            if err.kind == std.sys.IoKind.NotFound {
+            if is_zip && err.kind == std.sys.IoKind.NotFound {
+                // Fall back to `tar` (bsdtar on stock Windows) when `unzip` is not installed.
+                tool = ArchiveTool.Tar
+                let fallback_cmd = archive_command("tar", archive_list_args(platform.archive_ext, .Tar, archive_path))
+                try {
+                    std.sys.run_bytes(fallback_cmd, 65536)?
+                } catch {
+                    fb_err => {
+                        if fb_err.kind == std.sys.IoKind.NotFound {
+                            fail update_err(.ArchiveInvalid, "neither unzip nor tar (bsdtar) was found on PATH; install unzip or bsdtar to extract .zip update archives")
+                        }
+                        fail update_err(.ArchiveInvalid, "failed to inspect update archive (${io_err_label(fb_err)})")
+                    },
+                }
+            } else if err.kind == std.sys.IoKind.NotFound {
                 fail update_err(.ArchiveInvalid, "tar executable not found on PATH; install tar to extract update archives")
+            } else {
+                fail update_err(.ArchiveInvalid, "failed to inspect update archive (${io_err_label(err)})")
             }
-            fail update_err(.ArchiveInvalid, "failed to inspect update archive")
         },
     }
+    let tool_name = archive_tool_program(tool)
+    let zip_hint = if is_zip && tool == .Tar { "; .zip extraction requires unzip or bsdtar" } else { "" }
     if list_out.timed_out || list_out.truncated {
         fail update_err(.ArchiveInvalid, "archive inspection timed out or exceeded size limit")
     }
     match list_out.status {
         .Code { code } => {
             if code != 0 {
-                fail update_err(.ArchiveInvalid, "update archive is corrupt or unreadable (tar exit ${code})")
+                fail update_err(.ArchiveInvalid, "update archive is corrupt or unreadable (${tool_name} exit ${code}${zip_hint})")
             }
         },
-        _ => fail update_err(.ArchiveInvalid, "tar terminated unexpectedly while inspecting archive"),
+        _ => fail update_err(.ArchiveInvalid, "${tool_name} terminated unexpectedly while inspecting archive"),
     }
     let listing = list_out.stdout.to_str() ?? ""
     validate_archive_entries(listing)?
 
-    let extract_flag = if platform.archive_ext == "zip" { "-xf" } else { "-xzf" }
-    let extract_cmd = std.sys.Command {
-        program: "tar",
-        args: [extract_flag, archive_path.clone(), "-C", dest_dir.clone()],
-        cwd: "",
-        env: Option<Vec<str>>.None,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        timeout_ns: ARCHIVE_TIMEOUT_NS,
-        raw_win_args: Option<str>.None,
-    }
+    let extract_cmd = archive_command(
+        tool_name,
+        archive_extract_args(platform.archive_ext, tool, archive_path, dest_dir),
+    )
     let extract_out = try {
         std.sys.run_bytes(extract_cmd, 65536)?
     } catch {
         err => {
-            let _ = err
-            fail update_err(.ArchiveInvalid, "failed to extract update archive")
+            fail update_err(.ArchiveInvalid, "failed to extract update archive (${io_err_label(err)})")
         },
     }
     if extract_out.timed_out {
@@ -1016,10 +1059,10 @@ pub fn system_extract_archive(archive_path: str, dest_dir: str, platform: Platfo
     match extract_out.status {
         .Code { code } => {
             if code != 0 {
-                fail update_err(.ArchiveInvalid, "failed to extract update archive (tar exit ${code})")
+                fail update_err(.ArchiveInvalid, "failed to extract update archive (${tool_name} exit ${code}${zip_hint})")
             }
         },
-        _ => fail update_err(.ArchiveInvalid, "tar terminated unexpectedly while extracting archive"),
+        _ => fail update_err(.ArchiveInvalid, "${tool_name} terminated unexpectedly while extracting archive"),
     }
 }
 

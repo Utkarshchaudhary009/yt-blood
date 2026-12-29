@@ -506,3 +506,64 @@ test "Phase 17 atomic binary swap preserves exec mode and rejects bad checksum o
         assert !std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), dir_path, ".yt-blood-update-7005"))?
     }
 }
+
+test "Phase 17 zip extraction dispatches to unzip with tar (bsdtar) fallback" {
+    assert app.update.archive_tool_program(.Unzip) == "unzip"
+    assert app.update.archive_tool_program(.Tar) == "tar"
+
+    let uz_list = app.update.archive_list_args("zip", .Unzip, "a.zip")
+    assert uz_list.len() == 3
+    assert uz_list[0] == "-Z1"
+    assert uz_list[1] == "--"
+    assert uz_list[2] == "a.zip"
+
+    let uz_extract = app.update.archive_extract_args("zip", .Unzip, "a.zip", "out")
+    assert uz_extract.len() == 6
+    assert uz_extract[0] == "-q"
+    assert uz_extract[1] == "-o"
+    assert uz_extract[2] == "--"
+    assert uz_extract[3] == "a.zip"
+    assert uz_extract[4] == "-d"
+    assert uz_extract[5] == "out"
+
+    let tar_zip_list = app.update.archive_list_args("zip", .Tar, "a.zip")
+    assert tar_zip_list.len() == 2
+    assert tar_zip_list[0] == "-tf"
+    assert tar_zip_list[1] == "a.zip"
+
+    let tar_zip_extract = app.update.archive_extract_args("zip", .Tar, "a.zip", "out")
+    assert tar_zip_extract.len() == 4
+    assert tar_zip_extract[0] == "-xf"
+    assert tar_zip_extract[1] == "a.zip"
+    assert tar_zip_extract[2] == "-C"
+    assert tar_zip_extract[3] == "out"
+
+    let tgz_list = app.update.archive_list_args("tar.gz", .Tar, "a.tar.gz")
+    assert tgz_list.len() == 2
+    assert tgz_list[0] == "-tzf"
+    assert tgz_list[1] == "a.tar.gz"
+
+    let tgz_extract = app.update.archive_extract_args("tar.gz", .Tar, "a.tar.gz", "out")
+    assert tgz_extract.len() == 4
+    assert tgz_extract[0] == "-xzf"
+    assert tgz_extract[1] == "a.tar.gz"
+    assert tgz_extract[2] == "-C"
+    assert tgz_extract[3] == "out"
+
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("yt-blood-zip-test-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dir_path = dir.path().clone()
+        let zip_path = std.path.join_in(std.path.host_flavor(), dir_path, "win.zip")
+        let out_dir = std.path.join_in(std.path.host_flavor(), dir_path, "out")
+        std.sys.Fs.create_dir(out_dir)?
+        // Minimal valid stored zip containing yt-blood-windows-x86_64/yt-blood.exe => "ok".
+        let zip_hex = "504b03041400000000000000215c47dddc7902000000020000002400000079742d626c6f6f642d77696e646f77732d7838365f36342f79742d626c6f6f642e6578656f6b504b010214031400000000000000215c47dddc79020000000200000024000000000000000000000080010000000079742d626c6f6f642d77696e646f77732d7838365f36342f79742d626c6f6f642e657865504b0506000000000100010052000000440000000000"
+        let zip_bytes = app.fragments.decode_hex(zip_hex)?
+        std.sys.Fs.write(zip_path, zip_bytes)?
+        let win = app.update.platform_for(.Windows, .X86_64)?
+        app.update.system_extract_archive(zip_path, out_dir, win)?
+        let extracted = std.path.join_in(std.path.host_flavor(), out_dir, "yt-blood-windows-x86_64/yt-blood.exe")
+        assert std.sys.Fs.read_text(extracted)? == "ok"
+    }
+}
