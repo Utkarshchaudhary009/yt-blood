@@ -644,3 +644,63 @@ test "requested_subtitles key ordering is deterministic and invalid format field
         }],
     }) == .Some(.InvalidMetadata)
 }
+
+test "metadata validation uses true finiteness and rejects invalid chapter ranges" {
+    let pos_inf: f64 = 1.0e308 * 2.0
+    let neg_inf: f64 = -1.0e308 * 2.0
+    let nan: f64 = pos_inf - pos_inf
+    let bad_fps_values: [f64; 3] = [pos_inf, neg_inf, nan]
+    for bad_fps in bad_fps_values {
+        assert info_error_kind(MediaInfo {
+            id: "ok",
+            extractor: "Generic",
+            formats: [FormatInfo {
+                format_id: "18",
+                ext: "mp4",
+                protocol: "https",
+                vcodec: "avc1",
+                acodec: "mp4a",
+                resolution: "640x360",
+                fps: .Some(bad_fps),
+            }],
+        }) == .Some(.InvalidMetadata)
+    }
+
+    let large_finite_values: [f64; 2] = [1.5e308, -1.5e308]
+    for large_fps in large_finite_values {
+        assert info_error_kind(MediaInfo {
+            id: "ok",
+            extractor: "Generic",
+            formats: [FormatInfo {
+                format_id: "18",
+                ext: "mp4",
+                protocol: "https",
+                vcodec: "avc1",
+                acodec: "mp4a",
+                resolution: "640x360",
+                fps: .Some(large_fps),
+            }],
+        }) == .None
+    }
+
+    assert info_error_kind(MediaInfo {
+        id: "ok",
+        extractor: "Generic",
+        chapters: [ChapterInfo { start_time: 0.0, end_time: 0.0, title: "Point" }],
+    }) == .None
+    assert info_error_kind(MediaInfo {
+        id: "ok",
+        extractor: "Generic",
+        chapters: [ChapterInfo { start_time: -1.0, end_time: 5.0, title: "Neg start" }],
+    }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo {
+        id: "ok",
+        extractor: "Generic",
+        chapters: [ChapterInfo { start_time: 0.0, end_time: -1.0, title: "Neg end" }],
+    }) == .Some(.InvalidMetadata)
+    assert info_error_kind(MediaInfo {
+        id: "ok",
+        extractor: "Generic",
+        chapters: [ChapterInfo { start_time: 10.0, end_time: 5.0, title: "Reversed" }],
+    }) == .Some(.InvalidMetadata)
+}

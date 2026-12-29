@@ -517,7 +517,7 @@ priv fn is_safe_channel_id(cid: str) -> bool {
 
 priv fn sanitize_profile_url(raw: str) -> Option<str> {
     let trimmed = trim_owned(raw)
-    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES || has_nul_byte(trimmed) {
         return .None
     }
     let lower = ascii_lower(trimmed)

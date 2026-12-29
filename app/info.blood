@@ -490,7 +490,7 @@ priv fn validate_text(text: str, max_bytes: u64, label: str) -> () fails { InfoE
 
 priv fn validate_optional_finite(value: Option<f64>, label: str) -> () fails { InfoError } {
     if value is .Some(v) {
-        if !(v == v && v >= -1.0e308 && v <= 1.0e308) {
+        if !(v == v && (v - v) == 0.0) {
             fail info_error(.InvalidMetadata, "${label} must be finite")
         }
     }
@@ -528,6 +528,12 @@ priv fn project_chapters(items: Vec<ChapterInfo>) -> Vec<ChapterInfo> fails { In
         validate_text(item.title, MAX_TITLE_BYTES, "chapter.title")?
         validate_optional_finite(.Some(item.start_time), "chapter.start_time")?
         validate_optional_finite(.Some(item.end_time), "chapter.end_time")?
+        if item.start_time < 0.0 || item.end_time < 0.0 {
+            fail info_error(.InvalidMetadata, "chapter times must be non-negative")
+        }
+        if item.end_time < item.start_time {
+            fail info_error(.InvalidMetadata, "chapter.end_time must be >= chapter.start_time")
+        }
         out.push(item.clone())
     }
     out

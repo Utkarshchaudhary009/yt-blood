@@ -932,3 +932,40 @@ test "phase 13 review regression guards handle extreme numbers, negative indices
     }
     assert huge_err
 }
+
+test "is_finite_f64 accepts large finite values and rejects Inf and NaN" {
+    for non_finite in ["Inf", "-Inf", "NaN"] {
+        let ctx = TemplateContext {
+            id: .None,
+            title: .None,
+            ext: .None,
+            uploader: .None,
+            upload_date: .None,
+            duration: .Some(non_finite.clone()),
+        }
+        let err_ok = try {
+            let _ = render_text("%(duration).1f", ctx, .NA)?
+            false
+        } catch {
+            e => e.kind == .UnsupportedSpec
+        }
+        assert err_ok
+    }
+    for large_finite in ["1.5e308", "-1.5e308"] {
+        let ctx = TemplateContext {
+            id: .None,
+            title: .None,
+            ext: .None,
+            uploader: .None,
+            upload_date: .None,
+            duration: .Some(large_finite.clone()),
+        }
+        let err_ok = try {
+            let _ = render_text("%(duration).1f", ctx, .NA)?
+            false
+        } catch {
+            e => e.kind == .TooComplex
+        }
+        assert err_ok
+    }
+}

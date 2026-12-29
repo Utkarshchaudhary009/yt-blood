@@ -1369,7 +1369,7 @@ priv fn checked_i64_sub(lhs: i64, rhs: i64) -> i64 fails { TemplateError } {
 }
 
 priv fn is_finite_f64(val: f64) -> bool {
-    val == val && val >= -1.0e308 && val <= 1.0e308
+    val == val && (val - val) == 0.0
 }
 
 priv fn format_f64_fixed(val: f64, prec: u64) -> str fails { TemplateError } {

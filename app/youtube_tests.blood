@@ -472,3 +472,25 @@ test "parse_player_response_value matches parse_player_response and enforces bou
     }
     assert not_obj
 }
+
+test "sanitize_profile_url rejects ownerProfileUrl containing NUL byte" {
+    let parsed_url = std.json.Value.parse("\"http://www.youtube.com/@Bad\\u0000Handle\"")?
+    match parsed_url {
+        .Str { value } => {
+            let saw_nul = false
+            let i: u64 = 0
+            while i < value.len() {
+                if value.byte(i) == 0 {
+                    saw_nul = true
+                }
+                i += 1
+            }
+            assert saw_nul
+        },
+        _ => assert false,
+    }
+    let payload = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"Demo\",\"lengthSeconds\":\"10\",\"author\":\"Rick\",\"channelId\":\"UCuAXFkgsw1L7xaCfnd5JJOw\"},\"microformat\":{\"playerMicroformatRenderer\":{\"ownerProfileUrl\":\"http://www.youtube.com/@Bad\\u0000Handle\"}},\"streamingData\":{\"formats\":[{\"itag\":18,\"mimeType\":\"video/mp4; codecs=\\\"avc1.42001E, mp4a.40.2\\\"\",\"url\":\"https://media.example.test/videoplayback?itag=18\"}]}}"
+    let video = app.youtube.parse_player_response(payload)?
+    assert video.uploader_url == .None
+    assert video.uploader_id == .None
+}
