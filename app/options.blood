@@ -6,6 +6,7 @@ pub enum Command {
     Transcript
     Search
     Capabilities
+    Update
 }
 
 @derive(Copy, Eq, Show)
@@ -118,6 +119,9 @@ pub struct Options {
     pub date_before: Option<str>
     pub batch_files: Vec<str>
     pub update: bool
+    pub check_update: bool
+    pub update_channel: Option<str>
+    pub update_version: Option<str>
     pub targets: Vec<str>
 }
 
@@ -276,6 +280,10 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let video_crf: Option<u64> = .None
     let video_preset: Option<str> = .None
     let update = false
+    let check_update = false
+    let saw_check_flag = false
+    let update_channel: Option<str> = .None
+    let update_version: Option<str> = .None
     let targets: Vec<str> = []
     let saw_command = false
     let after_separator = false
@@ -730,6 +738,28 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 update = false
                 continue
             }
+            if name == "--check-update" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --check-update does not take a value")
+                }
+                check_update = true
+                continue
+            }
+            if name == "--no-check-update" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-check-update does not take a value")
+                }
+                check_update = false
+                continue
+            }
+            if name == "--check" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --check does not take a value")
+                }
+                check_update = true
+                saw_check_flag = true
+                continue
+            }
 
             let is_value_option = app.compat.option_takes_value(name)
             if !is_value_option {
@@ -996,6 +1026,24 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 video_preset = .Some(vp)
                 continue
             }
+            if name == "--update-channel" {
+                let parsed_ch = try {
+                    app.update.parse_channel(value)?
+                } catch {
+                    e => fail parse_error(.InvalidValue, e.message.clone()),
+                }
+                update_channel = .Some(app.update.channel_name(parsed_ch))
+                continue
+            }
+            if name == "--update-version" {
+                let validated_ver = try {
+                    app.update.validate_version_tag(value)?
+                } catch {
+                    e => fail parse_error(.InvalidValue, e.message.clone()),
+                }
+                update_version = .Some(validated_ver)
+                continue
+            }
             if name == "-a" || name == "--batch-file" {
                 batch_files.push(value)
                 continue
@@ -1019,6 +1067,11 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 saw_command = true
                 continue
             }
+            if token == "update" {
+                command = Command.Update
+                saw_command = true
+                continue
+            }
             if !looks_like_target(token) {
                 fail parse_error(.UnknownCommand, "unknown command")
             }
@@ -1026,6 +1079,9 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         targets.push(token)
     }
 
+    if saw_check_flag && command != Command.Update {
+        fail parse_error(.UnknownOption, "option --check is only valid with the update command")
+    }
     if quiet && verbose {
         fail parse_error(.Conflict, "options --quiet and --verbose cannot be combined")
     }
@@ -1120,6 +1176,9 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         date_before,
         batch_files,
         update,
+        check_update,
+        update_channel,
+        update_version,
         targets,
     }
 }

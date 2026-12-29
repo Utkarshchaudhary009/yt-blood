@@ -1,5 +1,9 @@
 namespace app.update_tests
 
+priv const ABC_SHA256: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+priv const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+priv const MOCK_NEW_BIN: str = "#!/bin/sh\necho yt-blood 0.2.0\n"
+
 priv fn update_error(requested: bool, has_inputs: bool) -> Option<app.update.UpdateErrorKind> {
     try {
         app.update.check_self_update(app.update.UpdateRequest { requested, has_inputs })?
@@ -9,21 +13,206 @@ priv fn update_error(requested: bool, has_inputs: bool) -> Option<app.update.Upd
     }
 }
 
-test "P38 update boundary reports refusal without side effects" {
-    assert !app.update.self_update_supported()
+priv fn sums_error(text: str, asset: str) -> Option<app.update.UpdateErrorKind> {
+    try {
+        let _ = app.update.parse_sha256sums(text, asset)?
+        Option<app.update.UpdateErrorKind>.None
+    } catch {
+        e => Option<app.update.UpdateErrorKind>.Some(e.kind),
+    }
+}
+
+priv fn archive_error(listing: str) -> Option<app.update.UpdateErrorKind> {
+    try {
+        app.update.validate_archive_entries(listing)?
+        Option<app.update.UpdateErrorKind>.None
+    } catch {
+        e => Option<app.update.UpdateErrorKind>.Some(e.kind),
+    }
+}
+
+priv fn channel_error(raw: str) -> Option<app.update.UpdateErrorKind> {
+    try {
+        let _ = app.update.parse_channel(raw)?
+        Option<app.update.UpdateErrorKind>.None
+    } catch {
+        e => Option<app.update.UpdateErrorKind>.Some(e.kind),
+    }
+}
+
+priv fn version_error(raw: str) -> Option<app.update.UpdateErrorKind> {
+    try {
+        let _ = app.update.validate_version_tag(raw)?
+        Option<app.update.UpdateErrorKind>.None
+    } catch {
+        e => Option<app.update.UpdateErrorKind>.Some(e.kind),
+    }
+}
+
+priv fn platform_error(os: std.os.Os, arch: std.os.CpuArch) -> Option<app.update.UpdateErrorKind> {
+    try {
+        let _ = app.update.platform_for(os, arch)?
+        Option<app.update.UpdateErrorKind>.None
+    } catch {
+        e => Option<app.update.UpdateErrorKind>.Some(e.kind),
+    }
+}
+
+priv fn mock_fetch_nightly(url: str, _timeout: u64, _max: u64, _head: bool) -> Result<app.update.FetchResult, app.update.UpdateError> {
+    if url.ends_with("/tag/nightly") {
+        return .Ok {
+            value: app.update.FetchResult {
+                status: 200,
+                body: "<title>Release yt-blood nightly (89cc9d3)</title>",
+                final_url: .Some(url.clone()),
+            },
+        }
+    }
+    if url.ends_with("/SHA256SUMS.txt") {
+        let archive_sha = app.update.sha256_hex(std.bytes.of_str("mock-archive-bytes"))
+        return .Ok {
+            value: app.update.FetchResult {
+                status: 200,
+                body: "${archive_sha}  yt-blood-linux-x86_64.tar.gz\n${EMPTY_SHA256}  yt-blood-windows-x86_64.zip\n",
+                final_url: .Some(url.clone()),
+            },
+        }
+    }
+    .Ok {
+        value: app.update.FetchResult {
+            status: 404,
+            body: "",
+            final_url: .None,
+        },
+    }
+}
+
+priv fn mock_fetch_stable_none(url: str, _timeout: u64, _max: u64, head_only: bool) -> Result<app.update.FetchResult, app.update.UpdateError> {
+    if head_only && url.ends_with("/releases/latest") {
+        return .Ok {
+            value: app.update.FetchResult {
+                status: 200,
+                body: "",
+                final_url: .Some("https://github.com/Utkarshchaudhary009/yt-blood/releases"),
+            },
+        }
+    }
+    .Ok {
+        value: app.update.FetchResult {
+            status: 404,
+            body: "",
+            final_url: .None,
+        },
+    }
+}
+
+priv fn mock_fetch_stable_v020(url: str, _timeout: u64, _max: u64, head_only: bool) -> Result<app.update.FetchResult, app.update.UpdateError> {
+    if head_only && url.ends_with("/releases/latest") {
+        return .Ok {
+            value: app.update.FetchResult {
+                status: 200,
+                body: "",
+                final_url: .Some("https://github.com/Utkarshchaudhary009/yt-blood/releases/tag/v0.2.0"),
+            },
+        }
+    }
+    if url.ends_with("/download/v0.2.0/SHA256SUMS.txt") {
+        let archive_sha = app.update.sha256_hex(std.bytes.of_str("mock-archive-bytes"))
+        return .Ok {
+            value: app.update.FetchResult {
+                status: 200,
+                body: "${archive_sha}  yt-blood-linux-x86_64.tar.gz\n",
+                final_url: .Some(url.clone()),
+            },
+        }
+    }
+    .Ok {
+        value: app.update.FetchResult {
+            status: 404,
+            body: "",
+            final_url: .None,
+        },
+    }
+}
+
+priv fn mock_fetch_pinned_v010(url: str, _timeout: u64, _max: u64, _head: bool) -> Result<app.update.FetchResult, app.update.UpdateError> {
+    if url.ends_with("/download/v0.1.0/SHA256SUMS.txt") {
+        let archive_sha = app.update.sha256_hex(std.bytes.of_str("mock-archive-bytes"))
+        return .Ok {
+            value: app.update.FetchResult {
+                status: 200,
+                body: "${archive_sha}  yt-blood-linux-x86_64.tar.gz\n",
+                final_url: .Some(url.clone()),
+            },
+        }
+    }
+    .Ok {
+        value: app.update.FetchResult {
+            status: 404,
+            body: "",
+            final_url: .None,
+        },
+    }
+}
+
+priv fn mock_download_ok(_url: str, dest: str, _timeout: u64, _max: u64) -> Result<(), app.update.UpdateError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(dest, std.bytes.of_str("mock-archive-bytes"))?
+        .Ok { value: () }
+    } catch {
+        err => .Err { error: app.update.UpdateError { kind: .IoError, message: std.text.show(err.kind) } },
+    }
+}
+
+priv fn mock_download_corrupt(_url: str, dest: str, _timeout: u64, _max: u64) -> Result<(), app.update.UpdateError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(dest, std.bytes.of_str("TAMPERED-bytes"))?
+        .Ok { value: () }
+    } catch {
+        err => .Err { error: app.update.UpdateError { kind: .IoError, message: std.text.show(err.kind) } },
+    }
+}
+
+priv fn mock_extract_ok(_archive: str, dest_dir: str, platform: app.update.Platform) -> Result<(), app.update.UpdateError> needs { std.sys.Fs } {
+    let dir = std.path.join_in(std.path.host_flavor(), dest_dir, platform.dir_name)
+    let bin = std.path.join_in(std.path.host_flavor(), dir, platform.binary_name)
+    try {
+        std.sys.Fs.create_dir(dir)?
+        std.sys.Fs.write(bin, std.bytes.of_str(MOCK_NEW_BIN))?
+        .Ok { value: () }
+    } catch {
+        err => .Err { error: app.update.UpdateError { kind: .ArchiveInvalid, message: std.text.show(err.kind) } },
+    }
+}
+
+priv fn mock_smoke_ok(_bin: str) -> Result<str, app.update.UpdateError> {
+    .Ok { value: "yt-blood 0.2.0" }
+}
+
+priv fn mock_smoke_fail(_bin: str) -> Result<str, app.update.UpdateError> {
+    .Err {
+        error: app.update.UpdateError {
+            kind: .SmokeTestFailed,
+            message: "updated binary --version exited with code 1",
+        },
+    }
+}
+
+priv fn mock_unused_exe() -> Result<str, app.update.UpdateError> {
+    .Err {
+        error: app.update.UpdateError {
+            kind: .IoError,
+            message: "should not locate exe on check",
+        },
+    }
+}
+
+test "Phase 17 self-update boundary allows update and refuses combined inputs" {
+    assert app.update.self_update_supported()
     assert update_error(false, false).is_none()
     assert update_error(false, true).is_none()
-    assert update_error(true, false) == .Some(.Unsupported)
+    assert update_error(true, false).is_none()
     assert update_error(true, true) == .Some(.UnexpectedInputs)
-    let message = try {
-        app.update.check_self_update(app.update.UpdateRequest { requested: true, has_inputs: false })?
-        ""
-    } catch {
-        e => e.message,
-    }
-    assert message == app.update.UPDATE_REFUSAL
-    assert message.contains("no files were written")
-    assert message.contains("no network request was made")
     let combined = try {
         app.update.check_self_update(app.update.UpdateRequest { requested: true, has_inputs: true })?
         ""
@@ -31,4 +220,350 @@ test "P38 update boundary reports refusal without side effects" {
         e => e.message,
     }
     assert combined.contains("cannot be combined")
+}
+
+test "Phase 17 platform channel version and HTTPS URL validation" {
+    let linux = app.update.platform_for(.Linux, .X86_64)?
+    assert linux.target == "linux-x86_64"
+    assert linux.archive_name == "yt-blood-linux-x86_64.tar.gz"
+    assert !linux.is_windows
+
+    let mac = app.update.platform_for(.MacOs, .Aarch64)?
+    assert mac.target == "macos-arm64"
+    assert mac.archive_name == "yt-blood-macos-arm64.tar.gz"
+    assert !mac.is_windows
+
+    let win = app.update.platform_for(.Windows, .X86_64)?
+    assert win.target == "windows-x86_64"
+    assert win.archive_name == "yt-blood-windows-x86_64.zip"
+    assert win.binary_name == "yt-blood.exe"
+    assert win.is_windows
+
+    assert platform_error(.Linux, .Aarch64) == .Some(.UnsupportedPlatform)
+    assert platform_error(.MacOs, .X86_64) == .Some(.UnsupportedPlatform)
+    assert platform_error(.Wasm, .X86_64) == .Some(.UnsupportedPlatform)
+
+    assert app.update.parse_channel("nightly")? == .Nightly
+    assert app.update.parse_channel("  STABLE ")? == .Stable
+    assert channel_error("beta") == .Some(.InvalidChannel)
+    assert channel_error("") == .Some(.InvalidChannel)
+
+    assert app.update.validate_version_tag("v0.1.0")? == "v0.1.0"
+    assert app.update.validate_version_tag("nightly")? == "nightly"
+    assert version_error("") == .Some(.InvalidVersion)
+    assert version_error("-bad") == .Some(.InvalidVersion)
+    assert version_error(".hidden") == .Some(.InvalidVersion)
+    assert version_error("v1..0") == .Some(.InvalidVersion)
+    assert version_error("v1/0") == .Some(.InvalidVersion)
+
+    assert app.update.is_https_url("https://github.com/Utkarshchaudhary009/yt-blood/releases")
+    assert app.update.is_https_url("HTTPS://example.com/a")
+    assert !app.update.is_https_url("http://github.com/a")
+    assert !app.update.is_https_url("file:///etc/passwd")
+    assert !app.update.is_https_url("https://")
+    assert !app.update.is_https_url("https://example.com/a b")
+    assert !app.update.is_https_url("https://example.com/a\n")
+}
+
+test "Phase 17 SHA-256 verification and SHA256SUMS fail-closed parsing" {
+    assert app.update.sha256_hex(std.bytes.of_str("abc")) == ABC_SHA256
+    assert app.update.sha256_hex(std.bytes.of_str("")) == EMPTY_SHA256
+    assert app.update.verify_bytes_sha256(std.bytes.of_str("abc"), ABC_SHA256)? == ABC_SHA256
+
+    let upper_sha = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    assert app.update.verify_bytes_sha256(std.bytes.of_str("abc"), upper_sha)? == ABC_SHA256
+
+    let mismatch_err = try {
+        let _ = app.update.verify_bytes_sha256(std.bytes.of_str("abd"), ABC_SHA256)?
+        Option<app.update.UpdateErrorKind>.None
+    } catch {
+        e => Option<app.update.UpdateErrorKind>.Some(e.kind),
+    }
+    assert mismatch_err == .Some(.ChecksumMismatch)
+
+    let valid_sums = "${upper_sha}  yt-blood-linux-x86_64.tar.gz\r\n${EMPTY_SHA256}\tyt-blood-macos-arm64.tar.gz\n"
+    assert app.update.parse_sha256sums(valid_sums, "yt-blood-linux-x86_64.tar.gz")? == ABC_SHA256
+    assert app.update.parse_sha256sums(valid_sums, "yt-blood-macos-arm64.tar.gz")? == EMPTY_SHA256
+
+    assert sums_error(valid_sums, "yt-blood-windows-x86_64.zip") == .Some(.ChecksumMissing)
+    assert sums_error("", "yt-blood-linux-x86_64.tar.gz") == .Some(.ChecksumMissing)
+
+    let dup_sums = "${ABC_SHA256}  yt-blood-linux-x86_64.tar.gz\n${ABC_SHA256}  yt-blood-linux-x86_64.tar.gz\n"
+    assert sums_error(dup_sums, "yt-blood-linux-x86_64.tar.gz") == .Some(.ChecksumAmbiguous)
+
+    let short_sums = "abc123  yt-blood-linux-x86_64.tar.gz\n"
+    assert sums_error(short_sums, "yt-blood-linux-x86_64.tar.gz") == .Some(.ChecksumMalformed)
+
+    let nonhex_sums = "zzzz16bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  yt-blood-linux-x86_64.tar.gz\n"
+    assert sums_error(nonhex_sums, "yt-blood-linux-x86_64.tar.gz") == .Some(.ChecksumMalformed)
+
+    let extra_col = "${ABC_SHA256}  yt-blood-linux-x86_64.tar.gz  extra\n"
+    assert sums_error(extra_col, "yt-blood-linux-x86_64.tar.gz") == .Some(.ChecksumMalformed)
+
+    assert archive_error("yt-blood-linux-x86_64/\nyt-blood-linux-x86_64/yt-blood\n").is_none()
+    assert archive_error("/etc/passwd\n") == .Some(.ArchiveInvalid)
+    assert archive_error("yt-blood-linux-x86_64/../../evil\n") == .Some(.ArchiveInvalid)
+    assert archive_error("a\\b\n") == .Some(.ArchiveInvalid)
+    assert archive_error("C:/evil.exe\n") == .Some(.ArchiveInvalid)
+    assert archive_error("") == .Some(.ArchiveInvalid)
+}
+
+test "Phase 17 version comparison and release metadata parsing" {
+    assert app.update.is_update_available("0.1.0", "0.2.0")
+    assert app.update.is_update_available("0.1.0", "v0.1.1")
+    assert !app.update.is_update_available("0.1.0", "v0.1.0")
+    assert !app.update.is_update_available("0.2.0", "v0.1.9")
+    assert app.update.is_update_available("0.1.0", "nightly-89cc9d3")
+    assert app.update.parse_nightly_label("<h1>yt-blood nightly (89cc9d3)</h1>") == .Some("nightly-89cc9d3")
+    assert app.update.parse_nightly_label("no marker here").is_none()
+    assert app.update.parse_latest_tag_from_url("https://github.com/Utkarshchaudhary009/yt-blood/releases/tag/v0.2.0") == .Some("v0.2.0")
+    assert app.update.parse_latest_tag_from_url("https://github.com/Utkarshchaudhary009/yt-blood/releases").is_none()
+}
+
+test "Phase 17 check-only and pinned update flows with offline mocks" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let linux = app.update.platform_for(.Linux, .X86_64)?
+        let nightly_plan = app.update.resolve_plan("0.1.0", .None, .None, true, 30)?
+        assert nightly_plan.channel == "nightly"
+        let nightly_report = app.update.run_update_with(
+            nightly_plan,
+            linux,
+            mock_fetch_nightly,
+            mock_download_corrupt,
+            mock_extract_ok,
+            mock_smoke_fail,
+            mock_unused_exe,
+            101,
+        )?
+        assert nightly_report.check_only
+        assert !nightly_report.updated
+        assert nightly_report.update_available
+        assert nightly_report.latest_version == .Some("nightly-89cc9d3")
+        assert nightly_report.channel == "nightly"
+        assert nightly_report.asset == "yt-blood-linux-x86_64.tar.gz"
+        let json = app.update.format_report_json(nightly_report)
+        assert json.contains("\"current_version\":\"0.1.0\"")
+        assert json.contains("\"latest_version\":\"nightly-89cc9d3\"")
+        assert json.contains("\"update_available\":true")
+        assert json.contains("\"channel\":\"nightly\"")
+        assert json.contains("\"asset\":\"yt-blood-linux-x86_64.tar.gz\"")
+
+        let stable_none_plan = app.update.resolve_plan("0.1.0", .Some("stable"), .None, true, 30)?
+        let stable_none = app.update.run_update_with(
+            stable_none_plan,
+            linux,
+            mock_fetch_stable_none,
+            mock_download_corrupt,
+            mock_extract_ok,
+            mock_smoke_fail,
+            mock_unused_exe,
+            102,
+        )?
+        assert stable_none.check_only
+        assert !stable_none.update_available
+        assert stable_none.latest_version.is_none()
+        assert stable_none.channel == "stable"
+
+        let stable_plan = app.update.resolve_plan("0.1.0", .Some("stable"), .None, true, 30)?
+        let stable_ok = app.update.run_update_with(
+            stable_plan,
+            linux,
+            mock_fetch_stable_v020,
+            mock_download_corrupt,
+            mock_extract_ok,
+            mock_smoke_fail,
+            mock_unused_exe,
+            103,
+        )?
+        assert stable_ok.update_available
+        assert stable_ok.latest_version == .Some("v0.2.0")
+
+        let pinned_plan = app.update.resolve_plan("0.1.0", .None, .Some("v0.1.0"), true, 30)?
+        assert pinned_plan.channel == "pinned"
+        let pinned_report = app.update.run_update_with(
+            pinned_plan,
+            linux,
+            mock_fetch_pinned_v010,
+            mock_download_corrupt,
+            mock_extract_ok,
+            mock_smoke_fail,
+            mock_unused_exe,
+            104,
+        )?
+        assert pinned_report.latest_version == .Some("v0.1.0")
+        assert !pinned_report.update_available
+    }
+}
+
+test "Phase 17 atomic binary swap preserves exec mode and rejects bad checksum or smoke test" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("yt-blood-update-test-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dir_path = dir.path().clone()
+        let bin_path = std.path.join_in(std.path.host_flavor(), dir_path, "yt-blood")
+        let initial_bytes = std.bytes.of_str("#!/bin/sh\necho yt-blood 0.1.0\n")
+        std.sys.Fs.write(bin_path, initial_bytes)?
+        let fd = std.sys.Fs.open(bin_path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 493u32)?
+
+        // Direct atomic replace (Unix rename path) preserves executable bit
+        app.update.atomic_replace_bytes(bin_path, std.bytes.of_str("#!/bin/sh\necho v-unix\n"), 493u32, false, 7001)?
+        assert std.sys.Fs.read_text(bin_path)?.contains("v-unix")
+        let st_unix = std.sys.Fs.stat(bin_path)?
+        assert (st_unix.mode & 64u16) != 0u16
+        assert !std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), dir_path, ".yt-blood-new-7001"))?
+
+        // Direct atomic replace (Windows .old swap path) cleans backup
+        app.update.atomic_replace_bytes(bin_path, std.bytes.of_str("#!/bin/sh\necho v-win\n"), 493u32, true, 7002)?
+        assert std.sys.Fs.read_text(bin_path)?.contains("v-win")
+        assert !std.sys.Fs.exists("${bin_path}.old")?
+
+        let linux = app.update.platform_for(.Linux, .X86_64)?
+        // Tampered archive fails closed on SHA-256 and leaves binary untouched
+        let bad_sha_plan = app.update.UpdatePlan {
+            current_version: "0.1.0",
+            channel: "nightly",
+            requested_version: .None,
+            check_only: false,
+            base_url: app.update.RELEASE_BASE_URL.clone(),
+            timeout_secs: 30,
+            target_path: .Some(bin_path.clone()),
+        }
+        let sha_err = try {
+            let _ = app.update.run_update_with(
+                bad_sha_plan,
+                linux,
+                mock_fetch_nightly,
+                mock_download_corrupt,
+                mock_extract_ok,
+                mock_smoke_ok,
+                mock_unused_exe,
+                7003,
+            )?
+            Option<app.update.UpdateErrorKind>.None
+        } catch {
+            e => Option<app.update.UpdateErrorKind>.Some(e.kind),
+        }
+        assert sha_err == .Some(.ChecksumMismatch)
+        assert std.sys.Fs.read_text(bin_path)?.contains("v-win")
+        assert !std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), dir_path, ".yt-blood-update-7003"))?
+
+        // Smoke-test failure aborts replacement and cleans staging dir
+        let smoke_plan = app.update.UpdatePlan {
+            current_version: "0.1.0",
+            channel: "nightly",
+            requested_version: .None,
+            check_only: false,
+            base_url: app.update.RELEASE_BASE_URL.clone(),
+            timeout_secs: 30,
+            target_path: .Some(bin_path.clone()),
+        }
+        let smoke_err = try {
+            let _ = app.update.run_update_with(
+                smoke_plan,
+                linux,
+                mock_fetch_nightly,
+                mock_download_ok,
+                mock_extract_ok,
+                mock_smoke_fail,
+                mock_unused_exe,
+                7004,
+            )?
+            Option<app.update.UpdateErrorKind>.None
+        } catch {
+            e => Option<app.update.UpdateErrorKind>.Some(e.kind),
+        }
+        assert smoke_err == .Some(.SmokeTestFailed)
+        assert std.sys.Fs.read_text(bin_path)?.contains("v-win")
+        assert !std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), dir_path, ".yt-blood-update-7004"))?
+
+        // Successful pinned update replaces binary atomically and preserves executable mode
+        let ok_plan = app.update.UpdatePlan {
+            current_version: "0.1.0",
+            channel: "pinned",
+            requested_version: .Some("v0.1.0"),
+            check_only: false,
+            base_url: app.update.RELEASE_BASE_URL.clone(),
+            timeout_secs: 30,
+            target_path: .Some(bin_path.clone()),
+        }
+        let ok_report = app.update.run_update_with(
+            ok_plan,
+            linux,
+            mock_fetch_pinned_v010,
+            mock_download_ok,
+            mock_extract_ok,
+            mock_smoke_ok,
+            mock_unused_exe,
+            7005,
+        )?
+        assert ok_report.updated
+        assert ok_report.binary_path == .Some(bin_path.clone())
+        assert std.sys.Fs.read_text(bin_path)? == MOCK_NEW_BIN
+        let st_after = std.sys.Fs.stat(bin_path)?
+        assert (st_after.mode & 64u16) != 0u16
+        assert !std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), dir_path, ".yt-blood-update-7005"))?
+    }
+}
+
+test "Phase 17 zip extraction dispatches to unzip with tar (bsdtar) fallback" {
+    assert app.update.archive_tool_program(.Unzip) == "unzip"
+    assert app.update.archive_tool_program(.Tar) == "tar"
+
+    let uz_list = app.update.archive_list_args("zip", .Unzip, "a.zip")
+    assert uz_list.len() == 3
+    assert uz_list[0] == "-Z1"
+    assert uz_list[1] == "--"
+    assert uz_list[2] == "a.zip"
+
+    let uz_extract = app.update.archive_extract_args("zip", .Unzip, "a.zip", "out")
+    assert uz_extract.len() == 6
+    assert uz_extract[0] == "-q"
+    assert uz_extract[1] == "-o"
+    assert uz_extract[2] == "--"
+    assert uz_extract[3] == "a.zip"
+    assert uz_extract[4] == "-d"
+    assert uz_extract[5] == "out"
+
+    let tar_zip_list = app.update.archive_list_args("zip", .Tar, "a.zip")
+    assert tar_zip_list.len() == 2
+    assert tar_zip_list[0] == "-tf"
+    assert tar_zip_list[1] == "a.zip"
+
+    let tar_zip_extract = app.update.archive_extract_args("zip", .Tar, "a.zip", "out")
+    assert tar_zip_extract.len() == 4
+    assert tar_zip_extract[0] == "-xf"
+    assert tar_zip_extract[1] == "a.zip"
+    assert tar_zip_extract[2] == "-C"
+    assert tar_zip_extract[3] == "out"
+
+    let tgz_list = app.update.archive_list_args("tar.gz", .Tar, "a.tar.gz")
+    assert tgz_list.len() == 2
+    assert tgz_list[0] == "-tzf"
+    assert tgz_list[1] == "a.tar.gz"
+
+    let tgz_extract = app.update.archive_extract_args("tar.gz", .Tar, "a.tar.gz", "out")
+    assert tgz_extract.len() == 4
+    assert tgz_extract[0] == "-xzf"
+    assert tgz_extract[1] == "a.tar.gz"
+    assert tgz_extract[2] == "-C"
+    assert tgz_extract[3] == "out"
+
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("yt-blood-zip-test-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dir_path = dir.path().clone()
+        let zip_path = std.path.join_in(std.path.host_flavor(), dir_path, "win.zip")
+        let out_dir = std.path.join_in(std.path.host_flavor(), dir_path, "out")
+        std.sys.Fs.create_dir(out_dir)?
+        // Minimal valid stored zip containing yt-blood-windows-x86_64/yt-blood.exe => "ok".
+        let zip_hex = "504b03041400000000000000215c47dddc7902000000020000002400000079742d626c6f6f642d77696e646f77732d7838365f36342f79742d626c6f6f642e6578656f6b504b010214031400000000000000215c47dddc79020000000200000024000000000000000000000080010000000079742d626c6f6f642d77696e646f77732d7838365f36342f79742d626c6f6f642e657865504b0506000000000100010052000000440000000000"
+        let zip_bytes = app.fragments.decode_hex(zip_hex)?
+        std.sys.Fs.write(zip_path, zip_bytes)?
+        let win = app.update.platform_for(.Windows, .X86_64)?
+        app.update.system_extract_archive(zip_path, out_dir, win)?
+        let extracted = std.path.join_in(std.path.host_flavor(), out_dir, "yt-blood-windows-x86_64/yt-blood.exe")
+        assert std.sys.Fs.read_text(extracted)? == "ok"
+    }
 }

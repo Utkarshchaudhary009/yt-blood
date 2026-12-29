@@ -3,6 +3,19 @@ namespace app.update
 @derive(Copy, Eq, Show)
 pub enum UpdateErrorKind {
     UnexpectedInputs
+    InvalidChannel
+    InvalidVersion
+    UnsupportedPlatform
+    Network
+    InsecureUrl
+    ChecksumMissing
+    ChecksumAmbiguous
+    ChecksumMalformed
+    ChecksumMismatch
+    ArchiveInvalid
+    SmokeTestFailed
+    InstallFailed
+    IoError
     Unsupported
 }
 
@@ -13,15 +26,144 @@ pub struct UpdateError {
 }
 
 @derive(Copy, Eq, Show)
+pub enum UpdateChannel {
+    Nightly
+    Stable
+}
+
+@derive(Eq, Show)
+pub struct Platform {
+    pub os: str
+    pub arch: str
+    pub target: str
+    pub archive_ext: str
+    pub archive_name: str
+    pub dir_name: str
+    pub binary_name: str
+    pub is_windows: bool
+}
+
+@derive(Copy, Eq, Show)
 pub struct UpdateRequest {
     pub requested: bool
     pub has_inputs: bool
 }
 
-pub const UPDATE_REFUSAL: str = "self-update is not supported; install a newer yt-blood build through your package manager (no files were written and no network request was made)"
+@derive(Eq, Show)
+pub struct UpdatePlan {
+    pub current_version: str
+    pub channel: str
+    pub requested_version: Option<str>
+    pub check_only: bool
+    pub base_url: str
+    pub timeout_secs: u64
+    pub target_path: Option<str>
+}
+
+@derive(Eq, std.Json)
+pub struct UpdateReport {
+    pub current_version: str
+    pub latest_version: Option<str>
+    pub update_available: bool
+    pub channel: str
+    pub asset: str
+    pub target: str
+    pub updated: bool
+    pub check_only: bool
+    pub sha256: Option<str>
+    pub binary_path: Option<str>
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct FetchResult {
+    pub status: u16
+    pub body: str
+    pub final_url: Option<str>
+}
+
+pub const RELEASE_REPO: str = "Utkarshchaudhary009/yt-blood"
+pub const RELEASE_BASE_URL: str = "https://github.com/Utkarshchaudhary009/yt-blood/releases"
+pub const DEFAULT_CHANNEL: str = "nightly"
+pub const MAX_SHA256SUMS_BYTES: u64 = 65536
+pub const MAX_HTML_BYTES: u64 = 524288
+pub const MAX_ARCHIVE_BYTES: u64 = 134217728
+pub const MAX_BINARY_BYTES: u64 = 134217728
+pub const MAX_VERSION_BYTES: u64 = 64
+pub const MAX_URL_BYTES: u64 = 1024
+pub const MAX_ARCHIVE_ENTRIES: u64 = 64
+pub const DEFAULT_TIMEOUT_SECS: u64 = 60
+pub const SMOKE_TIMEOUT_NS: u64 = 10_000_000_000
+pub const ARCHIVE_TIMEOUT_NS: u64 = 60_000_000_000
+pub const UNIX_EXEC_MODE: u32 = 493
+pub const STAGING_DIR_MODE: u32 = 448
+
+priv fn io_err_label(err: std.sys.IoError) -> str {
+    std.text.show(err.kind)
+}
+
+priv fn update_err(kind: UpdateErrorKind, message: str) -> UpdateError {
+    UpdateError { kind, message: app.errors.redact(message) }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(ascii_lower_byte(text.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn has_control_or_ws(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_control_byte(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn strip_query_and_fragment(url: str) -> str {
+    let end = url.len()
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    url[..end].clone()
+}
 
 pub fn self_update_supported() -> bool {
-    false
+    true
 }
 
 pub fn check_self_update(request: UpdateRequest) -> () fails { UpdateError } {
@@ -29,13 +171,1299 @@ pub fn check_self_update(request: UpdateRequest) -> () fails { UpdateError } {
         return
     }
     if request.has_inputs {
-        fail UpdateError {
-            kind: .UnexpectedInputs,
-            message: "--update cannot be combined with download or batch inputs",
+        fail update_err(
+            .UnexpectedInputs,
+            "--update cannot be combined with download or batch inputs",
+        )
+    }
+}
+
+pub fn parse_channel(raw: str) -> UpdateChannel fails { UpdateError } {
+    let lower = ascii_lower(raw.trim())
+    if lower == "nightly" {
+        return UpdateChannel.Nightly
+    }
+    if lower == "stable" {
+        return UpdateChannel.Stable
+    }
+    fail update_err(
+        .InvalidChannel,
+        "invalid update channel; expected stable or nightly",
+    )
+}
+
+pub fn channel_name(channel: UpdateChannel) -> str {
+    match channel {
+        .Nightly => "nightly",
+        .Stable => "stable",
+    }
+}
+
+pub fn validate_version_tag(raw: str) -> str fails { UpdateError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail update_err(.InvalidVersion, "update version tag must not be empty")
+    }
+    if trimmed.len() > MAX_VERSION_BYTES {
+        fail update_err(.InvalidVersion, "update version tag exceeds maximum length")
+    }
+    let first = trimmed.byte(0)
+    if first == '-' || first == '.' {
+        fail update_err(.InvalidVersion, "update version tag must start with a letter or digit")
+    }
+    if trimmed.contains("..") {
+        fail update_err(.InvalidVersion, "update version tag must not contain '..'")
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            fail update_err(.InvalidVersion, "update version tag contains invalid characters")
+        }
+        i += 1
+    }
+    trimmed.clone()
+}
+
+pub fn platform_for(os: std.os.Os, arch: std.os.CpuArch) -> Platform fails { UpdateError } {
+    match (os, arch) {
+        (.Linux, .X86_64) => Platform {
+            os: "linux",
+            arch: "x86_64",
+            target: "linux-x86_64",
+            archive_ext: "tar.gz",
+            archive_name: "yt-blood-linux-x86_64.tar.gz",
+            dir_name: "yt-blood-linux-x86_64",
+            binary_name: "yt-blood",
+            is_windows: false,
+        },
+        (.MacOs, .Aarch64) => Platform {
+            os: "macos",
+            arch: "arm64",
+            target: "macos-arm64",
+            archive_ext: "tar.gz",
+            archive_name: "yt-blood-macos-arm64.tar.gz",
+            dir_name: "yt-blood-macos-arm64",
+            binary_name: "yt-blood",
+            is_windows: false,
+        },
+        (.Windows, .X86_64) => Platform {
+            os: "windows",
+            arch: "x86_64",
+            target: "windows-x86_64",
+            archive_ext: "zip",
+            archive_name: "yt-blood-windows-x86_64.zip",
+            dir_name: "yt-blood-windows-x86_64",
+            binary_name: "yt-blood.exe",
+            is_windows: true,
+        },
+        _ => {
+            let os_label = match os {
+                .Linux => "linux",
+                .MacOs => "macos",
+                .Windows => "windows",
+                .Wasm => "wasm",
+            }
+            let arch_label = match arch {
+                .X86_64 => "x86_64",
+                .Aarch64 => "arm64",
+            }
+            fail update_err(
+                .UnsupportedPlatform,
+                "no prebuilt standalone binary for '${os_label}-${arch_label}'; supported targets are linux-x86_64, macos-arm64, windows-x86_64",
+            )
+        },
+    }
+}
+
+pub fn detect_platform() -> Platform needs { std.sys.Env } fails { UpdateError } {
+    let arch = match std.os.host_arch() {
+        .Some(a) => a,
+        .None => fail update_err(
+            .UnsupportedPlatform,
+            "could not detect CPU architecture; supported targets are linux-x86_64, macos-arm64, windows-x86_64",
+        ),
+    }
+    platform_for(std.os.target(), arch)?
+}
+
+pub fn is_https_url(url: str) -> bool {
+    if url.len() < 9 || url.len() > MAX_URL_BYTES {
+        return false
+    }
+    if has_control_or_ws(url) {
+        return false
+    }
+    let scheme = ascii_lower(url[..8])
+    if scheme != "https://" {
+        return false
+    }
+    let rest = url[8..]
+    let host_end = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            host_end = i
+            break
+        }
+        i += 1
+    }
+    host_end > 0
+}
+
+pub fn normalize_hex64(raw: str) -> Option<str> {
+    if raw.len() != 64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < 64 {
+        let b = raw.byte(i)
+        if !is_hex_byte(b) {
+            return .None
+        }
+        out.push_byte(ascii_lower_byte(b))
+        i += 1
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn parse_sha256sums(text: str, asset_name: str) -> str fails { UpdateError } {
+    if text.len() > MAX_SHA256SUMS_BYTES {
+        fail update_err(.ChecksumMalformed, "SHA256SUMS.txt exceeds maximum allowed size")
+    }
+    if asset_name.is_empty() || has_control_or_ws(asset_name) {
+        fail update_err(.ChecksumMalformed, "invalid archive asset name")
+    }
+    let matched: Option<str> = .None
+    let count: u64 = 0
+    let lines = text.lines()
+    let li: u64 = 0
+    while li < lines.len() {
+        let raw_line = lines[li]
+        li += 1
+        let line = if raw_line.ends_with("\r") {
+            raw_line[..raw_line.len() - 1]
+        } else {
+            raw_line
+        }
+        if line.trim().is_empty() {
+            continue
+        }
+        let sp: u64 = 0
+        while sp < line.len() && line.byte(sp) != ' ' && line.byte(sp) != '\t' {
+            sp += 1
+        }
+        if sp == 0 || sp >= line.len() {
+            fail update_err(.ChecksumMalformed, "malformed line ${li} in SHA256SUMS.txt")
+        }
+        let hash_raw = line[..sp]
+        let ws_end = sp
+        while ws_end < line.len() && (line.byte(ws_end) == ' ' || line.byte(ws_end) == '\t') {
+            ws_end += 1
+        }
+        if ws_end >= line.len() {
+            fail update_err(.ChecksumMalformed, "malformed line ${li} in SHA256SUMS.txt")
+        }
+        let name = line[ws_end..]
+        if has_control_or_ws(name) {
+            fail update_err(.ChecksumMalformed, "malformed line ${li} in SHA256SUMS.txt")
+        }
+        let hash_norm = match normalize_hex64(hash_raw) {
+            .Some(h) => h,
+            .None => fail update_err(.ChecksumMalformed, "invalid SHA-256 digest on line ${li} in SHA256SUMS.txt"),
+        }
+        if name == asset_name {
+            count += 1
+            matched = .Some(hash_norm)
         }
     }
-    fail UpdateError {
-        kind: .Unsupported,
-        message: UPDATE_REFUSAL.clone(),
+    if count == 0 {
+        fail update_err(.ChecksumMissing, "missing SHA-256 entry for ${asset_name} in SHA256SUMS.txt")
     }
+    if count > 1 {
+        fail update_err(.ChecksumAmbiguous, "ambiguous SHA-256 entry for ${asset_name} in SHA256SUMS.txt (${count} entries)")
+    }
+    match matched {
+        .Some(h) => h,
+        .None => fail update_err(.ChecksumMissing, "missing SHA-256 entry for ${asset_name} in SHA256SUMS.txt"),
+    }
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let buf: Vec<u8> = Vec.with_capacity(32)
+    let i: u64 = 0
+    while i < 32 {
+        buf.push(digest[i])
+        i += 1
+    }
+    app.fragments.encode_hex(buf)
+}
+
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+        i += 1
+    }
+    diff == 0
+}
+
+pub fn verify_bytes_sha256(bytes: [u8], expected_hex: str) -> str fails { UpdateError } {
+    let expected = match normalize_hex64(expected_hex) {
+        .Some(h) => h,
+        .None => fail update_err(.ChecksumMalformed, "expected SHA-256 digest is not valid 64-character hex"),
+    }
+    let actual = sha256_hex(bytes)
+    if !ct_eq_str(actual, expected) {
+        fail update_err(
+            .ChecksumMismatch,
+            "SHA-256 mismatch for archive: expected ${expected}, got ${actual}",
+        )
+    }
+    actual
+}
+
+pub fn verify_file_sha256(path: str, expected_hex: str) -> str needs { std.sys.Fs } fails { UpdateError } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        err => fail update_err(.IoError, "could not stat downloaded archive (${io_err_label(err)})"),
+    }
+    if st.kind != .File {
+        fail update_err(.ArchiveInvalid, "downloaded archive is not a regular file")
+    }
+    if st.len == 0 {
+        fail update_err(.ArchiveInvalid, "downloaded archive is empty")
+    }
+    if st.len > MAX_ARCHIVE_BYTES {
+        fail update_err(.ArchiveInvalid, "downloaded archive exceeds maximum allowed size")
+    }
+    let data = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ARCHIVE_BYTES)?
+    } catch {
+        err => fail update_err(.IoError, "could not read downloaded archive (${io_err_label(err)})"),
+    }
+    verify_bytes_sha256(data.view_of(), expected_hex)?
+}
+
+priv fn is_unsafe_archive_entry(entry: str) -> bool {
+    if entry.is_empty() || has_control_byte(entry) {
+        return true
+    }
+    if entry.starts_with("/") || entry.starts_with("\\") || entry.contains("\\") {
+        return true
+    }
+    if entry.len() >= 2 && entry.byte(1) == ':' {
+        let drive = entry.byte(0)
+        if (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z') {
+            return true
+        }
+    }
+    let parts = entry.split("/")
+    let pi: u64 = 0
+    while pi < parts.len() {
+        if parts[pi] == ".." {
+            return true
+        }
+        pi += 1
+    }
+    false
+}
+
+pub fn validate_archive_entries(listing: str) -> () fails { UpdateError } {
+    let lines = listing.lines()
+    let count: u64 = 0
+    let li: u64 = 0
+    while li < lines.len() {
+        let raw = lines[li]
+        li += 1
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1] } else { raw }
+        if line.is_empty() {
+            continue
+        }
+        count += 1
+        if count > MAX_ARCHIVE_ENTRIES {
+            fail update_err(.ArchiveInvalid, "archive contains too many entries (max ${MAX_ARCHIVE_ENTRIES})")
+        }
+        if is_unsafe_archive_entry(line) {
+            fail update_err(.ArchiveInvalid, "archive contains unsafe path entry")
+        }
+    }
+    if count == 0 {
+        fail update_err(.ArchiveInvalid, "archive is empty")
+    }
+}
+
+priv fn strip_v_prefix(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() > 1 && (t.byte(0) == 'v' || t.byte(0) == 'V') && t.byte(1) >= '0' && t.byte(1) <= '9' {
+        t[1..].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn parse_semver(raw: str) -> Option<(u64, u64, u64)> {
+    let s = strip_v_prefix(raw)
+    let parts = s.split(".")
+    if parts.len() != 3 {
+        return .None
+    }
+    let maj = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let min = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let pat = try { std.num.parse_u64(parts[2])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some((maj, min, pat))
+}
+
+pub fn is_update_available(current: str, latest: str) -> bool {
+    let cur = strip_v_prefix(current)
+    let lat = strip_v_prefix(latest)
+    if cur == lat {
+        return false
+    }
+    match (parse_semver(cur), parse_semver(lat)) {
+        (.Some((cmaj, cmin, cpat)), .Some((lmaj, lmin, lpat))) => {
+            if lmaj != cmaj { return lmaj > cmaj }
+            if lmin != cmin { return lmin > cmin }
+            lpat > cpat
+        },
+        _ => true,
+    }
+}
+
+pub fn parse_nightly_label(html: str) -> Option<str> {
+    let marker = "yt-blood nightly ("
+    let start = try {
+        html.find(marker)?
+    } catch {
+        NotFound => return .None,
+    }
+    let after = start + marker.len()
+    let end = after
+    while end < html.len() && end - after <= 40 {
+        let b = html.byte(end)
+        if b == ')' {
+            break
+        }
+        if !is_hex_byte(b) {
+            return .None
+        }
+        end += 1
+    }
+    let sha_len = end - after
+    if end >= html.len() || html.byte(end) != ')' || sha_len < 7 || sha_len > 40 {
+        return .None
+    }
+    .Some("nightly-${ascii_lower(html[after..end])}")
+}
+
+pub fn parse_latest_tag_from_url(final_url: str) -> Option<str> {
+    let marker = "/releases/tag/"
+    let idx = try {
+        final_url.find(marker)?
+    } catch {
+        NotFound => return .None,
+    }
+    let after = idx + marker.len()
+    let end = after
+    while end < final_url.len() {
+        let b = final_url.byte(end)
+        if b == '/' || b == '?' || b == '#' || b <= 32 {
+            break
+        }
+        end += 1
+    }
+    if end <= after {
+        return .None
+    }
+    let candidate = final_url[after..end]
+    try {
+        .Some(validate_version_tag(candidate)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+pub fn target_exec_mode(target_path: str) -> u32 needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(target_path)?
+    } catch {
+        err => {
+            let _ = err
+            return UNIX_EXEC_MODE
+        },
+    }
+    let masked: u32 = (st.mode & 511u16).to_u32()
+    if masked == 0 {
+        return UNIX_EXEC_MODE
+    }
+    if (masked & 73u32) == 0 {
+        return masked | 64u32
+    }
+    masked
+}
+
+priv fn write_staged_file(path: str, bytes: [u8], mode: u32, is_windows: bool) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew)?
+    } catch {
+        err => fail update_err(.InstallFailed, "could not create staged binary file (${io_err_label(err)})"),
+    }
+    let write_res: Option<str> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        if !is_windows {
+            std.sys.set_file_mode(fd, mode)?
+        }
+        Option<str>.None
+    } catch {
+        err => Option<str>.Some(io_err_label(err)),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_res is .Some(msg) {
+        remove_file_quiet(path)
+        fail update_err(.InstallFailed, "could not write staged binary file: ${msg}")
+    }
+}
+
+pub fn atomic_replace_bytes(
+    target_path: str,
+    bytes: [u8],
+    mode: u32,
+    is_windows: bool,
+    seed_id: u64,
+) -> () needs { std.sys.Fs } fails { UpdateError } {
+    if bytes.is_empty() {
+        fail update_err(.InstallFailed, "refusing to install empty binary")
+    }
+    let flavor = std.path.host_flavor()
+    let parent = try {
+        std.path.parent_in(flavor, target_path)?
+    } catch {
+        NotFound => ".",
+    }
+    let parent_dir = if parent.is_empty() { "." } else { parent }
+    let suffix = if is_windows { ".exe" } else { "" }
+    let staged_name = ".yt-blood-new-${seed_id}${suffix}"
+    let staged_path = std.path.join_in(flavor, parent_dir, staged_name)
+
+    remove_file_quiet(staged_path)
+    write_staged_file(staged_path, bytes, mode, is_windows)?
+
+    if !is_windows {
+        try {
+            std.sys.Fs.rename(staged_path, target_path)?
+        } catch {
+            err => {
+                remove_file_quiet(staged_path)
+                fail update_err(.InstallFailed, "failed to replace binary atomically (${io_err_label(err)})")
+            },
+        }
+        return
+    }
+
+    let backup_path = "${target_path}.old"
+    let had_existing = try {
+        std.sys.Fs.exists(target_path)?
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    if had_existing {
+        remove_file_quiet(backup_path)
+        let backup_exists = try {
+            std.sys.Fs.exists(backup_path)?
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        if backup_exists {
+            backup_path = "${target_path}.old.${seed_id}"
+        }
+        try {
+            std.sys.Fs.rename(target_path, backup_path)?
+        } catch {
+            err => {
+                remove_file_quiet(staged_path)
+                fail update_err(.InstallFailed, "failed to move existing binary aside (${io_err_label(err)})")
+            },
+        }
+    }
+    try {
+        std.sys.Fs.rename(staged_path, target_path)?
+    } catch {
+        err => {
+            if had_existing {
+                try {
+                    std.sys.Fs.rename(backup_path, target_path)?
+                } catch {
+                    rb_err => {
+                        let _ = rb_err
+                    },
+                }
+            }
+            remove_file_quiet(staged_path)
+            fail update_err(.InstallFailed, "failed to install new binary (${io_err_label(err)})")
+        },
+    }
+    if had_existing {
+        remove_file_quiet(backup_path)
+    }
+}
+
+priv fn split_curl_text_output(raw: str) -> FetchResult fails { UpdateError } {
+    let last_nl: u64 = raw.len()
+    let found = false
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw.byte(i) == '\n' {
+            last_nl = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail update_err(.Network, "malformed curl response trailer")
+    }
+    let final_url_raw = raw[last_nl + 1..].trim()
+    let before_url = raw[..last_nl]
+    let code_nl: u64 = before_url.len()
+    let found_code = false
+    let j = before_url.len()
+    while j > 0 {
+        j -= 1
+        if before_url.byte(j) == '\n' {
+            code_nl = j
+            found_code = true
+            break
+        }
+    }
+    if !found_code {
+        fail update_err(.Network, "malformed curl response status trailer")
+    }
+    let code_str = before_url[code_nl + 1..].trim()
+    let status_u64 = try {
+        std.num.parse_u64(code_str)?
+    } catch {
+        _ => fail update_err(.Network, "invalid HTTP status code from curl"),
+    }
+    if status_u64 > 999 {
+        fail update_err(.Network, "invalid HTTP status code from curl")
+    }
+    let body = before_url[..code_nl].clone()
+    let safe_url = if final_url_raw.is_empty() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(strip_query_and_fragment(final_url_raw))
+    }
+    FetchResult {
+        status: status_u64.to_u16(),
+        body,
+        final_url: safe_url,
+    }
+}
+
+pub fn curl_fetch_text(url: str, timeout_secs: u64, max_bytes: u64, head_only: bool) -> FetchResult needs { std.sys.Process } fails { UpdateError } {
+    if !is_https_url(url) {
+        fail update_err(.InsecureUrl, "refusing non-HTTPS update URL")
+    }
+    let bounded_timeout = if timeout_secs == 0 { DEFAULT_TIMEOUT_SECS } else { timeout_secs }
+    let limit = if max_bytes == 0 || max_bytes > MAX_HTML_BYTES { MAX_HTML_BYTES } else { max_bytes }
+    let args: Vec<str> = [
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--compressed",
+        "--http2",
+        "--location",
+        "--max-redirs",
+        "10",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "${bounded_timeout}",
+        "--max-time",
+        "${bounded_timeout}",
+        "--user-agent",
+        "yt-blood/${app.library.PACKAGE_VERSION}",
+    ]
+    if head_only {
+        args.push("--head")
+        args.push("--output")
+        args.push(std.os.NULL_DEVICE.clone())
+    } else {
+        args.push("--max-filesize")
+        args.push("${limit}")
+    }
+    args.push("--write-out")
+    args.push("\n%{http_code}\n%{url_effective}")
+    args.push("--url")
+    args.push(url.clone())
+
+    let cmd = std.sys.Command {
+        program: "curl",
+        args,
+        cwd: "",
+        env: Option<Vec<str>>.None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: (bounded_timeout + 5) * 1_000_000_000,
+        raw_win_args: Option<str>.None,
+    }
+    let out = try {
+        std.sys.run_bytes(cmd, limit + 4096)?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.NotFound {
+                fail update_err(.Network, "curl executable not found on PATH; install curl for self-update")
+            }
+            if err.kind == std.sys.IoKind.TimedOut {
+                fail update_err(.Network, "update request timed out")
+            }
+            fail update_err(.Network, "failed to run curl for update request")
+        },
+    }
+    if out.timed_out {
+        fail update_err(.Network, "update request timed out")
+    }
+    if out.truncated {
+        fail update_err(.Network, "update response exceeds maximum allowed size")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail update_err(.Network, "curl failed while fetching update metadata (exit ${code})")
+            }
+        },
+        _ => fail update_err(.Network, "curl terminated unexpectedly while fetching update metadata"),
+    }
+    let raw = out.stdout.to_str() ?? ""
+    split_curl_text_output(raw)?
+}
+
+pub fn curl_download_file(url: str, dest_path: str, timeout_secs: u64, max_bytes: u64) -> () needs { std.sys.Process } fails { UpdateError } {
+    if !is_https_url(url) {
+        fail update_err(.InsecureUrl, "refusing non-HTTPS update URL")
+    }
+    let bounded_timeout = if timeout_secs == 0 { DEFAULT_TIMEOUT_SECS } else { timeout_secs }
+    let limit = if max_bytes == 0 || max_bytes > MAX_ARCHIVE_BYTES { MAX_ARCHIVE_BYTES } else { max_bytes }
+    let args: Vec<str> = [
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--http2",
+        "--location",
+        "--max-redirs",
+        "10",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "${bounded_timeout}",
+        "--max-time",
+        "${bounded_timeout}",
+        "--max-filesize",
+        "${limit}",
+        "--user-agent",
+        "yt-blood/${app.library.PACKAGE_VERSION}",
+        "--output",
+        dest_path.clone(),
+        "--url",
+        url.clone(),
+    ]
+    let cmd = std.sys.Command {
+        program: "curl",
+        args,
+        cwd: "",
+        env: Option<Vec<str>>.None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: (bounded_timeout + 5) * 1_000_000_000,
+        raw_win_args: Option<str>.None,
+    }
+    let out = try {
+        std.sys.run_bytes(cmd, 65536)?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.NotFound {
+                fail update_err(.Network, "curl executable not found on PATH; install curl for self-update")
+            }
+            if err.kind == std.sys.IoKind.TimedOut {
+                fail update_err(.Network, "archive download timed out")
+            }
+            fail update_err(.Network, "failed to run curl for archive download")
+        },
+    }
+    if out.timed_out {
+        fail update_err(.Network, "archive download timed out")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail update_err(.Network, "failed to download update archive (curl exit ${code})")
+            }
+        },
+        _ => fail update_err(.Network, "curl terminated unexpectedly while downloading archive"),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArchiveTool {
+    Unzip
+    Tar
+}
+
+pub fn archive_tool_program(tool: ArchiveTool) -> str {
+    if tool == .Unzip { "unzip" } else { "tar" }
+}
+
+pub fn archive_list_args(archive_ext: str, tool: ArchiveTool, archive_path: str) -> Vec<str> {
+    if tool == .Unzip {
+        return ["-Z1", "--", archive_path.clone()]
+    }
+    let list_flag = if archive_ext == "zip" { "-tf" } else { "-tzf" }
+    [list_flag, archive_path.clone()]
+}
+
+pub fn archive_extract_args(archive_ext: str, tool: ArchiveTool, archive_path: str, dest_dir: str) -> Vec<str> {
+    if tool == .Unzip {
+        return ["-q", "-o", "--", archive_path.clone(), "-d", dest_dir.clone()]
+    }
+    let extract_flag = if archive_ext == "zip" { "-xf" } else { "-xzf" }
+    [extract_flag, archive_path.clone(), "-C", dest_dir.clone()]
+}
+
+priv fn archive_command(program: str, move args: Vec<str>) -> std.sys.Command {
+    std.sys.Command {
+        program: program.clone(),
+        args,
+        cwd: "",
+        env: Option<Vec<str>>.None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: ARCHIVE_TIMEOUT_NS,
+        raw_win_args: Option<str>.None,
+    }
+}
+
+pub fn system_extract_archive(archive_path: str, dest_dir: str, platform: Platform) -> () needs { std.sys.Process } fails { UpdateError } {
+    let is_zip = platform.archive_ext == "zip"
+    let tool = if is_zip { ArchiveTool.Unzip } else { ArchiveTool.Tar }
+    let list_cmd = archive_command(
+        archive_tool_program(tool),
+        archive_list_args(platform.archive_ext, tool, archive_path),
+    )
+    let list_out = try {
+        std.sys.run_bytes(list_cmd, 65536)?
+    } catch {
+        err => {
+            if is_zip && err.kind == std.sys.IoKind.NotFound {
+                // Fall back to `tar` (bsdtar on stock Windows) when `unzip` is not installed.
+                tool = ArchiveTool.Tar
+                let fallback_cmd = archive_command("tar", archive_list_args(platform.archive_ext, .Tar, archive_path))
+                try {
+                    std.sys.run_bytes(fallback_cmd, 65536)?
+                } catch {
+                    fb_err => {
+                        if fb_err.kind == std.sys.IoKind.NotFound {
+                            fail update_err(.ArchiveInvalid, "neither unzip nor tar (bsdtar) was found on PATH; install unzip or bsdtar to extract .zip update archives")
+                        }
+                        fail update_err(.ArchiveInvalid, "failed to inspect update archive (${io_err_label(fb_err)})")
+                    },
+                }
+            } else if err.kind == std.sys.IoKind.NotFound {
+                fail update_err(.ArchiveInvalid, "tar executable not found on PATH; install tar to extract update archives")
+            } else {
+                fail update_err(.ArchiveInvalid, "failed to inspect update archive (${io_err_label(err)})")
+            }
+        },
+    }
+    let tool_name = archive_tool_program(tool)
+    let zip_hint = if is_zip && tool == .Tar { "; .zip extraction requires unzip or bsdtar" } else { "" }
+    if list_out.timed_out || list_out.truncated {
+        fail update_err(.ArchiveInvalid, "archive inspection timed out or exceeded size limit")
+    }
+    match list_out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail update_err(.ArchiveInvalid, "update archive is corrupt or unreadable (${tool_name} exit ${code}${zip_hint})")
+            }
+        },
+        _ => fail update_err(.ArchiveInvalid, "${tool_name} terminated unexpectedly while inspecting archive"),
+    }
+    let listing = list_out.stdout.to_str() ?? ""
+    validate_archive_entries(listing)?
+
+    let extract_cmd = archive_command(
+        tool_name,
+        archive_extract_args(platform.archive_ext, tool, archive_path, dest_dir),
+    )
+    let extract_out = try {
+        std.sys.run_bytes(extract_cmd, 65536)?
+    } catch {
+        err => {
+            fail update_err(.ArchiveInvalid, "failed to extract update archive (${io_err_label(err)})")
+        },
+    }
+    if extract_out.timed_out {
+        fail update_err(.ArchiveInvalid, "archive extraction timed out")
+    }
+    match extract_out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail update_err(.ArchiveInvalid, "failed to extract update archive (${tool_name} exit ${code}${zip_hint})")
+            }
+        },
+        _ => fail update_err(.ArchiveInvalid, "${tool_name} terminated unexpectedly while extracting archive"),
+    }
+}
+
+pub fn system_smoke_test(binary_path: str) -> str needs { std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.Command {
+        program: binary_path.clone(),
+        args: ["--version"],
+        cwd: "",
+        env: Option<Vec<str>>.None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: SMOKE_TIMEOUT_NS,
+        raw_win_args: Option<str>.None,
+    }
+    let out = try {
+        std.sys.run_bytes(cmd, 4096)?
+    } catch {
+        err => {
+            let _ = err
+            fail update_err(.SmokeTestFailed, "updated binary failed to execute --version smoke test")
+        },
+    }
+    if out.timed_out {
+        fail update_err(.SmokeTestFailed, "updated binary timed out during --version smoke test")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail update_err(.SmokeTestFailed, "updated binary --version exited with code ${code}")
+            }
+        },
+        _ => fail update_err(.SmokeTestFailed, "updated binary terminated abnormally during --version smoke test"),
+    }
+    let version_out = (out.stdout.to_str() ?? "").trim().clone()
+    if !version_out.starts_with("yt-blood ") {
+        fail update_err(.SmokeTestFailed, "updated binary --version produced unexpected output")
+    }
+    version_out
+}
+
+pub fn system_current_exe() -> str needs { std.sys.Process } fails { UpdateError } {
+    try {
+        std.sys.Process.self_path()?
+    } catch {
+        err => fail update_err(.IoError, "could not locate running executable (${io_err_label(err)})"),
+    }
+}
+
+pub fn resolve_plan(
+    current_version: str,
+    raw_channel: Option<str>,
+    raw_version: Option<str>,
+    check_only: bool,
+    timeout_secs: u64,
+) -> UpdatePlan fails { UpdateError } {
+    let req_version: Option<str> = match raw_version {
+        .Some(v) => .Some(validate_version_tag(v)?),
+        .None => .None,
+    }
+    let channel_str = match raw_channel {
+        .Some(c) => channel_name(parse_channel(c)?),
+        .None => if req_version.is_some() { "pinned" } else { DEFAULT_CHANNEL.clone() },
+    }
+    UpdatePlan {
+        current_version: current_version.clone(),
+        channel: channel_str,
+        requested_version: req_version,
+        check_only,
+        base_url: RELEASE_BASE_URL.clone(),
+        timeout_secs: if timeout_secs == 0 { DEFAULT_TIMEOUT_SECS } else { timeout_secs },
+        target_path: Option<str>.None,
+    }
+}
+
+priv fn resolve_release_tag(
+    plan: UpdatePlan,
+    fetch_text: (str, u64, u64, bool) -> Result<FetchResult, UpdateError>,
+) -> (Option<str>, Option<str>) fails { UpdateError } {
+    if plan.requested_version is .Some(pinned) {
+        return (.Some(pinned.clone()), .Some(pinned.clone()))
+    }
+    if plan.channel == "nightly" {
+        let label: Option<str> = match fetch_text("${plan.base_url}/tag/nightly", plan.timeout_secs, MAX_HTML_BYTES, false) {
+            .Ok { value: page } => {
+                if page.status == 200 {
+                    parse_nightly_label(page.body)
+                } else {
+                    Option<str>.None
+                }
+            },
+            .Err { error: err } => {
+                let _ = err
+                Option<str>.None
+            },
+        }
+        let reported = match label {
+            .Some(l) => l,
+            .None => "nightly",
+        }
+        return (.Some("nightly"), .Some(reported))
+    }
+    let head = match fetch_text("${plan.base_url}/latest", plan.timeout_secs, 4096, true) {
+        .Ok { value } => value,
+        .Err { error } => fail error,
+    }
+    if head.status == 404 {
+        return (.None, .None)
+    }
+    if head.status < 200 || head.status >= 400 {
+        fail update_err(.Network, "failed to resolve latest stable release (HTTP ${head.status})")
+    }
+    let tag_opt: Option<str> = match head.final_url {
+        .Some(u) => parse_latest_tag_from_url(u),
+        .None => Option<str>.None,
+    }
+    match tag_opt {
+        .Some(t) => (.Some(t.clone()), .Some(t)),
+        .None => (.None, .None),
+    }
+}
+
+pub fn run_update_with(
+    plan: UpdatePlan,
+    platform: Platform,
+    fetch_text: (str, u64, u64, bool) -> Result<FetchResult, UpdateError>,
+    download_file: (str, str, u64, u64) -> Result<(), UpdateError>,
+    extract_archive: (str, str, Platform) -> Result<(), UpdateError>,
+    smoke_test: str -> Result<str, UpdateError>,
+    current_exe: () -> Result<str, UpdateError>,
+    seed_id: u64,
+) -> UpdateReport needs { std.sys.Fs } fails { UpdateError } {
+    if !is_https_url(plan.base_url) {
+        fail update_err(.InsecureUrl, "refusing non-HTTPS update base URL")
+    }
+    let (tag_opt, display_opt) = resolve_release_tag(plan, fetch_text)?
+    let tag = match tag_opt {
+        .Some(t) => t,
+        .None => {
+            if plan.check_only {
+                return UpdateReport {
+                    current_version: plan.current_version.clone(),
+                    latest_version: Option<str>.None,
+                    update_available: false,
+                    channel: plan.channel.clone(),
+                    asset: platform.archive_name.clone(),
+                    target: platform.target.clone(),
+                    updated: false,
+                    check_only: true,
+                    sha256: Option<str>.None,
+                    binary_path: Option<str>.None,
+                    message: "no stable release published yet; pass --update-channel nightly or --update-version <tag>",
+                }
+            }
+            fail update_err(
+                .Network,
+                "no stable release published yet; pass --update-channel nightly or --update-version <tag>",
+            )
+        },
+    }
+    let latest_display = display_opt ?? tag.clone()
+    let sums_url = "${plan.base_url}/download/${tag}/SHA256SUMS.txt"
+    let archive_url = "${plan.base_url}/download/${tag}/${platform.archive_name}"
+    if !is_https_url(sums_url) || !is_https_url(archive_url) {
+        fail update_err(.InsecureUrl, "refusing non-HTTPS update download URL")
+    }
+    let sums_res = match fetch_text(sums_url, plan.timeout_secs, MAX_SHA256SUMS_BYTES, false) {
+        .Ok { value } => value,
+        .Err { error } => fail error,
+    }
+    if sums_res.status != 200 {
+        fail update_err(.Network, "failed to fetch SHA256SUMS.txt for '${tag}' (HTTP ${sums_res.status})")
+    }
+    let expected_sha = parse_sha256sums(sums_res.body, platform.archive_name)?
+    let available = is_update_available(plan.current_version, latest_display)
+
+    if plan.check_only {
+        let msg = if available {
+            "update available: ${plan.current_version} -> ${latest_display} (${platform.archive_name})"
+        } else {
+            "already up to date (${plan.current_version})"
+        }
+        return UpdateReport {
+            current_version: plan.current_version.clone(),
+            latest_version: Option<str>.Some(latest_display),
+            update_available: available,
+            channel: plan.channel.clone(),
+            asset: platform.archive_name.clone(),
+            target: platform.target.clone(),
+            updated: false,
+            check_only: true,
+            sha256: Option<str>.Some(expected_sha),
+            binary_path: Option<str>.None,
+            message: msg,
+        }
+    }
+
+    if !available && plan.requested_version.is_none() {
+        return UpdateReport {
+            current_version: plan.current_version.clone(),
+            latest_version: Option<str>.Some(latest_display),
+            update_available: false,
+            channel: plan.channel.clone(),
+            asset: platform.archive_name.clone(),
+            target: platform.target.clone(),
+            updated: false,
+            check_only: false,
+            sha256: Option<str>.Some(expected_sha),
+            binary_path: Option<str>.None,
+            message: "already up to date (${plan.current_version})",
+        }
+    }
+
+    let target_exe = match plan.target_path {
+        .Some(p) => p.clone(),
+        .None => match current_exe() {
+            .Ok { value } => value,
+            .Err { error } => fail error,
+        },
+    }
+    let flavor = std.path.host_flavor()
+    let parent = try {
+        std.path.parent_in(flavor, target_exe)?
+    } catch {
+        NotFound => ".",
+    }
+    let parent_dir = if parent.is_empty() { "." } else { parent }
+    let staging_dir = std.path.join_in(flavor, parent_dir, ".yt-blood-update-${seed_id}")
+    let extract_dir = std.path.join_in(flavor, staging_dir, "extract")
+
+    try {
+        std.sys.Fs.create_dir_mode(staging_dir, STAGING_DIR_MODE)?
+        std.sys.Fs.create_dir_mode(extract_dir, STAGING_DIR_MODE)?
+    } catch {
+        err => {
+            remove_tree_quiet(staging_dir)
+            fail update_err(.IoError, "could not create staging directory next to binary (${io_err_label(err)})")
+        },
+    }
+    defer remove_tree_quiet(staging_dir)
+
+    let archive_path = std.path.join_in(flavor, staging_dir, platform.archive_name)
+    match download_file(archive_url, archive_path, plan.timeout_secs, MAX_ARCHIVE_BYTES) {
+        .Ok { value: _ } => {},
+        .Err { error } => fail error,
+    }
+    let verified_sha = verify_file_sha256(archive_path, expected_sha)?
+
+    match extract_archive(archive_path, extract_dir, platform) {
+        .Ok { value: _ } => {},
+        .Err { error } => fail error,
+    }
+    let extracted_bin = std.path.join_in(
+        flavor,
+        std.path.join_in(flavor, extract_dir, platform.dir_name),
+        platform.binary_name,
+    )
+    let bin_stat = try {
+        std.sys.Fs.lstat(extracted_bin)?
+    } catch {
+        err => fail update_err(.ArchiveInvalid, "extracted archive missing expected binary '${platform.dir_name}/${platform.binary_name}' (${io_err_label(err)})"),
+    }
+    if bin_stat.kind != .File || bin_stat.len == 0 || bin_stat.len > MAX_BINARY_BYTES {
+        fail update_err(.ArchiveInvalid, "extracted binary is missing, empty, or not a regular file")
+    }
+    let new_bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(extracted_bin, MAX_BINARY_BYTES)?
+    } catch {
+        err => fail update_err(.IoError, "could not read extracted binary (${io_err_label(err)})"),
+    }
+
+    let smoke_mode = if platform.is_windows { UNIX_EXEC_MODE } else { target_exec_mode(target_exe) }
+    if !platform.is_windows {
+        let fd = try {
+            std.sys.Fs.open(extracted_bin, std.sys.OpenHow.Read)?
+        } catch {
+            err => fail update_err(.IoError, "could not open extracted binary to set permissions (${io_err_label(err)})"),
+        }
+        let chmod_err: Option<str> = try {
+            std.sys.set_file_mode(fd, smoke_mode)?
+            Option<str>.None
+        } catch {
+            err => Option<str>.Some(io_err_label(err)),
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if chmod_err is .Some(msg) {
+            fail update_err(.InstallFailed, "could not mark extracted binary executable: ${msg}")
+        }
+    }
+
+    let smoke_ver = match smoke_test(extracted_bin) {
+        .Ok { value } => value,
+        .Err { error } => fail error,
+    }
+    atomic_replace_bytes(target_exe, new_bytes.view_of(), smoke_mode, platform.is_windows, seed_id)?
+
+    UpdateReport {
+        current_version: plan.current_version.clone(),
+        latest_version: Option<str>.Some(latest_display.clone()),
+        update_available: true,
+        channel: plan.channel.clone(),
+        asset: platform.archive_name.clone(),
+        target: platform.target.clone(),
+        updated: true,
+        check_only: false,
+        sha256: Option<str>.Some(verified_sha),
+        binary_path: Option<str>.Some(target_exe.clone()),
+        message: "updated yt-blood to ${latest_display} (${smoke_ver})",
+    }
+}
+
+priv fn curl_fetch_text_result(url: str, timeout_secs: u64, max_bytes: u64, head_only: bool) -> Result<FetchResult, UpdateError> needs { std.sys.Process } {
+    try {
+        Result<FetchResult, UpdateError>.Ok { value: curl_fetch_text(url, timeout_secs, max_bytes, head_only)? }
+    } catch {
+        err => Result<FetchResult, UpdateError>.Err { error: err },
+    }
+}
+
+priv fn curl_download_file_result(url: str, dest_path: str, timeout_secs: u64, max_bytes: u64) -> Result<(), UpdateError> needs { std.sys.Process } {
+    try {
+        curl_download_file(url, dest_path, timeout_secs, max_bytes)?
+        Result<(), UpdateError>.Ok { value: () }
+    } catch {
+        err => Result<(), UpdateError>.Err { error: err },
+    }
+}
+
+priv fn system_extract_archive_result(archive_path: str, dest_dir: str, platform: Platform) -> Result<(), UpdateError> needs { std.sys.Process } {
+    try {
+        system_extract_archive(archive_path, dest_dir, platform)?
+        Result<(), UpdateError>.Ok { value: () }
+    } catch {
+        err => Result<(), UpdateError>.Err { error: err },
+    }
+}
+
+priv fn system_smoke_test_result(binary_path: str) -> Result<str, UpdateError> needs { std.sys.Process } {
+    try {
+        Result<str, UpdateError>.Ok { value: system_smoke_test(binary_path)? }
+    } catch {
+        err => Result<str, UpdateError>.Err { error: err },
+    }
+}
+
+priv fn system_current_exe_result() -> Result<str, UpdateError> needs { std.sys.Process } {
+    try {
+        Result<str, UpdateError>.Ok { value: system_current_exe()? }
+    } catch {
+        err => Result<str, UpdateError>.Err { error: err },
+    }
+}
+
+pub fn run_live_update(plan: UpdatePlan) -> Result<UpdateReport, UpdateError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        let platform = detect_platform()?
+        let (pid, seq) = std.sys.Fs.temp_seed("yt-blood-update")
+        let seed = (pid.to_u64() << 32) ^ seq
+        Result<UpdateReport, UpdateError>.Ok {
+            value: run_update_with(
+                plan,
+                platform,
+                curl_fetch_text_result,
+                curl_download_file_result,
+                system_extract_archive_result,
+                system_smoke_test_result,
+                system_current_exe_result,
+                seed,
+            )?,
+        }
+    } catch {
+        err => Result<UpdateReport, UpdateError>.Err { error: err },
+    }
+}
+
+pub fn format_report_human(report: UpdateReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    if report.check_only {
+        let latest = report.latest_version ?? "none"
+        out.push_str("current: ${report.current_version}\n")
+        out.push_str("latest: ${latest}\n")
+        out.push_str("channel: ${report.channel}\n")
+        out.push_str("asset: ${report.asset}\n")
+        out.push_str("update_available: ${report.update_available}\n")
+        if report.sha256 is .Some(h) {
+            out.push_str("sha256: ${h}\n")
+        }
+        out.push_str("${report.message}\n")
+    } else {
+        out.push_str("${report.message}\n")
+        if report.updated {
+            if report.binary_path is .Some(p) {
+                out.push_str("path: ${p}\n")
+            }
+            if report.sha256 is .Some(h) {
+                out.push_str("sha256: ${h}\n")
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_report_json(move report: UpdateReport) -> str {
+    app.output.result_document("update", move report)
 }

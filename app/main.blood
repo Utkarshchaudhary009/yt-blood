@@ -88,6 +88,7 @@ priv fn capabilities_report() -> CapabilityReport {
             CommandCapability { name: "capabilities", implemented: true },
             CommandCapability { name: "transcript", implemented: true },
             CommandCapability { name: "search", implemented: true },
+            CommandCapability { name: "update", implemented: true },
         ],
         global_flags: [
             "-h",
@@ -213,6 +214,10 @@ priv fn capabilities_report() -> CapabilityReport {
             "-U",
             "--update",
             "--no-update",
+            "--check-update",
+            "--no-check-update",
+            "--update-channel",
+            "--update-version",
             "--skip-download",
             "-j",
             "--no-check-certificate",
@@ -240,7 +245,7 @@ priv fn capabilities_report() -> CapabilityReport {
             presets: true,
             batch_files: true,
             library: true,
-            self_update: false,
+            self_update: app.update.self_update_supported(),
         },
     }
 }
@@ -250,7 +255,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript, search, inspection/paging, metadata/templates/archive/batch/network, and format selection/ffmpeg merge/remux/recode/extract-audio/resume\nmodes: download (default, available), transcript (available)\ncommands: capabilities (available), transcript (available), search (available)\nautomation: aliases, presets, batch files, and library facade available; self-update refused\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript, search, inspection/paging, metadata/templates/archive/batch/network, format selection/ffmpeg merge/remux/recode/extract-audio/resume, and self-update\nmodes: download (default, available), transcript (available)\ncommands: capabilities (available), transcript (available), search (available), update (available)\nautomation: aliases, presets, batch files, library facade, and self-update available\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -272,11 +277,13 @@ Usage:
   yt-blood [OPTIONS] URL...
   yt-blood transcript [OPTIONS] URL_OR_ID...
   yt-blood search [OPTIONS] QUERY...
+  yt-blood update [OPTIONS]
   yt-blood capabilities [--json]
 
 Commands:
   transcript      Fetch captions and transcripts instead of media
   search          Search YouTube live and print titles, IDs, and URLs
+  update          Check for or install a verified standalone yt-blood release
   capabilities    Report version, modes, flags, exits, and feature status
 
 Global options:
@@ -374,8 +381,12 @@ Global options:
       --datebefore DATE        Keep entries uploaded on/before DATE
       --preset NAME          Apply a preset: agent, audio, best, metadata, transcript
   -a, --batch-file FILE      Read targets from FILE; repeatable (bounded UTF-8 lines, # comments)
-  -U, --update               Request self-update; unsupported, fails without writes or network
+  -U, --update               Download, verify (SHA-256), and install a newer release
       --no-update            Disable any update request (default)
+      --check-update         Check for a newer release without writing files
+      --no-check-update      Disable update check (default)
+      --update-channel CH    Release channel: nightly (default) or stable
+      --update-version TAG   Pin update to a specific release tag (e.g. v0.1.0)
 
 Compatibility aliases:
   --skip-download -> --simulate, -j -> --dump-json, --no-check-certificate -> --no-check-certificates
@@ -410,7 +421,7 @@ Configuration:
         retries, timeout, max-redirects, max-filesize, progress, check-certificates, geo-bypass,
         geo-bypass-country, geo-bypass-ip-block, force-ip, json, dump-json,
         simulate, quiet, verbose, lang, prefer-auto, translate, transcript-format,
-        preset, batch-file, update.
+        preset, batch-file, update, check-update, update-channel, update-version.
         Booleans accept true/false.
   Env:   YT_BLOOD_<KEY> (for example YT_BLOOD_RETRIES or YT_BLOOD_HEADER)
         overrides the file; CLI flags override both. Secrets are redacted.
@@ -422,6 +433,7 @@ Examples:
   yt-blood transcript --list https://youtu.be/example
   yt-blood search "me at the zoo" --limit 25 --json
   yt-blood ytsearch5:"me at the zoo"
+  yt-blood update --check --json
   yt-blood capabilities --json
 "#
 }
@@ -527,6 +539,48 @@ Current limits:
 "#
 }
 
+priv fn update_help_text() -> str {
+    r#"yt-blood update - check for or install a verified release
+
+Usage:
+  yt-blood update [OPTIONS]
+  yt-blood -U [OPTIONS]
+
+Pipeline:
+  1. Detect platform     linux-x86_64, macos-arm64, or windows-x86_64
+  2. Resolve release     nightly (default), stable, or pinned --update-version TAG
+  3. Fetch SHA256SUMS    HTTPS-only curl (no redirects to HTTP, no shell)
+  4. Verify & extract    fail-closed 64-hex SHA-256 check, safe tar inspection
+  5. Smoke test          run --version on extracted binary in staging dir
+  6. Atomic replace      Unix rename (preserving mode) or Windows .old swap
+
+Options:
+  -h, --help                 Show update help
+      --version              Show current version
+      --check                Check for updates without downloading or writing files
+      --check-update         Same as --check (usable globally)
+      --no-check-update      Disable check-only mode
+      --update-channel CH    Release channel: nightly (default) or stable
+      --update-version TAG   Pin update to a specific release tag (e.g. v0.1.0)
+      --timeout SECONDS      Network timeout in seconds (default 30)
+      --json, --no-json      Emit deterministic JSON envelope (schema_version 1)
+  -q, --quiet                Suppress non-error diagnostics
+  -v, --verbose              Emit extra diagnostics
+      --config-location FILE Read options from FILE
+      --ignore-config        Ignore default config files
+
+Notes:
+  Normal runs never auto-update (--no-update is the default).
+  Combining update / -U / --check-update with download or batch inputs exits 2.
+  No files are modified on --check or if checksum/smoke verification fails.
+
+Streams and exit codes:
+  stdout          Update status report (text or JSON envelope with --json)
+  stderr          Diagnostics and human-mode errors
+  exit codes      0 success, 1 runtime/network/checksum failure, 2 usage/config error
+"#
+}
+
 priv fn capabilities_help_text() -> str {
     r#"yt-blood capabilities - report machine-readable feature status
 
@@ -596,6 +650,7 @@ priv fn usage_error(message: str, json: bool) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Usage: yt-blood [OPTIONS] URL...")
     std.sys.Stdio.eprintln("       yt-blood transcript [OPTIONS] URL_OR_ID...")
     std.sys.Stdio.eprintln("       yt-blood search [OPTIONS] QUERY...")
+    std.sys.Stdio.eprintln("       yt-blood update [OPTIONS]")
     std.sys.Stdio.eprintln("       yt-blood capabilities [--json]")
     std.sys.Stdio.eprintln("Run 'yt-blood --help' for the pipeline and options.")
     app.errors.exit_code(err)
@@ -752,6 +807,16 @@ priv fn prefetch_cache_for_targets(
     app.live.prefetch_youtube_players_batch(vids, opts, net, send_batch)
 }
 
+priv fn offline_update_runner(plan: app.update.UpdatePlan) -> Result<app.update.UpdateReport, app.update.UpdateError> {
+    let _ = plan
+    Result<app.update.UpdateReport, app.update.UpdateError>.Err {
+        error: app.update.UpdateError {
+            kind: .Network,
+            message: "curl executable not available in offline mode; no update performed",
+        },
+    }
+}
+
 pub fn run_with_live_batch(
     args: Vec<str>,
     send: app.live.TransportRequest -> app.http.ExchangeResult,
@@ -762,6 +827,32 @@ pub fn run_with_live_batch(
     runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: app.live.FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    run_with_live_batch_updater(
+        args,
+        send,
+        send_batch,
+        download,
+        download_pair,
+        flags,
+        runner,
+        hook_runner,
+        fetch_batch,
+        offline_update_runner,
+    )
+}
+
+pub fn run_with_live_batch_updater(
+    args: Vec<str>,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+    send_batch: app.live.SendBatchRequest -> Vec<app.http.ExchangeResult>,
+    download: app.live.FileDownloadRequest -> app.live.FileDownloadOutcome,
+    download_pair: (app.live.FileDownloadRequest, app.live.FileDownloadRequest) -> (app.live.FileDownloadOutcome, app.live.FileDownloadOutcome),
+    flags: LiveBatchFlags,
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+    hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
+    fetch_batch: app.live.FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
+    updater: app.update.UpdatePlan -> Result<app.update.UpdateReport, app.update.UpdateError>,
 ) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let use_send_batch = flags.use_send_batch
     let use_parallel_pair = flags.use_parallel_pair
@@ -775,6 +866,7 @@ pub fn run_with_live_batch(
         let text = match cli.command {
             .Transcript => transcript_help_text(),
             .Search => search_help_text(),
+            .Update => update_help_text(),
             .Capabilities => capabilities_help_text(),
             .Download => help_text(),
         }
@@ -807,13 +899,35 @@ pub fn run_with_live_batch(
         app.options.ParseError { message, .. } => return config_error(message, cli.json),
     }
     let update_inputs = !opts.targets.is_empty() || !opts.batch_files.is_empty()
+    let update_requested = opts.command == .Update || opts.update || opts.check_update
     try {
-        app.update.check_self_update(app.update.UpdateRequest { requested: opts.update, has_inputs: update_inputs })?
+        app.update.check_self_update(app.update.UpdateRequest { requested: update_requested, has_inputs: update_inputs })?
     } catch {
         e => match e.kind {
             .UnexpectedInputs => return usage_error(e.message, opts.json),
-            .Unsupported => return emit_error(app.errors.make(.Update, e.message), opts.json),
+            _ => return emit_error(app.errors.make(.Update, e.message), opts.json),
         },
+    }
+    if update_requested {
+        let plan = try {
+            app.update.resolve_plan(
+                version(),
+                opts.update_channel,
+                opts.update_version,
+                opts.check_update,
+                opts.timeout_secs,
+            )?
+        } catch {
+            e => return usage_error(e.message, opts.json),
+        }
+        let report = match updater(plan) {
+            .Ok { value } => value,
+            .Err { error: e } => return emit_error(app.errors.make(.Update, e.message), opts.json),
+        }
+        if opts.json {
+            return write_stdout(app.update.format_report_json(move report))
+        }
+        return write_stdout(app.update.format_report_human(report))
     }
     let print_specs: Vec<app.info.PrintSpec> = []
     let print_index: u64 = 0
@@ -848,6 +962,9 @@ pub fn run_with_live_batch(
     let targets = app.batch.collect_targets(opts.targets, batch_entries)
 
     match opts.command {
+        .Update => {
+            return emit_error(app.errors.make(.Internal, "unreachable update command branch"), opts.json)
+        },
         .Capabilities => {
             if !targets.is_empty() {
                 return usage_error("unexpected argument for capabilities", opts.json)
@@ -1891,7 +2008,7 @@ priv fn safe_hook_env_from_snapshot(env: std.sys.EnvMap) -> Vec<(str, str)> {
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     provide { std.sys.SystemProcess } {
-        run_with_live_batch(
+        run_with_live_batch_updater(
             std.os.args(),
             app.live.curl_send,
             app.live.curl_parallel_send_batch_req,
@@ -1901,6 +2018,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             app.live.system_process_runner,
             app.live.system_hook_runner,
             app.live.curl_parallel_fragment_batch,
+            app.update.run_live_update,
         )
     }
 }

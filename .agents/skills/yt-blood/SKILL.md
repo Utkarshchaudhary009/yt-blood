@@ -60,10 +60,12 @@ yt-blood --flat-playlist -I 1-25 --json "https://www.youtube.com/playlist?list=P
 yt-blood --flat-playlist -I 1-25 --json "https://www.youtube.com/@handle/videos"
 yt-blood --flat-playlist --json -a targets.txt
 
-# Sidecars, metadata, HLS/DASH, archive, batch
+# Sidecars, metadata, HLS/DASH, archive, batch, self-update
 yt-blood --write-subs --sub-langs en --write-thumbnail --embed-metadata URL_OR_ID
 yt-blood -N 4 -f worst -o hls.ts "https://example.com/master.m3u8"
 yt-blood --download-archive ./archive.txt -a targets.txt
+yt-blood update --check --json
+yt-blood update --update-channel stable --check
 yt-blood capabilities --json
 ```
 
@@ -116,8 +118,11 @@ Check the command before parsing stdout:
   tabs (`/shorts`, `/streams`, `/playlists`, `/featured`) are rejected; browse
   paging caps at 20 pages (`data.truncated: true`); `--flat-playlist` rejects
   `ytsearch:` and `-O`/`--print`.
-- **Self-update refused:** `yt-blood --update` intentionally exits non-zero
-  without touching disk or network. Re-run `scripts/install.sh` or rebuild from
-  source instead.
+- **Self-update:** `yt-blood update --check --json` checks for newer releases
+  without writing files (defaults to `nightly`; pass `--update-channel stable`
+  or `--update-version <tag>` to override). `yt-blood update` / `-U` downloads
+  and verifies `SHA256SUMS.txt` over HTTPS-only `curl`, smoke-tests `--version`,
+  and atomically replaces the binary. Normal runs never auto-update, and
+  combining update flags with download/batch inputs exits `2`.
 - **Redaction:** Never print or commit cookie files, auth headers, or signed
   `googlevideo.com` URLs; `yt-blood` redacts secrets in errors automatically.

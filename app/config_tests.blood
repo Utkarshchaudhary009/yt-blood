@@ -354,3 +354,22 @@ test "P38 config and env map preset batch-file and update keys" {
     assert env_opts.batch_files.len() == 1
     assert env_opts.batch_files[0] == "list.txt"
 }
+
+test "Phase 17 config and env map update check channel and version keys" {
+    let args = app.config.parse_text("check-update = true\nupdate-channel = stable\nupdate-version = v0.2.0\n")?
+    assert args.len() == 3
+    let opts = app.options.parse(args)?
+    assert opts.check_update
+    assert opts.update_channel == .Some("stable")
+    assert opts.update_version == .Some("v0.2.0")
+
+    let env = env([
+        ("YT_BLOOD_CHECK_UPDATE", "false"),
+        ("YT_BLOOD_UPDATE_CHANNEL", "nightly"),
+        ("YT_BLOOD_UPDATE_VERSION", "v0.1.0"),
+    ])
+    let env_opts = app.options.parse(app.config.env_args(env)?)?
+    assert !env_opts.check_update
+    assert env_opts.update_channel == .Some("nightly")
+    assert env_opts.update_version == .Some("v0.1.0")
+}

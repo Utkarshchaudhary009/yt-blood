@@ -74,6 +74,8 @@ priv fn push_bool(mut out: Vec<str>, key: str, value: bool) {
         out.push(if value { "--prefer-auto" } else { "--no-prefer-auto" })
     } else if key == "update" {
         out.push(if value { "--update" } else { "--no-update" })
+    } else if key == "check-update" {
+        out.push(if value { "--check-update" } else { "--no-check-update" })
     } else if key == "extract-audio" {
         out.push(if value { "--extract-audio" } else { "--no-extract-audio" })
     } else if key == "continue" {
@@ -270,6 +272,14 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("--batch-file=${value}")
         return
     }
+    if key == "update-channel" {
+        out.push("--update-channel=${value}")
+        return
+    }
+    if key == "update-version" {
+        out.push("--update-version=${value}")
+        return
+    }
     if key == "force-ip" {
         let family = lower_text(value)
         if family == "any" {
@@ -322,6 +332,7 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
     }
     if key == "progress" || key == "check-certificates" || key == "json" || key == "quiet" || key == "verbose" || key == "geo-bypass"
         || key == "dump-json" || key == "simulate" || key == "prefer-auto" || key == "update"
+        || key == "check-update"
         || key == "extract-audio" || key == "continue"
         || key == "write-subs" || key == "write-auto-subs" || key == "embed-subs"
         || key == "write-thumbnail" || key == "embed-thumbnail"
@@ -415,6 +426,8 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     push_env_string(env, "YT_BLOOD_DATEBEFORE", "--datebefore", mut out)?
     push_env_string(env, "YT_BLOOD_PRESET", "--preset", mut out)?
     push_env_string(env, "YT_BLOOD_BATCH_FILE", "--batch-file", mut out)?
+    push_env_string(env, "YT_BLOOD_UPDATE_CHANNEL", "--update-channel", mut out)?
+    push_env_string(env, "YT_BLOOD_UPDATE_VERSION", "--update-version", mut out)?
     let ints = [
         ("YT_BLOOD_RETRIES", "--retries"),
         ("YT_BLOOD_TIMEOUT", "--timeout"),
@@ -446,6 +459,7 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     env_bool(env, "YT_BLOOD_SIMULATE", "simulate", mut out)?
     env_bool(env, "YT_BLOOD_PREFER_AUTO", "prefer-auto", mut out)?
     env_bool(env, "YT_BLOOD_UPDATE", "update", mut out)?
+    env_bool(env, "YT_BLOOD_CHECK_UPDATE", "check-update", mut out)?
     env_bool(env, "YT_BLOOD_EXTRACT_AUDIO", "extract-audio", mut out)?
     env_bool(env, "YT_BLOOD_CONTINUE", "continue", mut out)?
     env_bool(env, "YT_BLOOD_WRITE_SUBS", "write-subs", mut out)?

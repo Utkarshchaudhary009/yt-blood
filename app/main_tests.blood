@@ -158,12 +158,14 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.modes[0].default_mode
         assert report.modes[0].implemented
         assert report.modes[1].implemented
-        assert report.commands.len() == 3
+        assert report.commands.len() == 4
         assert report.commands[0].name == "capabilities"
         assert report.commands[0].implemented
         assert report.commands[1].implemented
         assert report.commands[2].name == "search"
         assert report.commands[2].implemented
+        assert report.commands[3].name == "update"
+        assert report.commands[3].implemented
         assert report.exit_codes.len() == 4
         assert report.exit_codes[0].code == 0
         assert report.exit_codes[2].code == 2
@@ -868,37 +870,108 @@ test "P38 help and capabilities document automation surfaces" {
         assert report.automation.presets
         assert report.automation.batch_files
         assert report.automation.library
-        assert !report.automation.self_update
+        assert report.automation.self_update
+        assert report.global_flags.contains("--check-update")
+        assert report.global_flags.contains("--update-channel")
+        assert report.global_flags.contains("--update-version")
     }
 }
 
-test "P38 self-update refuses deterministically without side effects" {
+priv fn fake_cli_updater(plan: app.update.UpdatePlan) -> Result<app.update.UpdateReport, app.update.UpdateError> {
+    let latest = plan.requested_version.clone() ?? "nightly-89cc9d3"
+    .Ok {
+        value: app.update.UpdateReport {
+            current_version: plan.current_version.clone(),
+            latest_version: .Some(latest.clone()),
+            update_available: latest != plan.current_version,
+            channel: plan.channel.clone(),
+            asset: "yt-blood-linux-x86_64.tar.gz",
+            target: "linux-x86_64",
+            updated: !plan.check_only,
+            check_only: plan.check_only,
+            sha256: .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            binary_path: if plan.check_only { .None } else { .Some("/tmp/yt-blood") },
+            message: if plan.check_only { "update available: ${plan.current_version} -> ${latest}" } else { "updated yt-blood to ${latest}" },
+        },
+    }
+}
+
+test "Phase 17 CLI update subcommand check-only JSON and input refusal" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let help_code = run(["update", "--help"])
+        assert help_code == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("yt-blood update - check for or install a verified release")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let check_code = run_with_live_batch_updater(
+            ["update", "--check", "--json"],
+            app.live.offline_send,
+            app.live.offline_send_batch,
+            app.live.offline_download_file,
+            app.live.offline_download_pair,
+            LiveBatchFlags { use_send_batch: false, use_parallel_pair: false },
+            app.live.offline_process_runner,
+            app.live.offline_hook_runner,
+            app.live.offline_fragment_batch,
+            fake_cli_updater,
+        )
+        assert check_code == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"command\":\"update\"")
+        assert out.contains("\"current_version\":\"0.1.0\"")
+        assert out.contains("\"latest_version\":\"nightly-89cc9d3\"")
+        assert out.contains("\"update_available\":true")
+        assert out.contains("\"channel\":\"nightly\"")
+        assert out.contains("\"asset\":\"yt-blood-linux-x86_64.tar.gz\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let flag_code = run_with_live_batch_updater(
+            ["-U", "--check-update", "--update-channel", "stable"],
+            app.live.offline_send,
+            app.live.offline_send_batch,
+            app.live.offline_download_file,
+            app.live.offline_download_pair,
+            LiveBatchFlags { use_send_batch: false, use_parallel_pair: false },
+            app.live.offline_process_runner,
+            app.live.offline_hook_runner,
+            app.live.offline_fragment_batch,
+            fake_cli_updater,
+        )
+        assert flag_code == EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("channel: stable")
+
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let code = run(["--update"])
         assert code == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        let err = std.sys.Stdio.Capture.stderr_text()?
-        assert err.contains("self-update is not supported")
-        assert err.contains("no files were written")
-        assert err.contains("no network request was made")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("offline mode")
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let json_code = run(["--json", "--update"])
         assert json_code == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stderr_text()? == ""
-        let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("\"code\":\"update_error\"")
-        assert out.contains("\"category\":\"update\"")
-        assert out.contains("\"exit_code\":1")
-        assert out.contains("no files were written")
+        let json_err = std.sys.Stdio.Capture.stdout_text()?
+        assert json_err.contains("\"code\":\"update_error\"")
+        assert json_err.contains("\"category\":\"update\"")
+        assert json_err.contains("\"exit_code\":1")
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let combined = run(["-U", "https://example.com/v"])
         assert combined == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be combined with download or batch inputs")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let combined_sub = run(["update", "https://example.com/v"])
+        assert combined_sub == EXIT_USAGE
         assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be combined with download or batch inputs")
 
         std.sys.Stdio.Capture.clear_stdout()
