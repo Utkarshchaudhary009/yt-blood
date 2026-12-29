@@ -1,0 +1,22 @@
+name: Feature request
+description: Propose a new yt-dlp or transcript parity feature
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What problem does this solve?
+      description: Explain the human or agent workflow and what is missing today.
+    validations:
+      required: true
+  - type: textarea
+    id: upstream
+    attributes:
+      label: Upstream flag or behavior
+      description: Exact `yt-dlp` or `youtube-transcript-api` flag, format, or output to match.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Observable verification
+      description: What live command or offline fixture proves this works?

@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a crash, wrong output, or parity gap in yt-blood
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Describe the expected vs actual behavior (redact cookies, tokens, and signed URLs).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Exact command to reproduce
+      render: shell
+      placeholder: |
+        yt-blood --version
+        yt-blood --json ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version & platform
+      placeholder: "yt-blood 0.1.0 (nightly abc1234), linux-x86_64, ffmpeg 8.0.1, curl 8.x"
+    validations:
+      required: true
+  - type: input
+    id: exit_code
+    attributes:
+      label: Exit code
+      placeholder: "0 / 1 / 2 / 101"
+  - type: textarea
+    id: upstream
+    attributes:
+      label: Upstream yt-dlp / youtube-transcript-api behavior (if known)
+      description: Helps verify parity instead of guessing.

@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to `yt-blood` are documented here. Commit-level verification
+evidence lives in [`decisions.tsv`](decisions.tsv).
+
+## Unreleased
+
+### Added
+- **Phase 10 — Repo readiness, standalone releases & agent skill:** Added
+  `.github/workflows/release.yml` (standalone `--release` builds for
+  `linux-x86_64`, `macos-arm64`, and `windows-x86_64` with `SHA256SUMS.txt` and smoke checks on
+  every push/PR, rolling `nightly` GitHub Release on every push to `main`, and
+  tagged `v*` releases), `scripts/install.sh`, `.agents/skills/yt-blood/SKILL.md`,
+  `LICENSE` (MIT), `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, GitHub
+  issue/PR templates, and Dependabot config. Refreshed `README.md` with verified
+  benchmarks and current status.
+
+### Changed / Performance
+- **Phase 9 (#51) — CPU, memory & allocation optimizations:** Reused parsed
+  player-response JSON tree (single parse), zero-copy fragment/header handling
+  via `Bytes.into_vec` and raw `[u8]` status parsing, T-table pure-Blood
+  AES-128-CBC (`2.95×–3.34×`, ~172–223 MB/s), and $O(n \log n)$ index sort in
+  `rank_direct_formats` (`38.7×`).
+- **Phase 8 (#53) — Transport pooling, channels, HLS & batch concurrency:**
+  Added `--http2` and `curl --parallel` request batching, lightweight
+  `navigation/resolve_url` channel lookup with caching, early-stop playlist
+  pagination, 128-segment HLS windowing (default `-N 4`) with concurrent DASH
+  video+audio downloads, bounded batch loops, and single-pass `ffmpeg` merge,
+  embed, and SponsorBlock post-processing.
+- **Phase 7 (#52) — Download reliability, chunking, parallel v+a & fixes:**
+  Wired `--http-chunk-size` with `Range: bytes=s-e` chunking (10 MiB default
+  for `googlevideo.com`), `--speed-limit`/`--speed-time` stall detection,
+  bounded `.part` resume-retry with alternate-format/`PlayerClient` fallback,
+  parallel video+audio downloads, codec-aware format ranking (`opus`/`av1`/`vp9`
+  over `m4a`/`h264`), batch `--flat-playlist`, and same-path temp staging for
+  exact `-o` extensions on `-x`/`--remux-video`/`--recode-video`.
+
+### Benchmark vs `yt-dlp 2026.12.12` (`c8c0b3b`)
+- **20/20** comparable scenarios won, **3.01×** geometric mean speedup (up from
+  17/21 and 2.74× at `9e18742`).
+- MP3 extract: `108.76s → 2.54s`; 720p merge: `180s timeout → 0.61s`
+  (2.88× faster than `yt-dlp`); HLS `-N 4`: `1.17s → 0.44s` (2.95×); channels:
+  `2.27–2.42s → 0.45–0.49s` (1.16×–3.05×).
+
+## 0.1.0 (Phases 1–6, P00–P42)
+- Full Blood-native CLI and library for downloads, transcripts, search,
+  playlists, channels, formats, sidecars, sections, HLS/DASH + AES-128-CBC,
+  bounded JS deciphering, SponsorBlock, `--exec` hooks, and non-YouTube URLs.
+- Prior P00–P42 history archived in
+  [`docs/plan-archive-p00-p42.md`](docs/plan-archive-p00-p42.md).
