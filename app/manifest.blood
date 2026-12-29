@@ -68,6 +68,11 @@ pub struct ManifestVariant {
     pub frame_rate: Option<str> = .None
     pub mime_type: Option<str> = .None
     pub is_audio_only: bool = false
+    pub dynamic_range: Option<str> = .None
+    pub language: Option<str> = .None
+    pub aspect_ratio: Option<f64> = .None
+    pub audio_channels: Option<u64> = .None
+    pub filesize_approx: Option<u64> = .None
     pub index_range: Option<ByteRange> = .None
     pub segments: Vec<ManifestSegment> = []
 }
@@ -749,16 +754,24 @@ pub fn parse_hls(body: str, base_url: str) -> ManifestPlan fails { ManifestError
                     let url = resolve_url(base, uri_raw)?
                     let group = attr_lookup(attrs, "GROUP-ID") ?? "media"
                     let name = attr_lookup(attrs, "NAME") ?? "${variants.len()}"
+                    let codecs = attr_lookup(attrs, "CODECS")
+                    let lang = attr_lookup(attrs, "LANGUAGE")
+                    let channels = parse_channels_attr(attr_lookup(attrs, "CHANNELS"))
                     variants.push(ManifestVariant {
                         id: "${group}-${name}",
                         url: url,
                         bandwidth: .None,
                         width: .None,
                         height: .None,
-                        codecs: attr_lookup(attrs, "CODECS"),
+                        codecs: codecs.clone(),
                         frame_rate: .None,
                         mime_type: .None,
                         is_audio_only: media_type == "audio",
+                        dynamic_range: dynamic_range_from_codecs(codecs),
+                        language: lang,
+                        aspect_ratio: .None,
+                        audio_channels: channels,
+                        filesize_approx: .None,
                         segments: [],
                     })
                 }
@@ -790,6 +803,10 @@ pub fn parse_hls(body: str, base_url: str) -> ManifestPlan fails { ManifestError
                     let frame_rate = attr_lookup(attrs, "FRAME-RATE")
                     let has_video_group = attr_lookup(attrs, "VIDEO") is .Some(_)
                     let is_audio_only = is_audio_only_variant(w is .Some(_) || h is .Some(_), has_video_group, codecs)
+                    let dr: Option<str> = match normalize_video_range(attr_lookup(attrs, "VIDEO-RANGE")) {
+                        .Some(r) => .Some(r),
+                        .None => dynamic_range_from_codecs(codecs),
+                    }
                     variants.push(ManifestVariant {
                         id: "variant-${variants.len()}",
                         url: url,
@@ -800,6 +817,11 @@ pub fn parse_hls(body: str, base_url: str) -> ManifestPlan fails { ManifestError
                         frame_rate: frame_rate,
                         mime_type: .None,
                         is_audio_only: is_audio_only,
+                        dynamic_range: dr,
+                        language: .None,
+                        aspect_ratio: compute_aspect_ratio(w, h),
+                        audio_channels: .None,
+                        filesize_approx: .None,
                         segments: [],
                     })
                     pending_attrs = .None
@@ -1602,6 +1624,115 @@ priv fn push_timeline_s(mut tmpl: DashTemplate, attrs: Vec<(str, str)>) fails { 
     tmpl.timeline.push(TimelineEntry { t, d, r })
 }
 
+priv fn compute_aspect_ratio(width: Option<u64>, height: Option<u64>) -> Option<f64> {
+    match (width, height) {
+        (.Some(w), .Some(h)) => {
+            if w > 0 && h > 0 {
+                let scaled = (w.to_f64() / h.to_f64()) * 100.0 + 0.5
+                if scaled < 0.0 || scaled >= 18446744073709551616.0 {
+                    .None
+                } else {
+                    .Some((scaled.to_u64()).to_f64() / 100.0)
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_channels_attr(raw: Option<str>) -> Option<u64> {
+    let text = match raw {
+        .Some(v) => v.trim().clone(),
+        .None => return .None,
+    }
+    if text.is_empty() {
+        return .None
+    }
+    let end: u64 = 0
+    let n: u64 = 0
+    while end < text.len() && is_digit(text.byte(end)) {
+        let d = (text.byte(end) - '0').to_u64()
+        if n > 64 {
+            return .None
+        }
+        n = n * 10 + d
+        end += 1
+    }
+    if end == 0 || n == 0 || n > 64 {
+        return .None
+    }
+    .Some(n)
+}
+
+priv fn normalize_video_range(raw: Option<str>) -> Option<str> {
+    let text = match raw {
+        .Some(v) => ascii_lower(v.trim().clone()),
+        .None => return .None,
+    }
+    if text == "sdr" {
+        return .Some("SDR")
+    }
+    if text == "pq" {
+        return .Some("HDR10")
+    }
+    if text == "hlg" {
+        return .Some("HLG")
+    }
+    if text == "dv" {
+        return .Some("DV")
+    }
+    .None
+}
+
+priv fn dynamic_range_from_codecs(codecs: Option<str>) -> Option<str> {
+    let raw = match codecs {
+        .Some(v) => ascii_lower(v),
+        .None => return .None,
+    }
+    for part in raw.split(",") {
+        let c = part.trim()
+        if c.starts_with("dvhe") || c.starts_with("dvh1") || c.starts_with("dav1") {
+            return .Some("DV")
+        }
+        if c.starts_with("vp09.02") || c.starts_with("vp09.03")
+            || c.starts_with("hev1.2.") || c.starts_with("hvc1.2.")
+        {
+            return .Some("HDR10")
+        }
+        if c.starts_with("av01.") {
+            let segs = c.split(".")
+            if segs.len() >= 4 && (segs[3] == "10" || segs[3] == "12") {
+                return .Some("HDR10")
+            }
+        }
+    }
+    .None
+}
+
+priv fn approx_filesize_bytes(bandwidth: Option<u64>, duration_ms: Option<u64>) -> Option<u64> {
+    match (bandwidth, duration_ms) {
+        (.Some(bw), .Some(ms)) => {
+            if bw == 0 || ms == 0 {
+                return .None
+            }
+            if bw > u64.MAX / ms {
+                let sec = ms.to_f64() / 1000.0
+                let bytes = sec * bw.to_f64() / 8.0
+                if bytes < 0.0 || bytes >= 18446744073709551616.0 {
+                    .None
+                } else {
+                    .Some(bytes.to_u64())
+                }
+            } else {
+                .Some((bw * ms) / 8000)
+            }
+        },
+        _ => .None,
+    }
+}
+
 priv fn local_xml_name(name: str) -> str {
     let colon = name.find(":") ?? name.len()
     if colon < name.len() {
@@ -1620,6 +1751,8 @@ priv fn finalize_dash_representation(
     rep_codecs: Option<str>,
     rep_fps: Option<str>,
     rep_mime: Option<str>,
+    rep_lang: Option<str>,
+    rep_channels: Option<u64>,
     rep_index_range: Option<ByteRange>,
     aset_content_type: Option<str>,
     rep_has_template: bool,
@@ -1686,6 +1819,26 @@ priv fn finalize_dash_representation(
     if variants.len() >= MAX_MANIFEST_VARIANTS {
         fail manifest_error(.TooManyVariants, "manifest exceeds ${MAX_MANIFEST_VARIANTS} variants")
     }
+    let effective_duration_ms: Option<u64> = match total_duration_ms {
+        .Some(d) => .Some(d),
+        .None => {
+            let sum: u64 = 0
+            let any_dur = false
+            let di: u64 = 0
+            while di < final_segs.len() {
+                if !final_segs[di].is_init {
+                    if final_segs[di].duration_ms is .Some(d) {
+                        if d <= u64.MAX - sum {
+                            sum += d
+                            any_dur = true
+                        }
+                    }
+                }
+                di += 1
+            }
+            if any_dur { .Some(sum) } else { .None }
+        },
+    }
     variants.push(ManifestVariant {
         id: rep_id.clone(),
         url: variant_url,
@@ -1696,6 +1849,11 @@ priv fn finalize_dash_representation(
         frame_rate: rep_fps.clone(),
         mime_type: mime,
         is_audio_only: is_audio_only,
+        dynamic_range: dynamic_range_from_codecs(rep_codecs),
+        language: rep_lang.clone(),
+        aspect_ratio: compute_aspect_ratio(rep_w, rep_h),
+        audio_channels: rep_channels,
+        filesize_approx: approx_filesize_bytes(rep_bw, effective_duration_ms),
         index_range: rep_index_range,
         segments: final_segs,
     })
@@ -1726,6 +1884,8 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
     let aset_mime: Option<str> = .None
     let aset_codecs: Option<str> = .None
     let aset_content_type: Option<str> = .None
+    let aset_lang: Option<str> = .None
+    let aset_channels: Option<u64> = .None
     let aset_template = empty_template()
     let aset_segments: Vec<ManifestSegment> = []
     let aset_seq: u64 = 1
@@ -1741,6 +1901,8 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
     let rep_codecs: Option<str> = .None
     let rep_fps: Option<str> = .None
     let rep_mime: Option<str> = .None
+    let rep_lang: Option<str> = .None
+    let rep_channels: Option<u64> = .None
     let rep_index_range: Option<ByteRange> = .None
     let rep_has_template = false
     let rep_template = empty_template()
@@ -1837,6 +1999,8 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
                     rep_codecs,
                     rep_fps,
                     rep_mime,
+                    rep_lang,
+                    rep_channels,
                     rep_index_range,
                     aset_content_type,
                     rep_has_template,
@@ -1851,6 +2015,8 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
                 )?
                 in_rep = false
                 rep_index_range = .None
+                rep_lang = .None
+                rep_channels = .None
                 rep_segments = []
                 rep_has_template = false
                 rep_template = empty_template()
@@ -1858,6 +2024,8 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
                 aset_mime = .None
                 aset_codecs = .None
                 aset_content_type = .None
+                aset_lang = .None
+                aset_channels = .None
                 aset_template = empty_template()
                 aset_segments = []
                 aset_seq = 1
@@ -1919,9 +2087,20 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
             aset_mime = attr_lookup(tag.attrs, "mimeType")
             aset_codecs = attr_lookup(tag.attrs, "codecs")
             aset_content_type = attr_lookup(tag.attrs, "contentType")
+            aset_lang = attr_lookup(tag.attrs, "lang")
+            aset_channels = .None
             aset_template = empty_template()
             aset_segments = []
             aset_seq = 1
+        } else if lname == "AudioChannelConfiguration" {
+            let parsed_ch = parse_channels_attr(attr_lookup(tag.attrs, "value"))
+            if parsed_ch.is_some() {
+                if in_rep {
+                    rep_channels = parsed_ch
+                } else {
+                    aset_channels = parsed_ch
+                }
+            }
         } else if lname == "Representation" {
             let inherited_template = aset_template.media_tmpl is .Some(_) || aset_template.init_tmpl is .Some(_)
             if tag.self_closing && !inherited_template && aset_segments.is_empty() {
@@ -1950,6 +2129,11 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
                 .Some(v) => .Some(v),
                 .None => aset_mime.clone(),
             }
+            rep_lang = match attr_lookup(tag.attrs, "lang") {
+                .Some(v) => .Some(v),
+                .None => aset_lang.clone(),
+            }
+            rep_channels = aset_channels
             rep_index_range = .None
             rep_segments = aset_segments.clone()
             rep_seq = aset_seq
@@ -1965,6 +2149,8 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
                     rep_codecs,
                     rep_fps,
                     rep_mime,
+                    rep_lang,
+                    rep_channels,
                     rep_index_range,
                     aset_content_type,
                     rep_has_template,
@@ -1977,6 +2163,8 @@ pub fn parse_dash(body: str, base_url: str) -> ManifestPlan fails { ManifestErro
                     mut total_segments,
                     mut variants,
                 )?
+                rep_lang = .None
+                rep_channels = .None
                 rep_segments = []
                 rep_has_template = false
                 rep_template = empty_template()

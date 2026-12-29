@@ -668,3 +668,99 @@ test "publish refuses a race-created final file and stale staging is not overwri
         assert !std.sys.Fs.exists("/out/list-busy.mp4")?
     }
 }
+
+test "Phase 14 multistream merge plans emit multiple inputs and validated maps" {
+    let audio_multi = plan_merge_multi(
+        ["/in/v.mp4", "/in/a1.m4a", "/in/a2.webm"],
+        ["0:v:0", "1:a:0", "2:a:0"],
+        "/out/multi.mkv",
+    )?
+    assert audio_multi.operation == .Merge
+    assert audio_multi.stream_maps == ["0:v:0", "1:a:0", "2:a:0"]
+    assert audio_multi.args == [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/in/v.mp4",
+        "-i",
+        "/in/a1.m4a",
+        "-i",
+        "/in/a2.webm",
+        "-c",
+        "copy",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-map",
+        "2:a:0",
+        "/out/multi.mkv.yt-blood.work/output.mkv",
+    ]
+
+    let bad_index = try {
+        let _ = plan_merge_multi(["/in/v.mp4", "/in/a1.m4a"], ["0:v:0", "2:a:0"], "/out/bad.mkv")?
+        false
+    } catch {
+        e => e.kind == .InvalidPlan
+    }
+    assert bad_index
+
+    let bad_spec = try {
+        let _ = plan_merge_multi(["/in/v.mp4", "/in/a1.m4a"], ["0:x:0"], "/out/bad.mkv")?
+        false
+    } catch {
+        e => e.kind == .InvalidPlan
+    }
+    assert bad_spec
+
+    let too_few = try {
+        let _ = plan_merge_multi(["/in/only.mp4"], ["0:v:0"], "/out/bad.mkv")?
+        false
+    } catch {
+        e => e.kind == .InvalidPlan
+    }
+    assert too_few
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        let multi_exec = execute_plan(
+            audio_multi,
+            default_options(),
+            app.ffmpeg.default_options(),
+            { op => match op {
+                .Cancelled => .Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    assert req.args == [
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        "/in/v.mp4",
+                        "-i",
+                        "/in/a1.m4a",
+                        "-i",
+                        "/in/a2.webm",
+                        "-c",
+                        "copy",
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "1:a:0",
+                        "-map",
+                        "2:a:0",
+                        "/out/multi.mkv.yt-blood.work/output.mkv",
+                    ]
+                    let temp = req.args[req.args.len() - 1].clone()
+                    let _ = std.sys.Fs.write(temp, std.bytes.of_str("mkv")) ?? ()
+                    .Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )?
+        assert multi_exec.final_path == "/out/multi.mkv"
+        assert multi_exec.bytes_written == 3
+    }
+}

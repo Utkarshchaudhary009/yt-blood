@@ -227,13 +227,9 @@ test "malformed selectors and filters return actionable errors" {
             && e.message.contains("18")
     }
     assert no_match
-    let regex = try {
-        let _ = select_formats("best[format_id~=.*]", formats)?
-        false
-    } catch {
-        e => e.kind == .UnsupportedFilterOperator && e.message.contains("~=")
-    }
-    assert regex
+    let regex = select_formats("best[format_id~=.*]", formats)?
+    assert regex.len() == 1
+    assert regex[0].format_id == "18"
     let signed = try {
         let _ = select_formats("best[preference<-1]", formats)?
         false
@@ -400,4 +396,168 @@ test "selector complexity bounds reject oversized hostile selectors" {
         e => e.kind == .TooComplex
     }
     assert rejected_filter
+}
+
+test "Phase 14 regex filters, nested brackets, aspect_ratio, and multistream selection" {
+    let formats: Vec<Format> = [
+        Format {
+            format_id: "398",
+            ext: "mp4",
+            protocol: "https",
+            vcodec: "av01.0.05M.08",
+            acodec: "none",
+            width: .Some(1280),
+            height: .Some(720),
+            aspect_ratio: .Some(1.78),
+            dynamic_range: .Some("SDR"),
+            tbr: .Some(1200.0),
+        },
+        Format {
+            format_id: "401",
+            ext: "mp4",
+            protocol: "https",
+            vcodec: "av01.0.12M.10",
+            acodec: "none",
+            width: .Some(1080),
+            height: .Some(1920),
+            aspect_ratio: .Some(0.56),
+            dynamic_range: .Some("HDR10"),
+            tbr: .Some(8000.0),
+        },
+        Format {
+            format_id: "248",
+            ext: "webm",
+            protocol: "https",
+            vcodec: "vp09.00.40.08",
+            acodec: "none",
+            width: .Some(1920),
+            height: .Some(1080),
+            aspect_ratio: .Some(1.78),
+            tbr: .Some(2500.0),
+        },
+        Format {
+            format_id: "140",
+            ext: "m4a",
+            protocol: "https",
+            vcodec: "none",
+            acodec: "mp4a.40.2",
+            abr: .Some(128.0),
+            audio_channels: .Some(2),
+            language: .Some("es"),
+            filesize_approx: .Some(3400000),
+        },
+        Format {
+            format_id: "251",
+            ext: "webm",
+            protocol: "https",
+            vcodec: "none",
+            acodec: "opus",
+            abr: .Some(160.0),
+            audio_channels: .Some(2),
+            language: .Some("en"),
+            filesize_approx: .Some(4200000),
+        },
+    ]
+
+    let av1_opus = select_formats("bestvideo[vcodec~=^av01]+bestaudio[acodec~=opus]", formats)?
+    assert av1_opus.len() == 1
+    assert av1_opus[0].format_id == "401+251"
+    assert av1_opus[0].merged
+
+    let not_av1 = select_formats("bestvideo[vcodec!~=^av01]", formats)?
+    assert not_av1.len() == 1
+    assert not_av1[0].format_id == "248"
+
+    let quoted_re = select_formats("bestaudio[acodec~='^(opus|aac)$']", formats)?
+    assert quoted_re.len() == 1
+    assert quoted_re[0].format_id == "251"
+
+    let none_inc_re = select_formats("best*[dynamic_range~=?^HDR]", formats)?
+    assert none_inc_re.len() == 1
+    assert none_inc_re[0].format_id == "251"
+
+    let char_class = select_formats("bestvideo[format_id~=[0-9]{3}][vcodec~=^vp0[89]]", formats)?
+    assert char_class.len() == 1
+    assert char_class[0].format_id == "248"
+
+    let bad_regex = try {
+        let _ = select_formats("bestvideo[vcodec~='(unclosed']", formats)?
+        false
+    } catch {
+        e => e.kind == .InvalidFilterValue
+    }
+    assert bad_regex
+
+    let unclosed_nested = try {
+        let _ = select_formats("bestvideo[vcodec~=([unclosed]", formats)?
+        false
+    } catch {
+        e => e.kind == .UnclosedBracket
+    }
+    assert unclosed_nested
+
+    let num_regex = try {
+        let _ = select_formats("bestvideo[height~=720]", formats)?
+        false
+    } catch {
+        e => e.kind == .InvalidFilter
+    }
+    assert num_regex
+
+    let too_deep_brackets = "${"bestvideo["}${"[".repeat(MAX_FILTER_BRACKET_DEPTH)}a${"]".repeat(MAX_FILTER_BRACKET_DEPTH)}]"
+    let rejected_bracket_depth = try {
+        let _ = select_formats(too_deep_brackets, formats)?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert rejected_bracket_depth
+
+    let wide = select_formats("bestvideo[aspect_ratio>=1.7]", formats)?
+    assert wide.len() == 1
+    assert wide[0].format_id == "248"
+
+    let vertical = select_formats("bestvideo[aspect_ratio<1]", formats)?
+    assert vertical.len() == 1
+    assert vertical[0].format_id == "401"
+
+    let single_audio = select_formats("398+251+140", formats)?
+    assert single_audio[0].format_id == "398+251"
+    assert single_audio[0].formats.len() == 2
+
+    let multi_audio = select_formats_with_options(
+        "398+251+140",
+        formats,
+        SelectionOptions {
+            allow_multiple_video_streams: false,
+            allow_multiple_audio_streams: true,
+        },
+    )?
+    assert multi_audio[0].format_id == "398+251+140"
+    assert multi_audio[0].ext == "mkv"
+    assert multi_audio[0].formats.len() == 3
+
+    let multi_video = select_formats_with_options(
+        "398+248+251",
+        formats,
+        SelectionOptions {
+            allow_multiple_video_streams: true,
+            allow_multiple_audio_streams: false,
+        },
+    )?
+    assert multi_video[0].format_id == "398+248+251"
+    assert multi_video[0].ext == "mkv"
+    assert multi_video[0].formats.len() == 3
+
+    let merged_all = select_formats_with_options(
+        "mergeall",
+        formats,
+        SelectionOptions {
+            allow_multiple_video_streams: true,
+            allow_multiple_audio_streams: true,
+        },
+    )?
+    assert merged_all.len() == 1
+    assert merged_all[0].formats.len() == 5
+    assert merged_all[0].ext == "mkv"
 }

@@ -30,6 +30,7 @@ pub struct YoutubeFormat {
     pub filesize_approx: Option<u64> = .None
     pub asr: Option<u64> = .None
     pub audio_channels: Option<u64> = .None
+    pub language: Option<str> = .None
     pub format_note: Option<str> = .None
     pub quality: Option<i64> = .None
     pub quality_label: Option<str> = .None
@@ -38,6 +39,7 @@ pub struct YoutubeFormat {
     pub last_modified: Option<u64> = .None
     pub projection_type: Option<str> = .None
     pub dynamic_range: Option<str> = .None
+    pub aspect_ratio: Option<f64> = .None
     pub deciphered: bool = false
 }
 
@@ -1336,6 +1338,33 @@ priv fn parse_format(v: std.json.Value) -> Option<YoutubeFormat> fails { Youtube
     }
     let asr = json_u64_opt(field(v, "audioSampleRate"))
     let audio_channels = json_u64_opt(field(v, "audioChannels"))
+    let language: Option<str> = match field(v, "audioTrack") {
+        .Some(track) => match json_str_opt(field(track, "id")) {
+            .Some(raw_tid) => {
+                let dot = raw_tid.find(".") ?? raw_tid.len()
+                let lang = raw_tid[..dot].trim().clone()
+                if lang.is_empty() { json_str_opt(field(v, "language")) } else { Option<str>.Some(lang) }
+            },
+            .None => json_str_opt(field(v, "language")),
+        },
+        .None => json_str_opt(field(v, "language")),
+    }
+    check_optional_len(language, MAX_ID_BYTES, "format language")?
+    let aspect_ratio: Option<f64> = match (width, height) {
+        (.Some(w), .Some(h)) => {
+            if w > 0 && h > 0 {
+                let scaled = (w.to_f64() / h.to_f64()) * 100.0 + 0.5
+                if scaled < 0.0 || scaled >= 18446744073709551616.0 {
+                    Option<f64>.None
+                } else {
+                    Option<f64>.Some((scaled.to_u64()).to_f64() / 100.0)
+                }
+            } else {
+                Option<f64>.None
+            }
+        },
+        _ => Option<f64>.None,
+    }
     let quality = json_str_opt(field(v, "quality"))
     let quality_label = json_str_opt(field(v, "qualityLabel"))
     let audio_quality = json_str_opt(field(v, "audioQuality"))
@@ -1368,6 +1397,7 @@ priv fn parse_format(v: std.json.Value) -> Option<YoutubeFormat> fails { Youtube
         filesize_approx,
         asr,
         audio_channels,
+        language,
         format_note,
         quality: .Some(rank),
         quality_label,
@@ -1376,6 +1406,7 @@ priv fn parse_format(v: std.json.Value) -> Option<YoutubeFormat> fails { Youtube
         last_modified,
         projection_type,
         dynamic_range: codecs.dynamic_range,
+        aspect_ratio,
     })
 }
 
@@ -1941,9 +1972,10 @@ pub fn format_to_generic(format: YoutubeFormat) -> app.formats.Format {
         filesize_approx: format.filesize_approx,
         asr: format.asr,
         audio_channels: format.audio_channels,
-        language: .None,
+        language: format.language.clone(),
         format_note: format.format_note.clone(),
         dynamic_range: format.dynamic_range.clone(),
+        aspect_ratio: format.aspect_ratio,
         preference: .None,
         quality: format.quality,
         source_preference: .None,

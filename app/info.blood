@@ -27,7 +27,9 @@ pub struct FormatInfo {
     pub filesize_approx: Option<u64> = .None
     pub asr: Option<u64> = .None
     pub audio_channels: Option<u64> = .None
+    pub language: Option<str> = .None
     pub dynamic_range: Option<str> = .None
+    pub aspect_ratio: Option<f64> = .None
     pub quality: Option<i64> = .None
 }
 
@@ -509,7 +511,9 @@ priv fn project_formats(items: Vec<FormatInfo>) -> Vec<FormatInfo> fails { InfoE
         validate_text(item.vcodec, MAX_ID_BYTES, "format.vcodec")?
         validate_text(item.acodec, MAX_ID_BYTES, "format.acodec")?
         validate_text(item.resolution, MAX_ID_BYTES, "format.resolution")?
+        validate_optional_text(item.language, MAX_ID_BYTES, "format.language")?
         validate_optional_text(item.dynamic_range, MAX_ID_BYTES, "format.dynamic_range")?
+        validate_optional_finite(item.aspect_ratio, "format.aspect_ratio")?
         validate_optional_finite(item.fps, "format.fps")?
         validate_optional_finite(item.tbr, "format.tbr")?
         validate_optional_finite(item.abr, "format.abr")?

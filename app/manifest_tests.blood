@@ -293,3 +293,30 @@ test "DASH duration-based SegmentTemplate expands Number, Time, RepresentationID
     assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT0S"><Period><AdaptationSet><Representation id="r"><SegmentTemplate timescale="1" duration="2" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.MalformedManifest)
     assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT60000S"><Period><AdaptationSet><Representation id="r1"><SegmentTemplate timescale="1" duration="1" media="$Number$.m4s"/></Representation><Representation id="r2"><SegmentTemplate timescale="1" duration="1" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.TooManySegments)
 }
+
+test "Phase 14 HLS and DASH variants populate dynamic_range, language, aspect_ratio, audio_channels, and filesize_approx" {
+    let hls = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",CHANNELS=\"6/JOC\",URI=\"audio-en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS=\"hev1.2.4.L150.B0\",VIDEO-RANGE=PQ\nvideo-hdr.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS=\"avc1.64001f\",VIDEO-RANGE=SDR\nvideo-sdr.m3u8\n"
+    let hp = app.manifest.parse_hls(hls, "https://cdn.example.test/hls/master.m3u8")?
+    assert hp.variants.len() == 3
+    let ha = hp.variants[0]
+    assert ha.language == .Some("en")
+    assert ha.audio_channels == .Some(6)
+    let hv_hdr = hp.variants[1]
+    assert hv_hdr.dynamic_range == .Some("HDR10")
+    assert hv_hdr.aspect_ratio == .Some(1.78)
+    let hv_sdr = hp.variants[2]
+    assert hv_sdr.dynamic_range == .Some("SDR")
+    assert hv_sdr.aspect_ratio == .Some(1.78)
+
+    let mpd = r#"<MPD type="static" mediaPresentationDuration="PT10S"><Period><AdaptationSet mimeType="video/mp4" contentType="video"><Representation id="v1" bandwidth="800000" width="1080" height="1920" codecs="dvhe.05.06"><SegmentTemplate timescale="1" duration="5" media="v-$Number$.m4s"/></Representation></AdaptationSet><AdaptationSet mimeType="audio/mp4" contentType="audio" lang="es-419"><AudioChannelConfiguration value="2"/><Representation id="a1" bandwidth="160000" codecs="mp4a.40.2"><SegmentTemplate timescale="1" duration="5" media="a-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#
+    let dp = app.manifest.parse_dash(mpd, "https://cdn.example.test/dash/manifest.mpd")?
+    assert dp.variants.len() == 2
+    let dv = dp.variants[0]
+    assert dv.dynamic_range == .Some("DV")
+    assert dv.aspect_ratio == .Some(0.56)
+    assert dv.filesize_approx == .Some(1000000)
+    let da = dp.variants[1]
+    assert da.language == .Some("es-419")
+    assert da.audio_channels == .Some(2)
+    assert da.filesize_approx == .Some(200000)
+}

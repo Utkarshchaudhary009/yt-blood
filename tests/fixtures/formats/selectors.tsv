@@ -125,8 +125,8 @@ best[language=?en]	22|mp4|https|false|22
 18[height==720]	error:InvalidFilter
 18[height<=abc]	error:InvalidFilterValue
 18[height*=720]	error:InvalidFilter
-18[height~=720]	error:UnsupportedFilterOperator
-18[format_id~=.*]	error:UnsupportedFilterOperator
+18[height~=720]	error:InvalidFilter
+18[format_id~=.*]	18|mp4|https|false|18
 18[height<=720?]	error:InvalidFilterValue
 18[height<=]	error:InvalidFilter
 ()	error:NoMatch

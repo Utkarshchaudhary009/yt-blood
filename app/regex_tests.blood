@@ -1,0 +1,153 @@
+namespace app.regex
+
+test "regex literal, anchor, alternation, and group matching" {
+    assert matches("^av01", "av01.0.08M.08")?
+    assert !matches("^av01", "vp09.00.41.08")?
+    assert !matches("^av01", "xav01")?
+    assert matches("opus$", "opus")?
+    assert !matches("opus$", "opus2")?
+    assert matches("^opus$", "opus")?
+    assert !matches("^opus$", "libopus")?
+    assert matches("^(av01|vp0?9)", "av01.0.05M.08")?
+    assert matches("^(av01|vp0?9)", "vp9")?
+    assert matches("^(av01|vp0?9)", "vp09.00.41.08")?
+    assert !matches("^(av01|vp0?9)", "avc1.640028")?
+    assert matches("(?:hdr|dv)", "video hdr10")?
+    assert matches("en.*", "en-US")?
+    assert !matches("^$", "a")?
+    assert matches("^$", "")?
+    assert matches("(?i)^AV01", "av01.0.08M.08")?
+    assert matches("(?i)[a-z]+", "HDR10")?
+    assert !matches("(?i)[^a]", "A")?
+    assert matches("a.c", "a\u{00E9}c")?
+    assert !matches("a.c", "a\nc")?
+}
+
+test "regex character classes, shorthands, escapes, and brace quantifiers" {
+    assert matches("^[0-9]+$", "137")?
+    assert !matches("^[0-9]+$", "137a")?
+    assert matches("^\\d{3}$", "251")?
+    assert !matches("^\\d{3}$", "18")?
+    assert matches("^\\d{2,3}$", "18")?
+    assert matches("^\\d{2,3}$", "251")?
+    assert !matches("^\\d{2,3}$", "1234")?
+    assert matches("^\\d{2,}$", "1234")?
+    assert matches("^[a-z]{0}$", "")?
+    assert matches("\\w+\\s+\\W", "abc !")?
+    assert matches("\\D\\S", "a!")?
+    assert matches("[^0-9]+", "opus")?
+    assert !matches("^[^0-9]+$", "opus2")?
+    assert matches("\\[0\\]", "[0]")?
+    assert matches("a\\.b", "a.b")?
+    assert !matches("a\\.b", "axb")?
+    assert matches("[]a]", "]")?
+    assert matches("[]a]", "a")?
+    assert matches("^[^]a]$", "b")?
+    assert !matches("^[^]a]$", "]")?
+    assert matches("a{0,2}", "")?
+    assert matches("a{0,2}", "aa")?
+    assert matches("a{2,4}b", "aaaab")?
+    assert !matches("a{2,4}b", "ab")?
+    assert matches("a\\{100x\\}", "a{100x}")?
+    assert matches("a{100x}", "a{100x}")?
+}
+
+test "regex handles catastrophic backtracking patterns in linear time" {
+    let input = "a".repeat(64)
+    assert !matches("^(a+)+$", "${input}!")?
+    assert !matches("^(a|aa)+$", "${input}!")?
+    assert !matches("^((a*)*)*b$", input)?
+    assert matches("^(a*)*b$", "${input}b")?
+}
+
+test "regex rejects invalid or oversized patterns cleanly" {
+    let empty = try {
+        let _ = compile("")?
+        false
+    } catch {
+        e => e.kind == .EmptyPattern
+    }
+    assert empty
+
+    let too_long = try {
+        let _ = compile("a".repeat(MAX_PATTERN_BYTES + 1))?
+        false
+    } catch {
+        e => e.kind == .PatternTooLong
+    }
+    assert too_long
+
+    let deep = "${"(".repeat(MAX_GROUP_DEPTH + 1)}a${")".repeat(MAX_GROUP_DEPTH + 1)}"
+    let too_deep = try {
+        let _ = compile(deep)?
+        false
+    } catch {
+        e => e.kind == .TooDeep
+    }
+    assert too_deep
+
+    let unclosed = try {
+        let _ = compile("[a-z")?
+        false
+    } catch {
+        e => e.kind == .InvalidClass
+    }
+    assert unclosed
+
+    let bad_repeat = try {
+        let _ = compile("a{5,2}")?
+        false
+    } catch {
+        e => e.kind == .InvalidQuantifier
+    }
+    assert bad_repeat
+
+    let huge_repeat = try {
+        let _ = compile("a{${MAX_REPEAT_BOUND + 1}}")?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert huge_repeat
+
+    let state_overflow = try {
+        let _ = compile("a{64}b{64}c{64}d{64}e{64}f{64}g{64}h{64}i{64}")?
+        false
+    } catch {
+        e => e.kind == .PatternTooLong || e.kind == .TooComplex
+    }
+    assert state_overflow
+
+    let state_overflow_small = try {
+        let _ = compile("(a|b|c|d|e){64}")?
+        false
+    } catch {
+        e => e.kind == .TooComplex
+    }
+    assert state_overflow_small
+
+    let stray_paren = try {
+        let _ = compile("abc)")?
+        false
+    } catch {
+        e => e.kind == .InvalidSyntax
+    }
+    assert stray_paren
+
+    let bad_escape = try {
+        let _ = compile("\\")?
+        false
+    } catch {
+        e => e.kind == .InvalidEscape
+    }
+    assert bad_escape
+
+    let too_long_input = try {
+        let re = compile("abc")?
+        let _ = is_match_checked(re, "x".repeat(MAX_INPUT_BYTES + 1))?
+        false
+    } catch {
+        e => e.kind == .InputTooLong
+    }
+    assert too_long_input
+}

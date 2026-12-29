@@ -36,6 +36,8 @@ explicit `--json` + `--no-progress`:
 # Video / audio downloads
 yt-blood URL_OR_ID
 yt-blood -f "bestvideo[height<=720]+bestaudio/best[height<=720]" -o out.mp4 URL_OR_ID
+yt-blood -f "bestvideo[vcodec~=^av01][aspect_ratio>=1.7]+bestaudio[acodec~=opus]" URL_OR_ID
+yt-blood --audio-multistreams -f "bestvideo+bestaudio[language=en]+bestaudio[language=es]" -o out.mkv URL_OR_ID
 yt-blood -x --audio-format mp3 -o out.mp3 URL_OR_ID
 yt-blood --remux-video mkv -f 18 -o out.mkv URL_OR_ID
 yt-blood --download-sections "*0:10-0:20" URL_OR_ID
