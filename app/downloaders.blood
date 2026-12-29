@@ -402,6 +402,13 @@ pub fn select_downloader_spec(specs: [DownloaderSpec], protocol: DownloadProtoco
     fallback
 }
 
+priv fn is_forbidden_short_flag(ch: u8) -> bool {
+    ch == 'o' || ch == 'O' || ch == 'K' || ch == 'k' || ch == 'T'
+        || ch == 'C' || ch == 'c' || ch == 'd' || ch == 'D'
+        || ch == 'F' || ch == 'X' || ch == 'P'
+        || ch == 'I' || ch == 'i' || ch == 'e'
+}
+
 priv fn forbidden_user_arg(arg: str) -> bool {
     let lower = ascii_lower(arg)
     if lower.starts_with("--") {
@@ -419,6 +426,24 @@ priv fn forbidden_user_arg(arg: str) -> bool {
             || name == "--continue-at"
             || name == "--upload-file"
             || name == "--config"
+            || name == "--conf-path"
+            || name == "--execute"
+            || name == "--save-session"
+            || name == "--log"
+            || name == "--on-download-start"
+            || name == "--on-download-pause"
+            || name == "--on-download-stop"
+            || name == "--on-download-complete"
+            || name == "--on-download-error"
+            || name == "--on-bt-download-complete"
+            || name == "--proto"
+            || name == "--proto-redir"
+            || name == "--proxy-insecure"
+            || name == "--doh-insecure"
+            || name == "--ssl-no-revoke"
+            || name == "--write-out"
+            || name == "--max-filesize"
+            || name == "--max-redirs"
             || name == "--url"
             || name == "--input-file"
             || name == "--data"
@@ -436,11 +461,13 @@ priv fn forbidden_user_arg(arg: str) -> bool {
             || name == "--verify"
     }
     if arg.starts_with("-") && arg.len() >= 2 {
-        let short = arg.byte(1)
-        return short == 'o' || short == 'O' || short == 'K' || short == 'k' || short == 'T'
-            || short == 'C' || short == 'c' || short == 'd' || short == 'D'
-            || short == 'F' || short == 'X' || short == 'P'
-            || short == 'I' || short == 'i'
+        let i: u64 = 1
+        while i < arg.len() {
+            if is_forbidden_short_flag(arg.byte(i)) {
+                return true
+            }
+            i += 1
+        }
     }
     false
 }
@@ -766,6 +793,9 @@ priv fn validate_output_path(output_path: str) fails { DownloaderError } {
     if output_path.starts_with("-") {
         fail downloader_error(.InvalidOutput, "download output path must not start with '-'")
     }
+    if output_path.ends_with("/") || output_path.ends_with("\\") {
+        fail downloader_error(.InvalidOutput, "download output path must name a file, not a directory")
+    }
 }
 
 priv fn supports_protocol(kind: DownloaderKind, protocol: DownloadProtocol) -> bool {
@@ -804,9 +834,36 @@ priv fn validate_invocation_args(argv: [str]) fails { DownloaderError } {
     }
 }
 
-pub fn build_downloader_invocation(
+priv fn split_parent_and_name(path: str) -> Option<(str, str)> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            let is_win_drive_root = i == 2
+                && ((path.byte(0) >= 'a' && path.byte(0) <= 'z') || (path.byte(0) >= 'A' && path.byte(0) <= 'Z'))
+                && path.byte(1) == ':'
+            let dir = if i == 0 {
+                path[..1].clone()
+            } else if is_win_drive_root {
+                path[..3].clone()
+            } else {
+                path[..i].clone()
+            }
+            let name = path[i + 1..].clone()
+            if name.is_empty() {
+                return .None
+            }
+            return .Some((dir, name))
+        }
+    }
+    .None
+}
+
+priv fn build_downloader_invocation_inner(
     spec: Option<DownloaderSpec>,
     request: DownloaderRequest,
+    forwarded_args: [str],
     user_args: [str],
 ) -> DownloaderInvocation fails { DownloaderError } {
     validate_user_args(user_args)?
@@ -817,7 +874,7 @@ pub fn build_downloader_invocation(
         .None => .Native,
     }
     if kind == .Native {
-        if user_args.len() > 0 {
+        if user_args.len() > 0 || forwarded_args.len() > 0 {
             fail downloader_error(.InvalidArgs, "native downloader does not accept extra downloader arguments")
         }
         if !supports_protocol(.Native, protocol) {
@@ -858,7 +915,14 @@ pub fn build_downloader_invocation(
         argv.push("--auto-file-renaming=false")
         argv.push("--force-save=false")
         append_user_args(mut argv, user_args)
-        argv.push("--out=${request.output_path}")
+        append_user_args(mut argv, forwarded_args)
+        match split_parent_and_name(request.output_path) {
+            .Some((dir, name)) => {
+                argv.push("--dir=${dir}")
+                argv.push("--out=${name}")
+            },
+            .None => argv.push("--out=${request.output_path}"),
+        }
         if request.resume {
             argv.push("--continue=true")
         }
@@ -868,6 +932,7 @@ pub fn build_downloader_invocation(
         argv.push("--fail")
         argv.push("--location")
         append_user_args(mut argv, user_args)
+        append_user_args(mut argv, forwarded_args)
         argv.push("--output")
         argv.push(request.output_path.clone())
         if request.resume {
@@ -877,9 +942,10 @@ pub fn build_downloader_invocation(
         argv.push("--")
         argv.push(request.url.clone())
     } else if kind == .Wget {
-        argv.push("--nv")
+        argv.push("--no-verbose")
         argv.push("--compression=auto")
         append_user_args(mut argv, user_args)
+        append_user_args(mut argv, forwarded_args)
         argv.push("--output-document")
         argv.push(request.output_path.clone())
         if request.resume {
@@ -890,6 +956,7 @@ pub fn build_downloader_invocation(
     } else if kind == .Httpie {
         argv.push("--download")
         append_user_args(mut argv, user_args)
+        append_user_args(mut argv, forwarded_args)
         argv.push("--output")
         argv.push(request.output_path.clone())
         if request.resume {
@@ -899,6 +966,7 @@ pub fn build_downloader_invocation(
         argv.push(request.url.clone())
     } else if kind == .Axel {
         append_user_args(mut argv, user_args)
+        append_user_args(mut argv, forwarded_args)
         argv.push("--output")
         argv.push(request.output_path.clone())
         argv.push("--")
@@ -906,6 +974,14 @@ pub fn build_downloader_invocation(
     }
     validate_invocation_args(argv)?
     DownloaderInvocation { kind, program: .Some(program), argv, protocol }
+}
+
+pub fn build_downloader_invocation(
+    spec: Option<DownloaderSpec>,
+    request: DownloaderRequest,
+    user_args: [str],
+) -> DownloaderInvocation fails { DownloaderError } {
+    build_downloader_invocation_inner(spec, request, [], user_args)?
 }
 
 priv fn clip_detail(raw: str) -> str {
@@ -1117,8 +1193,20 @@ pub fn execute_download(
     fallback: DownloaderFallback,
     runner: (app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome,
 ) -> DownloaderExecution fails { DownloaderError } {
+    execute_download_with_forwarded(spec, request, [], user_args, runtime, fallback, runner)?
+}
+
+pub fn execute_download_with_forwarded(
+    spec: Option<DownloaderSpec>,
+    request: DownloaderRequest,
+    forwarded_args: [str],
+    user_args: [str],
+    runtime: DownloaderRuntime,
+    fallback: DownloaderFallback,
+    runner: (app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome,
+) -> DownloaderExecution fails { DownloaderError } {
     validate_runtime(runtime)?
-    let invocation = build_downloader_invocation(spec, request, user_args)?
+    let invocation = build_downloader_invocation_inner(spec, request, forwarded_args, user_args)?
     if invocation.kind == .Native {
         return .Native
     }

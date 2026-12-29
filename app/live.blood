@@ -3889,7 +3889,7 @@ priv fn run_phase4_post(
             .Some(b) => b,
             .None => {
                 let tmp_thumb = "${sc.path}.dl"
-                let _ = download_single_stream(thumb_url, tmp_thumb, "thumbnail", opts, net, download)?
+                let _ = download_single_stream_mode(thumb_url, tmp_thumb, "thumbnail", opts, net, download, runner, false)?
                 let raw_thumb = try {
                     std.sys.Fs.read_regular_bounded(tmp_thumb, app.sidecars.MAX_THUMBNAIL_BYTES)?
                 } catch {
@@ -4251,6 +4251,21 @@ priv fn emit_dl_progress(opts: app.options.Options, line: str) needs { std.sys.S
     }
 }
 
+priv fn is_external_downloader_fatal_error(message: str) -> bool {
+    message.contains("executable not found")
+        || message.contains("does not support protocol")
+        || message.contains("failed to spawn external downloader")
+        || message.contains("was cancelled")
+        || message.contains("does not support forwarded")
+        || message.contains("does not support IPv")
+        || message.contains("does not support SOCKS")
+        || message.contains("does not support --proxy")
+        || message.contains("does not support --cookies")
+        || message.contains("unknown downloader")
+        || message.contains("did not write output file")
+        || (message.starts_with("external downloader '") && (message.contains("exceeded") || message.contains("argv exceeds")))
+}
+
 priv fn is_non_resumable_error(message: str) -> bool {
     message.contains("max-filesize")
         || message.contains("HTTP 400")
@@ -4263,6 +4278,7 @@ priv fn is_non_resumable_error(message: str) -> bool {
         || message.contains("redirect limit")
         || message.contains("Range resume")
         || message.contains("Content-Range")
+        || is_external_downloader_fatal_error(message)
 }
 
 priv fn has_exact_curl_exit_code(message: str, code: str) -> bool {
@@ -4302,6 +4318,9 @@ pub fn is_retryable_download_error(message: str) -> bool {
 }
 
 pub fn is_fallback_eligible_error(message: str) -> bool {
+    if is_external_downloader_fatal_error(message) {
+        return false
+    }
     message.contains("timed out")
         || message.contains("HTTP 403")
         || message.contains("HTTP 410")
@@ -4426,6 +4445,334 @@ priv fn current_part_len(part_path: str) -> u64 needs { std.sys.Fs } {
     }
 }
 
+priv fn external_downloader_name(kind: app.downloaders.DownloaderKind) -> str {
+    match kind {
+        .Native => "native",
+        .Aria2c => "aria2c",
+        .Curl => "curl",
+        .Wget => "wget",
+        .Httpie => "httpie",
+        .Axel => "axel",
+    }
+}
+
+priv fn select_external_downloader_for_url(
+    opts: app.options.Options,
+    url: str,
+) -> Option<(app.downloaders.DownloaderSpec, Vec<str>)> fails { app.errors.AppError } {
+    if opts.downloaders.is_empty() {
+        return Option<(app.downloaders.DownloaderSpec, Vec<str>)>.None
+    }
+    let advanced = try {
+        app.downloaders.validate_advanced_options(
+            opts.downloaders,
+            opts.downloader_args,
+            opts.http_chunk_size,
+            opts.concurrent_fragments,
+        )?
+    } catch {
+        e => {
+            if e.kind == app.downloaders.DownloaderErrorKind.InvalidSpec
+                && e.message.starts_with("unknown downloader '")
+            {
+                fail app.errors.make(
+                    .Download,
+                    "${e.message}; supported downloaders are native, aria2c, curl, wget, httpie, axel (or pass an explicit executable path)",
+                )
+            }
+            fail app.errors.usage(e.message)
+        },
+    }
+    let protocol = try {
+        app.downloaders.parse_request_url(url)?
+    } catch {
+        e => fail app.errors.make(.Download, app.errors.redact(e.message)),
+    }
+    match app.downloaders.select_downloader_spec(advanced.downloaders, protocol) {
+        .None => Option<(app.downloaders.DownloaderSpec, Vec<str>)>.None,
+        .Some(spec) => {
+            if spec.kind == app.downloaders.DownloaderKind.Native {
+                return Option<(app.downloaders.DownloaderSpec, Vec<str>)>.None
+            }
+            let user_args = try {
+                app.downloaders.downloader_args_for(advanced, spec.kind)?
+            } catch {
+                e => fail app.errors.usage(e.message),
+            }
+            Option<(app.downloaders.DownloaderSpec, Vec<str>)>.Some((spec, user_args))
+        },
+    }
+}
+
+priv fn check_manifest_external_downloader(
+    opts: app.options.Options,
+    manifest_url: str,
+    manifest_proto: str,
+) fails { app.errors.AppError } {
+    if opts.downloaders.is_empty() {
+        return
+    }
+    match select_external_downloader_for_url(opts, manifest_url)? {
+        .None => {},
+        .Some((spec, _user_args)) => {
+            fail app.errors.make(
+                .Download,
+                "external downloader '${external_downloader_name(spec.kind)}' does not support protocol '${manifest_proto}'; use --downloader native or omit --downloader",
+            )
+        },
+    }
+}
+
+priv fn build_external_downloader_args(
+    kind: app.downloaders.DownloaderKind,
+    req: FileDownloadRequest,
+    protocol: app.downloaders.DownloadProtocol,
+    max_retries: u64,
+) -> Vec<str> fails { app.errors.AppError } {
+    let args: Vec<str> = []
+    let name = external_downloader_name(kind)
+    let timeout_secs = download_timeout_secs(req.timeout_ms)
+    let max_bytes = effective_download_max_bytes(req.max_bytes)
+    let redirects = if req.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { req.max_redirects }
+    let tries = if max_retries >= MAX_DOWNLOAD_RETRIES { MAX_DOWNLOAD_RETRIES + 1 } else { max_retries + 1 }
+    if req.headers.len() > MAX_HEADERS {
+        fail app.errors.usage("too many request headers")
+    }
+    let valid_proxy = match req.proxy {
+        .Some(raw_proxy) => {
+            let p = try {
+                app.request.validate_proxy(raw_proxy)?
+            } catch {
+                e => fail app.errors.usage(app.errors.redact(e.message)),
+            }
+            Option<str>.Some(p)
+        },
+        .None => Option<str>.None,
+    }
+    let valid_cookie = match req.cookies_file {
+        .Some(raw_cookie) => Option<str>.Some(validate_cookie_file_path(raw_cookie)?),
+        .None => Option<str>.None,
+    }
+    if kind == .Aria2c {
+        args.push("--connect-timeout=${timeout_secs}")
+        args.push("--timeout=${timeout_secs}")
+        args.push("--max-tries=${tries}")
+        match req.force_ip {
+            .V4 => args.push("--disable-ipv6=true"),
+            .V6 => fail app.errors.make(.Download, "external downloader '${name}' does not support IPv6-only (-6); use curl or wget"),
+            .Any => {},
+        }
+        if valid_proxy is .Some(proxy_url) {
+            let lower_proxy = lower_ascii_simple(proxy_url)
+            if lower_proxy.starts_with("socks") {
+                fail app.errors.make(.Download, "external downloader '${name}' does not support SOCKS proxies; use curl")
+            }
+            args.push("--all-proxy=${proxy_url}")
+        }
+        if valid_cookie is .Some(cookie_path) {
+            args.push("--load-cookies=${cookie_path}")
+        }
+        let hi: u64 = 0
+        while hi < req.headers.len() {
+            let key = req.headers[hi].0
+            let val = req.headers[hi].1
+            let line = "${key}: ${val}"
+            if !header_key_valid(key) || line.len() > MAX_HEADER_BYTES || has_control_byte(line) {
+                fail app.errors.usage("invalid request header")
+            }
+            args.push("--header=${line}")
+            hi += 1
+        }
+    } else if kind == .Curl {
+        args.push("--silent")
+        args.push("--show-error")
+        let proto_spec = match protocol {
+            .Http => "=http,https",
+            .Https => "=http,https",
+            .Ftp => "=ftp,ftps",
+            .Ftps => "=ftp,ftps",
+        }
+        let proto_redir = match protocol {
+            .Https => "=https",
+            .Ftps => "=ftps",
+            _ => proto_spec.clone(),
+        }
+        args.push("--proto")
+        args.push(proto_spec)
+        args.push("--proto-redir")
+        args.push(proto_redir)
+        args.push("--max-redirs")
+        args.push("${redirects}")
+        args.push("--connect-timeout")
+        args.push("${timeout_secs}")
+        args.push("--max-time")
+        args.push("${timeout_secs}")
+        args.push("--max-filesize")
+        args.push("${max_bytes}")
+        let net_err = append_curl_network_args(mut args, req.headers, valid_proxy, valid_cookie, req.force_ip)
+        if net_err is .Some(err_msg) {
+            fail app.errors.usage(err_msg)
+        }
+    } else if kind == .Wget {
+        args.push("--timeout=${timeout_secs}")
+        args.push("--tries=${tries}")
+        args.push("--max-redirect=${redirects}")
+        match req.force_ip {
+            .V4 => args.push("--inet4-only"),
+            .V6 => args.push("--inet6-only"),
+            .Any => {},
+        }
+        if valid_proxy is .Some(proxy_url) {
+            let lower_proxy = lower_ascii_simple(proxy_url)
+            if lower_proxy.starts_with("socks") {
+                fail app.errors.make(.Download, "external downloader '${name}' does not support SOCKS proxies; use curl")
+            }
+            args.push("--execute=use_proxy=yes")
+            args.push("--execute=http_proxy=${proxy_url}")
+            args.push("--execute=https_proxy=${proxy_url}")
+            args.push("--execute=ftp_proxy=${proxy_url}")
+        }
+        if valid_cookie is .Some(cookie_path) {
+            args.push("--load-cookies=${cookie_path}")
+        }
+        let hi: u64 = 0
+        while hi < req.headers.len() {
+            let key = req.headers[hi].0
+            let val = req.headers[hi].1
+            let line = "${key}: ${val}"
+            if !header_key_valid(key) || line.len() > MAX_HEADER_BYTES || has_control_byte(line) {
+                fail app.errors.usage("invalid request header")
+            }
+            args.push("--header=${line}")
+            hi += 1
+        }
+    } else if kind == .Httpie {
+        args.push("--timeout=${timeout_secs}")
+        args.push("--max-redirects=${redirects}")
+        match req.force_ip {
+            .V4 => fail app.errors.make(.Download, "external downloader '${name}' does not support IPv4-only (-4); use curl, wget, or aria2c"),
+            .V6 => fail app.errors.make(.Download, "external downloader '${name}' does not support IPv6-only (-6); use curl or wget"),
+            .Any => {},
+        }
+        if valid_proxy is .Some(proxy_url) {
+            let lower_proxy = lower_ascii_simple(proxy_url)
+            if lower_proxy.starts_with("socks4") {
+                fail app.errors.make(.Download, "external downloader '${name}' does not support SOCKS4 proxies; use curl")
+            }
+            args.push("--proxy=http:${proxy_url}")
+            args.push("--proxy=https:${proxy_url}")
+        }
+        if valid_cookie.is_some() {
+            fail app.errors.make(.Download, "external downloader '${name}' does not support --cookies files; use curl, wget, or aria2c")
+        }
+        if !req.headers.is_empty() {
+            fail app.errors.make(.Download, "external downloader '${name}' does not support forwarded --header options; use curl, wget, aria2c, or axel")
+        }
+    } else if kind == .Axel {
+        args.push("--timeout=${timeout_secs}")
+        match req.force_ip {
+            .V4 => args.push("--ipv4"),
+            .V6 => args.push("--ipv6"),
+            .Any => {},
+        }
+        if valid_proxy.is_some() {
+            fail app.errors.make(.Download, "external downloader '${name}' does not support --proxy; use curl, wget, or aria2c")
+        }
+        if valid_cookie.is_some() {
+            fail app.errors.make(.Download, "external downloader '${name}' does not support --cookies files; use curl, wget, or aria2c")
+        }
+        let hi: u64 = 0
+        while hi < req.headers.len() {
+            let key = req.headers[hi].0
+            let val = req.headers[hi].1
+            let line = "${key}: ${val}"
+            if !header_key_valid(key) || line.len() > MAX_HEADER_BYTES || has_control_byte(line) {
+                fail app.errors.usage("invalid request header")
+            }
+            args.push("--header=${line}")
+            hi += 1
+        }
+    }
+    args
+}
+
+priv fn execute_external_stream_download(
+    spec: app.downloaders.DownloaderSpec,
+    user_args: Vec<str>,
+    req: FileDownloadRequest,
+    opts: app.options.Options,
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+) -> FileDownloadOutcome needs { std.sys.Fs } {
+    let name = external_downloader_name(spec.kind)
+    let protocol = try {
+        app.downloaders.parse_request_url(req.url)?
+    } catch {
+        e => return FileDownloadOutcome.Network { message: app.errors.redact(e.message) },
+    }
+    let max_retries = if opts.retries > MAX_DOWNLOAD_RETRIES {
+        MAX_DOWNLOAD_RETRIES
+    } else {
+        opts.retries
+    }
+    let forwarded_args = try {
+        build_external_downloader_args(spec.kind, req, protocol, max_retries)?
+    } catch {
+        e => return FileDownloadOutcome.Network { message: app.errors.redact(e.message) },
+    }
+    let dl_req = app.downloaders.DownloaderRequest {
+        url: req.url.clone(),
+        output_path: req.part_path.clone(),
+        resume: opts.resume,
+    }
+    let runtime = app.downloaders.DownloaderRuntime {
+        timeout_ms: req.timeout_ms,
+        max_output_bytes: app.downloaders.DEFAULT_MAX_OUTPUT_BYTES,
+        max_args: app.downloaders.DEFAULT_MAX_ARGS,
+    }
+    let exec_res = try {
+        app.downloaders.execute_download_with_forwarded(
+            Option<app.downloaders.DownloaderSpec>.Some(spec.clone()),
+            dl_req,
+            forwarded_args,
+            user_args,
+            runtime,
+            app.downloaders.DownloaderFallback.Never,
+            runner,
+        )?
+    } catch {
+        e => {
+            if e.kind == app.downloaders.DownloaderErrorKind.Timeout {
+                return FileDownloadOutcome.Timeout
+            }
+            return FileDownloadOutcome.Network { message: app.errors.redact(e.message) }
+        },
+    }
+    match exec_res {
+        .ExternalCompleted { .. } => {
+            let st = try {
+                std.sys.Fs.stat(req.part_path)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    return FileDownloadOutcome.Network {
+                        message: "external downloader '${name}' did not write output file",
+                    }
+                },
+            }
+            if st.len == 0 {
+                return FileDownloadOutcome.Network { message: "downloaded media file is empty" }
+            }
+            let max_bytes = effective_download_max_bytes(req.max_bytes)
+            if st.len > max_bytes {
+                return FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" }
+            }
+            FileDownloadOutcome.Ok { status: 200, bytes: st.len }
+        },
+        .Cancelled => FileDownloadOutcome.Network { message: "external downloader '${name}' was cancelled" },
+        .Native => FileDownloadOutcome.Network { message: "external downloader '${name}' unexpectedly selected native path" },
+        .FallbackToNative { detail, .. } => FileDownloadOutcome.Network { message: app.errors.redact(detail) },
+    }
+}
+
 priv fn finalize_stream_download(
     part_path: str,
     output_path: str,
@@ -4438,6 +4785,7 @@ priv fn finalize_stream_download(
             let cur_len = current_part_len(part_path)
             if !opts.resume || cur_len == 0 {
                 remove_part_quiet(part_path)
+                remove_part_quiet("${part_path}.aria2")
             }
             fail app.errors.make(.Download, "media download timed out")
         },
@@ -4445,10 +4793,12 @@ priv fn finalize_stream_download(
             let cur_len = current_part_len(part_path)
             if !opts.resume || cur_len == 0 || is_non_resumable_error(message) {
                 remove_part_quiet(part_path)
+                remove_part_quiet("${part_path}.aria2")
             }
             fail app.errors.make(.Download, app.errors.redact(message))
         },
     }
+    remove_part_quiet("${part_path}.aria2")
     try {
         std.sys.Fs.rename(part_path, output_path)?
     } catch {
@@ -4562,6 +4912,40 @@ priv fn retry_stream_from_part(
     finalize_stream_download(part_path, output_path, last_outcome, opts)?
 }
 
+priv fn prepare_external_stream_part(
+    output_path: str,
+    opts: app.options.Options,
+    kind: app.downloaders.DownloaderKind,
+) -> (str, u64) needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    if kind != app.downloaders.DownloaderKind.Axel {
+        return prepare_stream_part(output_path, opts)?
+    }
+    ensure_parent_dir(output_path)?
+    let part_path = if opts.resume {
+        "${output_path}.part"
+    } else {
+        let (pid, seq) = std.sys.Fs.temp_seed(output_path)
+        "${output_path}.yt-blood-${pid}-${seq}.part"
+    }
+    let resume_offset: u64 = 0
+    if opts.resume {
+        let part_exists = try {
+            std.sys.Fs.exists(part_path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if part_exists {
+            let st = try {
+                std.sys.Fs.stat(part_path)?
+            } catch {
+                std.sys.IoError { .. } => fail app.errors.make(.Download, "could not inspect existing .part file"),
+            }
+            resume_offset = st.len
+        }
+    }
+    (part_path, resume_offset)
+}
+
 priv fn download_single_stream(
     media_url: str,
     output_path: str,
@@ -4569,8 +4953,47 @@ priv fn download_single_stream(
     opts: app.options.Options,
     net: NetworkContext,
     download: FileDownloadRequest -> FileDownloadOutcome,
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
 ) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
-    let (part_path, _resume_offset) = prepare_stream_part(output_path, opts)?
+    download_single_stream_mode(media_url, output_path, format_label, opts, net, download, runner, true)?
+}
+
+priv fn download_single_stream_mode(
+    media_url: str,
+    output_path: str,
+    format_label: str,
+    opts: app.options.Options,
+    net: NetworkContext,
+    download: FileDownloadRequest -> FileDownloadOutcome,
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+    allow_external: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    let ext_dl = if allow_external {
+        select_external_downloader_for_url(opts, media_url)?
+    } else {
+        Option<(app.downloaders.DownloaderSpec, Vec<str>)>.None
+    }
+    let (part_path, resume_offset) = match ext_dl {
+        .Some((spec, _)) => prepare_external_stream_part(output_path, opts, spec.kind)?,
+        .None => prepare_stream_part(output_path, opts)?,
+    }
+    if ext_dl is .Some((spec, user_args)) {
+        let name = external_downloader_name(spec.kind)
+        emit_dl_progress(opts, "[download] Downloading format ${sanitize_terminal_text(format_label)} via ${name} -> ${sanitize_terminal_text(output_path)}")
+        let req = try {
+            make_stream_request(media_url, part_path, resume_offset, opts, net)?
+        } catch {
+            e => {
+                if !opts.resume || resume_offset == 0 {
+                    remove_part_quiet(part_path)
+                    remove_part_quiet("${part_path}.aria2")
+                }
+                fail e
+            },
+        }
+        let outcome = execute_external_stream_download(spec, user_args, req, opts, runner)
+        return finalize_stream_download(part_path, output_path, outcome, opts)?
+    }
     emit_dl_progress(opts, "[download] Downloading format ${sanitize_terminal_text(format_label)} -> ${sanitize_terminal_text(output_path)}")
     retry_stream_from_part(
         StreamPaths {
@@ -4829,15 +5252,26 @@ priv fn download_video_audio_pair(
     download: FileDownloadRequest -> FileDownloadOutcome,
     use_parallel_pair: bool,
     download_pair: (FileDownloadRequest, FileDownloadRequest) -> (FileDownloadOutcome, FileDownloadOutcome),
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
 ) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio } fails { PairDownloadError } {
-    if !use_parallel_pair {
+    let v_uses_ext = try {
+        select_external_downloader_for_url(opts, spec.v_url)?.is_some()
+    } catch {
+        e => fail PairDownloadError { video_failed: true, audio_failed: true, error: e },
+    }
+    let a_uses_ext = try {
+        select_external_downloader_for_url(opts, spec.a_url)?.is_some()
+    } catch {
+        e => fail PairDownloadError { video_failed: true, audio_failed: true, error: e },
+    }
+    if !use_parallel_pair || v_uses_ext || a_uses_ext {
         let vb = try {
-            download_single_stream(spec.v_url, spec.v_path, spec.v_label, opts, net, download)?
+            download_single_stream(spec.v_url, spec.v_path, spec.v_label, opts, net, download, runner)?
         } catch {
             e => fail PairDownloadError { video_failed: true, audio_failed: false, error: e },
         }
         let ab = try {
-            download_single_stream(spec.a_url, spec.a_path, spec.a_label, opts, net, download)?
+            download_single_stream(spec.a_url, spec.a_path, spec.a_label, opts, net, download, runner)?
         } catch {
             e => {
                 remove_part_quiet(spec.v_path)
@@ -5239,6 +5673,7 @@ priv fn download_youtube_video_inner(
                             download,
                             use_parallel_pair,
                             download_pair,
+                            runner,
                         )?,
                     }
                 } catch {
@@ -5283,11 +5718,12 @@ priv fn download_youtube_video_inner(
                 if prev_single_format_id is .Some(prev_id) {
                     if prev_id != first_yt.format_id {
                         remove_part_quiet("${base_output_path}.part")
+                        remove_part_quiet("${base_output_path}.part.aria2")
                     }
                 }
                 let single_url = first_yt.url ?? ""
                 try {
-                    .Ok { value: download_single_stream(single_url, base_output_path, first_yt.format_id, opts, net, download)? }
+                    .Ok { value: download_single_stream(single_url, base_output_path, first_yt.format_id, opts, net, download, runner)? }
                 } catch {
                     e => .Err { error: e },
                 }
@@ -8711,6 +9147,8 @@ priv fn download_manifest_url_with_tools(
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
 ) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { app.errors.AppError } {
+    let guessed_proto = if url_path_lower(meta.url).ends_with(".mpd") { "dash" } else { "m3u8" }
+    check_manifest_external_downloader(opts, meta.url, guessed_proto)?
     let config = app.http.ClientConfig {
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
         max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
@@ -8768,6 +9206,12 @@ priv fn download_manifest_body_with_tools(
     } catch {
         e => fail app.errors.make(.Extraction, "manifest parse failed: ${app.errors.redact(e.message)}"),
     }
+    let manifest_proto = match plan.kind {
+        .DashMpd => "dash",
+        .HlsMaster => "m3u8",
+        .HlsMedia => "m3u8",
+    }
+    check_manifest_external_downloader(opts, manifest_url, manifest_proto)?
     let prefer_worst = match opts.format {
         .Some(sel) => sel.trim() == "worst",
         .None => false,
@@ -8997,7 +9441,7 @@ priv fn download_direct_media_with_tools(
         ext: base_ext.clone(),
     }
     run_hooks_for_timing(app.postproc.HookTiming.BeforeDownload, before_ctx, opts, hook_env, hook_runner)?
-    let dl_bytes = download_single_stream(media_url, base_output_path, format_id, opts, net, download)?
+    let dl_bytes = download_single_stream(media_url, base_output_path, format_id, opts, net, download, runner)?
     let after_dl_ctx = app.postproc.HookContext {
         id: item_id.clone(),
         title: title.clone(),

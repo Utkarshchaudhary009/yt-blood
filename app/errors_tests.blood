@@ -49,6 +49,13 @@ test "header secrets are redacted" {
     assert out.contains("X-Api-Key: [REDACTED]")
     assert out.contains("Set-Cookie: [REDACTED]")
     assert out.contains("X-Trace: ok")
+
+    let prefixed = app.errors.redact("12/29 03:48:19 [ERROR] header Authorization: Bearer SECRET_TS")
+    assert !prefixed.contains("SECRET_TS")
+    assert prefixed.contains("Authorization: [REDACTED]")
+    let err_prefix = app.errors.redact("ERROR: Cookie: sid=SECRET_PFX")
+    assert !err_prefix.contains("SECRET_PFX")
+    assert err_prefix.contains("Cookie: [REDACTED]")
 }
 
 test "query signatures tokens and userinfo are redacted" {

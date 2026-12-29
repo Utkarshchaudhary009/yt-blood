@@ -361,7 +361,7 @@ test "P33 downloader args tokenize shell-free and builders stay safe" {
     )?
     assert wget.protocol == .Http
     assert wget.argv == [
-        "--nv",
+        "--no-verbose",
         "--compression=auto",
         "--output-document",
         "out.bin",
@@ -820,4 +820,94 @@ test "P33 execution requires explicit fallback and never falls back on cancel" {
         cancelled_ok,
     )
     assert bad_request.kind == .InvalidOutput
+}
+
+test "P12 aria2c splits directory and basename and rejects m3u8/dash specs" {
+    let flat = build_downloader_invocation(
+        .Some(parse_downloader_spec("aria2c")?),
+        request("https://example.com/v.mp4", "video.mp4.part", true),
+        [],
+    )?
+    assert flat.argv == [
+        "--console-log-level=warn",
+        "--summary-interval=0",
+        "--download-result=hide",
+        "--file-allocation=none",
+        "--allow-overwrite=true",
+        "--always-resume=false",
+        "--auto-file-renaming=false",
+        "--force-save=false",
+        "--out=video.mp4.part",
+        "--continue=true",
+        "--",
+        "https://example.com/v.mp4",
+    ]
+
+    let nested = build_downloader_invocation(
+        .Some(parse_downloader_spec("aria2c")?),
+        request("https://example.com/v.mp4", "/tmp/yt-dir/video.mp4.part", true),
+        ["--max-connection-per-server=4"],
+    )?
+    assert nested.argv == [
+        "--console-log-level=warn",
+        "--summary-interval=0",
+        "--download-result=hide",
+        "--file-allocation=none",
+        "--allow-overwrite=true",
+        "--always-resume=false",
+        "--auto-file-renaming=false",
+        "--force-save=false",
+        "--max-connection-per-server=4",
+        "--dir=/tmp/yt-dir",
+        "--out=video.mp4.part",
+        "--continue=true",
+        "--",
+        "https://example.com/v.mp4",
+    ]
+
+    let root = build_downloader_invocation(
+        .Some(parse_downloader_spec("aria2c")?),
+        request("https://example.com/v.mp4", "/video.mp4.part", false),
+        [],
+    )?
+    assert root.argv[8] == "--dir=/"
+    assert root.argv[9] == "--out=video.mp4.part"
+
+    let dash_spec = spec_error("dash:aria2c")
+    assert dash_spec.kind == .UnsupportedProtocol
+    assert dash_spec.message.contains("dash")
+
+    let m3u8_spec = spec_error("m3u8:wget")
+    assert m3u8_spec.kind == .UnsupportedProtocol
+    assert m3u8_spec.message.contains("m3u8")
+
+    let redacted_unknown = spec_error("https://user:SECRET_PW@bad.example/tool")
+    assert redacted_unknown.kind == .InvalidSpec
+    assert !redacted_unknown.message.contains("SECRET_PW")
+
+    let win_root = build_downloader_invocation(
+        .Some(parse_downloader_spec("aria2c")?),
+        request("https://example.com/v.mp4", "C:\\video.mp4", false),
+        [],
+    )?
+    assert win_root.argv[8] == "--dir=C:\\"
+    assert win_root.argv[9] == "--out=video.mp4"
+
+    let trailing_dir = invocation_error(
+        .Some(parse_downloader_spec("aria2c")?),
+        request("https://example.com/v.mp4", "/tmp/dir/", false),
+        [],
+    )
+    assert trailing_dir.kind == .InvalidOutput
+
+    assert args_error("aria2c:--on-download-complete=/bin/sh").kind == .InvalidArgs
+    assert args_error("aria2c:--conf-path=/tmp/evil.conf").kind == .InvalidArgs
+    assert args_error("aria2c:--dir=/tmp").kind == .InvalidArgs
+    assert args_error("wget:--execute=check_certificate=off").kind == .InvalidArgs
+    assert args_error("wget:-e check_certificate=off").kind == .InvalidArgs
+    assert args_error("wget:-qO /tmp/x").kind == .InvalidArgs
+    assert args_error("curl:-sk").kind == .InvalidArgs
+    assert args_error("curl:--proto=file").kind == .InvalidArgs
+    assert args_error("curl:--max-filesize=999999999999").kind == .InvalidArgs
+    assert args_error("curl:--proxy-insecure").kind == .InvalidArgs
 }
