@@ -3472,6 +3472,57 @@ test "Phase 16 channel tabs, search filter/print, max-pages, lazy dates, and med
             fake_file_download_fail,
             fake_ffmpeg_writer,
         ) == app.EXIT_USAGE
+        assert app.run_with_live_tools(
+            ["--video-crf", "22", "dQw4w9WgXcQ"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        ) == app.EXIT_USAGE
+        assert app.run_with_live_tools(
+            ["--remux-video", "mp4", "--video-preset", "fast", "dQw4w9WgXcQ"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        ) == app.EXIT_USAGE
+        assert app.run_with_live_tools(
+            ["--extract-audio", "--video-crf", "20", "dQw4w9WgXcQ"],
+            fake_no_network_playlist,
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        ) == app.EXIT_USAGE
+
+        // -I candidate window bounds lazy upload-date enrichment and early-stop paging
+        let player_ids_seen: Vec<str> = []
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_date_i = app.run_with_live_tools(
+            ["-I", "2", "--dateafter", "20240101", "-O", "%(id)s", "https://www.youtube.com/playlist?list=PLdates00001"],
+            { req =>
+                if req.url.contains("/youtubei/v1/player") {
+                    let b = req.body ?? ""
+                    if b.contains("oldVid00001") {
+                        player_ids_seen.push("oldVid00001")
+                    }
+                    if b.contains("newVid00001") {
+                        player_ids_seen.push("newVid00001")
+                    }
+                }
+                fake_p16_channel_tabs_and_search(req)
+            },
+            fake_file_download_fail,
+            fake_ffmpeg_writer,
+        )
+        assert rc_date_i == app.EXIT_SUCCESS
+        let saw_old = false
+        let saw_new = false
+        let pi: u64 = 0
+        while pi < player_ids_seen.len() {
+            if player_ids_seen[pi] == "oldVid00001" { saw_old = true }
+            if player_ids_seen[pi] == "newVid00001" { saw_new = true }
+            pi += 1
+        }
+        assert !saw_old
+        assert saw_new
 
         let ws = std.test.TempDir.with_prefix("yt-blood-p16-media")?
         defer std.test.TempDir.close_quiet(move ws)

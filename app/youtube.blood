@@ -802,11 +802,8 @@ priv fn count_is_decimal_sep(text: str, pos: u64, end_pos: u64, has_suffix: bool
     if digits_after == 0 {
         return false
     }
-    if has_suffix {
-        return true
-    }
     if sep == '.' {
-        // Count how many '.' exist before pos; if any earlier '.', treat all '.' as grouping.
+        // If any earlier '.', treat all '.' as grouping even when a suffix is present.
         let k: u64 = 0
         while k < pos {
             if text.byte(k) == '.' {
@@ -816,13 +813,16 @@ priv fn count_is_decimal_sep(text: str, pos: u64, end_pos: u64, has_suffix: bool
         }
         return true
     }
-    // sep == ',': treat as decimal only if 1-2 digits follow and no earlier ','.
+    // sep == ',': if any earlier ',', treat all ',' as grouping even when a suffix is present.
     let k: u64 = 0
     while k < pos {
         if text.byte(k) == ',' {
             return false
         }
         k += 1
+    }
+    if has_suffix {
+        return true
     }
     digits_after <= 2
 }

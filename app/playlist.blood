@@ -927,6 +927,78 @@ priv fn reverse_entries(entries: Vec<SelectedEntry>) -> Vec<SelectedEntry> {
     out
 }
 
+pub fn item_range_fetch_cap(options: PlaylistOptions) -> Option<u64> {
+    if options.reverse || options.sort_by != .Original || options.descending {
+        return .None
+    }
+    let lim_opt: Option<u64> = match options.limit {
+        .Some(l) => if l > 0 { .Some(l) } else { return .None },
+        .None => .None,
+    }
+    let spec = match options.items {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let slices = try {
+        parse_item_spec(spec)?
+    } catch {
+        PlaylistError { .. } => return .None,
+    }
+    if slices.is_empty() {
+        return .None
+    }
+    let max_needed: u64 = 0
+    let i: u64 = 0
+    while i < slices.len() {
+        let s = slices[i]
+        let start_v = match s.start {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let end_v = match s.end {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if start_v < 1 || end_v < 1 {
+            return .None
+        }
+        let start_u = start_v.to_u64()
+        let end_u = end_v.to_u64()
+        let hi = if start_u >= end_u { start_u } else { end_u }
+        if hi > max_needed {
+            max_needed = hi
+        }
+        i += 1
+    }
+    if slices.len() == 1 && slices[0].step > 0 && lim_opt.is_some() {
+        // Without filter predicates, early_stop_fetch_count narrows further using limit.
+        // Keep max_needed here so filters like --dateafter still see the full -I window.
+        return if max_needed == 0 { .None } else { .Some(max_needed) }
+    }
+    if max_needed == 0 { .None } else { .Some(max_needed) }
+}
+
+pub fn candidate_item_indices(count: u64, options: PlaylistOptions) -> Option<Vec<u64>> {
+    if count == 0 {
+        return .None
+    }
+    let spec = match options.items {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let slices = try {
+        parse_item_spec(spec)?
+    } catch {
+        PlaylistError { .. } => return .None,
+    }
+    let indices = try {
+        expand_items(slices, count)?
+    } catch {
+        PlaylistError { .. } => return .None,
+    }
+    .Some(indices)
+}
+
 pub fn early_stop_fetch_count(options: PlaylistOptions) -> Option<u64> {
     if options.reverse || options.sort_by != .Original || options.descending {
         return .None

@@ -3386,6 +3386,9 @@ pub fn validate_media_options(opts: app.options.Options) -> () fails { app.error
     if post_modes > 1 {
         fail app.errors.usage("options --extract-audio, --remux-video, and --recode-video cannot be combined")
     }
+    if (opts.video_crf.is_some() || opts.video_preset.is_some()) && opts.recode_video.is_none() {
+        fail app.errors.usage("options --video-crf and --video-preset require --recode-video")
+    }
     if opts.audio_format.is_some() {
         let _ = resolve_audio_format_spec(opts.audio_format)?
     }
@@ -5230,6 +5233,14 @@ priv fn run_media_post_op(
     label: str,
 ) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
     emit_dl_progress(opts, "[ffmpeg] ${label} -> ${sanitize_terminal_text(target_path)}")
+    match operation {
+        .Recode { .. } => {},
+        _ => {
+            if opts.video_crf.is_some() || opts.video_preset.is_some() {
+                fail app.errors.usage("options --video-crf and --video-preset require --recode-video")
+            }
+        },
+    }
     let plan = try {
         match operation {
             .Recode { video_codec, audio_codec } => {
@@ -7003,12 +7014,15 @@ pub fn epoch_secs_to_yyyymmdd(epoch_secs: u64) -> u64 {
     year.to_u64() * 10000 + m * 100 + d
 }
 
+const MAX_DATE_ENRICH_ENTRIES: u64 = 100
+
 priv fn enrich_playlist_upload_dates(
     entries: [app.playlist.PlaylistEntry],
+    pl_opts: app.playlist.PlaylistOptions,
     opts: app.options.Options,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
-) -> Vec<app.playlist.PlaylistEntry> {
+) -> (Vec<app.playlist.PlaylistEntry>, bool) {
     let config = app.http.ClientConfig {
         timeout_ms: timeout_ms_clamped(opts.timeout_secs),
         max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
@@ -7018,11 +7032,31 @@ priv fn enrich_playlist_upload_dates(
         backoff_cap_ms: 0,
         retry_after_cap_ms: 0,
     }
+    let has_candidates = false
+    let candidates: std.Set<u64> = std.Set.new()
+    if app.playlist.candidate_item_indices(entries.len(), pl_opts) is .Some(indices) {
+        has_candidates = true
+        let ci: u64 = 0
+        while ci < indices.len() {
+            candidates.insert(indices[ci])
+            ci += 1
+        }
+    }
     let out: Vec<app.playlist.PlaylistEntry> = Vec.with_capacity(entries.len())
+    let fetched_count: u64 = 0
+    let capped = false
     let i: u64 = 0
     while i < entries.len() {
         let entry = entries[i].clone()
-        if entry.upload_date.is_none() && is_video_id(entry.id) {
+        let is_candidate = !has_candidates || candidates.contains(i + 1)
+        if is_candidate && entry.upload_date.is_none() && is_video_id(entry.id) {
+            if fetched_count >= MAX_DATE_ENRICH_ENTRIES {
+                capped = true
+                out.push(entry)
+                i += 1
+                continue
+            }
+            fetched_count += 1
             let fetched: Option<u64> = try {
                 let (_, root) = fetch_youtube_player_with_raw_net(entry.id, config, net, send)?
                 let video = try {
@@ -7049,7 +7083,7 @@ priv fn enrich_playlist_upload_dates(
         }
         i += 1
     }
-    out
+    (out, capped)
 }
 
 pub fn search_data_to_playlist_flat(data: SearchJsonData) -> PlaylistFlatData {
@@ -7247,7 +7281,10 @@ pub fn fetch_youtube_playlist_with_today(
         },
         _ => fail app.errors.usage("expected a YouTube playlist or channel URL"),
     }
-    let stop_at = app.playlist.early_stop_fetch_count(pl_opts)
+    let stop_at: Option<u64> = match app.playlist.early_stop_fetch_count(pl_opts) {
+        .Some(n) => .Some(n),
+        .None => app.playlist.item_range_fetch_cap(pl_opts),
+    }
     let encoded_browse = std.json.encode(browse_id)
     let first_body = match browse_params {
         .Some(bp) => {
@@ -7389,7 +7426,11 @@ pub fn fetch_youtube_playlist_with_today(
         }
     }
     if has_date_filter && !opts.flat_playlist {
-        collected = enrich_playlist_upload_dates(collected, opts, net, send)
+        let (enriched, enrich_capped) = enrich_playlist_upload_dates(collected, pl_opts, opts, net, send)
+        collected = enriched
+        if enrich_capped {
+            truncated = true
+        }
     }
     let total_count = collected.len()
     let selection = try {

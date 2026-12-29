@@ -309,6 +309,8 @@ Global options:
       --audio-quality KBPS   Audio bitrate in kbps (8-512)
       --remux-video EXT      Remux video container without re-encoding (e.g. mkv, mp4)
       --recode-video EXT     Re-encode video to H.264/AAC in container EXT
+      --video-crf CRF        Constant rate factor for --recode-video (0-51)
+      --video-preset NAME    Encoder preset for --recode-video (ultrafast..placebo)
       --merge-output-format EXT  Container extension when merging video+audio
       --ffmpeg-location PATH Explicit path to ffmpeg executable
   -c, --continue             Resume partially downloaded .part files (default)
