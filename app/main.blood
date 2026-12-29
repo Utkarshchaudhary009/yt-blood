@@ -634,6 +634,28 @@ pub fn run_with_live_all(
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: app.live.FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
 ) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    run_with_live_pair(
+        args,
+        send,
+        download,
+        false,
+        app.live.offline_download_pair,
+        runner,
+        hook_runner,
+        fetch_batch,
+    )
+}
+
+pub fn run_with_live_pair(
+    args: Vec<str>,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+    download: app.live.FileDownloadRequest -> app.live.FileDownloadOutcome,
+    use_parallel_pair: bool,
+    download_pair: (app.live.FileDownloadRequest, app.live.FileDownloadRequest) -> (app.live.FileDownloadOutcome, app.live.FileDownloadOutcome),
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+    hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
+    fetch_batch: app.live.FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let json_hint = args_json_hint(args)
     let cli = try {
         app.options.parse(args)?
@@ -1044,7 +1066,12 @@ pub fn run_with_live_all(
                     while pi < pl_data.entries.len() {
                         let vid = pl_data.entries[pi].id.clone()
                         let res: std.Result<app.live.DownloadResultData, app.errors.AppError> = try {
-                            .Ok { value: app.live.download_youtube_video_with_tools(vid, opts, safe_hook_env, send, download, runner, hook_runner, fetch_batch)? }
+                            let val = if use_parallel_pair {
+                                app.live.download_youtube_video_with_pair_tools(vid, opts, safe_hook_env, send, download, download_pair, runner, hook_runner, fetch_batch)?
+                            } else {
+                                app.live.download_youtube_video_with_tools(vid, opts, safe_hook_env, send, download, runner, hook_runner, fetch_batch)?
+                            }
+                            .Ok { value: val }
                         } catch {
                             e => .Err { error: e },
                         }
@@ -1165,7 +1192,11 @@ pub fn run_with_live_all(
                 }
                 let safe_hook_env = safe_hook_env_from_snapshot(env)
                 let result = try {
-                    app.live.download_youtube_video_with_tools(targets[0], opts, safe_hook_env, send, download, runner, hook_runner, fetch_batch)?
+                    if use_parallel_pair {
+                        app.live.download_youtube_video_with_pair_tools(targets[0], opts, safe_hook_env, send, download, download_pair, runner, hook_runner, fetch_batch)?
+                    } else {
+                        app.live.download_youtube_video_with_tools(targets[0], opts, safe_hook_env, send, download, runner, hook_runner, fetch_batch)?
+                    }
                 } catch {
                     e => return emit_error(e, opts.json),
                 }
@@ -1193,6 +1224,24 @@ pub fn run_with_live_all(
                 }
                 vi += 1
             }
+            if opts.flat_playlist {
+                if !print_specs.is_empty() {
+                    return usage_error("option -O/--print cannot be combined with --flat-playlist", opts.json)
+                }
+                let si: u64 = 0
+                while si < targets.len() {
+                    let ps = try {
+                        app.live.parse_ytsearch_spec(targets[si])?
+                    } catch {
+                        e => return emit_error(e, opts.json),
+                    }
+                    if ps.is_some() {
+                        return usage_error("cannot combine --flat-playlist with ytsearch target", opts.json)
+                    }
+                    si += 1
+                }
+                return run_flat_playlist_targets(targets, opts, send)
+            }
             if opts.dump_json || !print_specs.is_empty() {
                 return run_inspect_targets(targets, opts, print_specs, send)
             }
@@ -1206,7 +1255,12 @@ pub fn run_with_live_all(
             while ti < targets.len() {
                 let tgt = targets[ti].clone()
                 let res: std.Result<app.live.DownloadResultData, app.errors.AppError> = try {
-                    .Ok { value: app.live.download_youtube_video_with_tools(tgt, opts, safe_hook_env, send, download, runner, hook_runner, fetch_batch)? }
+                    let val = if use_parallel_pair {
+                        app.live.download_youtube_video_with_pair_tools(tgt, opts, safe_hook_env, send, download, download_pair, runner, hook_runner, fetch_batch)?
+                    } else {
+                        app.live.download_youtube_video_with_tools(tgt, opts, safe_hook_env, send, download, runner, hook_runner, fetch_batch)?
+                    }
+                    .Ok { value: val }
                 } catch {
                     e => .Err { error: e },
                 }
@@ -1270,6 +1324,131 @@ pub fn run_with_live_all(
             if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
         },
     }
+}
+
+priv fn run_flat_playlist_targets(
+    targets: Vec<str>,
+    opts: app.options.Options,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let items: Vec<app.live.PlaylistBatchItem> = []
+    let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
+    let succeeded: u64 = 0
+    let failed: u64 = 0
+    let ti: u64 = 0
+    while ti < targets.len() {
+        let tgt = targets[ti].clone()
+        let norm_res: std.Result<app.targets.Target, app.errors.AppError> = try {
+            .Ok { value: app.targets.normalize(tgt)? }
+        } catch {
+            e => .Err { error: app.errors.usage(app.targets.error_message(e)) },
+        }
+        let pl_res: std.Result<app.live.PlaylistFlatData, app.errors.AppError> = match norm_res {
+            .Err { error: err } => .Err { error: err },
+            .Ok { value: target } => {
+                if target.kind == .Playlist || target.kind == .Channel {
+                    try {
+                        .Ok { value: app.live.fetch_youtube_playlist(tgt, opts, send)? }
+                    } catch {
+                        e => .Err { error: e },
+                    }
+                } else if target.kind == .Video {
+                    try {
+                        let maybe_info = app.live.inspect_youtube_metadata(tgt, opts, send)?
+                        match maybe_info {
+                            .Some(info) => {
+                                let title = info.title ?? info.id.clone()
+                                let entry = app.live.PlaylistFlatItem {
+                                    index: 1,
+                                    id: info.id.clone(),
+                                    title: title.clone(),
+                                    url: info.webpage_url ?? target.canonical.clone(),
+                                    uploader: info.uploader.clone(),
+                                    duration: info.duration,
+                                    view_count: info.view_count,
+                                }
+                                .Ok {
+                                    value: app.live.PlaylistFlatData {
+                                        id: info.id.clone(),
+                                        title,
+                                        url: target.canonical.clone(),
+                                        total_count: 1,
+                                        count: 1,
+                                        truncated: false,
+                                        entries: [entry],
+                                    },
+                                }
+                            },
+                            .None => .Ok {
+                                value: app.live.PlaylistFlatData {
+                                    id: target.id.clone(),
+                                    title: target.id.clone(),
+                                    url: target.canonical.clone(),
+                                    total_count: 0,
+                                    count: 0,
+                                    truncated: false,
+                                    entries: [],
+                                },
+                            },
+                        }
+                    } catch {
+                        e => .Err { error: e },
+                    }
+                } else {
+                    .Err { error: app.errors.make(.Extraction, "target is not a YouTube playlist, channel, or video") }
+                }
+            },
+        }
+        match pl_res {
+            .Ok { value: pl_data } => {
+                succeeded += 1
+                if opts.json || opts.dump_json {
+                    items.push(app.live.PlaylistBatchItem {
+                        target: tgt,
+                        ok: true,
+                        error: Option<str>.None,
+                        data: Option<app.live.PlaylistFlatData>.Some(move pl_data),
+                    })
+                } else {
+                    out_buf.push_str(app.live.format_playlist_human(pl_data))
+                }
+            },
+            .Err { error: err } => {
+                failed += 1
+                if opts.json || opts.dump_json {
+                    items.push(app.live.PlaylistBatchItem {
+                        target: tgt,
+                        ok: false,
+                        error: Option<str>.Some(app.errors.redact(err.message)),
+                        data: Option<app.live.PlaylistFlatData>.None,
+                    })
+                } else {
+                    std.sys.Stdio.eprintln("${tgt}: ${app.errors.render_human(err)}")
+                }
+            },
+        }
+        ti += 1
+    }
+    if opts.json || opts.dump_json {
+        let data = app.live.PlaylistBatchData {
+            count: targets.len(),
+            succeeded,
+            failed,
+            results: items,
+        }
+        let code = write_stdout(app.live.format_playlist_batch_json(move data))
+        if code != EXIT_SUCCESS {
+            return code
+        }
+        return if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
+    }
+    if out_buf.len() > 0 {
+        let code = write_stdout(out_buf.to_str() ?? "")
+        if code != EXIT_SUCCESS {
+            return code
+        }
+    }
+    if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
 }
 
 priv fn run_inspect_targets(
@@ -1372,10 +1551,12 @@ priv fn safe_hook_env_from_snapshot(env: std.sys.EnvMap) -> Vec<(str, str)> {
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     provide { std.sys.SystemProcess } {
-        run_with_live_all(
+        run_with_live_pair(
             std.os.args(),
             app.live.curl_send,
             app.live.curl_download_file,
+            true,
+            app.live.curl_download_pair,
             app.live.system_process_runner,
             app.live.system_hook_runner,
             app.live.curl_parallel_fragment_batch,

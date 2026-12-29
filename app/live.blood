@@ -12,6 +12,12 @@ pub const MAX_SEARCH_QUERY_BYTES: u64 = 512
 pub const DEFAULT_SEARCH_LIMIT: u64 = 20
 pub const MAX_SEARCH_LIMIT: u64 = 100
 pub const MAX_SEARCH_PAGES: u64 = 10
+pub const DEFAULT_GOOGLEVIDEO_CHUNK_SIZE: u64 = 10 * 1024 * 1024
+pub const DEFAULT_STALL_SPEED_LIMIT_BYTES: u64 = 1024
+pub const DEFAULT_STALL_SPEED_TIME_SECS: u64 = 15
+pub const MAX_DOWNLOAD_RETRIES: u64 = 10
+pub const MAX_FORMAT_FALLBACKS: u64 = 3
+priv const MAX_DOWNLOAD_CHUNKS: u64 = 16384
 priv const MAX_URL_BYTES: u64 = 8192
 priv const MAX_HEADERS: u64 = 64
 priv const MAX_HEADER_BYTES: u64 = 8192
@@ -530,76 +536,30 @@ pub fn fetch_youtube_player_with_raw_net(
     let has_playability_reason = false
     let i: u64 = 0
     while i < clients.len() {
-        let client = clients[i]
-        let base_headers: Vec<(str, str)> = [
-            ("Content-Type", "application/json"),
-            ("User-Agent", client.user_agent.clone()),
-            ("X-YouTube-Client-Name", client.client_id.clone()),
-            ("X-YouTube-Client-Version", client.version.clone()),
-        ]
-        let headers = app.request.merge_headers(base_headers, net.headers)
-        let req = TransportRequest {
-            url: YOUTUBE_PLAYER_URL,
-            method: "POST",
-            headers,
-            body: Option<str>.Some(player_body_for(client, video_id)),
-            timeout_ms: config.timeout_ms,
-            max_redirects: config.max_redirects,
-            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-            proxy: net.proxy.clone(),
-            cookies_file: net.cookies_file.clone(),
-            force_ip: net.force_ip,
+        let res: std.Result<(str, std.json.Value), app.errors.AppError> = try {
+            .Ok { value: fetch_youtube_player_for_client(video_id, i, config, net, send)? }
+        } catch {
+            e => .Err { error: e },
         }
-        let outcome = send(req)
-        match outcome {
-            .Cancelled => fail app.errors.make(.Network, "request cancelled"),
-            .Timeout => {
-                if !has_playability_reason {
-                    last_reason = "YouTube player request timed out"
+        match res {
+            .Ok { value } => return value,
+            .Err { error: err } => {
+                if err.message.contains("request cancelled") {
+                    fail err
                 }
-            },
-            .Network { message } => {
-                if !has_playability_reason {
-                    last_reason = app.errors.redact(message)
-                }
-            },
-            .Response { status, body, .. } => {
-                if status < 200 || status >= 300 {
-                    if !has_playability_reason {
-                        last_reason = "YouTube player returned HTTP ${status}"
-                    }
-                } else {
-                    let parsed = try {
-                        std.json.Value.parse(body)?
-                    } catch {
-                        std.json.Bad { .. } => {
-                            if !has_playability_reason {
-                                last_reason = "YouTube player returned invalid JSON"
-                            }
-                            i += 1
-                            continue
-                        },
-                    }
-                    let playability = json_field(parsed, "playabilityStatus")
-                    match playability {
-                        .Some(ps) => {
-                            let ps_status = json_str(ps, "status") ?? ""
-                            if ps_status == "OK" {
-                                return (body, parsed)
-                            }
-                            let ps_reason = json_str(ps, "reason") ?? ""
-                            last_reason = if ps_reason.is_empty() {
-                                "playability status ${ps_status}"
-                            } else {
-                                "${ps_status}: ${app.errors.redact(ps_reason)}"
-                            }
-                            has_playability_reason = true
-                        },
-                        .None => {
-                            if !has_playability_reason {
-                                last_reason = "YouTube player response missing playabilityStatus"
-                            }
-                        },
+                let is_playability = err.message.contains(": ") && (
+                    err.message.contains("LOGIN_REQUIRED")
+                        || err.message.contains("UNPLAYABLE")
+                        || err.message.contains("ERROR")
+                        || err.message.contains("AGE_CHECK_REQUIRED")
+                        || err.message.contains("CONTENT_CHECK_REQUIRED")
+                        || err.message.contains("LIVE_STREAM_OFFLINE")
+                        || err.message.contains("playability status")
+                )
+                if is_playability || !has_playability_reason {
+                    last_reason = err.message
+                    if is_playability {
+                        has_playability_reason = true
                     }
                 }
             },
@@ -611,7 +571,79 @@ pub fn fetch_youtube_player_with_raw_net(
     } else {
         last_reason
     }
+    if final_reason.starts_with("YouTube player request failed:") {
+        fail app.errors.make(.Extraction, final_reason)
+    }
     fail app.errors.make(.Extraction, "YouTube player request failed: ${final_reason}")
+}
+
+priv fn fetch_youtube_player_for_client(
+    video_id: str,
+    client_idx: u64,
+    config: app.http.ClientConfig,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> (str, std.json.Value) fails { app.errors.AppError } {
+    if !is_video_id(video_id) {
+        fail app.errors.usage("invalid YouTube video ID")
+    }
+    let clients = player_clients()
+    if client_idx >= clients.len() {
+        fail app.errors.make(.Extraction, "YouTube player client index out of range")
+    }
+    let client = clients[client_idx]
+    let base_headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("User-Agent", client.user_agent.clone()),
+        ("X-YouTube-Client-Name", client.client_id.clone()),
+        ("X-YouTube-Client-Version", client.version.clone()),
+    ]
+    let headers = app.request.merge_headers(base_headers, net.headers)
+    let req = TransportRequest {
+        url: YOUTUBE_PLAYER_URL,
+        method: "POST",
+        headers,
+        body: Option<str>.Some(player_body_for(client, video_id)),
+        timeout_ms: config.timeout_ms,
+        max_redirects: config.max_redirects,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        proxy: net.proxy.clone(),
+        cookies_file: net.cookies_file.clone(),
+        force_ip: net.force_ip,
+    }
+    let outcome = send(req)
+    match outcome {
+        .Cancelled => fail app.errors.make(.Network, "request cancelled"),
+        .Timeout => fail app.errors.make(.Extraction, "YouTube player request timed out"),
+        .Network { message } => fail app.errors.make(.Extraction, app.errors.redact(message)),
+        .Response { status, body, .. } => {
+            if status < 200 || status >= 300 {
+                fail app.errors.make(.Extraction, "YouTube player returned HTTP ${status}")
+            }
+            let parsed = try {
+                std.json.Value.parse(body)?
+            } catch {
+                std.json.Bad { .. } => fail app.errors.make(.Extraction, "YouTube player returned invalid JSON"),
+            }
+            let playability = json_field(parsed, "playabilityStatus")
+            match playability {
+                .Some(ps) => {
+                    let ps_status = json_str(ps, "status") ?? ""
+                    if ps_status == "OK" {
+                        return (body, parsed)
+                    }
+                    let ps_reason = json_str(ps, "reason") ?? ""
+                    let msg = if ps_reason.is_empty() {
+                        "playability status ${ps_status}"
+                    } else {
+                        "${ps_status}: ${app.errors.redact(ps_reason)}"
+                    }
+                    fail app.errors.make(.Extraction, msg)
+                },
+                .None => fail app.errors.make(.Extraction, "YouTube player response missing playabilityStatus"),
+            }
+        },
+    }
 }
 
 priv fn skip_xml_prologue(body: str) -> u64 {
@@ -1140,10 +1172,48 @@ pub struct FileDownloadRequest {
     pub max_redirects: u64 = 10
     pub max_bytes: u64 = DEFAULT_MAX_DOWNLOAD_BYTES
     pub resume_offset: u64 = 0
+    pub http_chunk_size: Option<u64> = Option<u64>.None
+    pub speed_limit_bytes: u64 = DEFAULT_STALL_SPEED_LIMIT_BYTES
+    pub speed_time_secs: u64 = DEFAULT_STALL_SPEED_TIME_SECS
     pub headers: Vec<(str, str)> = []
     pub proxy: Option<str> = Option<str>.None
     pub cookies_file: Option<str> = Option<str>.None
     pub force_ip: app.options.ForceIp = app.options.ForceIp.Any
+}
+
+@derive(Copy)
+pub struct ContentRangeInfo {
+    pub start: u64
+    pub end: u64
+    pub total: Option<u64>
+}
+
+pub struct ParallelPairPaths {
+    pub v_out: str
+    pub a_out: str
+    pub v_hdr: str
+    pub a_hdr: str
+}
+
+priv struct StreamPaths {
+    pub url: str
+    pub part_path: str
+    pub output_path: str
+    pub format_label: str
+}
+
+pub fn offline_download_pair(
+    _v_req: FileDownloadRequest,
+    _a_req: FileDownloadRequest,
+) -> (FileDownloadOutcome, FileDownloadOutcome) {
+    (
+        FileDownloadOutcome.Network {
+            message: "parallel download transport is not configured for this caller",
+        },
+        FileDownloadOutcome.Network {
+            message: "parallel download transport is not configured for this caller",
+        },
+    )
 }
 
 pub enum FileDownloadOutcome {
@@ -1287,56 +1357,659 @@ pub fn system_process_runner(op: app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutc
     }
 }
 
-pub fn curl_download_file(req: FileDownloadRequest) -> FileDownloadOutcome needs { std.sys.Process, std.sys.Fs } {
-    if req.url.is_empty() || req.url.len() > MAX_URL_BYTES || !is_http_url(req.url) || has_control_byte(req.url) {
-        return FileDownloadOutcome.Network { message: "invalid media URL" }
+pub fn is_googlevideo_url(url: str) -> bool {
+    let lower = lower_ascii_simple(url)
+    let rest = if lower.starts_with("https://") {
+        lower[8..]
+    } else if lower.starts_with("http://") {
+        lower[7..]
+    } else {
+        return false
     }
-    if req.part_path.is_empty() || req.part_path.starts_with("-") || has_control_byte(req.part_path) {
-        return FileDownloadOutcome.Network { message: "invalid temporary output path" }
+    let auth_end = rest.len()
+    let slash = rest.find("/") ?? auth_end
+    if slash < auth_end {
+        auth_end = slash
     }
-    let max_bytes = if req.max_bytes == 0 {
+    let qpos = rest.find("?") ?? auth_end
+    if qpos < auth_end {
+        auth_end = qpos
+    }
+    let hpos = rest.find("#") ?? auth_end
+    if hpos < auth_end {
+        auth_end = hpos
+    }
+    let authority = rest[..auth_end]
+    let at = try {
+        Option<u64>.Some(authority.find("@")?)
+    } catch {
+        std.NotFound { .. } => Option<u64>.None,
+    }
+    let host_port = match at {
+        .Some(pos) => authority[pos + 1..],
+        .None => authority,
+    }
+    let colon = host_port.find(":") ?? host_port.len()
+    let host = host_port[..colon]
+    host == "googlevideo.com" || host.ends_with(".googlevideo.com")
+}
+
+pub fn effective_http_chunk_size(url: str, requested: Option<u64>) -> Option<u64> {
+    match requested {
+        .Some(sz) => {
+            if sz > 0 {
+                Option<u64>.Some(sz)
+            } else {
+                Option<u64>.None
+            }
+        },
+        .None => {
+            if is_googlevideo_url(url) {
+                Option<u64>.Some(DEFAULT_GOOGLEVIDEO_CHUNK_SIZE)
+            } else {
+                Option<u64>.None
+            }
+        },
+    }
+}
+
+priv fn last_http_header_block(raw_headers: Vec<u8>) -> str {
+    let text = decode_bytes_lossy(raw_headers)
+    let last_start: u64 = 0
+    let pos: u64 = 0
+    let lines = text.split("\n")
+    let offset: u64 = 0
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("HTTP/") {
+            last_start = offset
+        }
+        offset += line.len() + 1
+    }
+    if last_start < text.len() {
+        pos = last_start
+    }
+    text[pos..].clone()
+}
+
+priv fn find_header_value(raw_headers: Vec<u8>, target_name_lower: str) -> Option<str> {
+    let block = last_http_header_block(raw_headers)
+    let lines = block.split("\n")
+    let found = Option<str>.None
+    for raw_line in lines {
+        let line = raw_line.trim()
+        let colon = line.find(":") ?? line.len()
+        if colon < line.len() {
+            let name = lower_ascii_simple(line[..colon].trim())
+            if name == target_name_lower {
+                found = Option<str>.Some(line[colon + 1..].trim().clone())
+            }
+        }
+    }
+    found
+}
+
+priv fn find_content_range_value(raw_headers: Vec<u8>) -> Option<str> {
+    find_header_value(raw_headers, "content-range")
+}
+
+priv fn parse_content_length_header(raw_headers: Vec<u8>) -> Option<u64> {
+    match find_header_value(raw_headers, "content-length") {
+        .Some(v) => parse_u64_strict(v.trim()),
+        .None => Option<u64>.None,
+    }
+}
+
+priv fn parse_u64_strict(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return Option<u64>.None
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_ascii_digit(text.byte(i)) {
+            return Option<u64>.None
+        }
+        i += 1
+    }
+    try {
+        Option<u64>.Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None,
+        std.Overflow { .. } => Option<u64>.None,
+    }
+}
+
+pub fn parse_content_range_header(raw_headers: Vec<u8>) -> Option<ContentRangeInfo> {
+    let val = match find_content_range_value(raw_headers) {
+        .Some(v) => v,
+        .None => return Option<ContentRangeInfo>.None,
+    }
+    let lower = lower_ascii_simple(val)
+    if !lower.starts_with("bytes ") {
+        return Option<ContentRangeInfo>.None
+    }
+    let spec = lower[6..].trim()
+    let slash = spec.find("/") ?? spec.len()
+    if slash >= spec.len() {
+        return Option<ContentRangeInfo>.None
+    }
+    let range_part = spec[..slash].trim()
+    let total_part = spec[slash + 1..].trim()
+    if range_part == "*" {
+        return Option<ContentRangeInfo>.None
+    }
+    let dash = range_part.find("-") ?? range_part.len()
+    if dash == 0 || dash + 1 >= range_part.len() {
+        return Option<ContentRangeInfo>.None
+    }
+    let start = match parse_u64_strict(range_part[..dash].trim()) {
+        .Some(v) => v,
+        .None => return Option<ContentRangeInfo>.None,
+    }
+    let end = match parse_u64_strict(range_part[dash + 1..].trim()) {
+        .Some(v) => v,
+        .None => return Option<ContentRangeInfo>.None,
+    }
+    if end < start {
+        return Option<ContentRangeInfo>.None
+    }
+    let total = if total_part == "*" {
+        Option<u64>.None
+    } else {
+        match parse_u64_strict(total_part) {
+            .Some(v) => Option<u64>.Some(v),
+            .None => return Option<ContentRangeInfo>.None,
+        }
+    }
+    Option<ContentRangeInfo>.Some(ContentRangeInfo { start, end, total })
+}
+
+pub fn parse_content_range_total(raw_headers: Vec<u8>) -> Option<u64> {
+    let val = match find_content_range_value(raw_headers) {
+        .Some(v) => v,
+        .None => return Option<u64>.None,
+    }
+    let lower = lower_ascii_simple(val)
+    if !lower.starts_with("bytes ") {
+        return Option<u64>.None
+    }
+    let spec = lower[6..].trim()
+    let slash = spec.find("/") ?? spec.len()
+    if slash >= spec.len() {
+        return Option<u64>.None
+    }
+    let total_part = spec[slash + 1..].trim()
+    if total_part == "*" {
+        return Option<u64>.None
+    }
+    parse_u64_strict(total_part)
+}
+
+priv fn effective_download_max_bytes(raw: u64) -> u64 {
+    if raw == 0 {
         DEFAULT_MAX_DOWNLOAD_BYTES
-    } else if req.max_bytes > MAX_DOWNLOAD_BYTES_HARD_CAP {
+    } else if raw > MAX_DOWNLOAD_BYTES_HARD_CAP {
         MAX_DOWNLOAD_BYTES_HARD_CAP
     } else {
-        req.max_bytes
+        raw
     }
+}
+
+priv fn validate_download_request_paths(req: FileDownloadRequest, out_path: str) -> Option<str> {
+    if req.url.is_empty() || req.url.len() > MAX_URL_BYTES || !is_http_url(req.url) || has_control_byte(req.url) {
+        return Option<str>.Some("invalid media URL")
+    }
+    if out_path.is_empty() || out_path.starts_with("-") || has_control_byte(out_path) {
+        return Option<str>.Some("invalid temporary output path")
+    }
+    Option<str>.None
+}
+
+priv fn append_curl_transfer_args(
+    mut args: Vec<str>,
+    req: FileDownloadRequest,
+    range_override: Option<(u64, u64)>,
+    output_path: str,
+    dump_header_path: Option<str>,
+    include_global_flags: bool,
+) -> Option<str> {
+    let max_bytes = effective_download_max_bytes(req.max_bytes)
     let timeout_secs = download_timeout_secs(req.timeout_ms)
+    let connect_secs = if timeout_secs < 30 { timeout_secs } else { 30 }
     let redirects = if req.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { req.max_redirects }
     let proto_redir = if req.url.starts_with("https://") { "=https" } else { "=http,https" }
-    let args: Vec<str> = [
-        "--disable",
-        "--globoff",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--max-redirs",
-        "${redirects}",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        proto_redir,
-        "--connect-timeout",
-        "${timeout_secs}",
-        "--max-time",
-        "${timeout_secs}",
-        "--max-filesize",
-        "${max_bytes}",
-    ]
-    if req.resume_offset > 0 {
-        args.push("--continue-at")
-        args.push("${req.resume_offset}")
+    if include_global_flags {
+        args.push("--disable")
+        args.push("--silent")
+        args.push("--show-error")
+    }
+    // --globoff and --location are per-operation in curl and reset by --next.
+    args.push("--globoff")
+    args.push("--location")
+    args.push("--max-redirs")
+    args.push("${redirects}")
+    args.push("--proto")
+    args.push("=http,https")
+    args.push("--proto-redir")
+    args.push(proto_redir)
+    args.push("--connect-timeout")
+    args.push("${connect_secs}")
+    args.push("--max-time")
+    args.push("${timeout_secs}")
+    if req.speed_limit_bytes > 0 && req.speed_time_secs > 0 {
+        let eff_speed_time = if req.speed_time_secs > timeout_secs { timeout_secs } else { req.speed_time_secs }
+        if eff_speed_time > 0 {
+            args.push("--speed-limit")
+            args.push("${req.speed_limit_bytes}")
+            args.push("--speed-time")
+            args.push("${eff_speed_time}")
+        }
+    }
+    args.push("--max-filesize")
+    args.push("${max_bytes}")
+    match range_override {
+        .Some((start, end)) => {
+            if end < start {
+                return Option<str>.Some("invalid byte range")
+            }
+            args.push("--header")
+            args.push("Range: bytes=${start}-${end}")
+        },
+        .None => {
+            if req.resume_offset > 0 {
+                args.push("--continue-at")
+                args.push("${req.resume_offset}")
+            }
+        },
     }
     let net_err = append_curl_network_args(mut args, req.headers, req.proxy, req.cookies_file, req.force_ip)
     if net_err is .Some(err_msg) {
-        return FileDownloadOutcome.Network { message: err_msg }
+        return Option<str>.Some(err_msg)
+    }
+    if dump_header_path is .Some(hdr_path) {
+        if hdr_path.is_empty() || hdr_path.starts_with("-") || has_control_byte(hdr_path) {
+            return Option<str>.Some("invalid header dump path")
+        }
+        args.push("--dump-header")
+        args.push(hdr_path.clone())
     }
     args.push("--output")
-    args.push(req.part_path.clone())
-    args.push("--write-out")
-    args.push("%{http_code}\t%{size_download}")
+    args.push(output_path.clone())
+    if include_global_flags {
+        args.push("--write-out")
+        args.push("%{http_code}\t%{size_download}")
+    }
     args.push("--url")
     args.push(req.url.clone())
+    Option<str>.None
+}
+
+pub fn build_curl_download_args(
+    req: FileDownloadRequest,
+    range_override: Option<(u64, u64)>,
+    output_path: str,
+    dump_header_path: Option<str>,
+) -> Vec<str> fails { app.errors.AppError } {
+    if validate_download_request_paths(req, output_path) is .Some(err_msg) {
+        fail app.errors.make(.Download, err_msg)
+    }
+    let args: Vec<str> = []
+    if append_curl_transfer_args(mut args, req, range_override, output_path, dump_header_path, true) is .Some(err_msg) {
+        fail app.errors.make(.Download, err_msg)
+    }
+    args
+}
+
+pub fn build_curl_parallel_pair_args(
+    v_req: FileDownloadRequest,
+    a_req: FileDownloadRequest,
+    v_range: Option<(u64, u64)>,
+    a_range: Option<(u64, u64)>,
+    paths: ParallelPairPaths,
+) -> Vec<str> fails { app.errors.AppError } {
+    if validate_download_request_paths(v_req, paths.v_out) is .Some(err_msg) {
+        fail app.errors.make(.Download, err_msg)
+    }
+    if validate_download_request_paths(a_req, paths.a_out) is .Some(err_msg) {
+        fail app.errors.make(.Download, err_msg)
+    }
+    let args: Vec<str> = [
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--parallel",
+        "--parallel-immediate",
+        "--parallel-max",
+        "2",
+    ]
+    if append_curl_transfer_args(mut args, v_req, v_range, paths.v_out, Option<str>.Some(paths.v_hdr.clone()), false) is .Some(err_msg) {
+        fail app.errors.make(.Download, err_msg)
+    }
+    args.push("--next")
+    if append_curl_transfer_args(mut args, a_req, a_range, paths.a_out, Option<str>.Some(paths.a_hdr.clone()), false) is .Some(err_msg) {
+        fail app.errors.make(.Download, err_msg)
+    }
+    args
+}
+
+priv fn append_file_bounded(
+    src_path: str,
+    dst_path: str,
+    truncate_dst: bool,
+    max_add_bytes: u64,
+) -> u64 needs { std.sys.Fs } fails { app.errors.AppError } {
+    let st = try {
+        std.sys.Fs.stat(src_path)?
+    } catch {
+        std.sys.IoError { .. } => fail app.errors.make(.Download, "downloaded chunk could not be inspected"),
+    }
+    if st.len == 0 {
+        fail app.errors.make(.Download, "downloaded media chunk is empty")
+    }
+    if st.len > max_add_bytes {
+        fail app.errors.make(.Download, "downloaded media exceeds configured max-filesize")
+    }
+    let buf = try {
+        std.sys.Fs.read_regular_bounded(src_path, max_add_bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail app.errors.make(.Download, "failed to read downloaded chunk"),
+    }
+    let how = if truncate_dst {
+        std.sys.OpenHow.Truncate
+    } else {
+        std.sys.OpenHow.Append
+    }
+    let fd = try {
+        std.sys.Fs.open(dst_path, how)?
+    } catch {
+        std.sys.IoError { .. } => fail app.errors.make(.Download, "failed to open partial file for chunk append"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let slice = buf.view_of()
+    try {
+        let _ = std.sys.Fs.write_all(fd, slice)?
+    } catch {
+        std.sys.IoError { .. } => fail app.errors.make(.Download, "failed to append downloaded chunk"),
+    }
+    slice.len()
+}
+
+priv fn read_header_file_bytes(hdr_path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let buf = try {
+        std.sys.Fs.read_regular_bounded(hdr_path, 65536)?
+    } catch {
+        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv enum ChunkStepOutcome {
+    Done { status: u16, bytes: u64 }
+    Continue { offset: u64, total: Option<u64> }
+    Failed { outcome: FileDownloadOutcome }
+}
+
+priv fn process_chunk_response(
+    req: FileDownloadRequest,
+    chunk_path: str,
+    hdr_path: str,
+    offset: u64,
+    chunk_size: u64,
+    max_bytes: u64,
+) -> ChunkStepOutcome needs { std.sys.Fs } {
+    let hdr_bytes = read_header_file_bytes(hdr_path)
+    let status = match parse_http_status_from_headers(hdr_bytes) {
+        .Some(s) => s,
+        .None => return ChunkStepOutcome.Failed {
+            outcome: FileDownloadOutcome.Network { message: "malformed HTTP response headers from curl" },
+        },
+    }
+    if status == 416 && offset > 0 {
+        if parse_content_range_total(hdr_bytes) is .Some(total) {
+            if total == offset {
+                return ChunkStepOutcome.Done { status: 206, bytes: offset }
+            }
+        }
+        return ChunkStepOutcome.Failed {
+            outcome: FileDownloadOutcome.Network { message: "resume offset rejected by server (HTTP 416)" },
+        }
+    }
+    if status == 200 {
+        if offset > 0 {
+            return ChunkStepOutcome.Failed {
+                outcome: FileDownloadOutcome.Network { message: "server ignored Range resume request (HTTP 200)" },
+            }
+        }
+        let st = try {
+            std.sys.Fs.stat(chunk_path)?
+        } catch {
+            std.sys.IoError { .. } => return ChunkStepOutcome.Failed {
+                outcome: FileDownloadOutcome.Network { message: "downloaded file could not be inspected" },
+            },
+        }
+        if st.len == 0 {
+            return ChunkStepOutcome.Failed {
+                outcome: FileDownloadOutcome.Network { message: "downloaded media file is empty" },
+            }
+        }
+        if st.len > max_bytes {
+            return ChunkStepOutcome.Failed {
+                outcome: FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" },
+            }
+        }
+        try {
+            std.sys.Fs.rename(chunk_path, req.part_path)?
+        } catch {
+            std.sys.IoError { .. } => return ChunkStepOutcome.Failed {
+                outcome: FileDownloadOutcome.Network { message: "failed to finalize downloaded media file" },
+            },
+        }
+        return ChunkStepOutcome.Done { status: 200, bytes: st.len }
+    }
+    if status != 206 {
+        return ChunkStepOutcome.Failed {
+            outcome: FileDownloadOutcome.Network { message: "media download returned HTTP ${status}" },
+        }
+    }
+    let cr = match parse_content_range_header(hdr_bytes) {
+        .Some(info) => info,
+        .None => return ChunkStepOutcome.Failed {
+            outcome: FileDownloadOutcome.Network { message: "missing or invalid Content-Range header on HTTP 206" },
+        },
+    }
+    if cr.start != offset {
+        return ChunkStepOutcome.Failed {
+            outcome: FileDownloadOutcome.Network { message: "mismatched Content-Range start offset" },
+        }
+    }
+    if cr.total is .Some(total) {
+        if total > max_bytes {
+            return ChunkStepOutcome.Failed {
+                outcome: FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" },
+            }
+        }
+    }
+    if offset >= max_bytes {
+        return ChunkStepOutcome.Failed {
+            outcome: FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" },
+        }
+    }
+    let st = try {
+        std.sys.Fs.stat(chunk_path)?
+    } catch {
+        std.sys.IoError { .. } => return ChunkStepOutcome.Failed {
+            outcome: FileDownloadOutcome.Network { message: "downloaded chunk could not be inspected" },
+        },
+    }
+    if st.len == 0 {
+        return ChunkStepOutcome.Failed {
+            outcome: FileDownloadOutcome.Network { message: "downloaded media chunk is empty" },
+        }
+    }
+    let expected_len_minus_1 = cr.end - cr.start
+    if st.len - 1 != expected_len_minus_1 {
+        return ChunkStepOutcome.Failed {
+            outcome: FileDownloadOutcome.Network { message: "truncated HTTP 206 chunk response (length mismatch)" },
+        }
+    }
+    let remaining = max_bytes - offset
+    let added = try {
+        append_file_bounded(chunk_path, req.part_path, offset == 0, remaining)?
+    } catch {
+        e => return ChunkStepOutcome.Failed {
+            outcome: FileDownloadOutcome.Network { message: e.message },
+        },
+    }
+    let next_offset = offset + added
+    match cr.total {
+        .Some(total) => {
+            if next_offset >= total {
+                ChunkStepOutcome.Done { status: 206, bytes: next_offset }
+            } else {
+                ChunkStepOutcome.Continue { offset: next_offset, total: Option<u64>.Some(total) }
+            }
+        },
+        .None => {
+            if added < chunk_size {
+                ChunkStepOutcome.Done { status: 206, bytes: next_offset }
+            } else {
+                ChunkStepOutcome.Continue { offset: next_offset, total: Option<u64>.None }
+            }
+        },
+    }
+}
+
+priv fn curl_download_chunked(
+    req: FileDownloadRequest,
+    chunk_size: u64,
+) -> FileDownloadOutcome needs { std.sys.Process, std.sys.Fs } {
+    let max_bytes = effective_download_max_bytes(req.max_bytes)
+    let timeout_secs = download_timeout_secs(req.timeout_ms)
+    let chunk_path = "${req.part_path}.chunk"
+    let hdr_path = "${req.part_path}.hdr"
+    let offset = req.resume_offset
+    if offset > max_bytes {
+        return FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" }
+    }
+    let chunks_done: u64 = 0
+    while chunks_done < MAX_DOWNLOAD_CHUNKS {
+        let end = if chunk_size - 1 > max_bytes - offset {
+            max_bytes
+        } else {
+            offset + chunk_size - 1
+        }
+        remove_part_quiet(chunk_path)
+        remove_part_quiet(hdr_path)
+        let args = try {
+            build_curl_download_args(
+                req,
+                Option<(u64, u64)>.Some((offset, end)),
+                chunk_path,
+                Option<str>.Some(hdr_path.clone()),
+            )?
+        } catch {
+            e => return FileDownloadOutcome.Network { message: e.message },
+        }
+        let cmd = std.sys.Command {
+            program: "curl",
+            args,
+            cwd: "",
+            env: Option<Vec<str>>.None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: (timeout_secs + 10) * 1_000_000_000,
+            raw_win_args: Option<str>.None,
+        }
+        let out = try {
+            std.sys.run_bytes(cmd, 4096)?
+        } catch {
+            err => {
+                remove_part_quiet(chunk_path)
+                remove_part_quiet(hdr_path)
+                if err.kind == std.sys.IoKind.NotFound {
+                    return FileDownloadOutcome.Network {
+                        message: "curl executable not found on PATH; install curl for live downloads",
+                    }
+                }
+                if err.kind == std.sys.IoKind.TimedOut {
+                    return FileDownloadOutcome.Timeout
+                }
+                return FileDownloadOutcome.Network { message: "failed to run curl for chunk download" }
+            },
+        }
+        if out.timed_out {
+            remove_part_quiet(chunk_path)
+            remove_part_quiet(hdr_path)
+            return FileDownloadOutcome.Timeout
+        }
+        match out.status {
+            .Code { code } => {
+                if code == 28 {
+                    remove_part_quiet(chunk_path)
+                    remove_part_quiet(hdr_path)
+                    return FileDownloadOutcome.Timeout
+                }
+                if code == 47 {
+                    remove_part_quiet(chunk_path)
+                    remove_part_quiet(hdr_path)
+                    return FileDownloadOutcome.Network { message: "redirect limit exceeded" }
+                }
+                if code == 63 {
+                    remove_part_quiet(chunk_path)
+                    remove_part_quiet(hdr_path)
+                    return FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" }
+                }
+                if code != 0 {
+                    remove_part_quiet(chunk_path)
+                    remove_part_quiet(hdr_path)
+                    return FileDownloadOutcome.Network {
+                        message: "curl download failed with exit code ${code}",
+                    }
+                }
+                let step = process_chunk_response(req, chunk_path, hdr_path, offset, chunk_size, max_bytes)
+                remove_part_quiet(chunk_path)
+                remove_part_quiet(hdr_path)
+                match step {
+                    .Done { status, bytes } => return FileDownloadOutcome.Ok { status, bytes },
+                    .Continue { offset: next_offset, .. } => {
+                        if next_offset <= offset {
+                            return FileDownloadOutcome.Network { message: "chunked download made no progress" }
+                        }
+                        offset = next_offset
+                    },
+                    .Failed { outcome } => return outcome,
+                }
+            },
+            .Signal { number } => {
+                remove_part_quiet(chunk_path)
+                remove_part_quiet(hdr_path)
+                return FileDownloadOutcome.Network { message: "curl download terminated by signal ${number}" }
+            },
+            .Unknown => {
+                remove_part_quiet(chunk_path)
+                remove_part_quiet(hdr_path)
+                return FileDownloadOutcome.Network { message: "curl download exited with unknown status" }
+            },
+        }
+        chunks_done += 1
+    }
+    FileDownloadOutcome.Network { message: "chunked download exceeded maximum chunk limit" }
+}
+
+pub fn curl_download_file(req: FileDownloadRequest) -> FileDownloadOutcome needs { std.sys.Process, std.sys.Fs } {
+    if validate_download_request_paths(req, req.part_path) is .Some(err_msg) {
+        return FileDownloadOutcome.Network { message: err_msg }
+    }
+    if effective_http_chunk_size(req.url, req.http_chunk_size) is .Some(chunk_size) {
+        return curl_download_chunked(req, chunk_size)
+    }
+    let max_bytes = effective_download_max_bytes(req.max_bytes)
+    let timeout_secs = download_timeout_secs(req.timeout_ms)
+    let args = try {
+        build_curl_download_args(req, Option<(u64, u64)>.None, req.part_path, Option<str>.None)?
+    } catch {
+        e => return FileDownloadOutcome.Network { message: e.message },
+    }
     let cmd = std.sys.Command {
         program: "curl",
         args,
@@ -1410,6 +2083,310 @@ pub fn curl_download_file(req: FileDownloadRequest) -> FileDownloadOutcome needs
         .Signal { number } => FileDownloadOutcome.Network { message: "curl download terminated by signal ${number}" },
         .Unknown => FileDownloadOutcome.Network { message: "curl download exited with unknown status" },
     }
+}
+
+priv fn finalize_non_chunked_parallel(
+    req: FileDownloadRequest,
+    hdr_path: str,
+    max_bytes: u64,
+    timed_out: bool,
+    exit_code: Option<i32>,
+) -> FileDownloadOutcome needs { std.sys.Fs } {
+    if timed_out {
+        return FileDownloadOutcome.Timeout
+    }
+    let hdr_bytes = read_header_file_bytes(hdr_path)
+    let status = match parse_http_status_from_headers(hdr_bytes) {
+        .Some(s) => s,
+        .None => return FileDownloadOutcome.Network { message: "parallel download received no HTTP status" },
+    }
+    if status == 416 && req.resume_offset > 0 {
+        return FileDownloadOutcome.Network { message: "resume offset rejected by server (HTTP 416)" }
+    }
+    if status < 200 || status >= 300 {
+        return FileDownloadOutcome.Network { message: "media download returned HTTP ${status}" }
+    }
+    if req.resume_offset > 0 && status == 200 {
+        return FileDownloadOutcome.Network { message: "server ignored Range resume request (HTTP 200)" }
+    }
+    let st = try {
+        std.sys.Fs.stat(req.part_path)?
+    } catch {
+        std.sys.IoError { .. } => return FileDownloadOutcome.Network { message: "downloaded file could not be inspected" },
+    }
+    if st.len == 0 {
+        return FileDownloadOutcome.Network { message: "downloaded media file is empty" }
+    }
+    if st.len > max_bytes {
+        return FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" }
+    }
+    match parse_content_length_header(hdr_bytes) {
+        .Some(cl) => {
+            let expected_total = if req.resume_offset > 0 && status == 206 {
+                req.resume_offset + cl
+            } else {
+                cl
+            }
+            if st.len != expected_total {
+                return FileDownloadOutcome.Network { message: "incomplete media download (exit code 18)" }
+            }
+        },
+        .None => {
+            if exit_code is .Some(code) {
+                if code == 28 {
+                    return FileDownloadOutcome.Timeout
+                }
+                if code != 0 {
+                    return FileDownloadOutcome.Network { message: "curl download failed with exit code ${code}" }
+                }
+            }
+        },
+    }
+    FileDownloadOutcome.Ok { status, bytes: st.len }
+}
+
+pub fn curl_download_pair(
+    v_req: FileDownloadRequest,
+    a_req: FileDownloadRequest,
+) -> (FileDownloadOutcome, FileDownloadOutcome) needs { std.sys.Process, std.sys.Fs } {
+    let v_chunk = effective_http_chunk_size(v_req.url, v_req.http_chunk_size)
+    let a_chunk = effective_http_chunk_size(a_req.url, a_req.http_chunk_size)
+    let v_max = effective_download_max_bytes(v_req.max_bytes)
+    let a_max = effective_download_max_bytes(a_req.max_bytes)
+    let v_off = v_req.resume_offset
+    let a_off = a_req.resume_offset
+    let v_done = Option<FileDownloadOutcome>.None
+    let a_done = Option<FileDownloadOutcome>.None
+    let v_hdr = "${v_req.part_path}.hdr"
+    let a_hdr = "${a_req.part_path}.hdr"
+    let v_chunk_path = "${v_req.part_path}.chunk"
+    let a_chunk_path = "${a_req.part_path}.chunk"
+    let hit_fatal = false
+    let rounds: u64 = 0
+    while v_done.is_none() && a_done.is_none() && rounds < MAX_DOWNLOAD_CHUNKS {
+        let v_range: Option<(u64, u64)> = match v_chunk {
+            .Some(cs) => {
+                if v_off > v_max {
+                    v_done = Option<FileDownloadOutcome>.Some(FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" })
+                    hit_fatal = true
+                    break
+                }
+                let end = if cs - 1 > v_max - v_off { v_max } else { v_off + cs - 1 }
+                Option<(u64, u64)>.Some((v_off, end))
+            },
+            .None => Option<(u64, u64)>.None,
+        }
+        let a_range: Option<(u64, u64)> = match a_chunk {
+            .Some(cs) => {
+                if a_off > a_max {
+                    a_done = Option<FileDownloadOutcome>.Some(FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" })
+                    hit_fatal = true
+                    break
+                }
+                let end = if cs - 1 > a_max - a_off { a_max } else { a_off + cs - 1 }
+                Option<(u64, u64)>.Some((a_off, end))
+            },
+            .None => Option<(u64, u64)>.None,
+        }
+        let v_out = if v_chunk.is_some() { v_chunk_path } else { v_req.part_path }
+        let a_out = if a_chunk.is_some() { a_chunk_path } else { a_req.part_path }
+        remove_part_quiet(v_hdr)
+        remove_part_quiet(a_hdr)
+        if v_chunk.is_some() {
+            remove_part_quiet(v_chunk_path)
+        }
+        if a_chunk.is_some() {
+            remove_part_quiet(a_chunk_path)
+        }
+        let args = try {
+            build_curl_parallel_pair_args(
+                v_req,
+                a_req,
+                v_range,
+                a_range,
+                ParallelPairPaths {
+                    v_out: v_out.clone(),
+                    a_out: a_out.clone(),
+                    v_hdr: v_hdr.clone(),
+                    a_hdr: a_hdr.clone(),
+                },
+            )?
+        } catch {
+            e => {
+                let err_out = FileDownloadOutcome.Network { message: e.message }
+                return (err_out.clone(), err_out)
+            },
+        }
+        let vt = download_timeout_secs(v_req.timeout_ms)
+        let at = download_timeout_secs(a_req.timeout_ms)
+        let max_t = if vt > at { vt } else { at }
+        let cmd = std.sys.Command {
+            program: "curl",
+            args,
+            cwd: "",
+            env: Option<Vec<str>>.None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: (max_t + 15) * 1_000_000_000,
+            raw_win_args: Option<str>.None,
+        }
+        let timed_out = false
+        let pair_exit_code = Option<i32>.None
+        let run_err = Option<str>.None
+        let out_res: std.Result<std.sys.BytesOutput, std.sys.IoError> = try {
+            .Ok { value: std.sys.run_bytes(cmd, 8192)? }
+        } catch {
+            err => .Err { error: err },
+        }
+        match out_res {
+            .Ok { value: out } => {
+                if out.timed_out {
+                    timed_out = true
+                }
+                match out.status {
+                    .Code { code } => {
+                        pair_exit_code = Option<i32>.Some(code.to_i32())
+                    },
+                    .Signal { number } => {
+                        run_err = Option<str>.Some("curl parallel download terminated by signal ${number}")
+                    },
+                    .Unknown => {
+                        run_err = Option<str>.Some("curl parallel download exited with unknown status")
+                    },
+                }
+            },
+            .Err { error: err } => {
+                if err.kind == std.sys.IoKind.NotFound {
+                    run_err = Option<str>.Some("curl executable not found on PATH; install curl for live downloads")
+                } else if err.kind == std.sys.IoKind.TimedOut {
+                    timed_out = true
+                } else {
+                    run_err = Option<str>.Some("failed to run curl for parallel download")
+                }
+            },
+        }
+        if run_err is .Some(msg) {
+            remove_part_quiet(v_hdr)
+            remove_part_quiet(a_hdr)
+            remove_part_quiet(v_chunk_path)
+            remove_part_quiet(a_chunk_path)
+            let err_out = FileDownloadOutcome.Network { message: msg }
+            return (err_out.clone(), err_out)
+        }
+        match v_chunk {
+            .Some(cs) => {
+                if timed_out {
+                    v_done = Option<FileDownloadOutcome>.Some(FileDownloadOutcome.Timeout)
+                } else {
+                    match process_chunk_response(v_req, v_chunk_path, v_hdr, v_off, cs, v_max) {
+                        .Done { status, bytes } => {
+                            v_done = Option<FileDownloadOutcome>.Some(FileDownloadOutcome.Ok { status, bytes })
+                        },
+                        .Continue { offset: next_off, .. } => {
+                            if next_off <= v_off {
+                                v_done = Option<FileDownloadOutcome>.Some(FileDownloadOutcome.Network { message: "chunked download made no progress" })
+                            } else {
+                                v_off = next_off
+                            }
+                        },
+                        .Failed { outcome } => {
+                            v_done = Option<FileDownloadOutcome>.Some(outcome)
+                        },
+                    }
+                }
+            },
+            .None => {
+                v_done = Option<FileDownloadOutcome>.Some(finalize_non_chunked_parallel(v_req, v_hdr, v_max, timed_out, pair_exit_code))
+            },
+        }
+        match a_chunk {
+            .Some(cs) => {
+                if timed_out {
+                    a_done = Option<FileDownloadOutcome>.Some(FileDownloadOutcome.Timeout)
+                } else {
+                    match process_chunk_response(a_req, a_chunk_path, a_hdr, a_off, cs, a_max) {
+                        .Done { status, bytes } => {
+                            a_done = Option<FileDownloadOutcome>.Some(FileDownloadOutcome.Ok { status, bytes })
+                        },
+                        .Continue { offset: next_off, .. } => {
+                            if next_off <= a_off {
+                                a_done = Option<FileDownloadOutcome>.Some(FileDownloadOutcome.Network { message: "chunked download made no progress" })
+                            } else {
+                                a_off = next_off
+                            }
+                        },
+                        .Failed { outcome } => {
+                            a_done = Option<FileDownloadOutcome>.Some(outcome)
+                        },
+                    }
+                }
+            },
+            .None => {
+                a_done = Option<FileDownloadOutcome>.Some(finalize_non_chunked_parallel(a_req, a_hdr, a_max, timed_out, pair_exit_code))
+            },
+        }
+        remove_part_quiet(v_hdr)
+        remove_part_quiet(a_hdr)
+        remove_part_quiet(v_chunk_path)
+        remove_part_quiet(a_chunk_path)
+        rounds += 1
+    }
+    let exceeded_limit = rounds >= MAX_DOWNLOAD_CHUNKS && v_done.is_none() && a_done.is_none()
+    let v_final = match v_done {
+        .Some(o) => o,
+        .None => {
+            if exceeded_limit {
+                FileDownloadOutcome.Network { message: "chunked download exceeded maximum chunk limit" }
+            } else if hit_fatal {
+                FileDownloadOutcome.Network { message: "parallel download aborted due to sibling max-filesize error" }
+            } else {
+                let cont_req = FileDownloadRequest {
+                    url: v_req.url.clone(),
+                    part_path: v_req.part_path.clone(),
+                    timeout_ms: v_req.timeout_ms,
+                    max_redirects: v_req.max_redirects,
+                    max_bytes: v_req.max_bytes,
+                    resume_offset: v_off,
+                    http_chunk_size: v_req.http_chunk_size,
+                    speed_limit_bytes: v_req.speed_limit_bytes,
+                    speed_time_secs: v_req.speed_time_secs,
+                    headers: v_req.headers.clone(),
+                    proxy: v_req.proxy.clone(),
+                    cookies_file: v_req.cookies_file.clone(),
+                    force_ip: v_req.force_ip,
+                }
+                curl_download_file(cont_req)
+            }
+        },
+    }
+    let a_final = match a_done {
+        .Some(o) => o,
+        .None => {
+            if exceeded_limit {
+                FileDownloadOutcome.Network { message: "chunked download exceeded maximum chunk limit" }
+            } else if hit_fatal {
+                FileDownloadOutcome.Network { message: "parallel download aborted due to sibling max-filesize error" }
+            } else {
+                let cont_req = FileDownloadRequest {
+                    url: a_req.url.clone(),
+                    part_path: a_req.part_path.clone(),
+                    timeout_ms: a_req.timeout_ms,
+                    max_redirects: a_req.max_redirects,
+                    max_bytes: a_req.max_bytes,
+                    resume_offset: a_off,
+                    http_chunk_size: a_req.http_chunk_size,
+                    speed_limit_bytes: a_req.speed_limit_bytes,
+                    speed_time_secs: a_req.speed_time_secs,
+                    headers: a_req.headers.clone(),
+                    proxy: a_req.proxy.clone(),
+                    cookies_file: a_req.cookies_file.clone(),
+                    force_ip: a_req.force_ip,
+                }
+                curl_download_file(cont_req)
+            }
+        },
+    }
+    (v_final, a_final)
 }
 
 priv fn safe_ext(raw: str) -> str {
@@ -2564,11 +3541,51 @@ priv fn youtube_format_to_generic(fmt: app.youtube.YoutubeFormat) -> app.formats
     }
 }
 
-priv fn format_rank_better(a: app.youtube.YoutubeFormat, b: app.youtube.YoutubeFormat) -> bool {
-    let a_has_v = !a.vcodec.is_empty() && a.vcodec != "none"
-    let b_has_v = !b.vcodec.is_empty() && b.vcodec != "none"
-    let a_has_a = !a.acodec.is_empty() && a.acodec != "none"
-    let b_has_a = !b.acodec.is_empty() && b.acodec != "none"
+priv fn vcodec_rank(codec: str) -> i64 {
+    let lower = lower_ascii_simple(codec)
+    if lower.starts_with("av01") || lower.starts_with("av1") {
+        4
+    } else if lower.starts_with("vp09") || lower.starts_with("vp9") {
+        3
+    } else if lower.starts_with("hev1") || lower.starts_with("hvc1") || lower.starts_with("hevc") || lower.starts_with("h265") {
+        2
+    } else if lower.starts_with("avc1") || lower.starts_with("h264") {
+        1
+    } else if lower.starts_with("vp8") || lower.starts_with("vp08") {
+        0
+    } else {
+        -1
+    }
+}
+
+priv fn acodec_rank(codec: str) -> i64 {
+    let lower = lower_ascii_simple(codec)
+    if lower.starts_with("flac") || lower.starts_with("alac") || lower.starts_with("pcm") {
+        6
+    } else if lower.starts_with("opus") {
+        5
+    } else if lower.starts_with("vorbis") || lower.starts_with("vrbs") {
+        4
+    } else if lower.starts_with("mp4a") || lower.starts_with("aac") {
+        3
+    } else if lower.starts_with("mp3") {
+        2
+    } else if lower.starts_with("ec-3") || lower.starts_with("ac-3") || lower.starts_with("ac-4") {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn format_rank_better(a: app.youtube.YoutubeFormat, b: app.youtube.YoutubeFormat) -> bool {
+    let a_vc = lower_ascii_simple(a.vcodec)
+    let b_vc = lower_ascii_simple(b.vcodec)
+    let a_ac = lower_ascii_simple(a.acodec)
+    let b_ac = lower_ascii_simple(b.acodec)
+    let a_has_v = !a_vc.is_empty() && a_vc != "none"
+    let b_has_v = !b_vc.is_empty() && b_vc != "none"
+    let a_has_a = !a_ac.is_empty() && a_ac != "none"
+    let b_has_a = !b_ac.is_empty() && b_ac != "none"
     let ah = if a_has_v { a.height ?? 0 } else { 0 }
     let bh = if b_has_v { b.height ?? 0 } else { 0 }
     if ah != bh {
@@ -2583,6 +3600,20 @@ priv fn format_rank_better(a: app.youtube.YoutubeFormat, b: app.youtube.YoutubeF
     let b_prog = b_has_v && b_has_a
     if a_prog != b_prog {
         return a_prog
+    }
+    if a_has_v && b_has_v {
+        let av = vcodec_rank(a.vcodec)
+        let bv = vcodec_rank(b.vcodec)
+        if av != bv {
+            return av > bv
+        }
+    }
+    if a_has_a && b_has_a {
+        let aa = acodec_rank(a.acodec)
+        let ba = acodec_rank(b.acodec)
+        if aa != ba {
+            return aa > ba
+        }
     }
     let a_br = a.tbr ?? (a.abr ?? (a.vbr ?? 0.0))
     let b_br = b.tbr ?? (b.abr ?? (b.vbr ?? 0.0))
@@ -2677,20 +3708,98 @@ priv fn emit_dl_progress(opts: app.options.Options, line: str) needs { std.sys.S
 
 priv fn is_non_resumable_error(message: str) -> bool {
     message.contains("max-filesize")
-        || message.contains("HTTP 4")
+        || message.contains("HTTP 400")
+        || message.contains("HTTP 401")
+        || message.contains("HTTP 403")
+        || message.contains("HTTP 404")
+        || message.contains("HTTP 410")
+        || message.contains("HTTP 416")
         || message.contains("invalid ")
         || message.contains("redirect limit")
         || message.contains("Range resume")
+        || message.contains("Content-Range")
 }
 
-priv fn download_single_stream(
-    media_url: str,
+priv fn has_exact_curl_exit_code(message: str, code: str) -> bool {
+    let needle = "exit code ${code}"
+    let from: u64 = 0
+    while from < message.len() {
+        let pos = try {
+            message.find_from(needle, from)?
+        } catch {
+            std.NotFound { .. } => return false,
+        }
+        let end = pos + needle.len()
+        if end >= message.len() || !is_ascii_digit(message.byte(end)) {
+            return true
+        }
+        from = end
+    }
+    false
+}
+
+pub fn is_retryable_download_error(message: str) -> bool {
+    if is_non_resumable_error(message) {
+        return false
+    }
+    has_exact_curl_exit_code(message, "7")
+        || has_exact_curl_exit_code(message, "18")
+        || has_exact_curl_exit_code(message, "28")
+        || has_exact_curl_exit_code(message, "52")
+        || has_exact_curl_exit_code(message, "55")
+        || has_exact_curl_exit_code(message, "56")
+        || has_exact_curl_exit_code(message, "92")
+        || message.contains("timed out")
+        || message.contains("HTTP 429")
+        || message.contains("HTTP 5")
+}
+
+pub fn is_fallback_eligible_error(message: str) -> bool {
+    message.contains("timed out")
+        || message.contains("HTTP 403")
+        || message.contains("HTTP 410")
+        || message.contains("HTTP 429")
+        || message.contains("HTTP 5")
+        || has_exact_curl_exit_code(message, "7")
+        || has_exact_curl_exit_code(message, "18")
+        || has_exact_curl_exit_code(message, "28")
+        || has_exact_curl_exit_code(message, "52")
+        || has_exact_curl_exit_code(message, "55")
+        || has_exact_curl_exit_code(message, "56")
+        || has_exact_curl_exit_code(message, "92")
+        || message.contains("no HTTP status")
+}
+
+priv fn parse_opts_http_chunk_size(opts: app.options.Options) -> Option<u64> fails { app.errors.AppError } {
+    match opts.http_chunk_size {
+        .Some(raw) => {
+            let parsed = try {
+                app.downloaders.parse_http_chunk_size(raw)?
+            } catch {
+                e => fail app.errors.usage(e.message),
+            }
+            Option<u64>.Some(parsed)
+        },
+        .None => Option<u64>.None,
+    }
+}
+
+priv fn effective_dl_timeout_ms(opts: app.options.Options) -> u64 {
+    if opts.timeout_secs == app.options.DEFAULT_TIMEOUT_SECS {
+        300000
+    } else if opts.timeout_secs > 0 && opts.timeout_secs <= MAX_DOWNLOAD_TIMEOUT_SECS {
+        opts.timeout_secs * 1000
+    } else if opts.timeout_secs > MAX_DOWNLOAD_TIMEOUT_SECS {
+        MAX_DOWNLOAD_TIMEOUT_SECS * 1000
+    } else {
+        300000
+    }
+}
+
+priv fn prepare_stream_part(
     output_path: str,
-    format_label: str,
     opts: app.options.Options,
-    net: NetworkContext,
-    download: FileDownloadRequest -> FileDownloadOutcome,
-) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+) -> (str, u64) needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
     ensure_parent_dir(output_path)?
     let part_path = if opts.resume {
         "${output_path}.part"
@@ -2721,69 +3830,72 @@ priv fn download_single_stream(
     } else {
         reserve_part_file(part_path)?
     }
-    emit_dl_progress(opts, "[download] Downloading format ${sanitize_terminal_text(format_label)} -> ${sanitize_terminal_text(output_path)}")
+    (part_path, resume_offset)
+}
+
+priv fn make_stream_request(
+    media_url: str,
+    part_path: str,
+    resume_offset: u64,
+    opts: app.options.Options,
+    net: NetworkContext,
+) -> FileDownloadRequest fails { app.errors.AppError } {
     let max_bytes = clamp_max_body_bytes(opts.max_filesize, MAX_DOWNLOAD_BYTES_HARD_CAP)
     let effective_max = match opts.max_filesize {
         .Some(_) => max_bytes,
         .None => DEFAULT_MAX_DOWNLOAD_BYTES,
     }
-    let dl_timeout = if opts.timeout_secs == app.options.DEFAULT_TIMEOUT_SECS {
-        300000
-    } else if opts.timeout_secs > 0 && opts.timeout_secs <= MAX_DOWNLOAD_TIMEOUT_SECS {
-        opts.timeout_secs * 1000
-    } else if opts.timeout_secs > MAX_DOWNLOAD_TIMEOUT_SECS {
-        MAX_DOWNLOAD_TIMEOUT_SECS * 1000
+    let dl_timeout = effective_dl_timeout_ms(opts)
+    let dl_timeout_secs = download_timeout_secs(dl_timeout)
+    let speed_time = if DEFAULT_STALL_SPEED_TIME_SECS > dl_timeout_secs {
+        dl_timeout_secs
     } else {
-        300000
+        DEFAULT_STALL_SPEED_TIME_SECS
     }
     let max_redir = if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects }
-    let outcome = download(FileDownloadRequest {
+    let chunk_size = parse_opts_http_chunk_size(opts)?
+    FileDownloadRequest {
         url: media_url.clone(),
         part_path: part_path.clone(),
         timeout_ms: dl_timeout,
         max_redirects: max_redir,
         max_bytes: effective_max,
         resume_offset,
+        http_chunk_size: chunk_size,
+        speed_limit_bytes: DEFAULT_STALL_SPEED_LIMIT_BYTES,
+        speed_time_secs: speed_time,
         headers: net.headers.clone(),
         proxy: net.proxy.clone(),
         cookies_file: net.cookies_file.clone(),
         force_ip: net.force_ip,
-    })
-    let final_outcome = match outcome {
-        .Network { message } => {
-            if message.contains("exit code 7") {
-                match youtube_mn_fallback_url(media_url) {
-                    .Some(alt_url) => download(FileDownloadRequest {
-                        url: alt_url,
-                        part_path: part_path.clone(),
-                        timeout_ms: dl_timeout,
-                        max_redirects: max_redir,
-                        max_bytes: effective_max,
-                        resume_offset,
-                        headers: net.headers.clone(),
-                        proxy: net.proxy.clone(),
-                        cookies_file: net.cookies_file.clone(),
-                        force_ip: net.force_ip,
-                    }),
-                    .None => FileDownloadOutcome.Network { message },
-                }
-            } else {
-                FileDownloadOutcome.Network { message }
-            }
-        },
-        other => other,
     }
-    let bytes = match final_outcome {
+}
+
+priv fn current_part_len(part_path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(part_path)?.len
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+priv fn finalize_stream_download(
+    part_path: str,
+    output_path: str,
+    outcome: FileDownloadOutcome,
+    opts: app.options.Options,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    let bytes = match outcome {
         .Ok { bytes: count, .. } => count,
         .Timeout => {
-            let cur_len = try { std.sys.Fs.stat(part_path)?.len } catch { std.sys.IoError { .. } => 0 }
+            let cur_len = current_part_len(part_path)
             if !opts.resume || cur_len == 0 {
                 remove_part_quiet(part_path)
             }
             fail app.errors.make(.Download, "media download timed out")
         },
         .Network { message } => {
-            let cur_len = try { std.sys.Fs.stat(part_path)?.len } catch { std.sys.IoError { .. } => 0 }
+            let cur_len = current_part_len(part_path)
             if !opts.resume || cur_len == 0 || is_non_resumable_error(message) {
                 remove_part_quiet(part_path)
             }
@@ -2800,6 +3912,131 @@ priv fn download_single_stream(
     }
     emit_dl_progress(opts, "[download] Finished ${sanitize_terminal_text(output_path)} (${bytes} bytes)")
     bytes
+}
+
+priv fn retry_stream_from_part(
+    stream: StreamPaths,
+    initial_outcome: Option<FileDownloadOutcome>,
+    opts: app.options.Options,
+    net: NetworkContext,
+    download: FileDownloadRequest -> FileDownloadOutcome,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    let media_url = stream.url
+    let part_path = stream.part_path
+    let output_path = stream.output_path
+    let format_label = stream.format_label
+    let max_retries = if opts.retries > MAX_DOWNLOAD_RETRIES {
+        MAX_DOWNLOAD_RETRIES
+    } else {
+        opts.retries
+    }
+    let current_url = media_url.clone()
+    let mn_tried = false
+    let attempt: u64 = 0
+    let last_outcome: FileDownloadOutcome = match initial_outcome {
+        .Some(o) => {
+            match o {
+                .Ok { .. } => return finalize_stream_download(part_path, output_path, o, opts)?,
+                .Timeout => {
+                    if max_retries == 0 {
+                        return finalize_stream_download(part_path, output_path, o, opts)?
+                    }
+                    attempt = 1
+                    o
+                },
+                .Network { message } => {
+                    let switched_mn = false
+                    if has_exact_curl_exit_code(message, "7") && !mn_tried {
+                        if youtube_mn_fallback_url(current_url) is .Some(alt_url) {
+                            current_url = alt_url
+                            mn_tried = true
+                            switched_mn = true
+                        }
+                    }
+                    if switched_mn && max_retries == 0 {
+                        let alt_off = if opts.resume { current_part_len(part_path) } else { 0 }
+                        let alt_req = make_stream_request(current_url, part_path, alt_off, opts, net)?
+                        let alt_out = download(alt_req)
+                        return finalize_stream_download(part_path, output_path, alt_out, opts)?
+                    }
+                    if max_retries == 0 || (!switched_mn && !is_retryable_download_error(message)) {
+                        return finalize_stream_download(part_path, output_path, FileDownloadOutcome.Network { message: message.clone() }, opts)?
+                    }
+                    attempt = 1
+                    FileDownloadOutcome.Network { message: message.clone() }
+                },
+            }
+        },
+        .None => FileDownloadOutcome.Network { message: "not started" },
+    }
+    while attempt <= max_retries {
+        let resume_offset = if opts.resume {
+            current_part_len(part_path)
+        } else {
+            0
+        }
+        if attempt > 0 {
+            emit_dl_progress(opts, "[download] Retrying format ${sanitize_terminal_text(format_label)} (attempt ${attempt}/${max_retries}) at ${resume_offset} bytes")
+        }
+        let req = make_stream_request(current_url, part_path, resume_offset, opts, net)?
+        let outcome = download(req)
+        match outcome {
+            .Ok { .. } => return finalize_stream_download(part_path, output_path, outcome, opts)?,
+            .Timeout => {
+                last_outcome = FileDownloadOutcome.Timeout
+                if attempt >= max_retries {
+                    break
+                }
+            },
+            .Network { message } => {
+                let switched_mn = false
+                if has_exact_curl_exit_code(message, "7") && !mn_tried {
+                    if youtube_mn_fallback_url(current_url) is .Some(alt_url) {
+                        current_url = alt_url
+                        mn_tried = true
+                        switched_mn = true
+                    }
+                }
+                last_outcome = FileDownloadOutcome.Network { message: message.clone() }
+                if !switched_mn && (!is_retryable_download_error(message) || attempt >= max_retries) {
+                    break
+                }
+                if switched_mn && attempt >= max_retries {
+                    // One immediate try on the alternate mn cache host.
+                    let alt_off = if opts.resume { current_part_len(part_path) } else { 0 }
+                    let alt_req = make_stream_request(current_url, part_path, alt_off, opts, net)?
+                    let alt_out = download(alt_req)
+                    return finalize_stream_download(part_path, output_path, alt_out, opts)?
+                }
+            },
+        }
+        attempt += 1
+    }
+    finalize_stream_download(part_path, output_path, last_outcome, opts)?
+}
+
+priv fn download_single_stream(
+    media_url: str,
+    output_path: str,
+    format_label: str,
+    opts: app.options.Options,
+    net: NetworkContext,
+    download: FileDownloadRequest -> FileDownloadOutcome,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    let (part_path, _resume_offset) = prepare_stream_part(output_path, opts)?
+    emit_dl_progress(opts, "[download] Downloading format ${sanitize_terminal_text(format_label)} -> ${sanitize_terminal_text(output_path)}")
+    retry_stream_from_part(
+        StreamPaths {
+            url: media_url.clone(),
+            part_path,
+            output_path: output_path.clone(),
+            format_label: format_label.clone(),
+        },
+        Option<FileDownloadOutcome>.None,
+        opts,
+        net,
+        download,
+    )?
 }
 
 priv fn run_media_post_op(
@@ -2869,6 +4106,232 @@ pub fn download_youtube_video_with_tools(
     hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
     fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
 ) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    download_youtube_video_inner(
+        raw_target,
+        opts,
+        hook_env,
+        send,
+        download,
+        false,
+        offline_download_pair,
+        runner,
+        hook_runner,
+        fetch_batch,
+    )?
+}
+
+pub fn download_youtube_video_with_pair_tools(
+    raw_target: str,
+    opts: app.options.Options,
+    hook_env: Vec<(str, str)>,
+    send: TransportRequest -> app.http.ExchangeResult,
+    download: FileDownloadRequest -> FileDownloadOutcome,
+    download_pair: (FileDownloadRequest, FileDownloadRequest) -> (FileDownloadOutcome, FileDownloadOutcome),
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+    hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
+    fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
+    download_youtube_video_inner(
+        raw_target,
+        opts,
+        hook_env,
+        send,
+        download,
+        true,
+        download_pair,
+        runner,
+        hook_runner,
+        fetch_batch,
+    )?
+}
+
+priv fn has_undeciphered_cipher_format(formats: Vec<app.youtube.YoutubeFormat>) -> bool {
+    let i: u64 = 0
+    while i < formats.len() {
+        if (formats[i].signature_cipher.is_some() || formats[i].cipher.is_some()) && !formats[i].deciphered {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn select_format_excluding(
+    selector: str,
+    ranked: Vec<app.youtube.YoutubeFormat>,
+    excluded_ids: std.Set<str>,
+) -> Option<app.formats.SelectedFormat> {
+    let generic_formats: Vec<app.formats.Format> = []
+    let i: u64 = 0
+    while i < ranked.len() {
+        if !excluded_ids.contains(ranked[i].format_id) {
+            generic_formats.push(youtube_format_to_generic(ranked[i]))
+        }
+        i += 1
+    }
+    if generic_formats.is_empty() {
+        return Option<app.formats.SelectedFormat>.None
+    }
+    try {
+        let selections = app.formats.select_formats(selector, generic_formats)?
+        if selections.is_empty() {
+            Option<app.formats.SelectedFormat>.None
+        } else {
+            Option<app.formats.SelectedFormat>.Some(selections[0].clone())
+        }
+    } catch {
+        app.formats.FormatError { .. } => Option<app.formats.SelectedFormat>.None,
+    }
+}
+
+priv fn stage_temp_path(base_output_path: str, label: str, target_ext: str) -> str {
+    let candidate = replace_path_ext(base_output_path, "${label}.${target_ext}")
+    if std.path.normalize(candidate) == std.path.normalize(base_output_path) {
+        "${base_output_path}.${label}.${target_ext}"
+    } else {
+        candidate
+    }
+}
+
+priv struct StreamPairSpec {
+    pub v_url: str
+    pub v_path: str
+    pub v_label: str
+    pub a_url: str
+    pub a_path: str
+    pub a_label: str
+}
+
+priv struct PairDownloadError {
+    pub video_failed: bool
+    pub audio_failed: bool
+    pub error: app.errors.AppError
+}
+
+priv fn should_drop_part(outcome: FileDownloadOutcome, resume: bool) -> bool {
+    if !resume {
+        return true
+    }
+    match outcome {
+        .Ok { .. } => true,
+        .Timeout => false,
+        .Network { message } => is_non_resumable_error(message),
+    }
+}
+
+priv fn download_video_audio_pair(
+    spec: StreamPairSpec,
+    opts: app.options.Options,
+    net: NetworkContext,
+    download: FileDownloadRequest -> FileDownloadOutcome,
+    use_parallel_pair: bool,
+    download_pair: (FileDownloadRequest, FileDownloadRequest) -> (FileDownloadOutcome, FileDownloadOutcome),
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio } fails { PairDownloadError } {
+    if !use_parallel_pair {
+        let vb = try {
+            download_single_stream(spec.v_url, spec.v_path, spec.v_label, opts, net, download)?
+        } catch {
+            e => fail PairDownloadError { video_failed: true, audio_failed: false, error: e },
+        }
+        let ab = try {
+            download_single_stream(spec.a_url, spec.a_path, spec.a_label, opts, net, download)?
+        } catch {
+            e => {
+                remove_part_quiet(spec.v_path)
+                fail PairDownloadError { video_failed: false, audio_failed: true, error: e }
+            },
+        }
+        return (vb, ab)
+    }
+    let (v_part, v_off) = try {
+        prepare_stream_part(spec.v_path, opts)?
+    } catch {
+        e => fail PairDownloadError { video_failed: true, audio_failed: false, error: e },
+    }
+    let (a_part, a_off) = try {
+        prepare_stream_part(spec.a_path, opts)?
+    } catch {
+        e => {
+            remove_part_quiet(v_part)
+            fail PairDownloadError { video_failed: false, audio_failed: true, error: e }
+        },
+    }
+    emit_dl_progress(opts, "[download] Downloading formats ${sanitize_terminal_text(spec.v_label)}+${sanitize_terminal_text(spec.a_label)} in parallel -> ${sanitize_terminal_text(spec.v_path)} + ${sanitize_terminal_text(spec.a_path)}")
+    let v_req = try {
+        make_stream_request(spec.v_url, v_part, v_off, opts, net)?
+    } catch {
+        e => {
+            remove_part_quiet(v_part)
+            remove_part_quiet(a_part)
+            fail PairDownloadError { video_failed: true, audio_failed: true, error: e }
+        },
+    }
+    let a_req = try {
+        make_stream_request(spec.a_url, a_part, a_off, opts, net)?
+    } catch {
+        e => {
+            remove_part_quiet(v_part)
+            remove_part_quiet(a_part)
+            fail PairDownloadError { video_failed: true, audio_failed: true, error: e }
+        },
+    }
+    let (v_out, a_out) = download_pair(v_req, a_req)
+    let a_drop_on_v_err = should_drop_part(a_out, opts.resume)
+    let vb = try {
+        retry_stream_from_part(
+            StreamPaths {
+                url: spec.v_url.clone(),
+                part_path: v_part,
+                output_path: spec.v_path.clone(),
+                format_label: spec.v_label.clone(),
+            },
+            Option<FileDownloadOutcome>.Some(v_out),
+            opts,
+            net,
+            download,
+        )?
+    } catch {
+        e => {
+            if a_drop_on_v_err {
+                remove_part_quiet(a_part)
+            }
+            fail PairDownloadError { video_failed: true, audio_failed: false, error: e }
+        },
+    }
+    let ab = try {
+        retry_stream_from_part(
+            StreamPaths {
+                url: spec.a_url.clone(),
+                part_path: a_part,
+                output_path: spec.a_path.clone(),
+                format_label: spec.a_label.clone(),
+            },
+            Option<FileDownloadOutcome>.Some(a_out),
+            opts,
+            net,
+            download,
+        )?
+    } catch {
+        e => {
+            remove_part_quiet(spec.v_path)
+            fail PairDownloadError { video_failed: false, audio_failed: true, error: e }
+        },
+    }
+    (vb, ab)
+}
+
+priv fn download_youtube_video_inner(
+    raw_target: str,
+    opts: app.options.Options,
+    hook_env: Vec<(str, str)>,
+    send: TransportRequest -> app.http.ExchangeResult,
+    download: FileDownloadRequest -> FileDownloadOutcome,
+    use_parallel_pair: bool,
+    download_pair: (FileDownloadRequest, FileDownloadRequest) -> (FileDownloadOutcome, FileDownloadOutcome),
+    runner: app.ffmpeg.ProcessOp -> app.ffmpeg.ProcessOutcome,
+    hook_runner: app.postproc.HookProcessRequest -> app.postproc.HookProcessOutcome,
+    fetch_batch: FragmentBatchRequest -> Vec<app.fragments.FragmentFetchOutcome>,
+) -> DownloadResultData needs { std.sys.Fs, std.sys.Stdio } fails { app.errors.AppError } {
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
@@ -2904,309 +4367,547 @@ pub fn download_youtube_video_with_tools(
         backoff_cap_ms: 0,
         retry_after_cap_ms: 0,
     }
-    let (raw_player, _root) = fetch_youtube_player_with_raw_net(target.id, config, net, send)?
-    let video = try {
-        app.youtube.parse_player_response(raw_player)?
-    } catch {
-        e => fail app.errors.make(.Extraction, e.message),
-    }
-    if !is_video_id(video.id) || video.id != target.id {
-        fail app.errors.make(.Extraction, "player response video ID did not match target")
-    }
-    let raw_ranked = rank_direct_formats(video.formats)
-    let ranked = if raw_ranked.is_empty() {
-        let deciphered = try_decipher_video_formats(video, config, net, send)?
-        rank_direct_formats(deciphered)
-    } else {
-        raw_ranked
-    }
-    if ranked.is_empty() {
-        if video.hls_manifest_url is .Some(hls_url) {
-            return download_manifest_url_with_tools(
-                MediaItemMeta { id: video.id.clone(), title: video.title.clone(), url: hls_url },
-                opts,
-                net,
-                hook_env,
-                send,
-                runner,
-                hook_runner,
-                fetch_batch,
-            )?
-        }
-        if video.dash_manifest_url is .Some(dash_url) {
-            return download_manifest_url_with_tools(
-                MediaItemMeta { id: video.id.clone(), title: video.title.clone(), url: dash_url },
-                opts,
-                net,
-                hook_env,
-                send,
-                runner,
-                hook_runner,
-                fetch_batch,
-            )?
-        }
-        fail app.errors.make(.Download, "no direct downloadable format available")
-    }
-    let generic_formats: Vec<app.formats.Format> = []
-    let gi: u64 = 0
-    while gi < ranked.len() {
-        generic_formats.push(youtube_format_to_generic(ranked[gi]))
-        gi += 1
-    }
     let selector = match opts.format {
         .Some(sel) => sel.clone(),
         .None => if opts.extract_audio { "bestaudio/best" } else { "best" },
     }
-    let selections = try {
-        app.formats.select_formats(selector, generic_formats)?
-    } catch {
-        e => fail app.errors.make(.Selection, e.message),
-    }
-    let chosen = selections[0].clone()
-    let base_ext = match opts.merge_output_format {
-        .Some(ext_override) => {
-            if chosen.merged {
-                validate_container_ext(ext_override, "--merge-output-format")?
-            } else {
-                safe_ext(chosen.ext)
-            }
-        },
-        .None => safe_ext(chosen.ext),
-    }
-    let first_yt = match find_youtube_format(ranked, chosen.formats[0].format_id) {
-        .Some(f) => f,
-        .None => fail app.errors.make(.Selection, "selected format unavailable"),
-    }
-    let media_info = media_info_from_video(video, Option<app.youtube.YoutubeFormat>.Some(first_yt.clone()))
-    let mut_info = app.info.MediaInfo {
-        id: media_info.id.clone(),
-        extractor: media_info.extractor.clone(),
-        title: media_info.title.clone(),
-        uploader: media_info.uploader.clone(),
-        upload_date: media_info.upload_date.clone(),
-        duration: media_info.duration,
-        view_count: media_info.view_count,
-        filesize: media_info.filesize,
-        ext: Option<str>.Some(base_ext.clone()),
-        webpage_url: media_info.webpage_url.clone(),
-        playlist_id: media_info.playlist_id.clone(),
-        playlist_title: media_info.playlist_title.clone(),
-        playlist_index: media_info.playlist_index,
-        playlist_count: media_info.playlist_count,
-    }
-    let base_output_path = match opts.output {
-        .Some(raw_out) => resolve_output_path_for_video(raw_out, mut_info)?,
-        .None => safe_output_path("${sanitize_filename_component(video.title)} [${video.id}].${base_ext}")?,
-    }
-    let final_ext = base_ext.clone()
-    let final_output_path = base_output_path.clone()
-    if opts.extract_audio {
-        let (_acodec, target_ext_opt) = resolve_audio_format_spec(opts.audio_format)?
-        if target_ext_opt is .Some(target_ext) {
-            final_ext = target_ext.clone()
-            final_output_path = replace_path_ext(base_output_path, target_ext)
-        }
-    } else if opts.remux_video is .Some(raw_ext) {
-        let target_ext = validate_container_ext(raw_ext, "--remux-video")?
-        final_ext = target_ext.clone()
-        final_output_path = replace_path_ext(base_output_path, target_ext)
-    } else if opts.recode_video is .Some(raw_ext) {
-        let target_ext = validate_container_ext(raw_ext, "--recode-video")?
-        final_ext = target_ext.clone()
-        final_output_path = replace_path_ext(base_output_path, target_ext)
-    }
-    if opts.simulate {
-        let est_bytes: u64 = 0
-        let ei: u64 = 0
-        while ei < chosen.formats.len() {
-            let sz = match chosen.formats[ei].filesize {
-                .Some(s) => s,
-                .None => chosen.formats[ei].filesize_approx ?? 0,
-            }
-            est_bytes += sz
-            ei += 1
-        }
-        return DownloadResultData {
-            id: video.id.clone(),
-            title: video.title.clone(),
-            url: video.webpage_url.clone(),
-            format_id: chosen.format_id.clone(),
-            ext: final_ext,
-            path: final_output_path,
-            bytes: est_bytes,
-            simulated: true,
-            skipped: false,
-        }
-    }
-    let before_ctx = app.postproc.HookContext {
-        id: video.id.clone(),
-        title: video.title.clone(),
-        filepath: final_output_path.clone(),
-        ext: final_ext.clone(),
-    }
-    run_hooks_for_timing(app.postproc.HookTiming.BeforeDownload, before_ctx, opts, hook_env, hook_runner)?
-    let downloaded_path = base_output_path.clone()
-    let downloaded_bytes: u64 = 0
-    if chosen.merged && chosen.formats.len() >= 2 {
-        let f_video = match find_youtube_format(ranked, chosen.formats[0].format_id) {
-            .Some(f) => f,
-            .None => fail app.errors.make(.Selection, "selected video format unavailable"),
-        }
-        let f_audio = match find_youtube_format(ranked, chosen.formats[1].format_id) {
-            .Some(f) => f,
-            .None => fail app.errors.make(.Selection, "selected audio format unavailable"),
-        }
-        let v_ext = safe_ext(f_video.ext)
-        let a_ext = safe_ext(f_audio.ext)
-        let v_path = replace_path_ext(base_output_path, "f${sanitize_filename_component(f_video.format_id)}.${v_ext}")
-        let a_path = replace_path_ext(base_output_path, "f${sanitize_filename_component(f_audio.format_id)}.${a_ext}")
-        let v_url = f_video.url ?? ""
-        let a_url = f_audio.url ?? ""
-        let _ = download_single_stream(v_url, v_path, f_video.format_id, opts, net, download)?
-        let _ = download_single_stream(a_url, a_path, f_audio.format_id, opts, net, download)?
-        let merge_bytes = try {
-            run_media_post_op(
-                app.media.MediaOperation.Merge,
-                [v_path.clone(), a_path.clone()],
-                base_output_path,
-                opts,
-                runner,
-                "Merging formats ${f_video.format_id}+${f_audio.format_id}",
-            )?
+    let clients = player_clients()
+    let last_err = Option<app.errors.AppError>.None
+    let client_idx: u64 = 0
+    while client_idx < clients.len() {
+        let player_res: std.Result<(str, std.json.Value), app.errors.AppError> = try {
+            .Ok { value: fetch_youtube_player_for_client(target.id, client_idx, config, net, send)? }
         } catch {
-            e => {
-                remove_part_quiet(v_path)
-                remove_part_quiet(a_path)
-                fail e
+            e => .Err { error: e },
+        }
+        let raw_player = match player_res {
+            .Ok { value: (raw, _root) } => raw,
+            .Err { error: e } => {
+                if e.message.contains("request cancelled") {
+                    fail e
+                }
+                let wrapped = if e.message.starts_with("YouTube player request failed:") {
+                    e
+                } else {
+                    app.errors.make(.Extraction, "YouTube player request failed: ${e.message}")
+                }
+                last_err = Option<app.errors.AppError>.Some(wrapped)
+                client_idx += 1
+                continue
             },
         }
-        remove_part_quiet(v_path)
-        remove_part_quiet(a_path)
-        downloaded_bytes = merge_bytes
-    } else {
-        let single_url = first_yt.url ?? ""
-        downloaded_bytes = download_single_stream(single_url, base_output_path, first_yt.format_id, opts, net, download)?
-    }
-    let after_dl_ctx = app.postproc.HookContext {
-        id: video.id.clone(),
-        title: video.title.clone(),
-        filepath: downloaded_path.clone(),
-        ext: base_ext.clone(),
-    }
-    run_hooks_for_timing(app.postproc.HookTiming.AfterDownload, after_dl_ctx, opts, hook_env, hook_runner)?
-    let final_bytes = downloaded_bytes
-    if opts.extract_audio {
-        let (audio_codec, target_ext_opt) = resolve_audio_format_spec(opts.audio_format)?
-        let same_ext = match target_ext_opt {
-            .Some(te) => te == base_ext,
-            .None => true,
+        let video = try {
+            app.youtube.parse_player_response(raw_player)?
+        } catch {
+            e => {
+                last_err = Option<app.errors.AppError>.Some(app.errors.make(.Extraction, e.message))
+                client_idx += 1
+                continue
+            },
         }
-        if !(audio_codec == .Copy && same_ext) {
-            let dest_path = if same_ext {
-                replace_path_ext(base_output_path, "extracted.${final_ext}")
-            } else {
-                final_output_path.clone()
+        if !is_video_id(video.id) || video.id != target.id {
+            fail app.errors.make(.Extraction, "player response video ID did not match target")
+        }
+        let deciphered_this_client = false
+        let ranked = rank_direct_formats(video.formats)
+        if ranked.is_empty() && has_undeciphered_cipher_format(video.formats) {
+            deciphered_this_client = true
+            let dec_res: std.Result<Vec<app.youtube.YoutubeFormat>, app.errors.AppError> = try {
+                .Ok { value: try_decipher_video_formats(video, config, net, send)? }
+            } catch {
+                e => .Err { error: e },
             }
-            let out_bytes = run_media_post_op(
-                app.media.MediaOperation.ExtractAudio { audio_codec, bitrate_kbps: opts.audio_quality },
-                [downloaded_path.clone()],
-                dest_path,
-                opts,
-                runner,
-                "Extracting audio (${final_ext})",
-            )?
-            remove_part_quiet(downloaded_path)
-            if same_ext {
-                try {
-                    std.sys.Fs.rename(dest_path, final_output_path)?
-                } catch {
-                    std.sys.IoError { .. } => fail app.errors.make(.Postprocess, "failed to finalize extracted audio"),
+            if dec_res is .Ok { value: deciphered } {
+                ranked = rank_direct_formats(deciphered)
+            }
+        }
+        if ranked.is_empty() {
+            if video.hls_manifest_url is .Some(hls_url) {
+                return download_manifest_url_with_tools(
+                    MediaItemMeta { id: video.id.clone(), title: video.title.clone(), url: hls_url },
+                    opts,
+                    net,
+                    hook_env,
+                    send,
+                    runner,
+                    hook_runner,
+                    fetch_batch,
+                )?
+            }
+            if video.dash_manifest_url is .Some(dash_url) {
+                return download_manifest_url_with_tools(
+                    MediaItemMeta { id: video.id.clone(), title: video.title.clone(), url: dash_url },
+                    opts,
+                    net,
+                    hook_env,
+                    send,
+                    runner,
+                    hook_runner,
+                    fetch_batch,
+                )?
+            }
+            last_err = Option<app.errors.AppError>.Some(app.errors.make(.Download, "no direct downloadable format available"))
+            client_idx += 1
+            continue
+        }
+        let generic_formats: Vec<app.formats.Format> = []
+        let gi: u64 = 0
+        while gi < ranked.len() {
+            generic_formats.push(youtube_format_to_generic(ranked[gi]))
+            gi += 1
+        }
+        let sel_res: std.Result<Vec<app.formats.SelectedFormat>, app.errors.AppError> = try {
+            .Ok { value: app.formats.select_formats(selector, generic_formats)? }
+        } catch {
+            e => .Err { error: app.errors.make(.Selection, e.message) },
+        }
+        let chosen_opt: Option<app.formats.SelectedFormat> = match sel_res {
+            .Ok { value: selections } => {
+                if selections.is_empty() { Option<app.formats.SelectedFormat>.None } else { Option<app.formats.SelectedFormat>.Some(selections[0].clone()) }
+            },
+            .Err { error: sel_err } => {
+                // If this client also has undeciphered cipher formats, decipher before giving up.
+                if !deciphered_this_client && has_undeciphered_cipher_format(video.formats) {
+                    deciphered_this_client = true
+                    let dec_res: std.Result<Vec<app.youtube.YoutubeFormat>, app.errors.AppError> = try {
+                        .Ok { value: try_decipher_video_formats(video, config, net, send)? }
+                    } catch {
+                        e => .Err { error: e },
+                    }
+                    if dec_res is .Ok { value: deciphered } {
+                        ranked = rank_direct_formats(deciphered)
+                        let retry_sel = select_format_excluding(selector, ranked, std.Set.new())
+                        if retry_sel.is_some() {
+                            retry_sel
+                        } else {
+                            last_err = Option<app.errors.AppError>.Some(sel_err)
+                            client_idx += 1
+                            continue
+                        }
+                    } else {
+                        last_err = Option<app.errors.AppError>.Some(sel_err)
+                        client_idx += 1
+                        continue
+                    }
+                } else {
+                    last_err = Option<app.errors.AppError>.Some(sel_err)
+                    client_idx += 1
+                    continue
+                }
+            },
+        }
+        let excluded_ids: std.Set<str> = std.Set.new()
+        let prev_single_format_id = Option<str>.None
+        let fallback_count: u64 = 0
+        let chosen_loop = chosen_opt
+        while chosen_loop is .Some(chosen) {
+            let base_ext = match opts.merge_output_format {
+                .Some(ext_override) => {
+                    if chosen.merged {
+                        validate_container_ext(ext_override, "--merge-output-format")?
+                    } else {
+                        safe_ext(chosen.ext)
+                    }
+                },
+                .None => safe_ext(chosen.ext),
+            }
+            let first_yt = match find_youtube_format(ranked, chosen.formats[0].format_id) {
+                .Some(f) => f,
+                .None => fail app.errors.make(.Selection, "selected format unavailable"),
+            }
+            let media_info = media_info_from_video(video, Option<app.youtube.YoutubeFormat>.Some(first_yt.clone()))
+            let mut_info = app.info.MediaInfo {
+                id: media_info.id.clone(),
+                extractor: media_info.extractor.clone(),
+                title: media_info.title.clone(),
+                uploader: media_info.uploader.clone(),
+                upload_date: media_info.upload_date.clone(),
+                duration: media_info.duration,
+                view_count: media_info.view_count,
+                filesize: media_info.filesize,
+                ext: Option<str>.Some(base_ext.clone()),
+                webpage_url: media_info.webpage_url.clone(),
+                playlist_id: media_info.playlist_id.clone(),
+                playlist_title: media_info.playlist_title.clone(),
+                playlist_index: media_info.playlist_index,
+                playlist_count: media_info.playlist_count,
+            }
+            let base_output_path = match opts.output {
+                .Some(raw_out) => resolve_output_path_for_video(raw_out, mut_info)?,
+                .None => safe_output_path("${sanitize_filename_component(video.title)} [${video.id}].${base_ext}")?,
+            }
+            let final_ext = base_ext.clone()
+            let final_output_path = base_output_path.clone()
+            if opts.extract_audio {
+                let (_acodec, target_ext_opt) = resolve_audio_format_spec(opts.audio_format)?
+                if target_ext_opt is .Some(target_ext) {
+                    final_ext = target_ext.clone()
+                    final_output_path = replace_path_ext(base_output_path, target_ext)
+                }
+            } else if opts.remux_video is .Some(raw_ext) {
+                let target_ext = validate_container_ext(raw_ext, "--remux-video")?
+                final_ext = target_ext.clone()
+                final_output_path = replace_path_ext(base_output_path, target_ext)
+            } else if opts.recode_video is .Some(raw_ext) {
+                let target_ext = validate_container_ext(raw_ext, "--recode-video")?
+                final_ext = target_ext.clone()
+                final_output_path = replace_path_ext(base_output_path, target_ext)
+            }
+            if opts.simulate {
+                let est_bytes: u64 = 0
+                let ei: u64 = 0
+                while ei < chosen.formats.len() {
+                    let sz = match chosen.formats[ei].filesize {
+                        .Some(s) => s,
+                        .None => chosen.formats[ei].filesize_approx ?? 0,
+                    }
+                    est_bytes += sz
+                    ei += 1
+                }
+                return DownloadResultData {
+                    id: video.id.clone(),
+                    title: video.title.clone(),
+                    url: video.webpage_url.clone(),
+                    format_id: chosen.format_id.clone(),
+                    ext: final_ext,
+                    path: final_output_path,
+                    bytes: est_bytes,
+                    simulated: true,
+                    skipped: false,
                 }
             }
-            final_bytes = out_bytes
-        }
-    } else if opts.remux_video is .Some(_) && final_ext != base_ext {
-        let out_bytes = run_media_post_op(
-            app.media.MediaOperation.Remux,
-            [downloaded_path.clone()],
-            final_output_path,
-            opts,
-            runner,
-            "Remuxing to ${final_ext}",
-        )?
-        remove_part_quiet(downloaded_path)
-        final_bytes = out_bytes
-    } else if opts.recode_video is .Some(_) {
-        let dest_path = if final_ext == base_ext {
-            replace_path_ext(base_output_path, "recoded.${final_ext}")
-        } else {
-            final_output_path.clone()
-        }
-        let out_bytes = run_media_post_op(
-            app.media.MediaOperation.Recode { video_codec: app.media.VideoCodec.H264, audio_codec: app.media.AudioCodec.Aac },
-            [downloaded_path.clone()],
-            dest_path,
-            opts,
-            runner,
-            "Recoding to ${final_ext}",
-        )?
-        remove_part_quiet(downloaded_path)
-        if final_ext == base_ext {
-            try {
-                std.sys.Fs.rename(dest_path, final_output_path)?
-            } catch {
-                std.sys.IoError { .. } => fail app.errors.make(.Postprocess, "failed to finalize recoded video"),
+            let before_ctx = app.postproc.HookContext {
+                id: video.id.clone(),
+                title: video.title.clone(),
+                filepath: final_output_path.clone(),
+                ext: final_ext.clone(),
+            }
+            run_hooks_for_timing(app.postproc.HookTiming.BeforeDownload, before_ctx, opts, hook_env, hook_runner)?
+            let downloaded_path = base_output_path.clone()
+            let pair_v_failed = false
+            let pair_a_failed = false
+            let dl_res: std.Result<u64, app.errors.AppError> = if chosen.merged && chosen.formats.len() >= 2 {
+                let f_video = match find_youtube_format(ranked, chosen.formats[0].format_id) {
+                    .Some(f) => f,
+                    .None => fail app.errors.make(.Selection, "selected video format unavailable"),
+                }
+                let f_audio = match find_youtube_format(ranked, chosen.formats[1].format_id) {
+                    .Some(f) => f,
+                    .None => fail app.errors.make(.Selection, "selected audio format unavailable"),
+                }
+                let v_ext = safe_ext(f_video.ext)
+                let a_ext = safe_ext(f_audio.ext)
+                let v_path = replace_path_ext(base_output_path, "f${sanitize_filename_component(f_video.format_id)}.${v_ext}")
+                let a_path = replace_path_ext(base_output_path, "f${sanitize_filename_component(f_audio.format_id)}.${a_ext}")
+                let v_url = f_video.url ?? ""
+                let a_url = f_audio.url ?? ""
+                let pair_res: std.Result<(u64, u64), PairDownloadError> = try {
+                    .Ok {
+                        value: download_video_audio_pair(
+                            StreamPairSpec {
+                                v_url,
+                                v_path: v_path.clone(),
+                                v_label: f_video.format_id.clone(),
+                                a_url,
+                                a_path: a_path.clone(),
+                                a_label: f_audio.format_id.clone(),
+                            },
+                            opts,
+                            net,
+                            download,
+                            use_parallel_pair,
+                            download_pair,
+                        )?,
+                    }
+                } catch {
+                    e => .Err { error: e },
+                }
+                match pair_res {
+                    .Ok { .. } => {
+                        let merge_res: std.Result<u64, app.errors.AppError> = try {
+                            .Ok {
+                                value: run_media_post_op(
+                                    app.media.MediaOperation.Merge,
+                                    [v_path.clone(), a_path.clone()],
+                                    base_output_path,
+                                    opts,
+                                    runner,
+                                    "Merging formats ${f_video.format_id}+${f_audio.format_id}",
+                                )?,
+                            }
+                        } catch {
+                            e => {
+                                remove_part_quiet(v_path)
+                                remove_part_quiet(a_path)
+                                fail e
+                            },
+                        }
+                        remove_part_quiet(v_path)
+                        remove_part_quiet(a_path)
+                        merge_res
+                    },
+                    .Err { error: pe } => {
+                        pair_v_failed = pe.video_failed
+                        pair_a_failed = pe.audio_failed
+                        .Err { error: pe.error }
+                    },
+                }
+            } else {
+                if prev_single_format_id is .Some(prev_id) {
+                    if prev_id != first_yt.format_id {
+                        remove_part_quiet("${base_output_path}.part")
+                    }
+                }
+                let single_url = first_yt.url ?? ""
+                try {
+                    .Ok { value: download_single_stream(single_url, base_output_path, first_yt.format_id, opts, net, download)? }
+                } catch {
+                    e => .Err { error: e },
+                }
+            }
+            let downloaded_bytes = match dl_res {
+                .Ok { value: b } => b,
+                .Err { error: err } => {
+                    if !is_fallback_eligible_error(err.message) {
+                        fail err
+                    }
+                    last_err = Option<app.errors.AppError>.Some(err.clone())
+                    if !chosen.merged {
+                        prev_single_format_id = Option<str>.Some(first_yt.format_id.clone())
+                        excluded_ids.insert(first_yt.format_id.clone())
+                    } else if pair_v_failed && !pair_a_failed {
+                        excluded_ids.insert(chosen.formats[0].format_id.clone())
+                    } else if pair_a_failed && !pair_v_failed && chosen.formats.len() >= 2 {
+                        excluded_ids.insert(chosen.formats[1].format_id.clone())
+                    } else {
+                        let ci: u64 = 0
+                        while ci < chosen.formats.len() {
+                            excluded_ids.insert(chosen.formats[ci].format_id.clone())
+                            ci += 1
+                        }
+                    }
+                    if fallback_count >= MAX_FORMAT_FALLBACKS {
+                        break
+                    }
+                    if !deciphered_this_client && has_undeciphered_cipher_format(video.formats) {
+                        deciphered_this_client = true
+                        let dec_res: std.Result<Vec<app.youtube.YoutubeFormat>, app.errors.AppError> = try {
+                            .Ok { value: try_decipher_video_formats(video, config, net, send)? }
+                        } catch {
+                            e => .Err { error: e },
+                        }
+                        if dec_res is .Ok { value: deciphered } {
+                            ranked = rank_direct_formats(deciphered)
+                        }
+                    }
+                    let next_choice = select_format_excluding(selector, ranked, excluded_ids)
+                    if next_choice.is_none() {
+                        break
+                    }
+                    emit_dl_progress(opts, "[download] Format ${sanitize_terminal_text(chosen.format_id)} failed (${app.errors.redact(err.message)}); trying fallback format")
+                    fallback_count += 1
+                    chosen_loop = next_choice
+                    continue
+                },
+            }
+            let after_dl_ctx = app.postproc.HookContext {
+                id: video.id.clone(),
+                title: video.title.clone(),
+                filepath: downloaded_path.clone(),
+                ext: base_ext.clone(),
+            }
+            run_hooks_for_timing(app.postproc.HookTiming.AfterDownload, after_dl_ctx, opts, hook_env, hook_runner)?
+            let final_bytes = downloaded_bytes
+            let same_path = std.path.normalize(final_output_path) == std.path.normalize(downloaded_path)
+            if opts.extract_audio {
+                let (audio_codec, target_ext_opt) = resolve_audio_format_spec(opts.audio_format)?
+                let same_ext = match target_ext_opt {
+                    .Some(te) => te == base_ext,
+                    .None => true,
+                }
+                if audio_codec == .Copy && same_ext && !same_path {
+                    try {
+                        std.sys.Fs.rename(downloaded_path, final_output_path)?
+                    } catch {
+                        std.sys.IoError { .. } => fail app.errors.make(.Postprocess, "failed to move extracted audio to final path"),
+                    }
+                } else if !(audio_codec == .Copy && same_ext) {
+                    let needs_stage = same_ext || same_path
+                    let dest_path = if needs_stage {
+                        stage_temp_path(base_output_path, "extracted", final_ext)
+                    } else {
+                        final_output_path.clone()
+                    }
+                    let out_bytes = try {
+                        run_media_post_op(
+                            app.media.MediaOperation.ExtractAudio { audio_codec, bitrate_kbps: opts.audio_quality },
+                            [downloaded_path.clone()],
+                            dest_path,
+                            opts,
+                            runner,
+                            "Extracting audio (${final_ext})",
+                        )?
+                    } catch {
+                        e => {
+                            if needs_stage {
+                                remove_part_quiet(dest_path)
+                            }
+                            fail e
+                        },
+                    }
+                    if needs_stage {
+                        try {
+                            std.sys.Fs.rename(dest_path, final_output_path)?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                remove_part_quiet(dest_path)
+                                fail app.errors.make(.Postprocess, "failed to finalize extracted audio")
+                            },
+                        }
+                    }
+                    if !same_path {
+                        remove_part_quiet(downloaded_path)
+                    }
+                    final_bytes = out_bytes
+                }
+            } else if opts.remux_video is .Some(_) && final_ext != base_ext {
+                let dest_path = if same_path {
+                    stage_temp_path(base_output_path, "remuxed", final_ext)
+                } else {
+                    final_output_path.clone()
+                }
+                let out_bytes = try {
+                    run_media_post_op(
+                        app.media.MediaOperation.Remux,
+                        [downloaded_path.clone()],
+                        dest_path,
+                        opts,
+                        runner,
+                        "Remuxing to ${final_ext}",
+                    )?
+                } catch {
+                    e => {
+                        if same_path {
+                            remove_part_quiet(dest_path)
+                        }
+                        fail e
+                    },
+                }
+                if same_path {
+                    try {
+                        std.sys.Fs.rename(dest_path, final_output_path)?
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            remove_part_quiet(dest_path)
+                            fail app.errors.make(.Postprocess, "failed to finalize remuxed video")
+                        },
+                    }
+                } else {
+                    remove_part_quiet(downloaded_path)
+                }
+                final_bytes = out_bytes
+            } else if opts.remux_video is .Some(_) && !same_path {
+                try {
+                    std.sys.Fs.rename(downloaded_path, final_output_path)?
+                } catch {
+                    std.sys.IoError { .. } => fail app.errors.make(.Postprocess, "failed to move remuxed video to final path"),
+                }
+            } else if opts.recode_video is .Some(_) {
+                let needs_stage = final_ext == base_ext || same_path
+                let dest_path = if needs_stage {
+                    stage_temp_path(base_output_path, "recoded", final_ext)
+                } else {
+                    final_output_path.clone()
+                }
+                let out_bytes = try {
+                    run_media_post_op(
+                        app.media.MediaOperation.Recode { video_codec: app.media.VideoCodec.H264, audio_codec: app.media.AudioCodec.Aac },
+                        [downloaded_path.clone()],
+                        dest_path,
+                        opts,
+                        runner,
+                        "Recoding to ${final_ext}",
+                    )?
+                } catch {
+                    e => {
+                        if needs_stage {
+                            remove_part_quiet(dest_path)
+                        }
+                        fail e
+                    },
+                }
+                if needs_stage {
+                    try {
+                        std.sys.Fs.rename(dest_path, final_output_path)?
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            remove_part_quiet(dest_path)
+                            fail app.errors.make(.Postprocess, "failed to finalize recoded video")
+                        },
+                    }
+                }
+                if !same_path {
+                    remove_part_quiet(downloaded_path)
+                }
+                final_bytes = out_bytes
+            }
+            let (out_final_path, out_final_bytes) = run_phase4_post(
+                video,
+                mut_info,
+                final_output_path,
+                final_ext,
+                final_bytes,
+                opts,
+                net,
+                send,
+                download,
+                runner,
+            )?
+            let sb_bytes = run_sponsorblock_post(
+                video.id,
+                out_final_path,
+                final_ext,
+                out_final_bytes,
+                opts,
+                net,
+                send,
+                runner,
+            )?
+            if opts.download_archive is .Some(archive_path) {
+                try {
+                    let _ = app.info.record_archive(archive_path, mut_info)?
+                } catch {
+                    e => fail app.errors.make(.Download, app.errors.redact(e.message)),
+                }
+            }
+            let after_ctx = app.postproc.HookContext {
+                id: video.id.clone(),
+                title: video.title.clone(),
+                filepath: out_final_path.clone(),
+                ext: final_ext.clone(),
+            }
+            run_hooks_for_timing(app.postproc.HookTiming.AfterMove, after_ctx, opts, hook_env, hook_runner)?
+            run_hooks_for_timing(app.postproc.HookTiming.AfterVideo, after_ctx, opts, hook_env, hook_runner)?
+            return DownloadResultData {
+                id: video.id.clone(),
+                title: video.title.clone(),
+                url: video.webpage_url.clone(),
+                format_id: chosen.format_id.clone(),
+                ext: final_ext,
+                path: out_final_path,
+                bytes: sb_bytes,
+                simulated: false,
+                skipped: false,
             }
         }
-        final_bytes = out_bytes
-    }
-    let (out_final_path, out_final_bytes) = run_phase4_post(
-        video,
-        mut_info,
-        final_output_path,
-        final_ext,
-        final_bytes,
-        opts,
-        net,
-        send,
-        download,
-        runner,
-    )?
-    let sb_bytes = run_sponsorblock_post(
-        video.id,
-        out_final_path,
-        final_ext,
-        out_final_bytes,
-        opts,
-        net,
-        send,
-        runner,
-    )?
-    if opts.download_archive is .Some(archive_path) {
-        try {
-            let _ = app.info.record_archive(archive_path, mut_info)?
-        } catch {
-            e => fail app.errors.make(.Download, app.errors.redact(e.message)),
+        client_idx += 1
+        if client_idx < clients.len() {
+            emit_dl_progress(opts, "[download] Switching to fallback player client ${clients[client_idx].name}")
         }
     }
-    let after_ctx = app.postproc.HookContext {
-        id: video.id.clone(),
-        title: video.title.clone(),
-        filepath: out_final_path.clone(),
-        ext: final_ext.clone(),
-    }
-    run_hooks_for_timing(app.postproc.HookTiming.AfterMove, after_ctx, opts, hook_env, hook_runner)?
-    run_hooks_for_timing(app.postproc.HookTiming.AfterVideo, after_ctx, opts, hook_env, hook_runner)?
-    DownloadResultData {
-        id: video.id.clone(),
-        title: video.title.clone(),
-        url: video.webpage_url.clone(),
-        format_id: chosen.format_id.clone(),
-        ext: final_ext,
-        path: out_final_path,
-        bytes: sb_bytes,
-        simulated: false,
-        skipped: false,
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail app.errors.make(.Download, "no direct downloadable format available"),
     }
 }
 
@@ -3963,6 +5664,35 @@ pub fn format_playlist_json(move data: PlaylistFlatData) -> str {
     let envelope = app.output.ResultEnvelope {
         schema_version: app.output.SCHEMA_VERSION,
         ok: true,
+        command: "playlist",
+        empty: is_empty,
+        data,
+    }
+    "${std.json.encode(envelope)}\n"
+}
+
+@derive(std.Json)
+pub struct PlaylistBatchItem {
+    pub target: str
+    pub ok: bool
+    pub error: Option<str>
+    pub data: Option<PlaylistFlatData>
+}
+
+@derive(std.Json)
+pub struct PlaylistBatchData {
+    pub count: u64
+    pub succeeded: u64
+    pub failed: u64
+    pub results: Vec<PlaylistBatchItem>
+}
+
+pub fn format_playlist_batch_json(move data: PlaylistBatchData) -> str {
+    let is_empty = data.results.is_empty()
+    let all_ok = data.failed == 0
+    let envelope = app.output.ResultEnvelope {
+        schema_version: app.output.SCHEMA_VERSION,
+        ok: all_ok,
         command: "playlist",
         empty: is_empty,
         data,
@@ -5299,27 +7029,49 @@ priv fn run_direct_post_ops(
             .Some(te) => te == base_ext,
             .None => true,
         }
-        if !(audio_codec == .Copy && same_ext) {
-            let dest_path = if same_ext {
-                replace_path_ext(base_output_path, "extracted.${final_ext}")
+        let same_path = std.path.normalize(final_output_path) == std.path.normalize(base_output_path)
+        if audio_codec == .Copy && same_ext && !same_path {
+            try {
+                std.sys.Fs.rename(base_output_path, final_output_path)?
+            } catch {
+                std.sys.IoError { .. } => fail app.errors.make(.Postprocess, "failed to move extracted audio to final path"),
+            }
+        } else if !(audio_codec == .Copy && same_ext) {
+            let needs_stage = same_ext || same_path
+            let dest_path = if needs_stage {
+                stage_temp_path(base_output_path, "extracted", final_ext)
             } else {
                 final_output_path.clone()
             }
-            let out_bytes = run_media_post_op(
-                app.media.MediaOperation.ExtractAudio { audio_codec, bitrate_kbps: opts.audio_quality },
-                [base_output_path.clone()],
-                dest_path,
-                opts,
-                runner,
-                "Extracting audio (${final_ext})",
-            )?
-            remove_part_quiet(base_output_path)
-            if same_ext {
+            let out_bytes = try {
+                run_media_post_op(
+                    app.media.MediaOperation.ExtractAudio { audio_codec, bitrate_kbps: opts.audio_quality },
+                    [base_output_path.clone()],
+                    dest_path,
+                    opts,
+                    runner,
+                    "Extracting audio (${final_ext})",
+                )?
+            } catch {
+                e => {
+                    if needs_stage {
+                        remove_part_quiet(dest_path)
+                    }
+                    fail e
+                },
+            }
+            if needs_stage {
                 try {
                     std.sys.Fs.rename(dest_path, final_output_path)?
                 } catch {
-                    std.sys.IoError { .. } => fail app.errors.make(.Postprocess, "failed to finalize extracted audio"),
+                    std.sys.IoError { .. } => {
+                        remove_part_quiet(dest_path)
+                        fail app.errors.make(.Postprocess, "failed to finalize extracted audio")
+                    },
                 }
+            }
+            if !same_path {
+                remove_part_quiet(base_output_path)
             }
             final_bytes = out_bytes
         }
@@ -5327,42 +7079,90 @@ priv fn run_direct_post_ops(
         let target_ext = validate_container_ext(raw_ext, "--remux-video")?
         final_ext = target_ext.clone()
         final_output_path = replace_path_ext(base_output_path, target_ext)
+        let same_path = std.path.normalize(final_output_path) == std.path.normalize(base_output_path)
         if final_ext != base_ext {
-            let out_bytes = run_media_post_op(
-                app.media.MediaOperation.Remux,
-                [base_output_path.clone()],
-                final_output_path,
-                opts,
-                runner,
-                "Remuxing to ${final_ext}",
-            )?
-            remove_part_quiet(base_output_path)
+            let dest_path = if same_path {
+                stage_temp_path(base_output_path, "remuxed", final_ext)
+            } else {
+                final_output_path.clone()
+            }
+            let out_bytes = try {
+                run_media_post_op(
+                    app.media.MediaOperation.Remux,
+                    [base_output_path.clone()],
+                    dest_path,
+                    opts,
+                    runner,
+                    "Remuxing to ${final_ext}",
+                )?
+            } catch {
+                e => {
+                    if same_path {
+                        remove_part_quiet(dest_path)
+                    }
+                    fail e
+                },
+            }
+            if same_path {
+                try {
+                    std.sys.Fs.rename(dest_path, final_output_path)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        remove_part_quiet(dest_path)
+                        fail app.errors.make(.Postprocess, "failed to finalize remuxed video")
+                    },
+                }
+            } else {
+                remove_part_quiet(base_output_path)
+            }
             final_bytes = out_bytes
+        } else if !same_path {
+            try {
+                std.sys.Fs.rename(base_output_path, final_output_path)?
+            } catch {
+                std.sys.IoError { .. } => fail app.errors.make(.Postprocess, "failed to move remuxed video to final path"),
+            }
         }
     } else if opts.recode_video is .Some(raw_ext) {
         let target_ext = validate_container_ext(raw_ext, "--recode-video")?
         final_ext = target_ext.clone()
         final_output_path = replace_path_ext(base_output_path, target_ext)
-        let dest_path = if final_ext == base_ext {
-            replace_path_ext(base_output_path, "recoded.${final_ext}")
+        let same_path = std.path.normalize(final_output_path) == std.path.normalize(base_output_path)
+        let needs_stage = final_ext == base_ext || same_path
+        let dest_path = if needs_stage {
+            stage_temp_path(base_output_path, "recoded", final_ext)
         } else {
             final_output_path.clone()
         }
-        let out_bytes = run_media_post_op(
-            app.media.MediaOperation.Recode { video_codec: app.media.VideoCodec.H264, audio_codec: app.media.AudioCodec.Aac },
-            [base_output_path.clone()],
-            dest_path,
-            opts,
-            runner,
-            "Recoding to ${final_ext}",
-        )?
-        remove_part_quiet(base_output_path)
-        if final_ext == base_ext {
+        let out_bytes = try {
+            run_media_post_op(
+                app.media.MediaOperation.Recode { video_codec: app.media.VideoCodec.H264, audio_codec: app.media.AudioCodec.Aac },
+                [base_output_path.clone()],
+                dest_path,
+                opts,
+                runner,
+                "Recoding to ${final_ext}",
+            )?
+        } catch {
+            e => {
+                if needs_stage {
+                    remove_part_quiet(dest_path)
+                }
+                fail e
+            },
+        }
+        if needs_stage {
             try {
                 std.sys.Fs.rename(dest_path, final_output_path)?
             } catch {
-                std.sys.IoError { .. } => fail app.errors.make(.Postprocess, "failed to finalize recoded video"),
+                std.sys.IoError { .. } => {
+                    remove_part_quiet(dest_path)
+                    fail app.errors.make(.Postprocess, "failed to finalize recoded video")
+                },
             }
+        }
+        if !same_path {
+            remove_part_quiet(base_output_path)
         }
         final_bytes = out_bytes
     }

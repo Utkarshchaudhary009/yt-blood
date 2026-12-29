@@ -1534,3 +1534,543 @@ test "Phase 6 HLS AES-128, JS decipher, SponsorBlock mark/remove, secret-safe ho
         assert hs_env.data.bytes == 0
     }
 }
+
+priv fn fake_p7_opus_vs_aac_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Opus Pref Demo","lengthSeconds":"10"},"streamingData":{"adaptiveFormats":[{"itag":140,"url":"https://rr1---sn-a.googlevideo.com/videoplayback?itag=140","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":130000,"contentLength":"20"},{"itag":251,"url":"https://rr1---sn-a.googlevideo.com/videoplayback?itag=251","mimeType":"audio/webm; codecs=\"opus\"","bitrate":120000,"contentLength":"18"},{"itag":250,"url":"https://rr1---sn-a.googlevideo.com/videoplayback?itag=250","mimeType":"audio/webm; codecs=\"opus\"","bitrate":70000,"contentLength":"12"},{"itag":136,"url":"https://rr1---sn-a.googlevideo.com/videoplayback?itag=136","mimeType":"video/mp4; codecs=\"avc1.4d401f\"","width":1280,"height":720,"fps":30,"bitrate":1000000,"contentLength":"40"},{"itag":247,"url":"https://rr1---sn-a.googlevideo.com/videoplayback?itag=247","mimeType":"video/webm; codecs=\"vp9\"","width":1280,"height":720,"fps":30,"bitrate":800000,"contentLength":"32"}]}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_p7_fallback_403_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Fallback Demo","lengthSeconds":"10"},"streamingData":{"adaptiveFormats":[{"itag":251,"url":"https://rr1---sn-a.googlevideo.com/videoplayback?itag=251&fail403=1","mimeType":"audio/webm; codecs=\"opus\"","bitrate":120000,"contentLength":"18"},{"itag":140,"url":"https://rr1---sn-a.googlevideo.com/videoplayback?itag=140&ok=1","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000,"contentLength":"18"}]}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_p7_client_fallback_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        let body = req.body ?? ""
+        if body.contains("\"ANDROID_VR\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Client VR","lengthSeconds":"10"},"streamingData":{"formats":[{"itag":18,"url":"https://rr1---sn-a.googlevideo.com/videoplayback?client=vr&fail403=1","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640,"height":360,"bitrate":500000,"contentLength":"12"}]}}"#,
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Client Android","lengthSeconds":"10"},"streamingData":{"formats":[{"itag":18,"url":"https://rr1---sn-a.googlevideo.com/videoplayback?client=android&ok=1","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640,"height":360,"bitrate":500000,"contentLength":"12"}]}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_p7_download_403_and_retry(req: app.live.FileDownloadRequest) -> app.live.FileDownloadOutcome needs { std.sys.Fs } {
+    if req.url.contains("fail403=1") {
+        let junk: Vec<u8> = [99, 99, 99, 99]
+        try {
+            std.sys.Fs.write(req.part_path, junk)?
+        } catch {
+            std.sys.IoError { .. } => return app.live.FileDownloadOutcome.Network { message: "junk write failed" },
+        }
+        return app.live.FileDownloadOutcome.Network { message: "media download returned HTTP 403" }
+    }
+    if req.url.contains("retry_resume=1") {
+        if req.resume_offset == 0 {
+            let chunk1: Vec<u8> = [1, 2, 3, 4]
+            try {
+                std.sys.Fs.write(req.part_path, chunk1)?
+            } catch {
+                std.sys.IoError { .. } => return app.live.FileDownloadOutcome.Network { message: "write failed" },
+            }
+            return app.live.FileDownloadOutcome.Timeout
+        }
+        if req.resume_offset == 4 {
+            let combined: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+            try {
+                std.sys.Fs.write(req.part_path, combined)?
+            } catch {
+                std.sys.IoError { .. } => return app.live.FileDownloadOutcome.Network { message: "write failed" },
+            }
+            return app.live.FileDownloadOutcome.Ok { status: 206, bytes: 8 }
+        }
+        return app.live.FileDownloadOutcome.Network { message: "unexpected resume offset ${req.resume_offset}" }
+    }
+    let payload: Vec<u8> = [10, 11, 12, 13, 14, 15, 16, 17]
+    try {
+        std.sys.Fs.write(req.part_path, payload)?
+    } catch {
+        std.sys.IoError { .. } => return app.live.FileDownloadOutcome.Network { message: "write failed" },
+    }
+    app.live.FileDownloadOutcome.Ok { status: 200, bytes: payload.len() }
+}
+
+priv fn fake_p7_retry_resume_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Retry Resume Demo","lengthSeconds":"10"},"streamingData":{"formats":[{"itag":18,"url":"https://rr1---sn-a.googlevideo.com/videoplayback?retry_resume=1","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640,"height":360,"bitrate":500000,"contentLength":"8"}]}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_p7_pair_ok(
+    v_req: app.live.FileDownloadRequest,
+    a_req: app.live.FileDownloadRequest,
+) -> (app.live.FileDownloadOutcome, app.live.FileDownloadOutcome) needs { std.sys.Fs } {
+    assert v_req.part_path != a_req.part_path
+    assert v_req.speed_limit_bytes > 0
+    assert v_req.speed_time_secs > 0
+    assert a_req.speed_limit_bytes > 0
+    assert a_req.speed_time_secs > 0
+    let vdata: Vec<u8> = [1, 2, 3, 4, 5, 6]
+    let adata: Vec<u8> = [7, 8, 9, 10]
+    try {
+        std.sys.Fs.write(v_req.part_path, vdata)?
+        std.sys.Fs.write(a_req.part_path, adata)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return (
+                app.live.FileDownloadOutcome.Network { message: "v write failed" },
+                app.live.FileDownloadOutcome.Network { message: "a write failed" },
+            )
+        },
+    }
+    (
+        app.live.FileDownloadOutcome.Ok { status: 200, bytes: vdata.len() },
+        app.live.FileDownloadOutcome.Ok { status: 200, bytes: adata.len() },
+    )
+}
+
+priv fn fake_p7_pair_audio_timeout(
+    v_req: app.live.FileDownloadRequest,
+    a_req: app.live.FileDownloadRequest,
+) -> (app.live.FileDownloadOutcome, app.live.FileDownloadOutcome) needs { std.sys.Fs } {
+    let vdata: Vec<u8> = [1, 2, 3, 4, 5, 6]
+    let apart: Vec<u8> = [1, 2, 3, 4]
+    try {
+        std.sys.Fs.write(v_req.part_path, vdata)?
+        std.sys.Fs.write(a_req.part_path, apart)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return (
+                app.live.FileDownloadOutcome.Network { message: "v write failed" },
+                app.live.FileDownloadOutcome.Network { message: "a write failed" },
+            )
+        },
+    }
+    (
+        app.live.FileDownloadOutcome.Ok { status: 200, bytes: vdata.len() },
+        app.live.FileDownloadOutcome.Timeout,
+    )
+}
+
+priv fn fake_p7_pair_single_must_not_run(_req: app.live.FileDownloadRequest) -> app.live.FileDownloadOutcome {
+    app.live.FileDownloadOutcome.Network { message: "sequential download must not be called when pair succeeds" }
+}
+
+priv fn fake_p7_only_audio_retry_download(req: app.live.FileDownloadRequest) -> app.live.FileDownloadOutcome needs { std.sys.Fs } {
+    assert req.url.contains("itag=251")
+    assert req.resume_offset == 4
+    let full: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    try {
+        std.sys.Fs.write(req.part_path, full)?
+    } catch {
+        std.sys.IoError { .. } => return app.live.FileDownloadOutcome.Network { message: "write failed" },
+    }
+    app.live.FileDownloadOutcome.Ok { status: 206, bytes: 8 }
+}
+
+priv fn fake_p7_flat_playlist_batch(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/browse") {
+        let body = req.body ?? ""
+        if body.contains("PLbatchOne00001") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"metadata":{"playlistMetadataRenderer":{"title":"Batch One","androidAppindexingLink":"android-app://com.google.android.youtube/http/www.youtube.com/playlist?list=PLbatchOne00001"}},"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"selected":true,"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"playlistVideoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"First Video"}]},"lengthText":{"simpleText":"3:32"}}}]}}]}}}}]}}}"#,
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"metadata":{"playlistMetadataRenderer":{"title":"Batch Two","androidAppindexingLink":"android-app://com.google.android.youtube/http/www.youtube.com/playlist?list=PLbatchTwo00002"}},"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"selected":true,"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"playlistVideoRenderer":{"videoId":"jNQXAC9IVRw","title":{"runs":[{"text":"Second Video"}]},"lengthText":{"simpleText":"0:19"}}}]}}]}}}}]}}}"#,
+        }
+    }
+    if req.url.contains("/youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"M7lc1UVf-VE","title":"Single Video","author":"Dev","lengthSeconds":"60"},"streamingData":{"formats":[{"itag":18,"url":"https://example.invalid/18.mp4","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640,"height":360,"bitrate":500000,"contentLength":"12"}]}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+test "Phase 7 chunking, Content-Range, stall args, and parallel pair arg construction" {
+    assert app.live.is_googlevideo_url("https://rr1---sn-abc.googlevideo.com/videoplayback?id=1")
+    assert app.live.is_googlevideo_url("HTTPS://RR2---SN-XYZ.GOOGLEVIDEO.COM:443/videoplayback")
+    assert !app.live.is_googlevideo_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert !app.live.is_googlevideo_url("https://evilgooglevideo.com/file.mp4")
+    assert !app.live.is_googlevideo_url("https://evil.com?@googlevideo.com/file.mp4")
+    assert !app.live.is_googlevideo_url("https://evil.com#@googlevideo.com/file.mp4")
+    assert app.live.is_googlevideo_url("https://googlevideo.com?a=1")
+    assert !app.live.is_googlevideo_url("ftp://rr1.googlevideo.com/file.mp4")
+    assert app.live.is_retryable_download_error("curl download failed with exit code 7")
+    assert !app.live.is_retryable_download_error("curl download failed with exit code 77")
+    assert !app.live.is_fallback_eligible_error("curl download failed with exit code 77")
+    assert app.live.is_fallback_eligible_error("curl download failed with exit code 7")
+
+    assert app.live.effective_http_chunk_size("https://rr1.googlevideo.com/videoplayback", Option<u64>.None) == Option<u64>.Some(app.live.DEFAULT_GOOGLEVIDEO_CHUNK_SIZE)
+    assert app.live.effective_http_chunk_size("https://rr1.googlevideo.com/videoplayback", Option<u64>.Some(1024)) == Option<u64>.Some(1024)
+    assert app.live.effective_http_chunk_size("https://example.invalid/a.mp4", Option<u64>.None) == Option<u64>.None
+    assert app.live.effective_http_chunk_size("https://example.invalid/a.mp4", Option<u64>.Some(2048)) == Option<u64>.Some(2048)
+
+    let hdr_redirect = std.bytes.of_str("HTTP/1.1 302 Found\r\nContent-Range: bytes 0-9/10\r\n\r\nHTTP/2 206\r\ncontent-range: bytes 100-199/500\r\n\r\n")
+    let cr = app.live.parse_content_range_header(hdr_redirect)
+    assert cr.is_some()
+    if cr is .Some(info) {
+        assert info.start == 100
+        assert info.end == 199
+        assert info.total == Option<u64>.Some(500)
+    }
+    assert app.live.parse_content_range_total(std.bytes.of_str("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */42\r\n\r\n")) == Option<u64>.Some(42)
+    assert app.live.parse_content_range_header(std.bytes.of_str("HTTP/1.1 206\r\nContent-Range: bytes 50-10/100\r\n\r\n")).is_none()
+
+    let req = app.live.FileDownloadRequest {
+        url: "https://rr1.googlevideo.com/videoplayback?itag=251",
+        part_path: "out.part",
+        timeout_ms: 120000,
+        max_redirects: 5,
+        max_bytes: 100000,
+        resume_offset: 50,
+    }
+    let chunk_args = app.live.build_curl_download_args(req, Option<(u64, u64)>.Some((50, 99)), "out.chunk", Option<str>.Some("out.hdr"))?
+    assert chunk_args.contains("--speed-limit")
+    assert chunk_args.contains("--speed-time")
+    assert chunk_args.contains("--connect-timeout")
+    assert chunk_args.contains("30")
+    assert chunk_args.contains("Range: bytes=50-99")
+    assert chunk_args.contains("--dump-header")
+    assert !chunk_args.contains("--continue-at")
+
+    let resume_args = app.live.build_curl_download_args(req, Option<(u64, u64)>.None, "out.part", Option<str>.None)?
+    assert resume_args.contains("--continue-at")
+    assert resume_args.contains("50")
+
+    let pair_args = app.live.build_curl_parallel_pair_args(
+        req,
+        app.live.FileDownloadRequest {
+            url: "https://rr1.googlevideo.com/videoplayback?itag=136",
+            part_path: "v.part",
+            timeout_ms: 120000,
+            max_redirects: 5,
+            max_bytes: 100000,
+            resume_offset: 0,
+        },
+        Option<(u64, u64)>.Some((0, 99)),
+        Option<(u64, u64)>.Some((0, 199)),
+        app.live.ParallelPairPaths {
+            v_out: "v.chunk",
+            a_out: "a.chunk",
+            v_hdr: "v.hdr",
+            a_hdr: "a.hdr",
+        },
+    )?
+    assert pair_args.contains("--parallel")
+    assert pair_args.contains("--parallel-immediate")
+    assert pair_args.contains("--parallel-max")
+    assert pair_args.contains("--next")
+    // Verify per-operation --location and --globoff appear on BOTH sides of --next.
+    let loc_count: u64 = 0
+    let glob_count: u64 = 0
+    let ai: u64 = 0
+    while ai < pair_args.len() {
+        if pair_args[ai] == "--location" {
+            loc_count += 1
+        }
+        if pair_args[ai] == "--globoff" {
+            glob_count += 1
+        }
+        ai += 1
+    }
+    assert loc_count == 2
+    assert glob_count == 2
+    assert pair_args.contains("v.chunk")
+    assert pair_args.contains("a.chunk")
+    assert pair_args.contains("v.hdr")
+    assert pair_args.contains("a.hdr")
+    assert pair_args.contains("Range: bytes=0-99")
+    assert pair_args.contains("Range: bytes=0-199")
+}
+
+test "Phase 7 format ranking prefers opus/vp9/av1 over higher-bitrate aac/h264" {
+    let f251 = app.youtube.YoutubeFormat {
+        format_id: "251",
+        itag: Option<u64>.Some(251),
+        url: Option<str>.Some("https://rr1.googlevideo.com/videoplayback?itag=251"),
+        mime_type: "audio/webm; codecs=\"opus\"",
+        ext: "webm",
+        protocol: "https",
+        vcodec: "none",
+        acodec: "opus",
+        tbr: Option<f64>.Some(120.0),
+        abr: Option<f64>.Some(120.0),
+        asr: Option<u64>.Some(48000),
+        audio_channels: Option<u64>.Some(2),
+    }
+    let f140 = app.youtube.YoutubeFormat {
+        format_id: "140",
+        itag: Option<u64>.Some(140),
+        url: Option<str>.Some("https://rr1.googlevideo.com/videoplayback?itag=140"),
+        mime_type: "audio/mp4; codecs=\"mp4a.40.2\"",
+        ext: "m4a",
+        protocol: "https",
+        vcodec: "none",
+        acodec: "mp4a.40.2",
+        tbr: Option<f64>.Some(130.0),
+        abr: Option<f64>.Some(130.0),
+        asr: Option<u64>.Some(44100),
+        audio_channels: Option<u64>.Some(2),
+    }
+    assert app.live.format_rank_better(f251, f140)
+    assert !app.live.format_rank_better(f140, f251)
+
+    let f247 = app.youtube.YoutubeFormat {
+        format_id: "247",
+        itag: Option<u64>.Some(247),
+        url: Option<str>.Some("https://rr1.googlevideo.com/videoplayback?itag=247"),
+        mime_type: "video/webm; codecs=\"vp9\"",
+        ext: "webm",
+        protocol: "https",
+        vcodec: "vp9",
+        acodec: "none",
+        width: Option<u64>.Some(1280),
+        height: Option<u64>.Some(720),
+        fps: Option<f64>.Some(30.0),
+        tbr: Option<f64>.Some(800.0),
+        vbr: Option<f64>.Some(800.0),
+    }
+    let f136 = app.youtube.YoutubeFormat {
+        format_id: "136",
+        itag: Option<u64>.Some(136),
+        url: Option<str>.Some("https://rr1.googlevideo.com/videoplayback?itag=136"),
+        mime_type: "video/mp4; codecs=\"avc1.4d401f\"",
+        ext: "mp4",
+        protocol: "https",
+        vcodec: "avc1.4d401f",
+        acodec: "none",
+        width: Option<u64>.Some(1280),
+        height: Option<u64>.Some(720),
+        fps: Option<f64>.Some(30.0),
+        tbr: Option<f64>.Some(1000.0),
+        vbr: Option<f64>.Some(1000.0),
+    }
+    assert app.live.format_rank_better(f247, f136)
+    assert !app.live.format_rank_better(f136, f247)
+
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-p7-rank")?
+        defer std.test.TempDir.close_quiet(move ws)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let acode = app.run_with_live_tools(
+            ["-x", "--audio-format", "mp3", "-o", std.path.join(ws.path(), "audio.%(ext)s"), "--json", "dQw4w9WgXcQ"],
+            fake_p7_opus_vs_aac_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert acode == app.EXIT_SUCCESS
+        let aenv = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert aenv.data.format_id == "251"
+        assert aenv.data.ext == "mp3"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let mcode = app.run_with_live_tools(
+            ["-f", "bestvideo[height<=720]+bestaudio/best", "-o", std.path.join(ws.path(), "m.%(ext)s"), "--json", "dQw4w9WgXcQ"],
+            fake_p7_opus_vs_aac_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert mcode == app.EXIT_SUCCESS
+        let menv = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert menv.data.format_id == "247+251"
+        assert menv.data.ext == "webm"
+    }
+}
+
+test "Phase 7 retry resume, format/client fallback, parallel pair, batch flat-playlist, and exact ext" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-p7")?
+        defer std.test.TempDir.close_quiet(move ws)
+
+        // 1. Stall/timeout retries and resumes from updated .part offset
+        let retry_out = std.path.join(ws.path(), "retry.mp4")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rcode = app.run_with_live_tools(
+            ["-f", "18", "-o", retry_out.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_p7_retry_resume_player,
+            fake_p7_download_403_and_retry,
+            fake_ffmpeg_writer,
+        )
+        assert rcode == app.EXIT_SUCCESS
+        assert std.sys.Fs.stat(retry_out)?.len == 8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Retrying format 18 (attempt 1/")
+
+        // 2. HTTP 403 on 251 falls back to 140
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let fb_code = app.run_with_live_tools(
+            ["-x", "--audio-format", "mp3", "-o", std.path.join(ws.path(), "fb.%(ext)s"), "--json", "dQw4w9WgXcQ"],
+            fake_p7_fallback_403_player,
+            fake_p7_download_403_and_retry,
+            fake_ffmpeg_writer,
+        )
+        assert fb_code == app.EXIT_SUCCESS
+        let fb_env = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert fb_env.data.format_id == "140"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("trying fallback format")
+
+        // 3. HTTP 403 on all ANDROID_VR formats falls back to ANDROID player client
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cf_code = app.run_with_live_tools(
+            ["-f", "18", "-o", std.path.join(ws.path(), "cf.%(ext)s"), "--json", "dQw4w9WgXcQ"],
+            fake_p7_client_fallback_player,
+            fake_p7_download_403_and_retry,
+            fake_ffmpeg_writer,
+        )
+        assert cf_code == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Switching to fallback player client ANDROID")
+
+        // 4. Parallel video+audio pair succeeds without sequential download calls
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let p_code = app.run_with_live_pair(
+            ["-f", "bestvideo[height<=720]+bestaudio/best", "-o", std.path.join(ws.path(), "par.%(ext)s"), "--json", "dQw4w9WgXcQ"],
+            fake_p7_opus_vs_aac_player,
+            fake_p7_pair_single_must_not_run,
+            true,
+            fake_p7_pair_ok,
+            fake_ffmpeg_writer,
+            app.live.offline_hook_runner,
+            app.live.offline_fragment_batch,
+        )
+        assert p_code == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("in parallel")
+
+        // 5. Parallel pair where audio times out resumes ONLY audio
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let pa_code = app.run_with_live_pair(
+            ["-f", "bestvideo[height<=720]+bestaudio/best", "-o", std.path.join(ws.path(), "par_retry.%(ext)s"), "--json", "dQw4w9WgXcQ"],
+            fake_p7_opus_vs_aac_player,
+            fake_p7_only_audio_retry_download,
+            true,
+            fake_p7_pair_audio_timeout,
+            fake_ffmpeg_writer,
+            app.live.offline_hook_runner,
+            app.live.offline_fragment_batch,
+        )
+        assert pa_code == app.EXIT_SUCCESS
+
+        // 6. --flat-playlist in batch mode (-a ids.txt) works for playlists and mixed videos
+        let batch_file = std.path.join(ws.path(), "pl_ids.txt")
+        std.sys.Fs.write(batch_file, std.bytes.of_str("https://www.youtube.com/playlist?list=PLbatchOne00001\nhttps://www.youtube.com/playlist?list=PLbatchTwo00002\nM7lc1UVf-VE\n"))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bp_code = app.run_with_live_tools(
+            ["--flat-playlist", "-a", batch_file.clone(), "--json"],
+            fake_p7_flat_playlist_batch,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert bp_code == app.EXIT_SUCCESS
+        let bp_env = std.json.decode<app.output.ResultEnvelope<app.live.PlaylistBatchData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert bp_env.ok
+        assert bp_env.command == "playlist"
+        assert bp_env.data.count == 3
+        assert bp_env.data.succeeded == 3
+        assert bp_env.data.failed == 0
+
+        // Conflict with -O/--print in batch mode stays EXIT_USAGE
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live_tools(["--flat-playlist", "-a", batch_file, "-O", "%(id)s"], fake_p7_flat_playlist_batch, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
+
+        // 7. Exact final extension works cleanly for -x, --remux-video, and --recode-video
+        let exact_mp3 = std.path.join(ws.path(), "out.mp3")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let em_code = app.run_with_live_tools(
+            ["-x", "--audio-format", "mp3", "-o", exact_mp3.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_p7_opus_vs_aac_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert em_code == app.EXIT_SUCCESS
+        assert std.sys.Fs.exists(exact_mp3)?
+        assert !std.sys.Fs.exists(std.path.join(ws.path(), "out.extracted.mp3"))?
+
+        let exact_mkv = std.path.join(ws.path(), "out.mkv")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ek_code = app.run_with_live_tools(
+            ["--remux-video", "mkv", "-f", "18", "-o", exact_mkv.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_adaptive_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert ek_code == app.EXIT_SUCCESS
+        assert std.sys.Fs.exists(exact_mkv)?
+        assert !std.sys.Fs.exists(std.path.join(ws.path(), "out.remuxed.mkv"))?
+
+        let exact_mp4 = std.path.join(ws.path(), "out.mp4")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let er_code = app.run_with_live_tools(
+            ["--recode-video", "mp4", "-f", "18", "-o", exact_mp4.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_adaptive_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert er_code == app.EXIT_SUCCESS
+        assert std.sys.Fs.exists(exact_mp4)?
+        assert !std.sys.Fs.exists(std.path.join(ws.path(), "out.recoded.mp4"))?
+
+        // Extensionless output path with matching remux ext renames onto final path
+        let noext = std.path.join(ws.path(), "video_noext")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ne_code = app.run_with_live_tools(
+            ["--remux-video", "mp4", "-f", "18", "-o", noext.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_adaptive_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert ne_code == app.EXIT_SUCCESS
+        assert std.sys.Fs.exists("${noext}.mp4")?
+        assert !std.sys.Fs.exists(noext)?
+
+        // --flat-playlist rejects ytsearch: in batch mode as usage error
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert app.run_with_live_tools(["--flat-playlist", "ytsearch2:music", "M7lc1UVf-VE"], fake_p7_flat_playlist_batch, fake_resume_download, fake_ffmpeg_writer) == app.EXIT_USAGE
+    }
+}
