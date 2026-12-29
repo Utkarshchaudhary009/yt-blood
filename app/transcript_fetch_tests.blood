@@ -660,7 +660,13 @@ test "TTML and WebVTT reject entity expansion, malformed syntax, and bound viola
     assert parse_error_kind("WEBVTT\n\n00:02.000 --> 00:01.000\nreversed\n", .Vtt) == .Some(.InvalidTiming)
     assert parse_error_kind("WEBVTT\n\n00:00.1234 --> 00:01.000\ntoo many frac\n", .Vtt) == .Some(.InvalidTiming)
     assert parse_error_kind("WEBVTT\n\n00:60.000 --> 01:01.000\nbad min\n", .Vtt) == .Some(.InvalidTiming)
-    assert parse_error_kind("WEBVTT\n\n00:00.000 --> 00:01.000\n<unterminated\n", .Vtt) == .Some(.InvalidPayload)
+    assert parse_error_kind("WEBVTT\n\n00:00.000 --> 00:01.000\n<c.unterminated\n", .Vtt) == .Some(.InvalidPayload)
+    let cmp_segs = app.transcript.parse_transcript_payload(
+        "WEBVTT\n\n00:00.000 --> 00:01.000\nif (a < b and c > d)\n",
+        .Vtt,
+    )?
+    assert cmp_segs.len() == 1
+    assert cmp_segs[0].text == "if (a < b and c > d)"
     let huge_tag = "<c.${"a".repeat(260)}>"
     assert parse_error_kind("WEBVTT\n\n00:00.000 --> 00:01.000\n${huge_tag}x</c>\n", .Vtt) == .Some(.InvalidPayload)
     let huge_cue = "x".repeat(app.transcript.MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES + 1)
@@ -758,6 +764,7 @@ test "prefix, wildcard, regex, and exclusion matching works for --lang and --sub
 
     // Invalid regex and syntax rejected at boundary.
     assert app.transcript.parse_language_preferences("en-[a-z]{2,4},es")?.len() == 2
+    assert app.transcript.parse_language_preferences("en(US,GB),es")?.len() == 2
     assert app.transcript.sub_lang_selected("en-US", .Some("en-[a-z]{2,4},es"))?
     assert app.transcript.sub_lang_selected("en-orig", .Some("en-[a-z]{2,4},es"))?
     assert app.transcript.sub_lang_selected("es", .Some("en-[a-z]{2,4},es"))?

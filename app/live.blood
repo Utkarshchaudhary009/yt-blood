@@ -3822,12 +3822,10 @@ priv fn run_phase4_post(
     let pending_sub_tracks: Vec<app.transcript.TranscriptTrack> = []
     let pending_sub_reqs: Vec<app.transcript.TranscriptRequest> = []
     if opts.write_subs || opts.write_auto_subs || opts.embed_subs {
-        if opts.sub_langs is .Some(raw_sub_langs) {
-            try {
-                let _ = app.transcript.parse_language_preferences(raw_sub_langs)?
-            } catch {
-                e => fail app.errors.usage(app.errors.redact(e.message)),
-            }
+        let sub_lang_set = try {
+            app.transcript.compile_sub_langs(opts.sub_langs)?
+        } catch {
+            e => fail app.errors.usage(app.errors.redact(e.message)),
         }
         let source = video.transcript
         let seen_langs: std.Set<str> = std.Set.new()
@@ -3836,16 +3834,7 @@ priv fn run_phase4_post(
             let tr = source.tracks[ti].clone()
             let want_manual = (opts.write_subs || opts.embed_subs) && tr.kind == app.transcript.TranscriptKind.Manual
             let want_auto = opts.write_auto_subs && tr.kind == app.transcript.TranscriptKind.Auto
-            let lang_ok = if tr.available && (want_manual || want_auto) {
-                try {
-                    app.transcript.sub_lang_selected(tr.language_code, opts.sub_langs)?
-                } catch {
-                    e => fail app.errors.usage(app.errors.redact(e.message)),
-                }
-            } else {
-                false
-            }
-            if lang_ok {
+            if tr.available && (want_manual || want_auto) && app.transcript.matches_language_set(tr.language_code, sub_lang_set) {
                 let norm_code = fold_lang_code(tr.language_code)
                 if !seen_langs.contains(norm_code) {
                     let req = try {

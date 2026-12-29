@@ -1691,6 +1691,109 @@ priv fn is_vtt_br_tag(tag_inner: str) -> bool {
     false
 }
 
+priv fn is_vtt_known_tag_name(name: str) -> bool {
+    let lower = fold_language_code(name)
+    lower == "c" || lower == "b" || lower == "i" || lower == "u" || lower == "v"
+        || lower == "lang" || lower == "ruby" || lower == "rt" || lower == "br"
+}
+
+priv fn vtt_tag_name_prefix(text: str) -> str {
+    let end: u64 = 0
+    while end < text.len() {
+        let b = text.byte(end)
+        if b == '.' || b == '/' || is_space_byte(b) {
+            break
+        }
+        end += 1
+    }
+    text[..end].clone()
+}
+
+priv fn is_vtt_timestamp_tag(inner: str) -> bool {
+    if inner.is_empty() || !is_digit_byte(inner.byte(0)) {
+        return false
+    }
+    let has_colon = false
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == ':' {
+            has_colon = true
+        } else if !is_digit_byte(b) && b != '.' {
+            return false
+        }
+        i += 1
+    }
+    if !has_colon {
+        return false
+    }
+    let parts = inner.split(":")
+    if parts.len() != 2 && parts.len() != 3 {
+        return false
+    }
+    if parts.len() == 3 {
+        if parts[0].is_empty() || parts[1].len() != 2 {
+            return false
+        }
+    } else if parts[0].is_empty() {
+        return false
+    }
+    let sec_part = parts[parts.len() - 1]
+    let dot = sec_part.find(".") ?? sec_part.len()
+    if dot != 2 || dot >= sec_part.len() {
+        return false
+    }
+    let frac_len = sec_part.len() - dot - 1
+    frac_len >= 1 && frac_len <= 3
+}
+
+priv fn is_known_vtt_inline_tag(inner: str) -> bool {
+    if inner.is_empty() {
+        return false
+    }
+    if is_vtt_timestamp_tag(inner) {
+        return true
+    }
+    let body = if inner.byte(0) == '/' {
+        inner[1..inner.len()].trim()
+    } else {
+        inner
+    }
+    if body.is_empty() {
+        return false
+    }
+    let name = vtt_tag_name_prefix(body)
+    if name.is_empty() || !is_vtt_known_tag_name(name) {
+        return false
+    }
+    if inner.byte(0) == '/' {
+        return name.len() == body.len()
+    }
+    true
+}
+
+priv fn starts_like_vtt_tag(rest: str) -> bool {
+    if rest.is_empty() {
+        return false
+    }
+    if is_digit_byte(rest.byte(0)) {
+        return true
+    }
+    let body = if rest.byte(0) == '/' {
+        rest[1..rest.len()]
+    } else {
+        rest
+    }
+    if body.is_empty() {
+        return false
+    }
+    let name = vtt_tag_name_prefix(body)
+    is_vtt_known_tag_name(name) && (name.len() == body.len()
+        || body.byte(name.len()) == '.'
+        || body.byte(name.len()) == '/'
+        || is_space_byte(body.byte(name.len())))
+}
+
 priv fn strip_vtt_tags_and_decode(raw: str) -> str fails { TranscriptFetchError } {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let i: u64 = 0
@@ -1722,7 +1825,16 @@ priv fn strip_vtt_tags_and_decode(raw: str) -> str fails { TranscriptFetchError 
             j += 1
         }
         if close >= search_limit {
-            fail fetch_error(.InvalidPayload, "unterminated WebVTT inline tag")
+            let rest = raw[lt + 1..search_limit]
+            if starts_like_vtt_tag(rest) {
+                fail fetch_error(.InvalidPayload, "unterminated WebVTT inline tag")
+            }
+            if out.len() >= MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES {
+                fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+            }
+            out.push_byte('<')
+            i = lt + 1
+            continue
         }
         let inner = raw[lt + 1..close]
         if is_vtt_br_tag(inner) {
@@ -1730,8 +1842,18 @@ priv fn strip_vtt_tags_and_decode(raw: str) -> str fails { TranscriptFetchError 
                 fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
             }
             out.push_byte(' ')
+            i = close + 1
+            continue
         }
-        i = close + 1
+        if is_known_vtt_inline_tag(inner) {
+            i = close + 1
+            continue
+        }
+        if out.len() >= MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES {
+            fail fetch_error(.InvalidPayload, "transcript segment text exceeds ${MAX_TRANSCRIPT_SEGMENT_TEXT_BYTES} bytes")
+        }
+        out.push_byte('<')
+        i = lt + 1
     }
     out.to_str() ?? ""
 }
