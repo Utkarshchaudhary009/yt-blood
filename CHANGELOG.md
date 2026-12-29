@@ -1,19 +1,37 @@
 # Changelog
 
-All notable changes to `yt-blood` are documented here. Commit-level verification
-evidence lives in [`decisions.tsv`](decisions.tsv).
+All notable changes to `yt-blood` are documented here.
 
 ## Unreleased
 
 ### Added
-- **Phase 10 — Repo readiness, standalone releases & agent skill:** Added
+- **Cross-platform self-update:** Added `yt-blood update` / `-U`, `--check-update`,
+  `--update-channel <stable|nightly>`, and `--update-version <tag>` with SHA-256
+  verification, safe archive inspection (`tar` / `unzip`), staging smoke checks,
+  and atomic binary replacement.
+- **Channel tabs, search filters & media flags:** Added `/shorts`, `/streams`,
+  `/playlists`, and `/featured` channel tabs, search filter/sort options,
+  configurable `--max-pages`, lazy date filtering, `--flat-playlist` with
+  `ytsearch:` and `-O`/`--print`, and validated `--video-crf`/`--video-preset`.
+- **Transcript TTML/WebVTT & regex matching:** Added entity-safe TTML and WebVTT
+  parsers plus bounded regex/wildcard/exclusion matching for `--lang` and
+  `--sub-langs`.
+- **Format regex filters & multi-stream merging:** Added bounded linear-time
+  regex format filters (`~=`, `!~=`), nested brackets, `--video-multistreams` /
+  `--audio-multistreams`, and expanded format metadata fields.
+- **Expanded metadata JSON & output templates:** Expanded `--dump-json` to 51
+  deterministic typed fields and added nested lookups, fallback chains, slicing,
+  `strftime`, and arithmetic in `-o`/`-O` templates.
+- **External downloaders & DASH retries:** Added shell-free `--downloader` /
+  `--downloader-args` support (`aria2c`, `wget`, `httpie`, `axel`, `curl`,
+  `native`), bounded segment retries, and duration-based DASH `SegmentTemplate`.
+- **Standalone releases & agent skill:** Added
   `.github/workflows/release.yml` (standalone `--release` builds for
   `linux-x86_64`, `macos-arm64`, and `windows-x86_64` with `SHA256SUMS.txt` and smoke checks on
   every push/PR, rolling `nightly` GitHub Release on every push to `main`, and
   tagged `v*` releases), `scripts/install.sh`, `.agents/skills/yt-blood/SKILL.md`,
   `LICENSE` (MIT), `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, GitHub
-  issue/PR templates, and Dependabot config. Refreshed `README.md` with verified
-  benchmarks and current status.
+  issue/PR templates, and Dependabot config.
 
 ### Changed / Performance
 - **Phase 9 (#51) — CPU, memory & allocation optimizations:** Reused parsed
@@ -46,5 +64,3 @@ evidence lives in [`decisions.tsv`](decisions.tsv).
 - Full Blood-native CLI and library for downloads, transcripts, search,
   playlists, channels, formats, sidecars, sections, HLS/DASH + AES-128-CBC,
   bounded JS deciphering, SponsorBlock, `--exec` hooks, and non-YouTube URLs.
-- Prior P00–P42 history archived in
-  [`docs/plan-archive-p00-p42.md`](docs/plan-archive-p00-p42.md).

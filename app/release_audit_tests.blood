@@ -1,55 +1,6 @@
 namespace app.release_audit_tests
 
-test "P39 release audit documents completion, parity gaps, and decisions evidence" {
-    provide { std.sys.Host } {
-        let readme = std.sys.Fs.read_text("README.md")?
-        let plan = std.sys.Fs.read_text("docs/plan-archive-p00-p42.md")?
-        let current_plan = std.sys.Fs.read_text("TODO/plan.md")?
-        let audit = std.sys.Fs.read_text("docs/release-audit.md")?
-        let decisions = std.sys.Fs.read_text("decisions.tsv")?
-        let waves = std.sys.Fs.read_text("docs/extractor-waves.md")?
-
-        assert current_plan.contains("1. Live inspection & paginated search")
-        assert current_plan.contains("6. Live HLS/DASH, JS decipher, SponsorBlock, hooks & non-YouTube sites")
-        assert plan.contains("Status: P00-P42 are complete")
-        assert plan.contains("[x] P39 Final parity, security, docs, release audit")
-        assert plan.contains("[x] P40 Get transcription")
-        assert plan.contains("[x] P41 Get search done")
-        assert plan.contains("[x] P42 Download YT video")
-        assert readme.contains("P39 completes the final parity")
-        assert readme.contains("P40 wires live YouTube")
-        assert readme.contains("P42")
-        assert readme.contains("docs/release-audit.md")
-        assert readme.contains("## Parity gaps")
-        assert readme.contains("No Python or Node runtime is used")
-        assert waves.contains("Fixture provenance")
-        assert waves.contains("Known gaps")
-        assert audit.contains("# Release audit checklist")
-        assert audit.contains("P00-P39")
-        assert audit.contains("[x] `yt-blood --help`")
-        assert audit.contains("[x] `yt-blood transcript --help`")
-        assert audit.contains("[x] `yt-blood capabilities --help`")
-
-        assert decisions.starts_with("step\tdecision\twhy\tevidence\tverdict\n")
-        let phase: u64 = 0
-        while phase <= 39 {
-            let label = if phase < 10 {
-                "P0${phase}"
-            } else {
-                "P${phase}"
-            }
-            assert decisions.contains("\n${label}\t")
-            phase += 1
-        }
-        assert decisions.contains("\nP39\t")
-        assert decisions.contains("\nP40\t")
-        assert decisions.contains("\nP41\t")
-        assert decisions.contains("\nP42\t")
-        assert decisions.contains("blood 0.0.22")
-    }
-}
-
-test "P39 every command exercises help in long and short form" {
+test "every command exercises help in long and short form" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()

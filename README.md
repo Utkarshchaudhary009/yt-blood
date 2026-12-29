@@ -162,75 +162,26 @@ let media = app.library.extract_offline("https://vimeo.com/123456789", .Some("te
 let page = app.library.extract_page_offline("tiktok", .Some("application/json"), body)?
 ```
 
-## Status
+## Capabilities & limitations
 
-Phases 1–10 in [`TODO/plan.md`](TODO/plan.md) are complete and merged on `main`:
+Feature status is tracked honestly; anything not listed as implemented is a gap.
 
-- **Phase 1–6:** Live inspection, paginated search, metadata/templates/archive,
-  network flags, format selection, `ffmpeg` media ops & `.part` resume, sidecars
-  & sections, playlists/channels & filtering, HLS/DASH + AES-128-CBC, bounded JS
-  deciphering, SponsorBlock, secret-safe `--exec` hooks, and non-YouTube URLs.
-- **Phase 7 (#52):** `--http-chunk-size` Range chunking (10 MiB default for
-  `googlevideo.com`), `--speed-limit`/`--speed-time` stall detection, bounded
-  `.part` resume-retry, parallel v+a downloads, codec-aware ranking (`251` over
-  `140`), batch `--flat-playlist`, and exact-extension remux temp staging.
-- **Phase 8 (#53):** `--http2` and `curl --parallel` batching, lightweight
-  `navigation/resolve_url` channel lookup with cache, early-stop playlist
-  paging, 128-segment HLS windowing (default `-N 4`) + concurrent DASH v+a,
-  bounded batch loops, and single-pass `ffmpeg` merge/embed/SponsorBlock.
-- **Phase 9 (#51):** Single player-response JSON parse, zero-copy fragment and
-  header handling, T-table pure-Blood AES-128-CBC (~172–223 MB/s), and
-  $O(n \log n)$ index sort in `rank_direct_formats`.
-- **Phase 10:** Standalone release workflow, POSIX installer, repo-tracked
-  agent skill, license/contributing/security/changelog docs, and templates.
-
-<details>
-<summary>Archived foundation milestones (P00–P42)</summary>
-
-Prior foundation milestones P00–P42 are archived in
-[`docs/plan-archive-p00-p42.md`](docs/plan-archive-p00-p42.md). In summary:
-P00–P38 built the CLI shell, typed options, errors/redaction, output/progress
-contracts, config layering, HTTP/request/download engines, templates, format
-selectors, playlist filters, info/archive helpers, extractor registry, YouTube
-metadata/feed/subtitle parsers, bounded JS evaluator/challenge bridge,
-transcript fetch/format, manifest/fragment/AES-128, `ffmpeg`/media/sidecar/
-postproc/SponsorBlock/hooks, external downloader specs, browser-cookie reader
-boundary, plugin boundary, Wave 1/2 offline pilot extractors, presets/batch/
-update refusal, and library facade. P39 completes the final parity, security,
-documentation, and release audit in
-[`docs/release-audit.md`](docs/release-audit.md). P40 wires live YouTube
-transcript extraction end-to-end, P41 adds live YouTube search, and P42 wires
-live progressive YouTube video+audio downloads.
-
-</details>
-
-## Parity gaps
-
-Parity status is tracked honestly until each feature lands. Anything not listed as
-implemented is a gap.
-
-| Area | Status | Gaps and risks |
+| Area | Status | Details & limitations |
 | --- | --- | --- |
-| Downloads & transport | Live (Phases 3, 6, 7, 8, 12) | Range chunking, stall detection, resume-retry, HTTP/2, parallel v+a, `--http-chunk-size`, and live external downloaders (`--downloader` / `--downloader-args` for `aria2c`, `wget`, `httpie`, `axel`, `curl`, `native` with shell-free argv, network/resume/`max-filesize` forwarding, redaction, and explicit-only native fallback) work live. `httpie` does not forward `--header`/`--cookies`/`-4`/`-6`; `axel` does not forward `--proxy`/`--cookies`; `aria2c` does not support `-6` or SOCKS proxies; `wget` does not support SOCKS proxies; no persistent `libcurl` C FFI handle (uses `curl --parallel --http2`). |
-| Formats & ranking | Live (Phases 3, 7, 9, 14) | Codec-aware ranking prefers `av01`/`vp9`/`hevc`/`avc1` and `opus`/`vorbis`/`mp4a`. Bounded, non-backtracking linear-time regex filters (`~=`, `!~=`, `~=?` via `app/regex.blood`), nested filter brackets (depth-capped), `--video-multistreams`/`--audio-multistreams` single-pass `ffmpeg` merging (up to `MAX_MERGE_INPUTS`), and expanded format fields (`dynamic_range`, `language`, `aspect_ratio`, `audio_channels`, `filesize_approx`) are wired across YouTube, HLS/DASH manifests, and `-F --json`. Unquoted regexes with quotes or unescaped `]` need quoting/escaping; `config` keys for multistreams and remaining long-tail `yt-dlp` format fields are still gaps. |
-| Metadata, templates & archive | Live (Phases 2, 4, 8, 13) | `--dump-json` emits 51 deterministic typed fields (preserving the original 14 keys/types first, omitting signed media/subtitle URLs, and redacting URL secrets). Templates support `%%` and backslash escapes, nested field lookup (`%(channel.name)s`, `%(chapters.0.title)s`), fallback chains (`%(uploader,channel\|Unknown)s`), slicing (`%(title).40s`, `%(title.0:10)s`, `%(id)s[0:4]`), width/precision/zero-padding (`%03d`, `%05.1f`), `strftime` (`%(upload_date>%Y-%m-%d)s`), and arithmetic (`%(playlist_index+1)d`) while enforcing `UnsafePath` containment. On YouTube mobile Innertube responses, `microformat.playerMicroformatRenderer` fields (`upload_date`, `timestamp`, `like_count`, `categories`, `uploader_id`, `uploader_url`, `age_limit`) may be `null`/`[]`; `comment_count` and `requested_subtitles` are populated only when present. `--download-archive` validates lines strictly and rewrites atomically. |
-| Search, playlists & channels | Live (Phases 1, 5, 7, 8, 16) | Early-stop paging, `resolve_url` caching, channel tabs (`/videos`, `/shorts`, `/streams`, `/playlists`, `/featured`) via `browseEndpoint` `params` + root-browse `tabs` fallback, `shortsLockupViewModel` & `gridPlaylistRenderer` parsing, localized count parsing (NBSP/narrow-NBSP/space/dot/apostrophe separators, comma decimals, `K`/`M`/`B`/`Tsd`/`Mil`/`Mio`/`Mrd`/`bn`), protobuf-encoded search filter/sort `params` (`--search-sort`, `--search-type`, `--search-date`, `--search-duration`), configurable `--max-pages` (`1..=100`, default 20 browse / 10 search), lazy `--dateafter`/`--datebefore` on non-flat live browse (keeping `--flat-playlist` exit `2`), and `--flat-playlist` with `ytsearch:` and `-O`/`--print` work live. Unsupported tabs (`/about`, `/community`, etc.) return exit `2`. |
-| Transcripts | Live (P40, Phases 1, 2, 8, 15) | Supports `text`, `timestamps`, `json`, `srt`, `vtt`, `--list`, `--lang`, `--prefer-auto`, `--translate`, and batched targets. Bounded, entity-safe TTML (`<p begin end>`, `HH:MM:SS.mmm`/`Xh`/`Xm`/`Xs`/`Xms`, `<br/>`, `<span/>`, XML entities, DTD/entity-expansion rejected) and WebVTT (`WEBVTT`, cue timing/settings stripping, inline tags, `NOTE`/`STYLE`/`REGION` skipping) parsers are wired across transcript and subtitle sidecar fetches. `--lang` and `--sub-langs` support exact codes, prefixes (`en-`), wildcards (`*`, `all`, `en*`), bounded linear-time regexes via `app/regex.blood` (`en.*`, `^en(-[a-z]{2})?$`, `en|de`), and `-exclude` negations (such as `-live_chat`). **Auth & PO-token boundary:** `yt-blood` never bypasses `LOGIN_REQUIRED` or bot checks and has no JS/browser PO-token generator; pass authorized Netscape cookies via `--cookies FILE` (never printed or logged) for gated videos. PO-token–gated clients/tracks remain outside scope. |
-| HLS, DASH, `ffmpeg` & sidecars | Live (Phases 3, 4, 6, 8, 9, 11, 16) | Concurrent HLS/DASH windowing (default `-N 4`), bounded per-segment retries (HTTP `408`/`425`/`429`/`5xx`, curl timeout/reset/truncation, `Retry-After` & backoff), duration-based DASH `SegmentTemplate`, T-table AES-128-CBC, single-pass `ffmpeg` merge+embed, sidecars, `--download-sections`, and validated shell-free `--video-crf` (`0..=51`) / `--video-preset` (allow-listed x264/x265 presets) for `--recode-video` work live. Arbitrary `--postprocessor-args`, `Period`-level `SegmentTemplate` inheritance, and unbounded dynamic (`r=-1`) timelines remain gaps. |
-| JavaScript challenges | Live bounded subset (P19, P20, Phase 6) | Covers basic cipher/decipher flows without Python or Node. No closures (`this`, `new`, prototypes), regex, template literals, arrow functions, `switch`, `try`, bitwise ops, or `async`/`await`. Step-budgeted rather than wall-clock timed. |
-| Extractors & plugins | Generic + Wave 1/2 pilots (P17, P35–P37, Phase 6) | Live non-YouTube routing covers direct media, `.m3u8`/`.mpd`, generic HTML, and offline/pilot extractors (Vimeo, SoundCloud, Twitter/X, TikTok, Instagram, Twitch; see [`docs/extractor-waves.md`](docs/extractor-waves.md)). Site auth/anti-bot walls and long-tail yt-dlp extractors remain gaps. Plugins are Blood callbacks only (no Python/Node loading). |
-| Auth & browser cookies | Preflight + `--cookies` (P10, P22, P34) | Netscape `--cookies`, `--proxy`, `--header`, `-4`/`-6`, and `--max-filesize` are wired live. `--cookies-from-browser` parses/validates specs and provides a library reader boundary, but live OS keychain/SQLite decryption is not wired yet. `LOGIN_REQUIRED` and PO-token–gated tracks are never bypassed (no PO-token generator; use authorized `--cookies FILE`). `--no-check-certificates` is intentionally refused. |
-| Updates & batch stdin | Self-update live (Phase 17); batch stdin refused | `yt-blood update`, `-U`/`--update`, `--check-update` / `update --check`, `--update-channel <stable\|nightly>`, and `--update-version <tag>` work cross-platform (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) over HTTPS-only shell-free `curl` with fail-closed 64-hex SHA-256 verification, safe archive inspection (`tar` for `.tar.gz`; `unzip` with `tar`/bsdtar fallback for `.zip`), `--version` smoke testing in a staging dir next to the binary, and atomic replacement (Unix `rename` preserving mode, Windows `.old` swap + cleanup). Normal runs never auto-update (`--no-update` default), and combining with download/batch inputs exits `2`. Batch stdin (`-a -`) remains unsupported. |
-| SponsorBlock & hooks | Live (Phases 6, 8) | Live SponsorBlock mark/remove (single-pass stream copy) and shell-free `--exec` hooks with filtered/redacted env work live. `MarkMute` audio muting and re-encode fallback on SponsorBlock cuts are not implemented. |
+| Downloads & transport | Live | Range chunking, stall detection, resume-retry, HTTP/2, parallel v+a, `--http-chunk-size`, and live external downloaders (`--downloader` / `--downloader-args` for `aria2c`, `wget`, `httpie`, `axel`, `curl`, `native` with shell-free argv, network/resume/`max-filesize` forwarding, redaction, and explicit-only native fallback) work live. `httpie` does not forward `--header`/`--cookies`/`-4`/`-6`; `axel` does not forward `--proxy`/`--cookies`; `aria2c` does not support `-6` or SOCKS proxies; `wget` does not support SOCKS proxies; no persistent `libcurl` C FFI handle (uses `curl --parallel --http2`). |
+| Formats & ranking | Live | Codec-aware ranking prefers `av01`/`vp9`/`hevc`/`avc1` and `opus`/`vorbis`/`mp4a`. Bounded, non-backtracking linear-time regex filters (`~=`, `!~=`, `~=?` via `app/regex.blood`), nested filter brackets (depth-capped), `--video-multistreams`/`--audio-multistreams` single-pass `ffmpeg` merging (up to `MAX_MERGE_INPUTS`), and expanded format fields (`dynamic_range`, `language`, `aspect_ratio`, `audio_channels`, `filesize_approx`) are wired across YouTube, HLS/DASH manifests, and `-F --json`. Unquoted regexes with quotes or unescaped `]` need quoting/escaping; `config` keys for multistreams and remaining long-tail `yt-dlp` format fields are still gaps. |
+| Metadata, templates & archive | Live | `--dump-json` emits 51 deterministic typed fields (preserving the original 14 keys/types first, omitting signed media/subtitle URLs, and redacting URL secrets). Templates support `%%` and backslash escapes, nested field lookup (`%(channel.name)s`, `%(chapters.0.title)s`), fallback chains (`%(uploader,channel\|Unknown)s`), slicing (`%(title).40s`, `%(title.0:10)s`, `%(id)s[0:4]`), width/precision/zero-padding (`%03d`, `%05.1f`), `strftime` (`%(upload_date>%Y-%m-%d)s`), and arithmetic (`%(playlist_index+1)d`) while enforcing `UnsafePath` containment. On YouTube mobile Innertube responses, `microformat.playerMicroformatRenderer` fields (`upload_date`, `timestamp`, `like_count`, `categories`, `uploader_id`, `uploader_url`, `age_limit`) may be `null`/`[]`; `comment_count` and `requested_subtitles` are populated only when present. `--download-archive` validates lines strictly and rewrites atomically. |
+| Search, playlists & channels | Live | Early-stop paging, `resolve_url` caching, channel tabs (`/videos`, `/shorts`, `/streams`, `/playlists`, `/featured`) via `browseEndpoint` `params` + root-browse `tabs` fallback, `shortsLockupViewModel` & `gridPlaylistRenderer` parsing, localized count parsing (NBSP/narrow-NBSP/space/dot/apostrophe separators, comma decimals, `K`/`M`/`B`/`Tsd`/`Mil`/`Mio`/`Mrd`/`bn`), protobuf-encoded search filter/sort `params` (`--search-sort`, `--search-type`, `--search-date`, `--search-duration`), configurable `--max-pages` (`1..=100`, default 20 browse / 10 search), lazy `--dateafter`/`--datebefore` on non-flat live browse (keeping `--flat-playlist` exit `2`), and `--flat-playlist` with `ytsearch:` and `-O`/`--print` work live. Unsupported tabs (`/about`, `/community`, etc.) return exit `2`. |
+| Transcripts | Live | Supports `text`, `timestamps`, `json`, `srt`, `vtt`, `--list`, `--lang`, `--prefer-auto`, `--translate`, and batched targets. Bounded, entity-safe TTML (`<p begin end>`, `HH:MM:SS.mmm`/`Xh`/`Xm`/`Xs`/`Xms`, `<br/>`, `<span/>`, XML entities, DTD/entity-expansion rejected) and WebVTT (`WEBVTT`, cue timing/settings stripping, inline tags, `NOTE`/`STYLE`/`REGION` skipping) parsers are wired across transcript and subtitle sidecar fetches. `--lang` and `--sub-langs` support exact codes, prefixes (`en-`), wildcards (`*`, `all`, `en*`), bounded linear-time regexes via `app/regex.blood` (`en.*`, `^en(-[a-z]{2})?$`, `en|de`), and `-exclude` negations (such as `-live_chat`). **Auth & PO-token boundary:** `yt-blood` never bypasses `LOGIN_REQUIRED` or bot checks and has no JS/browser PO-token generator; pass authorized Netscape cookies via `--cookies FILE` (never printed or logged) for gated videos. PO-token–gated clients/tracks remain outside scope. |
+| HLS, DASH, `ffmpeg` & sidecars | Live | Concurrent HLS/DASH windowing (default `-N 4`), bounded per-segment retries (HTTP `408`/`425`/`429`/`5xx`, curl timeout/reset/truncation, `Retry-After` & backoff), duration-based DASH `SegmentTemplate`, T-table AES-128-CBC, single-pass `ffmpeg` merge+embed, sidecars, `--download-sections`, and validated shell-free `--video-crf` (`0..=51`) / `--video-preset` (allow-listed x264/x265 presets) for `--recode-video` work live. Arbitrary `--postprocessor-args`, `Period`-level `SegmentTemplate` inheritance, and unbounded dynamic (`r=-1`) timelines remain gaps. |
+| JavaScript challenges | Live (bounded subset) | Covers basic cipher/decipher flows without Python or Node. No closures (`this`, `new`, prototypes), regex, template literals, arrow functions, `switch`, `try`, bitwise ops, or `async`/`await`. Step-budgeted rather than wall-clock timed. |
+| Extractors & plugins | Generic + pilot extractors | Live non-YouTube routing covers direct media, `.m3u8`/`.mpd`, generic HTML, and pilot extractors (Vimeo, SoundCloud, Twitter/X, TikTok, Instagram, Twitch). Site auth/anti-bot walls and long-tail `yt-dlp` extractors remain gaps. Plugins are Blood callbacks only (no Python/Node loading). |
+| Auth & browser cookies | `--cookies` live | Netscape `--cookies`, `--proxy`, `--header`, `-4`/`-6`, and `--max-filesize` are wired live. `--cookies-from-browser` parses/validates specs and provides a library reader boundary, but live OS keychain/SQLite decryption is not wired yet. `LOGIN_REQUIRED` and PO-token–gated tracks are never bypassed (no PO-token generator; use authorized `--cookies FILE`). `--no-check-certificates` is intentionally refused. |
+| Updates & batch stdin | Self-update live; batch stdin refused | `yt-blood update`, `-U`/`--update`, `--check-update` / `update --check`, `--update-channel <stable\|nightly>`, and `--update-version <tag>` work cross-platform (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) over HTTPS-only shell-free `curl` with fail-closed 64-hex SHA-256 verification, safe archive inspection (`tar` for `.tar.gz`; `unzip` with `tar`/bsdtar fallback for `.zip`), `--version` smoke testing in a staging dir next to the binary, and atomic replacement (Unix `rename` preserving mode, Windows `.old` swap + cleanup). Normal runs never auto-update (`--no-update` default), and combining with download/batch inputs exits `2`. Batch stdin (`-a -`) remains unsupported. |
+| SponsorBlock & hooks | Live | Live SponsorBlock mark/remove (single-pass stream copy) and shell-free `--exec` hooks with filtered/redacted env work live. `MarkMute` audio muting and re-encode fallback on SponsorBlock cuts are not implemented. |
 
-## Project layout & docs
+## Project docs
 
-- Implementation plan: [`TODO/plan.md`](TODO/plan.md)
-- Unplanned ideas: [`TODO/ideas.md`](TODO/ideas.md)
-- Decision & verification log: [`decisions.tsv`](decisions.tsv)
-- Release audit checklist: [`docs/release-audit.md`](docs/release-audit.md)
-- Extractor wave protocol: [`docs/extractor-waves.md`](docs/extractor-waves.md)
-- Archived P00–P42 plan: [`docs/plan-archive-p00-p42.md`](docs/plan-archive-p00-p42.md)
 - Agent skill: [`.agents/skills/yt-blood/SKILL.md`](.agents/skills/yt-blood/SKILL.md)
 - Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Security: [`SECURITY.md`](SECURITY.md)

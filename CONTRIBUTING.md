@@ -7,12 +7,8 @@ real upstream `yt-dlp` and YouTube transcript behavior.
 
 - **Blood only** for the CLI, library, scripts, and tests. Do not add a Python
   or Node runtime.
-- Work only on planned items in [`TODO/plan.md`](TODO/plan.md). Put unplanned
-  ideas in [`TODO/ideas.md`](TODO/ideas.md).
-- One task = one PR off up-to-date `main`. Tick its checkbox in `TODO/plan.md`
-  and update `README.md` parity gaps in the same PR.
-- Record non-obvious choices and verification evidence in `decisions.tsv`
-  (`step`, `decision`, `why`, `evidence`, `verdict`).
+- Keep pull requests focused and scoped off up-to-date `main`.
+- Update `README.md` if you change user-facing flags, behavior, or limitations.
 - Never commit secrets, cookies, tokens, signed URLs, `.blood/`, or `./yt-blood`.
 
 ## Local verification
