@@ -18,7 +18,7 @@ priv fn batch_error_from_load(paths: Vec<str>) -> app.batch.BatchError needs { s
     }
 }
 
-test "P38 batch parser skips blanks and comments with line numbers" {
+test "batch parser skips blanks and comments with line numbers" {
     let text = "  dQw4w9WgXcQ  \r\n# comment\r\n\r\nhttps://example.com/a\r\n"
     let entries = app.batch.parse_batch_text(2, text)?
     assert entries.len() == 2
@@ -32,7 +32,7 @@ test "P38 batch parser skips blanks and comments with line numbers" {
     assert empty.is_empty()
 }
 
-test "P38 batch parser reports invalid and oversized lines without echoing input" {
+test "batch parser reports invalid and oversized lines without echoing input" {
     let invalid = batch_error_from_text(3, "ok-id-12345\n# skip\nnot-a-url SECRET_VALUE\n")
     assert invalid.kind == .InvalidEntry
     assert invalid.message.contains("batch file 3 line 3")
@@ -46,7 +46,7 @@ test "P38 batch parser reports invalid and oversized lines without echoing input
     assert too_large.kind == .FileTooLarge
 }
 
-test "P38 batch parser enforces entry and file bounds" {
+test "batch parser enforces entry and file bounds" {
     let lines: Vec<str> = []
     let i: u64 = 0
     while i < app.batch.MAX_BATCH_ENTRIES + 1 {
@@ -71,7 +71,7 @@ test "P38 batch parser enforces entry and file bounds" {
     assert too_many_files.kind == .TooManyFiles
 }
 
-test "P38 batch files load bounded text and reject stdin or missing files" {
+test "batch files load bounded text and reject stdin or missing files" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/batch-a.txt", std.bytes.of_str("# comment\n\ndQw4w9WgXcQ\n"))?
         std.sys.Fs.write("/batch-b.txt", std.bytes.of_str("https://example.com/b\n"))?
@@ -92,7 +92,7 @@ test "P38 batch files load bounded text and reject stdin or missing files" {
     }
 }
 
-test "P38 batch targets keep CLI order before file entries" {
+test "batch targets keep CLI order before file entries" {
     let cli: Vec<str> = []
     cli.push("https://example.com/cli")
     let entries = app.batch.parse_batch_text(1, "dQw4w9WgXcQ\nhttps://example.com/file\n")?

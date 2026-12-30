@@ -294,7 +294,7 @@ test "DASH duration-based SegmentTemplate expands Number, Time, RepresentationID
     assert dash_error_kind(r#"<MPD mediaPresentationDuration="PT60000S"><Period><AdaptationSet><Representation id="r1"><SegmentTemplate timescale="1" duration="1" media="$Number$.m4s"/></Representation><Representation id="r2"><SegmentTemplate timescale="1" duration="1" media="$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#, base) == .Some(.TooManySegments)
 }
 
-test "Phase 14 HLS and DASH variants populate dynamic_range, language, aspect_ratio, audio_channels, and filesize_approx" {
+test "HLS and DASH variants populate dynamic_range, language, aspect_ratio, audio_channels, and filesize_approx" {
     let hls = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",CHANNELS=\"6/JOC\",URI=\"audio-en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS=\"hev1.2.4.L150.B0\",VIDEO-RANGE=PQ\nvideo-hdr.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS=\"avc1.64001f\",VIDEO-RANGE=SDR\nvideo-sdr.m3u8\n"
     let hp = app.manifest.parse_hls(hls, "https://cdn.example.test/hls/master.m3u8")?
     assert hp.variants.len() == 3

@@ -367,7 +367,7 @@ test "alternate renderers preserve metadata and choose first continuation" {
     }
 }
 
-test "Phase 16 shortsLockupViewModel, gridPlaylistRenderer, localized counts, tab params, and search sp" {
+test "shortsLockupViewModel, gridPlaylistRenderer, localized counts, tab params, and search sp" {
     let channel_json = r#"{
         "metadata":{"channelMetadataRenderer":{"externalId":"UCuAXFkgsw1L7xaCfnd5JJOw","title":"Rick Astley"}},
         "contents":{"twoColumnBrowseResultsRenderer":{"tabs":[

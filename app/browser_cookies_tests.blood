@@ -183,7 +183,7 @@ priv fn unexpected_reader(op: BrowserReaderOp) -> BrowserReaderReply {
     }
 }
 
-test "P34 browser cookie source spec parses browser keyring profile and container" {
+test "browser cookie source spec parses browser keyring profile and container" {
     let chrome = parse_browser_cookie_source("chrome")?
     assert chrome.browser == .Chrome
     assert chrome.keyring.is_none()
@@ -223,7 +223,7 @@ test "P34 browser cookie source spec parses browser keyring profile and containe
     assert source_error(long_container).kind == .InvalidContainer
 }
 
-test "P34 browser profile selection validates stores and resolves selectors" {
+test "browser profile selection validates stores and resolves selectors" {
     let profiles = base_profiles()
     assert select_profile(profiles, .None)?.id == "default"
     assert select_profile(profiles, .Some("1"))?.name == "Work"
@@ -276,7 +276,7 @@ test "P34 browser profile selection validates stores and resolves selectors" {
     assert profile_error(many, .None).kind == .TooManyProfiles
 }
 
-test "P34 browser cookie import uses reader boundary and converts records" {
+test "browser cookie import uses reader boundary and converts records" {
     let source = parse_browser_cookie_source("brave")?
     let imported = import_browser_cookies(source, working_reader)?
     assert imported.browser == .Brave
@@ -322,7 +322,7 @@ test "P34 browser cookie import uses reader boundary and converts records" {
     assert keyring_import.cookies.cookies[0].value == "token-value"
 }
 
-test "P34 browser cookie reader errors are typed and redacted" {
+test "browser cookie reader errors are typed and redacted" {
     let source = parse_browser_cookie_source("chrome")?
     let missing_browser = import_error(source, missing_browser_reader)
     assert missing_browser.kind == .BrowserNotFound
@@ -346,7 +346,7 @@ test "P34 browser cookie reader errors are typed and redacted" {
     assert unexpected.message.contains("profiles")
 }
 
-test "P34 malformed browser records fail closed and bounded" {
+test "malformed browser records fail closed and bounded" {
     let records = base_records()
     let jar = records_to_cookie_jar(records)?
     assert jar.cookies.len() == 2

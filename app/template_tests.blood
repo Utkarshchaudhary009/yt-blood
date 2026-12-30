@@ -722,7 +722,7 @@ priv fn context_phase13() -> TemplateContext {
     }
 }
 
-test "phase 13 escaped delimiters work in text and path modes" {
+test "escaped delimiters work in text and path modes" {
     let ctx = context_phase13()
     assert render_text("100%% %(duration|a\\|b)s %(title&x\\&y)s %(title&a\\)b)s", ctx, .NA)? == "100% 90 x&y a)b"
     assert render_text("%(collection|a\\|b\\&c\\,d\\>e)s", ctx, .NA)? == "a|b&c,d>e"
@@ -739,7 +739,7 @@ test "phase 13 escaped delimiters work in text and path modes" {
     assert trailing_bs
 }
 
-test "phase 13 nested field lookup and fallback chains" {
+test "nested field lookup and fallback chains" {
     let ctx = context_phase13()
     assert render_text("%(channel.name)s", ctx, .NA)? == "Nested Rick"
     assert render_text("%(chapters.0.title)s / %(chapters.1.title)s / %(chapters.-1.title)s", ctx, .NA)? == "Intro / Chorus / Chorus"
@@ -763,7 +763,7 @@ test "phase 13 nested field lookup and fallback chains" {
     assert too_deep
 }
 
-test "phase 13 slicing handles dot, precision, post-spec, and UTF-8 safely" {
+test "slicing handles dot, precision, post-spec, and UTF-8 safely" {
     let ctx = context_phase13()
     assert render_text("%(title).4s", ctx, .NA)? == "Café"
     assert render_text("%(title).40s", ctx, .NA)? == "Café Résumé — Official Video"
@@ -784,7 +784,7 @@ test "phase 13 slicing handles dot, precision, post-spec, and UTF-8 safely" {
     assert bad_step
 }
 
-test "phase 13 width, precision, zero-padding, and arithmetic modifiers" {
+test "width, precision, zero-padding, and arithmetic modifiers" {
     let ctx = context_phase13()
     assert render_text("%(playlist_index)03d", ctx, .NA)? == "002"
     assert render_text("%(playlist_index)5d", ctx, .NA)? == "    2"
@@ -825,7 +825,7 @@ test "phase 13 width, precision, zero-padding, and arithmetic modifiers" {
     assert non_numeric_arith
 }
 
-test "phase 13 strftime formatting handles dates, epochs, and path sanitization" {
+test "strftime formatting handles dates, epochs, and path sanitization" {
     let ctx = context_phase13()
     assert render_text("%(upload_date>%Y-%m-%d)s", ctx, .NA)? == "2009-10-25"
     assert render_text("%(upload_date>%F)s", ctx, .NA)? == "2009-10-25"
@@ -838,7 +838,7 @@ test "phase 13 strftime formatting handles dates, epochs, and path sanitization"
     assert safe_path.relative == "2009_10_25-dQw4w9WgXcQ.mp4"
 }
 
-test "phase 13 modifiers preserve strict traversal rejection" {
+test "modifiers preserve strict traversal rejection" {
     let ctx = TemplateContext {
         id: .Some("abc..def"),
         title: .Some(".."),
@@ -880,7 +880,7 @@ test "phase 13 modifiers preserve strict traversal rejection" {
     assert default_dotdot
 }
 
-test "phase 13 review regression guards handle extreme numbers, negative indices, and containers" {
+test "review regression guards handle extreme numbers, negative indices, and containers" {
     let ctx = context_phase13()
     let tagged = TemplateContext {
         id: .Some("abc"),

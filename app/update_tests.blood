@@ -207,7 +207,7 @@ priv fn mock_unused_exe() -> Result<str, app.update.UpdateError> {
     }
 }
 
-test "Phase 17 self-update boundary allows update and refuses combined inputs" {
+test "self-update boundary allows update and refuses combined inputs" {
     assert app.update.self_update_supported()
     assert update_error(false, false).is_none()
     assert update_error(false, true).is_none()
@@ -222,7 +222,7 @@ test "Phase 17 self-update boundary allows update and refuses combined inputs" {
     assert combined.contains("cannot be combined")
 }
 
-test "Phase 17 platform channel version and HTTPS URL validation" {
+test "platform channel version and HTTPS URL validation" {
     let linux = app.update.platform_for(.Linux, .X86_64)?
     assert linux.target == "linux-x86_64"
     assert linux.archive_name == "yt-blood-linux-x86_64.tar.gz"
@@ -265,7 +265,7 @@ test "Phase 17 platform channel version and HTTPS URL validation" {
     assert !app.update.is_https_url("https://example.com/a\n")
 }
 
-test "Phase 17 SHA-256 verification and SHA256SUMS fail-closed parsing" {
+test "SHA-256 verification and SHA256SUMS fail-closed parsing" {
     assert app.update.sha256_hex(std.bytes.of_str("abc")) == ABC_SHA256
     assert app.update.sha256_hex(std.bytes.of_str("")) == EMPTY_SHA256
     assert app.update.verify_bytes_sha256(std.bytes.of_str("abc"), ABC_SHA256)? == ABC_SHA256
@@ -308,7 +308,7 @@ test "Phase 17 SHA-256 verification and SHA256SUMS fail-closed parsing" {
     assert archive_error("") == .Some(.ArchiveInvalid)
 }
 
-test "Phase 17 version comparison and release metadata parsing" {
+test "version comparison and release metadata parsing" {
     assert app.update.is_update_available("0.1.0", "0.2.0")
     assert app.update.is_update_available("0.1.0", "v0.1.1")
     assert !app.update.is_update_available("0.1.0", "v0.1.0")
@@ -320,7 +320,7 @@ test "Phase 17 version comparison and release metadata parsing" {
     assert app.update.parse_latest_tag_from_url("https://github.com/Utkarshchaudhary009/yt-blood/releases").is_none()
 }
 
-test "Phase 17 check-only and pinned update flows with offline mocks" {
+test "check-only and pinned update flows with offline mocks" {
     provide { std.sys.Env.Test, std.sys.SystemFs } {
         let linux = app.update.platform_for(.Linux, .X86_64)?
         let nightly_plan = app.update.resolve_plan("0.1.0", .None, .None, true, 30)?
@@ -395,7 +395,7 @@ test "Phase 17 check-only and pinned update flows with offline mocks" {
     }
 }
 
-test "Phase 17 atomic binary swap preserves exec mode and rejects bad checksum or smoke test" {
+test "atomic binary swap preserves exec mode and rejects bad checksum or smoke test" {
     provide { std.sys.Env.Test, std.sys.SystemFs } {
         let dir = std.r#test.TempDir.with_prefix("yt-blood-update-test-")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -507,7 +507,7 @@ test "Phase 17 atomic binary swap preserves exec mode and rejects bad checksum o
     }
 }
 
-test "Phase 17 zip extraction dispatches to unzip with tar (bsdtar) fallback" {
+test "zip extraction dispatches to unzip with tar (bsdtar) fallback" {
     assert app.update.archive_tool_program(.Unzip) == "unzip"
     assert app.update.archive_tool_program(.Tar) == "tar"
 

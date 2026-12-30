@@ -100,11 +100,11 @@ yt-blood --list-subs URL_OR_ID
 yt-blood transcript URL_OR_ID
 yt-blood transcript --lang en,de --transcript-format srt URL_OR_ID
 yt-blood transcript --json URL_OR_ID
-yt-blood search --limit 10 --json "rick astley"
+yt-blood search --limit 10 --json "me at the zoo"
 
 # Playlists, channels, HLS/DASH, archive & batches
 yt-blood --flat-playlist -I 1-25 --json "https://www.youtube.com/playlist?list=PL..."
-yt-blood --flat-playlist -I 1-25 --json "https://www.youtube.com/@RickAstleyYT/videos"
+yt-blood --flat-playlist -I 1-25 --json "https://www.youtube.com/@YouTube/videos"
 yt-blood -N 4 -f worst -o hls.ts "https://example.com/master.m3u8"
 yt-blood --download-archive ./archive.txt -a targets.txt
 
@@ -123,12 +123,14 @@ yt-blood --help
 
 ## Benchmarks vs `yt-dlp`
 
-Measured at `c8c0b3b` (`--release`, Phases 7–9 merged) against
+Snapshot recorded at commit `c8c0b3b` (`--release` build) against
 `yt-dlp 2026.12.12` + `youtube-transcript-api` with `ffmpeg 8.0.1` (median wall
-time, 60s timeout). **Blood won 20/20 comparable scenarios (3.01× geomean
-speedup)**, up from 17/21 (2.74×) at `9e18742`.
+time across runs, 60s per-scenario timeout; the `Prev` column shows an earlier
+`yt-blood` baseline at `9e18742`). Network latency, CDN routing, and hardware
+vary significantly across machines; the benchmark harness is not checked into
+this repository.
 
-| Scenario | `yt-dlp` / `ytt` | `yt-blood` (`c8c0b3b`) | Speedup | Prev (`9e18742`) |
+| Scenario | `yt-dlp` / `ytt` | `yt-blood` (`c8c0b3b`) | Speedup vs `yt-dlp` | Earlier `yt-blood` (`9e18742`) |
 | --- | ---: | ---: | ---: | ---: |
 | CLI startup (`--version`) | 0.142s | **0.0007s** | **196.3×** | 0.0037s |
 | Metadata JSON | 1.262s | **0.148s** | **8.51×** | 0.114s |
@@ -139,11 +141,27 @@ speedup)**, up from 17/21 (2.74×) at `9e18742`.
 | Playlist 1–5 / 25 / 100 | 0.96 / 0.99 / 1.06s | **0.42 / 0.42 / 0.40s** | **2.28 / 2.35 / 2.64×** | 0.21 / 0.21 / 0.21s |
 | Channel 1–5 / 25 / 100 | 0.57 / 0.64 / 1.37s | **0.49 / 0.49 / 0.45s** | **1.16 / 1.31 / 3.05×** | 2.27 / 2.42 / 2.27s |
 | MP3 extract | 3.038s | **2.536s** | **1.20×** | 108.76s |
-| 720p merge *(21.0 MB exact match)* | 1.745s | **0.605s** | **2.88×** | 180s timeout |
+| 720p merge *(21.0 MB exact match)* | 1.745s | **0.605s** | **2.88×** | timed out (180s) |
 | HLS `-N 1` / `-N 4` | 2.48 / 1.29s | **1.27 / 0.44s** | **1.95 / 2.95×** | 3.27 / 1.17s |
 | Direct MP4 *(1.1 MB exact match)* | 0.866s | **0.236s** | **3.67×** | 0.114s |
 | Exact `-o out.mp3` | 2.645s | **2.114s** | **1.25×** | failed |
 | Format `-f 18` *(11.8 MB)* | failed *(no JS runtime)* | **0.500s** | *win* | ok |
+
+To time individual scenarios locally on your own machine and connection:
+
+```sh
+# Startup overhead
+time ./yt-blood --version && time yt-dlp --version
+
+# Metadata / format listing (replace VIDEO_ID with an accessible video)
+time ./yt-blood --dump-json VIDEO_ID >/dev/null
+time yt-dlp --dump-json VIDEO_ID >/dev/null
+```
+
+In the `c8c0b3b` snapshot above, `yt-blood` was faster in 20/20 comparable
+scenarios (**3.01×** geometric mean speedup vs `yt-dlp`), improving on 17/21
+(2.74×) at `9e18742` (where the 720p merge hit the extended 180s ceiling before
+HTTP range chunking landed).
 
 ## Agent skill
 
@@ -157,7 +175,7 @@ The stable Blood library facade lives in `app/library.blood`:
 
 ```blood
 let info = app.library.info()
-let plan = app.library.plan_request(["--preset", "agent", "dQw4w9WgXcQ"], [])?
+let plan = app.library.plan_request(["--preset", "agent", "VIDEO_ID"], [])?
 let media = app.library.extract_offline("https://vimeo.com/123456789", .Some("text/html"), body)?
 let page = app.library.extract_page_offline("tiktok", .Some("application/json"), body)?
 ```

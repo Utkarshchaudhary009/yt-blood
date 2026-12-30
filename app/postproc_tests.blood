@@ -27,7 +27,7 @@ priv fn env_value(env: Vec<(str, str)>, key: str) -> Option<str> {
     .None
 }
 
-test "P32 SponsorBlock category config validates, dedupes, and rejects conflicts" {
+test "SponsorBlock category config validates, dedupes, and rejects conflicts" {
     let config = parse_sponsorblock_config(["sponsor, intro", "sponsor"], ["selfpromo", "selfpromo"])?
     assert config.mark.len() == 2
     assert config.mark[0] == .Sponsor
@@ -65,7 +65,7 @@ test "P32 SponsorBlock category config validates, dedupes, and rejects conflicts
     assert empty.kind == .InvalidSponsorBlock
 }
 
-test "P32 SponsorBlock fixture parses timestamps and selects ordered edits" {
+test "SponsorBlock fixture parses timestamps and selects ordered edits" {
     let text = provide { std.sys.Host } {
         std.sys.Fs.read_text("tests/fixtures/postproc/sponsorblock.json")?
     }
@@ -88,7 +88,7 @@ test "P32 SponsorBlock fixture parses timestamps and selects ordered edits" {
     assert edits[4].category == .SelfPromo && edits[4].operation == .MarkChapter && edits[4].start_ms == 30000
 }
 
-test "P32 SponsorBlock rejects malformed JSON payloads and ranges" {
+test "SponsorBlock rejects malformed JSON payloads and ranges" {
     let config = parse_sponsorblock_config(["intro"], [])?
     let empty = parse_sponsorblock_json("[]", config)?
     assert empty.is_empty()
@@ -131,7 +131,7 @@ test "P32 SponsorBlock rejects malformed JSON payloads and ranges" {
     assert unknown_category.is_empty()
 }
 
-test "P32 hook command tokenizer is shell-free and stage-prefixed" {
+test "hook command tokenizer is shell-free and stage-prefixed" {
     let plan = parse_hook_command(
         "before_dl:echo \"hello world\" 'x y' a\\ b 'quote\"inside'",
         [("SAFE", "yes")],
@@ -187,7 +187,7 @@ test "P32 hook command tokenizer is shell-free and stage-prefixed" {
     assert bad_env.kind == .InvalidHookEnv
 }
 
-test "P32 hook resolution expands placeholders, drops secrets, and validates env" {
+test "hook resolution expands placeholders, drops secrets, and validates env" {
     let plan = parse_hook_command(
         "after_move:echo {filepath} {id} {title} {ext} {filename}",
         [("AUTHORIZATION", "Bearer SECRET_SHOULD_NOT_LEAK"), ("SAFE", "yes")],
@@ -258,7 +258,7 @@ test "P32 hook resolution expands placeholders, drops secrets, and validates env
     assert !filtered[0].1.contains("SECRET_INLINE")
 }
 
-test "P32 pipeline orders stages deterministically and identifies failure stage" {
+test "pipeline orders stages deterministically and identifies failure stage" {
     let hooks: Vec<HookPlan> = [
         parse_hook_command("before_dl:echo pre", [])?,
         parse_hook_command("after_dl:echo dl", [])?,
@@ -335,7 +335,7 @@ test "P32 pipeline orders stages deterministically and identifies failure stage"
     assert cancelled.stage_name == .Some("media")
 }
 
-test "P32 hook runner maps exit, failure, cancellation, and message bounds" {
+test "hook runner maps exit, failure, cancellation, and message bounds" {
     let hook = ResolvedHook { timing: .AfterMove, argv: ["echo", "ok"], env: [] }
     let ok = run_hook(hook.clone(), context(), |request: HookProcessRequest| -> HookProcessOutcome {
         assert request.argv.len() == 2

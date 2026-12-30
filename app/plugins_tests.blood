@@ -375,7 +375,7 @@ priv fn page_error(
     }
 }
 
-test "P35 plugin loading orders deterministically and passes validated context" {
+test "plugin loading orders deterministically and passes validated context" {
     let plugins: Vec<Plugin> = []
     plugins.push(Plugin {
         name: "beta",
@@ -432,7 +432,7 @@ test "P35 plugin loading orders deterministically and passes validated context" 
     assert context_failure.message.contains("priority=7")
 }
 
-test "P35 plugin failures are isolated, atomic, and redacted" {
+test "plugin failures are isolated, atomic, and redacted" {
     let plugins: Vec<Plugin> = []
     plugins.push(Plugin { name: "good", version: "1.0.0", priority: 0, register: register_good })
     plugins.push(Plugin { name: "badsecret", version: "1.0.0", priority: 0, register: register_fail_secret })
@@ -488,7 +488,7 @@ test "P35 plugin failures are isolated, atomic, and redacted" {
     assert !dupe_seen
 }
 
-test "P35 strict registration rejects invalid metadata and enforces caps atomically" {
+test "strict registration rejects invalid metadata and enforces caps atomically" {
     let empty_name = strict_error(Plugin { name: "", version: "1.0.0", priority: 0, register: register_should_not_run })
     assert empty_name.kind == .InvalidName
     let uppercase = strict_error(Plugin { name: "Bad", version: "1.0.0", priority: 0, register: register_should_not_run })
@@ -604,7 +604,7 @@ test "P35 strict registration rejects invalid metadata and enforces caps atomica
     assert batch_host.extractors.extractors.len() == base_count() + MAX_PLUGINS
 }
 
-test "P35 plugin extractor output stays within extraction limits and never leaks secrets" {
+test "plugin extractor output stays within extraction limits and never leaks secrets" {
     let host = empty_host(move app.extractors.builtin_registry())
     register_plugin(mut host, Plugin {
         name: "leaky",

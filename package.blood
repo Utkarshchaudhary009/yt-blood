@@ -1,5 +1,5 @@
 Package {
-    name: "app"
+    name: "yt-blood"
     version: "0.1.0"
     entry: "app.main"
 }

@@ -93,10 +93,11 @@ Check the command before parsing stdout:
 
 ## Examples
 
-- **Bad:** `yt-blood --dump-json dQw4w9WgXcQ | jq '.data.title'` (fails: `--dump-json` is flat, not enveloped)
-- **Good:** `yt-blood --dump-json dQw4w9WgXcQ | jq -r '.title'`
-- **Bad:** `yt-blood --flat-playlist -O "%(id)s" PLAYLIST_URL` (fails: exit `2`, `-O` rejected with `--flat-playlist`)
+- **Bad:** `yt-blood --dump-json VIDEO_ID | jq '.data.title'` (fails: `--dump-json` is flat, not enveloped)
+- **Good:** `yt-blood --dump-json VIDEO_ID | jq -r '.title'`
+- **Good:** `yt-blood --flat-playlist -O "%(id)s" PLAYLIST_URL` (prints one line per entry without downloading)
 - **Good:** `yt-blood --flat-playlist -I 1-10 --json PLAYLIST_URL | jq -r '.data.entries[].id'`
+- **Good:** `yt-blood --flat-playlist --json ytsearch5:"me at the zoo"`
 - **Bad:** `yt-blood --no-check-certificates URL` (fails: exit `2`, TLS verification cannot be disabled)
 - **Good:** Fix the certificate chain or proxy configuration; never pass `--no-check-certificates`.
 
@@ -114,10 +115,13 @@ Check the command before parsing stdout:
   `--remux-video mkv -o out.mkv` work cleanly using temp staging (no need to
   force `%(ext)s`).
 - **Live playlist/channel limits:** `--dateafter`/`--datebefore` are rejected
-  on live browse listings (no upload dates returned); non-`/videos` channel
-  tabs (`/shorts`, `/streams`, `/playlists`, `/featured`) are rejected; browse
-  paging caps at 20 pages (`data.truncated: true`); `--flat-playlist` rejects
-  `ytsearch:` and `-O`/`--print`.
+  with `--flat-playlist` (flat browse entries omit upload dates), though lazy
+  date filtering works on non-flat live browse; supported channel tabs are
+  `/videos`, `/shorts`, `/streams`, `/playlists`, and `/featured` (other tabs
+  such as `/about` and `/community` exit `2`); browse paging defaults to 20
+  pages and search to 10 pages, configurable via `--max-pages` (`1..=100`, with
+  `data.truncated: true` when capped); `--flat-playlist` supports `ytsearch:`
+  and `-O`/`--print`.
 - **Self-update:** `yt-blood update --check --json` checks for newer releases
   without writing files (defaults to `nightly`; pass `--update-channel stable`
   or `--update-version <tag>` to override). `yt-blood update` / `-U` downloads

@@ -64,7 +64,7 @@ priv fn ref_insertion_rank_direct_formats(formats: Vec<app.youtube.YoutubeFormat
     ids
 }
 
-test "Phase 9 raw header status parsing and rank_direct_formats ordering equivalence" {
+test "raw header status parsing and rank_direct_formats ordering equivalence" {
     assert parse_http_status_from_headers([]) is .None
     assert parse_http_status_from_headers(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")) == .Some(200)
     assert parse_http_status_from_headers(std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: https://a/\r\n\r\nHTTP/2 206\r\n")) == .Some(206)
@@ -116,7 +116,7 @@ priv fn make_frag_req(index: u64, seq: u64, url: str) -> app.fragments.FragmentR
     }
 }
 
-test "Phase 11 per-segment retry re-queues only failed indices with backoff and preserves order" {
+test "per-segment retry re-queues only failed indices with backoff and preserves order" {
     provide { std.sys.Stdio.Capture } {
         let opts = app.options.parse(["--retries", "3", "https://cdn.example.invalid/live.m3u8"])?
         let net = default_network_context()

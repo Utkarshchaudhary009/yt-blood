@@ -34,33 +34,35 @@ All notable changes to `yt-blood` are documented here.
   issue/PR templates, and Dependabot config.
 
 ### Changed / Performance
-- **Phase 9 (#51) — CPU, memory & allocation optimizations:** Reused parsed
-  player-response JSON tree (single parse), zero-copy fragment/header handling
-  via `Bytes.into_vec` and raw `[u8]` status parsing, T-table pure-Blood
-  AES-128-CBC (`2.95×–3.34×`, ~172–223 MB/s), and $O(n \log n)$ index sort in
-  `rank_direct_formats` (`38.7×`).
-- **Phase 8 (#53) — Transport pooling, channels, HLS & batch concurrency:**
-  Added `--http2` and `curl --parallel` request batching, lightweight
-  `navigation/resolve_url` channel lookup with caching, early-stop playlist
-  pagination, 128-segment HLS windowing (default `-N 4`) with concurrent DASH
-  video+audio downloads, bounded batch loops, and single-pass `ffmpeg` merge,
-  embed, and SponsorBlock post-processing.
-- **Phase 7 (#52) — Download reliability, chunking, parallel v+a & fixes:**
-  Wired `--http-chunk-size` with `Range: bytes=s-e` chunking (10 MiB default
-  for `googlevideo.com`), `--speed-limit`/`--speed-time` stall detection,
-  bounded `.part` resume-retry with alternate-format/`PlayerClient` fallback,
-  parallel video+audio downloads, codec-aware format ranking (`opus`/`av1`/`vp9`
-  over `m4a`/`h264`), batch `--flat-playlist`, and same-path temp staging for
-  exact `-o` extensions on `-x`/`--remux-video`/`--recode-video`.
+- **CPU, memory & allocation optimizations:** Reused parsed player-response
+  JSON tree (single parse), zero-copy fragment/header handling via
+  `Bytes.into_vec` and raw `[u8]` status parsing, T-table pure-Blood
+  AES-128-CBC (~2.95×–3.34× faster in microbenchmarks), and $O(n \log n)$ index
+  sort in `rank_direct_formats`.
+- **Transport pooling, channels, HLS & batch concurrency:** Added `--http2` and
+  `curl --parallel` request batching, lightweight `navigation/resolve_url`
+  channel lookup with caching, early-stop playlist pagination, 128-segment HLS
+  windowing (default `-N 4`) with concurrent DASH video+audio downloads,
+  bounded batch loops, and single-pass `ffmpeg` merge, embed, and SponsorBlock
+  post-processing.
+- **Download reliability, chunking & parallel video+audio:** Wired
+  `--http-chunk-size` with `Range: bytes=s-e` chunking (10 MiB default for
+  `googlevideo.com`), `--speed-limit`/`--speed-time` stall detection, bounded
+  `.part` resume-retry with alternate-format/`PlayerClient` fallback, parallel
+  video+audio downloads, codec-aware format ranking (`opus`/`av1`/`vp9` over
+  `m4a`/`h264`), batch `--flat-playlist`, and same-path temp staging for exact
+  `-o` extensions on `-x`/`--remux-video`/`--recode-video`.
 
-### Benchmark vs `yt-dlp 2026.12.12` (`c8c0b3b`)
-- **20/20** comparable scenarios won, **3.01×** geometric mean speedup (up from
-  17/21 and 2.74× at `9e18742`).
-- MP3 extract: `108.76s → 2.54s`; 720p merge: `180s timeout → 0.61s`
-  (2.88× faster than `yt-dlp`); HLS `-N 4`: `1.17s → 0.44s` (2.95×); channels:
-  `2.27–2.42s → 0.45–0.49s` (1.16×–3.05×).
+### Benchmarks vs `yt-dlp 2026.12.12`
+- On the commit `c8c0b3b` comparison run (against prior `yt-blood` baseline
+  `9e18742` and `yt-dlp 2026.12.12`), `yt-blood` won **20/20** comparable
+  scenarios with a **3.01×** geometric mean speedup (see `README.md` for the
+  full table and caveats).
+- Notable gains vs prior baseline `9e18742`: MP3 extract `108.76s → 2.54s`,
+  720p merge `timed out at 180s → 0.61s` (`2.88×` faster than `yt-dlp`'s
+  `1.75s`), HLS `-N 4` `1.17s → 0.44s`, and channels `2.27–2.42s → 0.45–0.49s`.
 
-## 0.1.0 (Phases 1–6, P00–P42)
-- Full Blood-native CLI and library for downloads, transcripts, search,
+## 0.1.0
+- Initial Blood-native CLI and library for downloads, transcripts, search,
   playlists, channels, formats, sidecars, sections, HLS/DASH + AES-128-CBC,
   bounded JS deciphering, SponsorBlock, `--exec` hooks, and non-YouTube URLs.
