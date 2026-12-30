@@ -33,5 +33,10 @@ vulnerability**) on `Utkarshchaudhary009/yt-blood`. Include:
   environment (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `USER`, `YT_BLOOD_*`).
 - **Path containment:** output templates and sidecar paths reject traversal,
   control characters, and protocol prefixes.
-- **No self-update execution:** `--update` / `-U` refuses to modify binaries or
-  fetch executable code from the network.
+- **Verified, explicit self-update:** normal runs never auto-update. `yt-blood
+  update` / `-U` only fetches release assets from GitHub Releases over
+  HTTPS-only `curl` (no HTTP redirects, no shell), verifies a single matching
+  64-hex SHA-256 entry from `SHA256SUMS.txt` (fail-closed), inspects archive
+  entries safely, smoke-tests `--version` in a staging directory next to the
+  target binary, and replaces the binary atomically. Combining update flags
+  with download or batch inputs fails with exit code `2`.

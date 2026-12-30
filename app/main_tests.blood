@@ -33,7 +33,7 @@ test "help prints self-explanatory pipeline to stdout" {
         assert out.contains("--download-archive FILE")
         assert out.contains("--extractor-args SPEC")
         assert out.contains("--cookies-from-browser SPEC")
-        assert out.contains("README parity gaps")
+        assert out.contains("README.md (Capabilities & limitations)")
     }
 }
 
@@ -141,7 +141,7 @@ test "capabilities --json is deterministic typed JSON" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert out.ends_with("\n")
-        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"phase\":\"P06\",\"status\":\"live-full-parity-phase-6\"")
+        assert out.starts_with("{\"schema_version\":1,\"ok\":true,\"command\":\"capabilities\",\"empty\":false,\"data\":{\"name\":\"yt-blood\",\"version\":\"0.1.0\",\"pipeline\":[\"normalize\"")
         let envelope = std.json.decode<app.output.ResultEnvelope<CapabilityReport>>(out)?
         assert envelope.schema_version == 1
         assert envelope.ok
@@ -273,7 +273,7 @@ test "unimplemented pipelines fail clearly with runtime exit" {
     }
 }
 
-test "P16 flags validate prints before reaching the pipeline gap" {
+test "flags validate prints before reaching the pipeline gap" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -711,7 +711,7 @@ test "transcript CLI options validate format, json conflicts, languages, transla
     }
 }
 
-test "P32 postprocessing flags validate before the download gap" {
+test "postprocessing flags validate before the download gap" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -755,7 +755,7 @@ test "P32 postprocessing flags validate before the download gap" {
     }
 }
 
-test "P33 downloader flags validate before the download gap" {
+test "downloader flags validate before the download gap" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -808,7 +808,7 @@ test "P33 downloader flags validate before the download gap" {
     }
 }
 
-test "P34 browser cookie flags validate before gaps and never echo values" {
+test "browser cookie flags validate before gaps and never echo values" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -843,7 +843,7 @@ test "P34 browser cookie flags validate before gaps and never echo values" {
     }
 }
 
-test "P38 help and capabilities document automation surfaces" {
+test "help and capabilities document automation surfaces" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -896,7 +896,7 @@ priv fn fake_cli_updater(plan: app.update.UpdatePlan) -> Result<app.update.Updat
     }
 }
 
-test "Phase 17 CLI update subcommand check-only JSON and input refusal" {
+test "CLI update subcommand check-only JSON and input refusal" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -990,7 +990,7 @@ test "Phase 17 CLI update subcommand check-only JSON and input refusal" {
     }
 }
 
-test "P38 presets select compatible CLI modes" {
+test "presets select compatible CLI modes" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -1019,7 +1019,7 @@ test "P38 presets select compatible CLI modes" {
     }
 }
 
-test "P38 transcript preset stays idempotent with config env and explicit command" {
+test "transcript preset stays idempotent with config env and explicit command" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = config_workspace("yt-blood-transcript-preset")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -1066,7 +1066,7 @@ test "P38 transcript preset stays idempotent with config env and explicit comman
     }
 }
 
-test "P38 batch file flags drive CLI targets and report line errors" {
+test "batch file flags drive CLI targets and report line errors" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = config_workspace("yt-blood-batch-cli")?
         defer std.test.TempDir.close_quiet(move ws)

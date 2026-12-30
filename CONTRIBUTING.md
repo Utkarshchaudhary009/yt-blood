@@ -31,6 +31,11 @@ blood build --release app.main -o ./yt-blood
 git diff --check origin/main...HEAD
 ```
 
+Note: `blood-lint.json` keeps `{"allow": ["unwired_export"]}` because 55 public
+library and helper functions across `app/*.blood` are exercised directly by
+unit tests or exposed for library callers without being reached from
+`app/main.blood`.
+
 When touching live download, transcript, search, playlist, or media paths, run
 the affected `./yt-blood` command against a live target and verify output files
 with `ffprobe` / `ffmpeg -v error`.

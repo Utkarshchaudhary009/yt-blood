@@ -34,7 +34,7 @@ priv fn fake_player_bot_check(_req: app.live.TransportRequest) -> app.http.Excha
     }
 }
 
-test "P40 live transcript CLI emits text, json, and srt from srv3 timedtext" {
+test "live transcript CLI emits text, json, and srt from srv3 timedtext" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -77,7 +77,7 @@ test "P40 live transcript CLI emits text, json, and srt from srv3 timedtext" {
     }
 }
 
-test "P40 live transcript surfaces bot-check playability error and supports multi-target" {
+test "live transcript surfaces bot-check playability error and supports multi-target" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -138,7 +138,7 @@ priv fn fake_srv1_with_timedtext_literal(req: app.live.TransportRequest) -> app.
     app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
 }
 
-test "P40 detects srv1 root tag even when text mentions timedtext and clamps huge timeout" {
+test "detects srv1 root tag even when text mentions timedtext and clamps huge timeout" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -171,7 +171,7 @@ priv fn fake_search_empty(_req: app.live.TransportRequest) -> app.http.ExchangeR
     }
 }
 
-test "P41 search CLI emits deduped human and json results, handles empty and missing query" {
+test "search CLI emits deduped human and json results, handles empty and missing query" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -245,7 +245,7 @@ priv fn fake_file_download_fail(_req: app.live.FileDownloadRequest) -> app.live.
     app.live.FileDownloadOutcome.Network { message: "boom" }
 }
 
-test "P42 download CLI writes atomically, supports simulate and json, and cleans part on failure" {
+test "download CLI writes atomically, supports simulate and json, and cleans part on failure" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-p42-dl")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -339,7 +339,7 @@ priv fn fake_search_paged(req: app.live.TransportRequest) -> app.http.ExchangeRe
     app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
 }
 
-test "Phase 1 list-formats, list-subs, transcript --list, and paginated search/ytsearch" {
+test "list-formats, list-subs, transcript --list, and paginated search/ytsearch" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -526,7 +526,7 @@ priv fn fake_net_check_download(req: app.live.FileDownloadRequest) -> app.live.F
     fake_file_download_ok(req)
 }
 
-test "Phase 2 dump-json, print, template output, download-archive, batch-file, and network forwarding" {
+test "dump-json, print, template output, download-archive, batch-file, and network forwarding" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase2")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -659,7 +659,7 @@ test "Phase 2 dump-json, print, template output, download-archive, batch-file, a
     }
 }
 
-test "Phase 2 youtube_mn_fallback_url rewrites valid mn cache host and rejects bad labels" {
+test "youtube_mn_fallback_url rewrites valid mn cache host and rejects bad labels" {
     let url = "https://rr1---sn-uphho-hqae.googlevideo.com/videoplayback?itag=18&mn=sn-uphho-hqae%2Csn-5uaeznse&sig=abc"
     let alt = app.live.youtube_mn_fallback_url(url)
     assert alt == .Some("https://rr1---sn-5uaeznse.googlevideo.com/videoplayback?itag=18&mn=sn-uphho-hqae%2Csn-5uaeznse&sig=abc")
@@ -751,7 +751,7 @@ priv fn fake_fail_partial_player(req: app.live.TransportRequest) -> app.http.Exc
     app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
 }
 
-test "Phase 3 format selection, merge, extract-audio, remux, recode, and .part resume" {
+test "format selection, merge, extract-audio, remux, recode, and .part resume" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase3")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -879,7 +879,7 @@ priv fn fake_phase4_player(req: app.live.TransportRequest) -> app.http.ExchangeR
     app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
 }
 
-test "Phase 4 sidecars, sub-langs filtering, metadata/chapters embed, and download-sections" {
+test "sidecars, sub-langs filtering, metadata/chapters embed, and download-sections" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase4")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -974,7 +974,7 @@ priv fn fake_playlist_browse_and_dl(req: app.live.TransportRequest) -> app.http.
     app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
 }
 
-test "Phase 5 live playlists, channel handle resolution, continuation paging, filtering, and archive skip" {
+test "live playlists, channel handle resolution, continuation paging, filtering, and archive skip" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase5")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -1094,7 +1094,7 @@ priv fn fake_truncated_playlist_browse(req: app.live.TransportRequest) -> app.ht
     app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
 }
 
-test "Phase 5 review fixes: reject date filters and non-videos tabs, inspect playlist without download, expose truncation" {
+test "reject date filters and non-videos tabs, inspect playlist without download, expose truncation" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let pl_url = "https://www.youtube.com/playlist?list=PL1234567890abcdef"
 
@@ -1413,7 +1413,7 @@ priv fn fake_sb_ffmpeg_runner(op: app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOut
     }
 }
 
-test "Phase 6 HLS AES-128, JS decipher, SponsorBlock mark/remove, secret-safe hooks, and generic HTML extraction" {
+test "HLS AES-128, JS decipher, SponsorBlock mark/remove, secret-safe hooks, and generic HTML extraction" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase6")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -1721,7 +1721,7 @@ priv fn fake_p7_flat_playlist_batch(req: app.live.TransportRequest) -> app.http.
     app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
 }
 
-test "Phase 7 chunking, Content-Range, stall args, and parallel pair arg construction" {
+test "chunking, Content-Range, stall args, and parallel pair arg construction" {
     assert app.live.is_googlevideo_url("https://rr1---sn-abc.googlevideo.com/videoplayback?id=1")
     assert app.live.is_googlevideo_url("HTTPS://RR2---SN-XYZ.GOOGLEVIDEO.COM:443/videoplayback")
     assert !app.live.is_googlevideo_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
@@ -1818,7 +1818,7 @@ test "Phase 7 chunking, Content-Range, stall args, and parallel pair arg constru
     assert pair_args.contains("Range: bytes=0-199")
 }
 
-test "Phase 7 format ranking prefers opus/vp9/av1 over higher-bitrate aac/h264" {
+test "format ranking prefers opus/vp9/av1 over higher-bitrate aac/h264" {
     let f251 = app.youtube.YoutubeFormat {
         format_id: "251",
         itag: Option<u64>.Some(251),
@@ -1915,7 +1915,7 @@ test "Phase 7 format ranking prefers opus/vp9/av1 over higher-bitrate aac/h264" 
     }
 }
 
-test "Phase 7 retry resume, format/client fallback, parallel pair, batch flat-playlist, and exact ext" {
+test "retry resume, format/client fallback, parallel pair, batch flat-playlist, and exact ext" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-p7")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -2193,7 +2193,7 @@ priv fn fake_p8_send_batch(batch: app.live.SendBatchRequest) -> Vec<app.http.Exc
     out
 }
 
-test "Phase 8 early-stop pagination, resolve_url + cache, manifest windowing, batch ordering, and single-pass ffmpeg" {
+test "early-stop pagination, resolve_url + cache, manifest windowing, batch ordering, and single-pass ffmpeg" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase8")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -2423,7 +2423,7 @@ priv fn fake_p11_manifest_transport(req: app.live.TransportRequest) -> app.http.
     app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
 }
 
-test "Phase 11 HLS AES-128 transient 503 retry and DASH SegmentTemplate duration download" {
+test "HLS AES-128 transient 503 retry and DASH SegmentTemplate duration download" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-phase11")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -2650,7 +2650,7 @@ priv fn write_ext_part_from_args(args: Vec<str>, bytes: Vec<u8>) -> bool needs {
     }
 }
 
-test "P12 external downloader live wiring: exact argv, v+a merge, and shell-free args" {
+test "external downloader live wiring: exact argv, v+a merge, and shell-free args" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-p12-ext")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -2904,7 +2904,7 @@ test "P12 external downloader live wiring: exact argv, v+a merge, and shell-free
     }
 }
 
-test "P12 external downloader errors, secret redaction, missing binary, and protocol selection" {
+test "external downloader errors, secret redaction, missing binary, and protocol selection" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let ws = std.test.TempDir.with_prefix("yt-blood-p12-err")?
         defer std.test.TempDir.close_quiet(move ws)
@@ -3137,7 +3137,7 @@ priv fn fake_p14_multistream_player(_req: app.live.TransportRequest) -> app.http
     }
 }
 
-test "Phase 14 -F --json expands fields, regex filter simulates, and --audio-multistreams merges single-pass" {
+test "-F --json expands fields, regex filter simulates, and --audio-multistreams merges single-pass" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -3355,7 +3355,7 @@ priv fn fake_p16_channel_tabs_and_search(req: app.live.TransportRequest) -> app.
     app.http.ExchangeResult.Network { message: "unexpected url ${req.url}" }
 }
 
-test "Phase 16 channel tabs, search filter/print, max-pages, lazy dates, and media flags" {
+test "channel tabs, search filter/print, max-pages, lazy dates, and media flags" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         assert app.live.epoch_secs_to_yyyymmdd(0) == 19700101
         assert app.live.epoch_secs_to_yyyymmdd(1709164800) == 20240229

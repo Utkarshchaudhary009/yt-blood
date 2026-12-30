@@ -9,7 +9,7 @@ priv fn library_error_kind(args: Vec<str>, batch_texts: Vec<str>) -> Option<app.
     }
 }
 
-test "P38 library info exposes stable package and automation surface" {
+test "library info exposes stable package and automation surface" {
     let info = app.library.info()
     assert info.name == "yt-blood"
     assert info.version == "0.1.0"
@@ -26,7 +26,7 @@ test "P38 library info exposes stable package and automation surface" {
     assert json.contains("\"self_update\":true")
 }
 
-test "P38 library plan normalizes args presets and batch inputs" {
+test "library plan normalizes args presets and batch inputs" {
     provide { std.sys.MemFs } {
         let batch: Vec<str> = []
         batch.push("# comment\n\nhttps://example.com/b\n")
@@ -53,7 +53,7 @@ test "P38 library plan normalizes args presets and batch inputs" {
     }
 }
 
-test "P38 library plan reports argument batch and update errors" {
+test "library plan reports argument batch and update errors" {
     provide { std.sys.MemFs } {
         let bad_args: Vec<str> = []
         bad_args.push("--retries=SECRET")
@@ -82,7 +82,7 @@ test "P38 library plan reports argument batch and update errors" {
     }
 }
 
-test "P38 library plan loads batch-file args and conflicts with update" {
+test "library plan loads batch-file args and conflicts with update" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/lib-batch.txt", std.bytes.of_str("# comment\nhttps://example.com/file\n"))?
         let args: Vec<str> = []
@@ -110,7 +110,7 @@ test "P38 library plan loads batch-file args and conflicts with update" {
     }
 }
 
-test "P38 library offline extraction uses the builtin registry" {
+test "library offline extraction uses the builtin registry" {
     provide { std.sys.Host } {
         let body = std.sys.Fs.read_text("tests/fixtures/extractor_waves/vimeo_success.html")?
         let media = app.library.extract_offline(

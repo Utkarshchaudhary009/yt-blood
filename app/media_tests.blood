@@ -669,7 +669,7 @@ test "publish refuses a race-created final file and stale staging is not overwri
     }
 }
 
-test "Phase 14 multistream merge plans emit multiple inputs and validated maps" {
+test "multistream merge plans emit multiple inputs and validated maps" {
     let audio_multi = plan_merge_multi(
         ["/in/v.mp4", "/in/a1.m4a", "/in/a2.webm"],
         ["0:v:0", "1:a:0", "2:a:0"],
@@ -765,7 +765,7 @@ test "Phase 14 multistream merge plans emit multiple inputs and validated maps" 
     }
 }
 
-test "Phase 16 recode crf and preset validation and shell-free argv" {
+test "recode crf and preset validation and shell-free argv" {
     assert app.media.is_valid_video_preset("ultrafast")
     assert app.media.is_valid_video_preset("Medium")
     assert app.media.is_valid_video_preset("veryslow")

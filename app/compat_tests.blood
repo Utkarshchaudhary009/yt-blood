@@ -9,7 +9,7 @@ priv fn compat_error_kind(args: [str]) -> Option<app.compat.CompatErrorKind> {
     }
 }
 
-test "P38 compatibility aliases canonicalize to supported flags" {
+test "compatibility aliases canonicalize to supported flags" {
     assert app.compat.canonical_name("--skip-download") == "--simulate"
     assert app.compat.canonical_name("-j") == "--dump-json"
     assert app.compat.canonical_name("--no-check-certificate") == "--no-check-certificates"
@@ -33,7 +33,7 @@ test "P38 compatibility aliases canonicalize to supported flags" {
     assert opts.simulate && opts.dump_json && !opts.check_certificates
 }
 
-test "P38 presets expand deterministically and keep command tokens" {
+test "presets expand deterministically and keep command tokens" {
     let names = app.compat.preset_names()
     assert names.len() == 5
     assert names[0] == "agent"
@@ -64,7 +64,7 @@ test "P38 presets expand deterministically and keep command tokens" {
     assert after_separator[2] == "agent"
 }
 
-test "P38 presets use the last preset and explicit commands win" {
+test "presets use the last preset and explicit commands win" {
     let cli_override = app.compat.expand(["--preset=transcript", "--preset=agent", "https://example.com/v"])?
     assert cli_override.len() == 3
     assert cli_override[0] == "--json"
@@ -100,7 +100,7 @@ test "P38 presets use the last preset and explicit commands win" {
     assert literal_target.targets[0] == "transcript"
 }
 
-test "P38 preset parsing integrates with options and rejects bad input" {
+test "preset parsing integrates with options and rejects bad input" {
     let opts = app.options.parse(["--preset", "agent", "--preset", "best", "https://example.com/v"])?
     assert !opts.json
     assert opts.progress
@@ -126,7 +126,7 @@ test "P38 preset parsing integrates with options and rejects bad input" {
     assert !bad.message.contains("bogus")
 }
 
-test "P38 compatibility caps preset and argument expansion" {
+test "compatibility caps preset and argument expansion" {
     let many_presets: Vec<str> = []
     let i: u64 = 0
     while i < 9 {

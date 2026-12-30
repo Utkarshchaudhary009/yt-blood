@@ -398,7 +398,7 @@ test "selector complexity bounds reject oversized hostile selectors" {
     assert rejected_filter
 }
 
-test "Phase 14 regex filters, nested brackets, aspect_ratio, and multistream selection" {
+test "regex filters, nested brackets, aspect_ratio, and multistream selection" {
     let formats: Vec<Format> = [
         Format {
             format_id: "398",

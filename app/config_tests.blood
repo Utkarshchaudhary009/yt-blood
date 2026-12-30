@@ -57,7 +57,7 @@ verbose = true
     assert opts.json && !opts.quiet && opts.verbose
 }
 
-test "P16 config keys map to metadata flags" {
+test "config keys map to metadata flags" {
     let text = "dump-json = true\nsimulate = false\nprint = %(id)s\nprint = after_move:%(filepath)s\ndownload-archive = archive.txt\n"
     let args = app.config.parse_text(text)?
     assert args.len() == 5
@@ -145,7 +145,7 @@ test "environment overrides map to argv and reject invalid values safely" {
     assert !err.message.contains("SECRET_ENV")
 }
 
-test "P16 environment keys map through and hide invalid values" {
+test "environment keys map through and hide invalid values" {
     let map = env([
         ("YT_BLOOD_DUMP_JSON", "true"),
         ("YT_BLOOD_SIMULATE", "false"),
@@ -167,7 +167,7 @@ test "P16 environment keys map through and hide invalid values" {
     assert !err.message.contains("SECRET_ENV")
 }
 
-test "P22 extractor args map from config and environment" {
+test "extractor args map from config and environment" {
     let text = "extractor-args = youtube:player_client=web\nextractor-args = authfixture:consent=accept;region=us\n"
     let args = app.config.parse_text(text)?
     assert args.len() == 2
@@ -244,7 +244,7 @@ test "geo ip tls request boundaries map through file and environment" {
     assert !err.message.contains("SECRET_IP")
 }
 
-test "P32 postprocessing config and env keys map with precedence" {
+test "postprocessing config and env keys map with precedence" {
     let text = "sponsorblock-mark = intro,sponsor\nsponsorblock-mark = outro\nsponsorblock-remove = selfpromo\nexec = after_move:echo moved\n"
     let args = app.config.parse_text(text)?
     assert args.len() == 4
@@ -277,7 +277,7 @@ test "P32 postprocessing config and env keys map with precedence" {
     assert err.message.contains("YT_BLOOD_EXEC")
 }
 
-test "P33 downloader config and env keys map with precedence" {
+test "downloader config and env keys map with precedence" {
     let text = "downloader = http:curl\ndownloader = https:wget\ndownloader-args = curl:--retry 3\nhttp-chunk-size = 10M\nconcurrent-fragments = 4\n"
     let args = app.config.parse_text(text)?
     assert args.len() == 5
@@ -318,7 +318,7 @@ test "P33 downloader config and env keys map with precedence" {
     assert !err.message.contains("SECRET_ENV")
 }
 
-test "P34 browser cookie config and env keys map" {
+test "browser cookie config and env keys map" {
     let args = app.config.parse_text("cookies-from-browser = chrome:Default\n")?
     assert args.len() == 1
     assert args[0] == "--cookies-from-browser=chrome:Default"
@@ -330,7 +330,7 @@ test "P34 browser cookie config and env keys map" {
     assert (from_env.cookies_from_browser ?? "") == "firefox+basic:Work::Personal"
 }
 
-test "P38 config and env map preset batch-file and update keys" {
+test "config and env map preset batch-file and update keys" {
     let args = app.config.parse_text("preset = agent\nbatch-file = targets.txt\nupdate = true\n")?
     assert args.len() == 3
     assert args[0] == "--preset=agent"
@@ -355,7 +355,7 @@ test "P38 config and env map preset batch-file and update keys" {
     assert env_opts.batch_files[0] == "list.txt"
 }
 
-test "Phase 17 config and env map update check channel and version keys" {
+test "config and env map update check channel and version keys" {
     let args = app.config.parse_text("check-update = true\nupdate-channel = stable\nupdate-version = v0.2.0\n")?
     assert args.len() == 3
     let opts = app.options.parse(args)?

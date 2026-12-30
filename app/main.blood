@@ -62,8 +62,6 @@ priv struct AutomationCapabilities {
 priv struct CapabilityReport {
     name: str
     version: str
-    phase: str
-    status: str
     pipeline: Vec<str>
     modes: Vec<ModeCapability>
     commands: Vec<CommandCapability>
@@ -77,8 +75,6 @@ priv fn capabilities_report() -> CapabilityReport {
     CapabilityReport {
         name: "yt-blood",
         version: version(),
-        phase: "P06",
-        status: "live-full-parity-phase-6",
         pipeline: ["normalize", "resolve", "select", "fetch", "postprocess", "render"],
         modes: [
             ModeCapability { name: "download", default_mode: true, implemented: true },
@@ -399,15 +395,16 @@ Exit codes:
   0 success, 1 runtime or partial failure, 2 usage/configuration error, 101 internal error
 
 Current limits:
-  HTTP request options (P10), the bounded HTTP client (P09), browser cookie source parsing (P34), config loading and precedence (P08), target
-  normalization (P07), option parsing (P02), the error model (P03), the
-  output contract (P04), and metadata projection, print, simulate, and archive
-  helpers (P16), and automation surfaces (P38: aliases, presets, batch files,
-  library facade, explicit update refusal), live YouTube transcript
-  extraction (P40), live YouTube search (P41), and live progressive video+audio
-  YouTube downloads (P42, via curl and Innertube) are implemented. Adaptive
-  video+audio muxing, JS cipher deciphering, playlists, and non-YouTube live
-  extractors remain parity gaps; see README parity gaps.
+  Live downloads, adaptive video+audio muxing (via ffmpeg), HLS/DASH with
+  AES-128-CBC and bounded retries, bounded JS cipher deciphering, playlists and
+  channel tabs (/videos, /shorts, /streams, /playlists, /featured), search with
+  filters/paging, transcripts and sidecars, metadata/templates/archives,
+  SponsorBlock and shell-free --exec hooks, external downloaders, batch files,
+  presets, compatibility aliases, library facade, and checksum-verified
+  self-update are implemented. Known gaps (such as live OS keychain cookie
+  import, PO-token generation, long-tail extractors, arbitrary
+  --postprocessor-args, and batch stdin) are documented in
+  README.md (Capabilities & limitations).
 
 Configuration:
   File: --config-location FILE, else $YT_BLOOD_CONFIG_LOCATION, else
@@ -493,7 +490,7 @@ Current limits:
   text/timestamps/json/srt/vtt formatters are wired.
   Auth & PO-token boundary: yt-blood never bypasses LOGIN_REQUIRED or bot
   checks and has no PO-token generator. For gated videos, pass user-supplied
-  --cookies FILE (redacted, never logged). See README parity gaps.
+  --cookies FILE (redacted, never logged). See README.md (Capabilities & limitations).
 "#
 }
 
@@ -506,7 +503,7 @@ Usage:
 Pipeline:
   1. Validate query      non-empty UTF-8 query without control bytes
   2. Fetch               POST to YouTube Innertube /youtubei/v1/search via curl
-  3. Parse               reuse P21 feed/search parser with duplicate suppression
+  3. Parse               parse feed/search response with duplicate suppression
   4. Render result       titles, IDs, and URLs on stdout (or JSON envelope)
 
 Options:
@@ -535,7 +532,7 @@ Streams and exit codes:
 Current limits:
   Supports Innertube search filters, sorting, and continuation pagination
   up to --max-pages (capped at 100). Requires curl on PATH.
-  See README parity gaps.
+  See README.md (Capabilities & limitations).
 "#
 }
 
@@ -593,7 +590,7 @@ Options:
       --version   Show version
 
 The report lists modes, commands, global flags, exit codes, and planned features.
-Undocumented or unimplemented areas are listed as parity gaps in README.md.
+Undocumented or unimplemented areas are listed in README.md (Capabilities & limitations).
 "#
 }
 
@@ -657,7 +654,7 @@ priv fn usage_error(message: str, json: bool) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn gap_error(message: str, category: app.errors.Category, json: bool) -> u8 needs { std.sys.Stdio } {
-    emit_error(app.errors.make(category, "${message}; see README parity gaps"), json)
+    emit_error(app.errors.make(category, "${message}; see README.md (Capabilities & limitations)"), json)
 }
 
 priv fn config_error(message: str, json: bool) -> u8 needs { std.sys.Stdio } {

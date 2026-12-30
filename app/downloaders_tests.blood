@@ -92,7 +92,7 @@ priv fn cancelled_ok(op: app.ffmpeg.ProcessOp) -> app.ffmpeg.ProcessOutcome {
     }
 }
 
-test "P33 downloader specs parse protocols, kinds, paths, and advanced bounds" {
+test "downloader specs parse protocols, kinds, paths, and advanced bounds" {
     let aria = parse_downloader_spec("aria2c")?
     assert aria.kind == .Aria2c
     assert aria.protocol is .None
@@ -237,7 +237,7 @@ test "P33 downloader specs parse protocols, kinds, paths, and advanced bounds" {
     assert too_many_args.kind == .InvalidOption
 }
 
-test "P33 downloader args tokenize shell-free and builders stay safe" {
+test "downloader args tokenize shell-free and builders stay safe" {
     let args = parse_downloader_args("curl:--retry 3 --header \"X-Test: a b\" --connect-timeout 5")?
     assert args.kind == .Curl
     assert args.args.len() == 6
@@ -452,7 +452,7 @@ test "P33 downloader args tokenize shell-free and builders stay safe" {
     assert native_user_arg.kind == .InvalidArgs
 }
 
-test "P33 probe detects availability, parses versions, and bounds output" {
+test "probe detects availability, parses versions, and bounds output" {
     let native_calls: u64 = 0
     let native = probe_downloader(
         parse_downloader_spec("native")?,
@@ -608,7 +608,7 @@ test "P33 probe detects availability, parses versions, and bounds output" {
     assert bad_runtime.kind == .InvalidRuntime
 }
 
-test "P33 execution requires explicit fallback and never falls back on cancel" {
+test "execution requires explicit fallback and never falls back on cancel" {
     let native_calls: u64 = 0
     let native = execute_download(
         .None,
@@ -822,7 +822,7 @@ test "P33 execution requires explicit fallback and never falls back on cancel" {
     assert bad_request.kind == .InvalidOutput
 }
 
-test "P12 aria2c splits directory and basename and rejects m3u8/dash specs" {
+test "aria2c splits directory and basename and rejects m3u8/dash specs" {
     let flat = build_downloader_invocation(
         .Some(parse_downloader_spec("aria2c")?),
         request("https://example.com/v.mp4", "video.mp4.part", true),

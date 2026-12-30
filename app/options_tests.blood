@@ -73,7 +73,7 @@ test "short output equals form works" {
     assert (opts.output ?? "") == "file.mp4"
 }
 
-test "P16 metadata flags parse repeatable prints and negations" {
+test "metadata flags parse repeatable prints and negations" {
     let opts = app.options.parse([
         "--dump-json",
         "-O", "%(id)s",
@@ -269,7 +269,7 @@ test "parse never touches host services" {
     assert opts.targets.len() == 1
 }
 
-test "P32 SponsorBlock and hook options parse repeatably" {
+test "SponsorBlock and hook options parse repeatably" {
     let opts = app.options.parse([
         "--sponsorblock-mark=intro,sponsor",
         "--sponsorblock-mark", "outro",
@@ -289,7 +289,7 @@ test "P32 SponsorBlock and hook options parse repeatably" {
     assert missing.kind == .MissingValue
 }
 
-test "P33 external downloader and advanced options parse" {
+test "external downloader and advanced options parse" {
     let opts = app.options.parse([
         "--downloader", "http:curl",
         "--downloader=https:wget",
@@ -321,7 +321,7 @@ test "P33 external downloader and advanced options parse" {
     assert bad_n.kind == .InvalidValue
 }
 
-test "P34 cookies-from-browser option parses explicitly" {
+test "cookies-from-browser option parses explicitly" {
     let opts = app.options.parse(["--cookies-from-browser", "chrome+gnomekeyring:Default::Work"])?
     assert (opts.cookies_from_browser ?? "") == "chrome+gnomekeyring:Default::Work"
     let equals = app.options.parse(["--cookies-from-browser=brave"])?
@@ -332,7 +332,7 @@ test "P34 cookies-from-browser option parses explicitly" {
     assert missing.kind == .MissingValue
 }
 
-test "P38 batch update aliases and presets parse into typed options" {
+test "batch update aliases and presets parse into typed options" {
     let defaults = app.options.parse([])?
     assert defaults.batch_files.is_empty()
     assert !defaults.update
@@ -367,7 +367,7 @@ test "P38 batch update aliases and presets parse into typed options" {
     assert !bad.message.contains("nope")
 }
 
-test "Phase 17 update subcommand and flags parse cleanly" {
+test "update subcommand and flags parse cleanly" {
     let defaults = app.options.parse([])?
     assert !defaults.update
     assert !defaults.check_update
@@ -400,7 +400,7 @@ test "Phase 17 update subcommand and flags parse cleanly" {
     assert !bad_version.message.contains("secret")
 }
 
-test "Phase 14 multistream flags parse and negate cleanly" {
+test "multistream flags parse and negate cleanly" {
     let defaults = app.options.parse([])?
     assert !defaults.allow_multiple_video_streams
     assert !defaults.allow_multiple_audio_streams
