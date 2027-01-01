@@ -1,0 +1,1028 @@
+namespace app.fallback
+
+@derive(Eq, Show, std.Json)
+pub struct FallbackAttempt {
+    pub provider_id: str
+    pub status: str
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct FallbackOutcome<T> {
+    pub value: T
+    pub source: str
+    pub fallback_used: bool
+    pub attempts: Vec<FallbackAttempt>
+}
+
+pub fn should_trigger_fallback(err: app.errors.AppError) -> bool {
+    if err.category == .Usage || err.category == .Config || err.category == .Internal {
+        return false
+    }
+    let msg = lower_ascii(err.message)
+    if msg.contains("request cancelled")
+        || msg.contains("tls certificate verification")
+        || msg.contains("invalid youtube video id") {
+        return false
+    }
+    if msg.contains("login_required")
+        || msg.contains("not a bot")
+        || msg.contains("sign in to confirm")
+        || msg.contains("playability status")
+        || msg.contains("unplayable")
+        || msg.contains("http 403")
+        || msg.contains("http 429")
+        || msg.contains("http 5")
+        || msg.contains("no available caption tracks")
+        || msg.contains("no captions")
+        || msg.contains("empty transcript")
+        || msg.contains("timed out")
+        || msg.contains("translation language is not available")
+        || msg.contains("malformed")
+        || msg.contains("missing caption")
+        || msg.contains("failed to parse")
+        || msg.contains("empty response")
+        || msg.contains("no transcript") {
+        return true
+    }
+    err.category == .Extraction || err.category == .Transcript
+}
+
+priv fn execute_http(
+    req: app.live.TransportRequest,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+    label: str,
+) -> (Vec<(str, str)>, str) fails { app.errors.AppError } {
+    match send(req) {
+        .Cancelled => fail app.errors.make(.Network, "request cancelled"),
+        .Timeout => fail app.errors.make(.Network, "${label} timed out"),
+        .Network { message } => fail app.errors.make(.Network, "${label}: ${redact_provider_text(message)}"),
+        .Response { status, headers, body } => {
+            if status < 200 || status >= 300 {
+                fail app.errors.make(.Extraction, "${label} returned HTTP ${status}")
+            }
+            (headers, body)
+        },
+    }
+}
+
+priv fn resolve_url_against(base_url: str, maybe_rel: str) -> str {
+    if maybe_rel.starts_with("https://") || maybe_rel.starts_with("http://") {
+        return maybe_rel.clone()
+    }
+    if maybe_rel.starts_with("/") {
+        return "${base_url}${maybe_rel}"
+    }
+    "${base_url}/${maybe_rel}"
+}
+
+pub fn format_attempts_summary(attempts: Vec<FallbackAttempt>) -> str {
+    if attempts.is_empty() {
+        return "none"
+    }
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < attempts.len() {
+        let a = attempts[i].clone()
+        let detail = redact_provider_text(a.detail)
+        parts.push("${a.provider_id} (${a.status}: ${detail})")
+        i += 1
+    }
+    std.text.join(parts, "; ")
+}
+
+priv fn wrap_exhausted_error(
+    primary_err: Option<app.errors.AppError>,
+    cap_label: str,
+    attempts: Vec<FallbackAttempt>,
+) -> app.errors.AppError {
+    let summary = format_attempts_summary(attempts)
+    match primary_err {
+        .Some(err) => {
+            let base = redact_provider_text(err.message)
+            app.errors.make(
+                err.category,
+                "${base}; ${cap_label} fallbacks failed: ${summary}. Run 'yt-blood fallbacks ${cap_label}' to inspect or pick providers with --fallback <id>",
+            )
+        },
+        .None => {
+            app.errors.make(
+                .Extraction,
+                "all ${cap_label} fallbacks failed: ${summary}. Run 'yt-blood fallbacks ${cap_label}' to inspect or pick providers with --fallback <id>",
+            )
+        },
+    }
+}
+
+priv fn disable_redirects(req: app.live.TransportRequest) -> app.live.TransportRequest {
+    app.live.TransportRequest {
+        url: req.url.clone(),
+        method: req.method.clone(),
+        headers: req.headers.clone(),
+        body: req.body.clone(),
+        timeout_ms: req.timeout_ms,
+        max_redirects: 0,
+        max_body_bytes: req.max_body_bytes,
+        proxy: req.proxy.clone(),
+        cookies_file: req.cookies_file.clone(),
+        force_ip: req.force_ip,
+        capture_headers: req.capture_headers,
+    }
+}
+
+priv fn fetch_youtube2text_body(
+    provider: FallbackProvider,
+    video_id: str,
+    timeout_ms: u64,
+    net: app.live.NetworkContext,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> str fails { app.errors.AppError } {
+    let watch = "https://www.youtube.com/watch?v=${video_id}"
+    let enc_watch = url_encode(watch)
+    let key_req = build_third_party_request(
+        "${provider.base_url}/api/demo-key",
+        "GET",
+        .None,
+        [],
+        net,
+        timeout_ms,
+        false,
+    )
+    let (_h1, key_body) = execute_http(key_req, send, provider.id)?
+    let demo_key = parse_youtube2text_demo_key(key_body)?
+    let req = disable_redirects(build_third_party_request(
+        "${provider.base_url}/api/transcribe?url=${enc_watch}&maxChars=5000",
+        "GET",
+        .None,
+        [("x-api-key", demo_key)],
+        net,
+        timeout_ms,
+        false,
+    ))
+    let (_h2, resp) = execute_http(req, send, provider.id)?
+    resp
+}
+
+priv fn fetch_regiai_body(
+    provider: FallbackProvider,
+    video_id: str,
+    timeout_ms: u64,
+    net: app.live.NetworkContext,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> str fails { app.errors.AppError } {
+    let watch = "https://www.youtube.com/watch?v=${video_id}"
+    let page_req = build_third_party_request(
+        "${provider.base_url}/youtube-transcript-generator",
+        "GET",
+        .None,
+        [],
+        net,
+        timeout_ms,
+        true,
+    )
+    let (page_headers, page_body) = execute_http(page_req, send, provider.id)?
+    let csrf = match extract_csrf_meta(page_body) {
+        .Some(t) => t,
+        .None => fail app.errors.make(.Extraction, "${provider.id} page missing csrf-token meta"),
+    }
+    let extra: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("X-CSRF-TOKEN", csrf),
+    ]
+    if extract_cookie_header(page_headers) is .Some(cookie_val) {
+        extra.push(("Cookie", cookie_val))
+    }
+    let body = "{\"url\":${json_escape_str(watch)}}"
+    let req = disable_redirects(build_third_party_request(
+        "${provider.base_url}/youtube/process",
+        "POST",
+        .Some(body),
+        extra,
+        net,
+        timeout_ms,
+        false,
+    ))
+    let (_h2, resp) = execute_http(req, send, provider.id)?
+    resp
+}
+
+pub fn fetch_transcript_via_provider(
+    provider: FallbackProvider,
+    video_id: str,
+    preferred_lang: Option<str>,
+    timeout_ms: u64,
+    net: app.live.NetworkContext,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let watch = "https://www.youtube.com/watch?v=${video_id}"
+    let enc_watch = url_encode(watch)
+    let lang_hint = preferred_lang ?? "en"
+    match provider.protocol {
+        .InvidiousCaptions => {
+            let list_req = build_third_party_request(
+                "${provider.base_url}/api/v1/captions/${video_id}",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h1, list_body) = execute_http(list_req, send, provider.id)?
+            let (label, lcode) = match parse_invidious_captions_list(list_body, preferred_lang) {
+                .Some(pair) => pair,
+                .None => fail app.errors.make(.Transcript, "${provider.id} returned no caption tracks"),
+            }
+            let cap_req = build_third_party_request(
+                "${provider.base_url}/api/v1/captions/${video_id}?label=${url_encode(label)}",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h2, cap_body) = execute_http(cap_req, send, provider.id)?
+            parse_vtt_document(cap_body, lcode)?
+        },
+        .InvidiousVideo => {
+            let vid_req = build_third_party_request(
+                "${provider.base_url}/api/v1/videos/${video_id}",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h1, vid_body) = execute_http(vid_req, send, provider.id)?
+            let (label, lcode) = match parse_invidious_video_caption_choice(vid_body, preferred_lang) {
+                .Some(pair) => pair,
+                .None => fail app.errors.make(.Transcript, "${provider.id} video response had no captions"),
+            }
+            let cap_req = build_third_party_request(
+                "${provider.base_url}/api/v1/captions/${video_id}?label=${url_encode(label)}",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h2, cap_body) = execute_http(cap_req, send, provider.id)?
+            parse_vtt_document(cap_body, lcode)?
+        },
+        .QuicktubeCsrf => {
+            let csrf_req = build_third_party_request(
+                "${provider.base_url}/api/auth/csrf-token",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                true,
+            )
+            let (csrf_headers, csrf_body) = execute_http(csrf_req, send, provider.id)?
+            let csrf_root = try {
+                std.json.Value.parse(csrf_body)?
+            } catch {
+                std.json.Bad { .. } => fail app.errors.make(.Extraction, "${provider.id} CSRF returned invalid JSON"),
+            }
+            let token = match csrf_root {
+                .Object { keys, values } => {
+                    let found = ""
+                    let ki: u64 = 0
+                    while ki < keys.len() {
+                        if keys[ki] == "csrf_token" {
+                            if values[ki] is .Str { value } {
+                                found = value.clone()
+                            }
+                        }
+                        ki += 1
+                    }
+                    found
+                },
+                _ => "",
+            }
+            if token.is_empty() {
+                fail app.errors.make(.Extraction, "${provider.id} CSRF response missing token")
+            }
+            let extra: Vec<(str, str)> = [
+                ("Content-Type", "application/json"),
+                ("X-CSRF-Token", token),
+            ]
+            if extract_cookie_header(csrf_headers) is .Some(cookie_val) {
+                extra.push(("Cookie", cookie_val))
+            }
+            let body = "{\"video_url\":${json_escape_str(watch)}}"
+            let tr_req = disable_redirects(build_third_party_request(
+                "${provider.base_url}/api/transcript",
+                "POST",
+                .Some(body),
+                extra,
+                net,
+                timeout_ms,
+                false,
+            ))
+            let (_h2, tr_body) = execute_http(tr_req, send, provider.id)?
+            parse_quicktube_transcript(tr_body)?
+        },
+        .YtTranscriptGenNet => {
+            let req = build_third_party_request(
+                "${provider.base_url}/api/transcript?v=${video_id}",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, body) = execute_http(req, send, provider.id)?
+            parse_yt_transcript_gen_net(body, lang_hint)?
+        },
+        .TranscriptNote => {
+            let url = match preferred_lang {
+                .Some(l) => "${provider.base_url}/api/transcript?url=${enc_watch}&lang=${url_encode(l)}",
+                .None => "${provider.base_url}/api/transcript?url=${enc_watch}",
+            }
+            let req = build_third_party_request(url, "GET", .None, [], net, timeout_ms, false)
+            let (_h, body) = execute_http(req, send, provider.id)?
+            parse_transcriptnote(body, lang_hint)?
+        },
+        .YtTranscriptGenOrg => {
+            let body = "{\"url\":${json_escape_str(watch)}}"
+            let req = build_third_party_request(
+                "${provider.base_url}/api/transcript",
+                "POST",
+                .Some(body),
+                [("Content-Type", "application/json")],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_yt_transcript_gen_org(resp, lang_hint)?
+        },
+        .TranscribeYoutube => {
+            let body = match preferred_lang {
+                .Some(l) => match validate_two_letter_lang(l) {
+                    .Some(code2) => "{\"url\":${json_escape_str(watch)},\"lang\":${json_escape_str(code2)}}",
+                    .None => "{\"url\":${json_escape_str(watch)}}",
+                },
+                .None => "{\"url\":${json_escape_str(watch)}}",
+            }
+            let req = build_third_party_request(
+                "${provider.base_url}/api/transcript",
+                "POST",
+                .Some(body),
+                [("Content-Type", "application/json")],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_transcribeyoutube(resp, lang_hint)?
+        },
+        .YtTranscriptCom => {
+            let body = "{\"url\":${json_escape_str(watch)}}"
+            let req = build_third_party_request(
+                "${provider.base_url}/api/transcript",
+                "POST",
+                .Some(body),
+                [("Content-Type", "application/json")],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_yt_transcript_com(resp, lang_hint)?
+        },
+        .YoutubeScribe => {
+            let url = match preferred_lang {
+                .Some(l) => "${provider.base_url}/api/transcript?v=${video_id}&lang=${url_encode(l)}",
+                .None => "${provider.base_url}/api/transcript?v=${video_id}",
+            }
+            let req = build_third_party_request(url, "GET", .None, [], net, timeout_ms, false)
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_youtubescribe(resp, lang_hint)?
+        },
+        .GetYoutubeTranscript => {
+            let req = build_third_party_request(
+                "${provider.base_url}/api/transcript?url=${enc_watch}",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_getyoutubetranscript(resp, lang_hint)?
+        },
+        .TubeToTranscript => {
+            let body = "{\"url\":${json_escape_str(watch)}}"
+            let req = build_third_party_request(
+                "${provider.base_url}/api/transcript",
+                "POST",
+                .Some(body),
+                [("Content-Type", "application/json")],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_tubetotranscript(resp, lang_hint)?
+        },
+        .Youtube2TextDemo => {
+            let resp = fetch_youtube2text_body(provider, video_id, timeout_ms, net, send)?
+            parse_youtube2text(resp, lang_hint)?
+        },
+        .RegiaiCsrf => {
+            let resp = fetch_regiai_body(provider, video_id, timeout_ms, net, send)?
+            parse_regiai(resp, lang_hint)?
+        },
+        .YoutubeTextConverter => {
+            let url = match preferred_lang {
+                .Some(l) => "${provider.base_url}/api/public/v1/transcript?url=${video_id}&format=json&lang=${url_encode(l)}",
+                .None => "${provider.base_url}/api/public/v1/transcript?url=${video_id}&format=json",
+            }
+            let req = build_third_party_request(url, "GET", .None, [], net, timeout_ms, false)
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_youtubetextconverter(resp, lang_hint)?
+        },
+        .Scrapier => {
+            let body = "{\"videoId\":${json_escape_str(video_id)},\"url\":${json_escape_str(watch)}}"
+            let req = build_third_party_request(
+                "${provider.base_url}/api/tools/youtube-transcript/",
+                "POST",
+                .Some(body),
+                [("Content-Type", "application/json")],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_scrapier(resp, lang_hint)?
+        },
+        .YtTranscriptAi => {
+            let body = "{\"videoId\":${json_escape_str(video_id)}}"
+            let req = build_third_party_request(
+                "${provider.base_url}/api/transcript",
+                "POST",
+                .Some(body),
+                [("Content-Type", "application/json")],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_yttranscript_ai(resp, lang_hint)?
+        },
+        .PipedStreams => {
+            let streams_req = build_third_party_request(
+                "${provider.base_url}/streams/${video_id}",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h1, streams_body) = execute_http(streams_req, send, provider.id)?
+            let (sub_url, sub_lang) = match parse_piped_subtitle_choice(streams_body, preferred_lang) {
+                .Some(pair) => pair,
+                .None => fail app.errors.make(.Transcript, "${provider.id} returned no subtitles"),
+            }
+            let full_sub_url = resolve_url_against(provider.base_url, sub_url)
+            let sub_req = build_third_party_request(full_sub_url, "GET", .None, [], net, timeout_ms, false)
+            let (_h2, sub_body) = execute_http(sub_req, send, provider.id)?
+            let detected = app.transcript.detect_transcript_format(sub_body, .Vtt)
+            let segs = try {
+                app.transcript.parse_transcript_payload(sub_body, detected)?
+            } catch {
+                e => fail app.errors.make(.Transcript, "${provider.id} subtitle parse failed: ${e.message}"),
+            }
+            if segs.is_empty() {
+                fail app.errors.make(.Transcript, "${provider.id} returned empty subtitle payload")
+            }
+            app.transcript.TranscriptDocument {
+                language_code: sub_lang,
+                translation_language: .None,
+                segments: segs,
+            }
+        },
+        .VercelTranscriptPost => {
+            let body = "{\"url\":${json_escape_str(watch)}}"
+            let req = build_third_party_request(
+                "${provider.base_url}/api/transcript",
+                "POST",
+                .Some(body),
+                [("Content-Type", "application/json")],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_vercel_transcript(resp, lang_hint, provider.id)?
+        },
+        .VercelTranscriptGet => {
+            let req = build_third_party_request(
+                "${provider.base_url}/transcript?video_id=${video_id}",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, resp) = execute_http(req, send, provider.id)?
+            parse_vercel_transcript(resp, lang_hint, provider.id)?
+        },
+        _ => fail app.errors.make(.Transcript, "${provider.id} does not support transcript fetching"),
+    }
+}
+
+pub fn run_transcript_fallbacks(
+    video_id: str,
+    preferred_lang: Option<str>,
+    policy: FallbackPolicy,
+    primary_err: Option<app.errors.AppError>,
+    timeout_ms: u64,
+    net: app.live.NetworkContext,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> FallbackOutcome<app.transcript.TranscriptDocument> fails { app.errors.AppError } {
+    let providers = selected_providers_for_capability(.Transcript, policy)
+    if providers.is_empty() {
+        match primary_err {
+            .Some(err) => fail err.clone(),
+            .None => fail app.errors.make(.Transcript, "no transcript fallback providers enabled"),
+        }
+    }
+    let attempts: Vec<FallbackAttempt> = []
+    let i: u64 = 0
+    while i < providers.len() {
+        let p = providers[i].clone()
+        let res: std.Result<app.transcript.TranscriptDocument, app.errors.AppError> = try {
+            .Ok { value: fetch_transcript_via_provider(p, video_id, preferred_lang, timeout_ms, net, send)? }
+        } catch {
+            e => .Err { error: e },
+        }
+        match res {
+            .Ok { value: doc } => {
+                attempts.push(FallbackAttempt {
+                    provider_id: p.id.clone(),
+                    status: "ok",
+                    detail: "${doc.segments.len()} segment(s)",
+                })
+                return FallbackOutcome {
+                    value: doc,
+                    source: p.id.clone(),
+                    fallback_used: true,
+                    attempts,
+                }
+            },
+            .Err { error: e } => {
+                if e.message.contains("request cancelled") {
+                    fail e
+                }
+                attempts.push(FallbackAttempt {
+                    provider_id: p.id.clone(),
+                    status: "error",
+                    detail: redact_provider_text(e.message),
+                })
+            },
+        }
+        i += 1
+    }
+    fail wrap_exhausted_error(primary_err, "transcript", attempts)
+}
+
+priv fn translate_via_provider(
+    provider: FallbackProvider,
+    text: str,
+    src_lang: str,
+    tgt_lang: str,
+    timeout_ms: u64,
+    net: app.live.NetworkContext,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> str fails { app.errors.AppError } {
+    if provider.protocol == .BingTTranslateV3 {
+        let page_req = build_translation_request(provider, text, src_lang, tgt_lang, net, timeout_ms)
+        let (page_headers, page_body) = execute_http(page_req, send, provider.id)?
+        let (ig, iid, key, token) = match extract_bing_params(page_body) {
+            .Some(tuple) => tuple,
+            .None => fail app.errors.make(.Extraction, "${provider.id} missing translator page params"),
+        }
+        let from_lang = if src_lang == "auto" { "auto-detect" } else { src_lang.clone() }
+        let url = "${provider.base_url}/ttranslatev3?isVertical=1&IG=${url_encode(ig)}&IID=${url_encode(iid)}"
+        let form = "fromLang=${url_encode(from_lang)}&text=${url_encode(text)}&to=${url_encode(tgt_lang)}&token=${url_encode(token)}&key=${url_encode(key)}"
+        let extra: Vec<(str, str)> = [
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ]
+        if extract_cookie_header(page_headers) is .Some(cookie_val) {
+            extra.push(("Cookie", cookie_val))
+        }
+        let post_req = disable_redirects(build_third_party_request(url, "POST", .Some(form), extra, net, timeout_ms, false))
+        let (_h2, resp) = execute_http(post_req, send, provider.id)?
+        return parse_translation_response(.BingTTranslateV3, resp)?
+    }
+    let req = build_translation_request(provider, text, src_lang, tgt_lang, net, timeout_ms)
+    let (_h, body) = execute_http(req, send, provider.id)?
+    parse_translation_response(provider.protocol, body)?
+}
+
+pub fn run_translation_fallbacks(
+    text: str,
+    src_lang: str,
+    tgt_lang: str,
+    policy: FallbackPolicy,
+    primary_err: Option<app.errors.AppError>,
+    timeout_ms: u64,
+    net: app.live.NetworkContext,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> FallbackOutcome<str> fails { app.errors.AppError } {
+    let providers = selected_providers_for_capability(.Translation, policy)
+    if providers.is_empty() {
+        match primary_err {
+            .Some(err) => fail err.clone(),
+            .None => fail app.errors.make(.Transcript, "no translation fallback providers enabled"),
+        }
+    }
+    let attempts: Vec<FallbackAttempt> = []
+    let i: u64 = 0
+    while i < providers.len() {
+        let p = providers[i].clone()
+        let res: std.Result<str, app.errors.AppError> = try {
+            .Ok { value: translate_via_provider(p, text, src_lang, tgt_lang, timeout_ms, net, send)? }
+        } catch {
+            e => .Err { error: e },
+        }
+        match res {
+            .Ok { value: translated } => {
+                attempts.push(FallbackAttempt {
+                    provider_id: p.id.clone(),
+                    status: "ok",
+                    detail: "translated",
+                })
+                return FallbackOutcome {
+                    value: translated,
+                    source: p.id.clone(),
+                    fallback_used: true,
+                    attempts,
+                }
+            },
+            .Err { error: e } => {
+                if e.message.contains("request cancelled") {
+                    fail e
+                }
+                attempts.push(FallbackAttempt {
+                    provider_id: p.id.clone(),
+                    status: "error",
+                    detail: redact_provider_text(e.message),
+                })
+            },
+        }
+        i += 1
+    }
+    fail wrap_exhausted_error(primary_err, "translate", attempts)
+}
+
+priv fn split_lines_exact(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == '\n' {
+            let line = text[start..i].trim().clone()
+            out.push(line)
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn flatten_segment_text(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_space = false
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '\r' || b == '\n' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = b == ' ' || b == '\t'
+        }
+        i += 1
+    }
+    (out.to_str() ?? "").trim().clone()
+}
+
+pub const TRANSLATE_CHUNK_ENCODED_BUDGET: u64 = 1800
+
+pub fn translate_document_with_fallbacks(
+    doc: app.transcript.TranscriptDocument,
+    tgt_lang: str,
+    policy: FallbackPolicy,
+    primary_err: Option<app.errors.AppError>,
+    timeout_ms: u64,
+    net: app.live.NetworkContext,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> FallbackOutcome<app.transcript.TranscriptDocument> fails { app.errors.AppError } {
+    if doc.segments.is_empty() {
+        return FallbackOutcome {
+            value: app.transcript.TranscriptDocument {
+                language_code: doc.language_code.clone(),
+                translation_language: .Some(tgt_lang.clone()),
+                segments: [],
+            },
+            source: "direct",
+            fallback_used: false,
+            attempts: [],
+        }
+    }
+    let src_lang = if doc.language_code.trim().is_empty() { "auto" } else { doc.language_code.trim().clone() }
+    let flat_lines: Vec<str> = []
+    let i: u64 = 0
+    while i < doc.segments.len() {
+        flat_lines.push(flatten_segment_text(doc.segments[i].text))
+        i += 1
+    }
+    let out_segs: Vec<app.transcript.TranscriptSegment> = []
+    let all_attempts: Vec<FallbackAttempt> = []
+    let last_source = "direct"
+    let first_chunk_err = primary_err.clone()
+    let start_idx: u64 = 0
+    while start_idx < flat_lines.len() {
+        let end_idx = start_idx
+        let chunk_encoded: u64 = 0
+        let chunk_lines: Vec<str> = []
+        while end_idx < flat_lines.len() {
+            let line_enc_len = url_encode(flat_lines[end_idx]).len() + 3
+            if !chunk_lines.is_empty() && chunk_encoded + line_enc_len > TRANSLATE_CHUNK_ENCODED_BUDGET {
+                break
+            }
+            chunk_lines.push(flat_lines[end_idx].clone())
+            chunk_encoded += line_enc_len
+            end_idx += 1
+        }
+        let joined = std.text.join(chunk_lines, "\n")
+        let chunk_err: Option<app.errors.AppError> = if start_idx == 0 { first_chunk_err } else { .None }
+        let tr_out = run_translation_fallbacks(joined, src_lang, tgt_lang, policy, chunk_err, timeout_ms, net, send)?
+        last_source = tr_out.source.clone()
+        let ai: u64 = 0
+        while ai < tr_out.attempts.len() {
+            all_attempts.push(tr_out.attempts[ai].clone())
+            ai += 1
+        }
+        let translated_lines = split_lines_exact(tr_out.value)
+        if translated_lines.len() == chunk_lines.len() {
+            let j: u64 = 0
+            while j < chunk_lines.len() {
+                let seg = doc.segments[start_idx + j].clone()
+                out_segs.push(app.transcript.TranscriptSegment {
+                    start_ms: seg.start_ms,
+                    duration_ms: seg.duration_ms,
+                    text: translated_lines[j].clone(),
+                })
+                j += 1
+            }
+        } else {
+            let first_start = doc.segments[start_idx].start_ms
+            let last_seg = doc.segments[end_idx - 1].clone()
+            let span = if last_seg.start_ms >= first_start {
+                last_seg.start_ms - first_start
+            } else {
+                0
+            }
+            out_segs.push(app.transcript.TranscriptSegment {
+                start_ms: first_start,
+                duration_ms: span + last_seg.duration_ms,
+                text: tr_out.value.clone(),
+            })
+        }
+        start_idx = end_idx
+    }
+    FallbackOutcome {
+        value: app.transcript.TranscriptDocument {
+            language_code: doc.language_code.clone(),
+            translation_language: .Some(tgt_lang.clone()),
+            segments: out_segs,
+        },
+        source: last_source,
+        fallback_used: true,
+        attempts: all_attempts,
+    }
+}
+
+pub fn run_metadata_fallbacks(
+    video_id: str,
+    policy: FallbackPolicy,
+    primary_err: Option<app.errors.AppError>,
+    timeout_ms: u64,
+    net: app.live.NetworkContext,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> FallbackOutcome<app.info.MediaInfo> fails { app.errors.AppError } {
+    let providers = selected_providers_for_capability(.Metadata, policy)
+    if providers.is_empty() {
+        match primary_err {
+            .Some(err) => fail err.clone(),
+            .None => fail app.errors.make(.Extraction, "no metadata fallback providers enabled"),
+        }
+    }
+    let attempts: Vec<FallbackAttempt> = []
+    let i: u64 = 0
+    while i < providers.len() {
+        let p = providers[i].clone()
+        let res: std.Result<app.info.MediaInfo, app.errors.AppError> = try {
+            let body = if p.protocol == .Youtube2TextDemo {
+                fetch_youtube2text_body(p, video_id, timeout_ms, net, send)?
+            } else if p.protocol == .RegiaiCsrf {
+                fetch_regiai_body(p, video_id, timeout_ms, net, send)?
+            } else if p.protocol == .YoutubeRss && !is_channel_id(video_id) {
+                fail app.errors.make(.Extraction, "youtube-rss requires a channel ID (UC...), not a video ID")
+            } else {
+                let req = build_metadata_request(p, video_id, net, timeout_ms)
+                let (_h, resp_body) = execute_http(req, send, p.id)?
+                resp_body
+            }
+            .Ok { value: parse_metadata_response(p, video_id, body)? }
+        } catch {
+            e => .Err { error: e },
+        }
+        match res {
+            .Ok { value: info } => {
+                attempts.push(FallbackAttempt {
+                    provider_id: p.id.clone(),
+                    status: "ok",
+                    detail: "metadata resolved",
+                })
+                return FallbackOutcome {
+                    value: info,
+                    source: p.id.clone(),
+                    fallback_used: true,
+                    attempts,
+                }
+            },
+            .Err { error: e } => {
+                if e.message.contains("request cancelled") {
+                    fail e
+                }
+                attempts.push(FallbackAttempt {
+                    provider_id: p.id.clone(),
+                    status: "error",
+                    detail: redact_provider_text(e.message),
+                })
+            },
+        }
+        i += 1
+    }
+    fail wrap_exhausted_error(primary_err, "metadata", attempts)
+}
+
+priv fn resolve_media_via_provider(
+    provider: FallbackProvider,
+    video_id: str,
+    audio_only: bool,
+    timeout_ms: u64,
+    net: app.live.NetworkContext,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> MediaFallbackPlan fails { app.errors.AppError } {
+    match provider.protocol {
+        .InvidiousCaptions | .InvidiousVideo => {
+            let info_req = build_third_party_request(
+                "${provider.base_url}/api/v1/videos/${video_id}",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, body) = execute_http(info_req, send, provider.id)?
+            let info = parse_metadata_response(provider, video_id, body)?
+            let title = info.title ?? video_id.clone()
+            if audio_only {
+                return MediaFallbackPlan {
+                    provider_id: provider.id.clone(),
+                    url: invidious_local_media_url(provider.base_url, video_id, 140),
+                    ext: "m4a",
+                    format_id: "140",
+                    title,
+                    is_manifest: false,
+                    protocol: "https",
+                }
+            }
+            MediaFallbackPlan {
+                provider_id: provider.id.clone(),
+                url: invidious_local_dash_url(provider.base_url, video_id),
+                ext: "mp4",
+                format_id: "dash-local",
+                title,
+                is_manifest: true,
+                protocol: "dash",
+            }
+        },
+        .CobaltV1 => {
+            let req = build_cobalt_request(provider, video_id, "360", audio_only, net, timeout_ms)
+            let (_h, body) = execute_http(req, send, provider.id)?
+            let tunnel_url = parse_cobalt_response(body)?
+            MediaFallbackPlan {
+                provider_id: provider.id.clone(),
+                url: tunnel_url,
+                ext: if audio_only { "mp3" } else { "mp4" },
+                format_id: "cobalt-360",
+                title: video_id.clone(),
+                is_manifest: false,
+                protocol: "https",
+            }
+        },
+        .PipedStreams => {
+            let req = build_third_party_request(
+                "${provider.base_url}/streams/${video_id}",
+                "GET",
+                .None,
+                [],
+                net,
+                timeout_ms,
+                false,
+            )
+            let (_h, body) = execute_http(req, send, provider.id)?
+            let (raw_url, ext, fmt_id) = match parse_piped_media_choice(body) {
+                .Some(tuple) => tuple,
+                .None => fail app.errors.make(.Extraction, "${provider.id} returned no usable stream"),
+            }
+            let full_url = resolve_url_against(provider.base_url, raw_url)
+            MediaFallbackPlan {
+                provider_id: provider.id.clone(),
+                url: full_url,
+                ext,
+                format_id: fmt_id,
+                title: video_id.clone(),
+                is_manifest: false,
+                protocol: "https",
+            }
+        },
+        _ => fail app.errors.make(.Extraction, "${provider.id} does not support media fallback"),
+    }
+}
+
+pub fn run_media_fallbacks(
+    video_id: str,
+    audio_only: bool,
+    policy: FallbackPolicy,
+    primary_err: Option<app.errors.AppError>,
+    timeout_ms: u64,
+    net: app.live.NetworkContext,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> FallbackOutcome<MediaFallbackPlan> fails { app.errors.AppError } {
+    let providers = selected_providers_for_capability(.Media, policy)
+    if providers.is_empty() {
+        match primary_err {
+            .Some(err) => fail err.clone(),
+            .None => fail app.errors.make(.Extraction, "no media fallback providers enabled"),
+        }
+    }
+    let attempts: Vec<FallbackAttempt> = []
+    let i: u64 = 0
+    while i < providers.len() {
+        let p = providers[i].clone()
+        let res: std.Result<MediaFallbackPlan, app.errors.AppError> = try {
+            .Ok { value: resolve_media_via_provider(p, video_id, audio_only, timeout_ms, net, send)? }
+        } catch {
+            e => .Err { error: e },
+        }
+        match res {
+            .Ok { value: plan } => {
+                attempts.push(FallbackAttempt {
+                    provider_id: p.id.clone(),
+                    status: "ok",
+                    detail: "${plan.format_id}",
+                })
+                return FallbackOutcome {
+                    value: plan,
+                    source: p.id.clone(),
+                    fallback_used: true,
+                    attempts,
+                }
+            },
+            .Err { error: e } => {
+                if e.message.contains("request cancelled") {
+                    fail e
+                }
+                attempts.push(FallbackAttempt {
+                    provider_id: p.id.clone(),
+                    status: "error",
+                    detail: redact_provider_text(e.message),
+                })
+            },
+        }
+        i += 1
+    }
+    fail wrap_exhausted_error(primary_err, "media", attempts)
+}

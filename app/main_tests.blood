@@ -158,7 +158,7 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.modes[0].default_mode
         assert report.modes[0].implemented
         assert report.modes[1].implemented
-        assert report.commands.len() == 4
+        assert report.commands.len() == 5
         assert report.commands[0].name == "capabilities"
         assert report.commands[0].implemented
         assert report.commands[1].implemented
@@ -166,6 +166,8 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.commands[2].implemented
         assert report.commands[3].name == "update"
         assert report.commands[3].implemented
+        assert report.commands[4].name == "fallbacks"
+        assert report.commands[4].implemented
         assert report.exit_codes.len() == 4
         assert report.exit_codes[0].code == 0
         assert report.exit_codes[2].code == 2

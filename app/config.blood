@@ -102,6 +102,8 @@ priv fn push_bool(mut out: Vec<str>, key: str, value: bool) {
         out.push(if value { "--flat-playlist" } else { "--no-flat-playlist" })
     } else if key == "playlist-reverse" {
         out.push(if value { "--playlist-reverse" } else { "--no-playlist-reverse" })
+    } else if key == "no-fallback" {
+        out.push(if value { "--no-fallback" } else { "--enable-fallback" })
     }
 }
 
@@ -280,6 +282,14 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         out.push("--update-version=${value}")
         return
     }
+    if key == "fallback" {
+        out.push("--fallback=${value}")
+        return
+    }
+    if key == "fallback-default" {
+        out.push("--fallback-default=${value}")
+        return
+    }
     if key == "force-ip" {
         let family = lower_text(value)
         if family == "any" {
@@ -338,7 +348,8 @@ priv fn parse_entry(key: str, value: str, line_no: u64, mut out: Vec<str>) fails
         || key == "write-thumbnail" || key == "embed-thumbnail"
         || key == "write-info-json" || key == "write-description"
         || key == "embed-metadata" || key == "embed-chapters"
-        || key == "flat-playlist" || key == "playlist-reverse" {
+        || key == "flat-playlist" || key == "playlist-reverse"
+        || key == "no-fallback" {
         if parse_bool(value) is .Some(flag_value) {
             push_bool(mut out, key, flag_value)
             return
@@ -428,6 +439,8 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     push_env_string(env, "YT_BLOOD_BATCH_FILE", "--batch-file", mut out)?
     push_env_string(env, "YT_BLOOD_UPDATE_CHANNEL", "--update-channel", mut out)?
     push_env_string(env, "YT_BLOOD_UPDATE_VERSION", "--update-version", mut out)?
+    push_env_string(env, "YT_BLOOD_FALLBACK", "--fallback", mut out)?
+    push_env_string(env, "YT_BLOOD_FALLBACK_DEFAULT", "--fallback-default", mut out)?
     let ints = [
         ("YT_BLOOD_RETRIES", "--retries"),
         ("YT_BLOOD_TIMEOUT", "--timeout"),
@@ -473,6 +486,7 @@ pub fn env_args(env: std.sys.EnvMap) -> Vec<str> fails { ConfigError } {
     env_bool(env, "YT_BLOOD_EMBED_CHAPTERS", "embed-chapters", mut out)?
     env_bool(env, "YT_BLOOD_FLAT_PLAYLIST", "flat-playlist", mut out)?
     env_bool(env, "YT_BLOOD_PLAYLIST_REVERSE", "playlist-reverse", mut out)?
+    env_bool(env, "YT_BLOOD_NO_FALLBACK", "no-fallback", mut out)?
     if env.get("YT_BLOOD_FORCE_IP") is .Some(raw) {
         let value = lower_text(raw.trim())
         if value == "any" {

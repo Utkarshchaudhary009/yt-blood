@@ -110,9 +110,64 @@ yt-blood --download-archive ./archive.txt -a targets.txt
 
 # Agent-friendly mode
 yt-blood --preset agent -F URL_OR_ID
+yt-blood fallbacks --json
 yt-blood capabilities --json
 yt-blood --help
 ```
+
+### Third-party fallbacks
+
+Direct YouTube remains the primary path. When direct extraction fails on public
+content (for example `LOGIN_REQUIRED`, bot-check errors, empty timedtext, or
+unavailable timedtext translation), `yt-blood` can fall back to registered
+third-party providers.
+
+```sh
+# Inspect all providers, or filter by capability
+yt-blood fallbacks
+yt-blood fallbacks transcript
+yt-blood fallbacks translate --json
+yt-blood --list-fallbacks --capability media --json
+
+# Explicit selection (CLI > env > config > default)
+yt-blood transcript --fallback quicktube URL_OR_ID
+yt-blood transcript --fallback transcriptnote,invidious-chocolatemoo,quicktube URL_OR_ID
+yt-blood transcript --fallback default URL_OR_ID
+yt-blood transcript --no-fallback URL_OR_ID   # or --fallback none
+```
+
+- **Config & env:** Set `fallback = a,b,c`, `fallback-default = a,b,c`, or
+  `no-fallback = true` in the config file, or `YT_BLOOD_FALLBACK`,
+  `YT_BLOOD_FALLBACK_DEFAULT`, and `YT_BLOOD_NO_FALLBACK`. Unknown provider IDs
+  exit `2` and suggest `yt-blood fallbacks`.
+- **Curated defaults:** Fast, keyless, bot-resilient providers run first by
+  default:
+  - **Transcript (8 default / 20 registered):** `transcriptnote`,
+    `yt-transcript-gen-net`, `invidious-chocolatemoo`, `youtubescribe`,
+    `quicktube`, `transcribeyoutube`, `tubetotranscript`,
+    `yt-transcript-gen-org`. Slower, quota-limited (`getyoutubetranscript`,
+    `regiai`, `scrapier`, `yttranscript-ai`), and `dQw`-only instances
+    (`piped-private`, `piped-ducks`, `invidious-ducks`, `vercel-fawn`,
+    `vercel-edwp`) stay explicitly selectable.
+  - **Translate (5 default / 35 routes across 16 hosts):** `google-gtx-t`,
+    `google-clients5-t`, `yandex-browser`, `lara-translate`,
+    `mozhi-adminforge-libre` (plus additional Google, MyMemory, Apertium, Bing,
+    and Mozhi host×engine routes).
+  - **Metadata (7 default / 24+ hosts registered):** `quicktube-meta`,
+    `invidious-chocolatemoo`, `youtube-oembed`, `youtubescribe`, `noembed`,
+    `transcribeyoutube`, `tubetotranscript` (plus other transcript bundle
+    providers, Microlink, Jina Reader, watch HTML meta, RSS,
+    ReturnYouTubeDislike, DeArrow, Wayback, and OpenGraph.ninja).
+  - **Media (2 default / 5 hosts across 3 platforms):** `invidious-chocolatemoo`
+    (`local=true` proxy/DASH) and `cobalt-liubquanti` (tunnel; relay may 429 on
+    bursts), plus `dQw`-only `invidious-ducks`, `piped-private`, and
+    `piped-ducks`.
+- **Privacy & security:** When a fallback runs, the target video ID, URL, or
+  text being translated is sent to the selected third-party host. User cookies
+  (`--cookies`, `--cookies-from-browser`), `Cookie`, `Authorization`,
+  `Proxy-Authorization`, `X-YouTube-*`, and `X-Goog-*` headers are **never**
+  sent to third-party fallback hosts. Signed URLs, tokens, CSRF values, and demo
+  keys are redacted from errors and attempt logs.
 
 ### Streams and exit codes
 
@@ -190,7 +245,7 @@ Feature status is tracked honestly; anything not listed as implemented is a gap.
 | Formats & ranking | Live | Codec-aware ranking prefers `av01`/`vp9`/`hevc`/`avc1` and `opus`/`vorbis`/`mp4a`. Bounded, non-backtracking linear-time regex filters (`~=`, `!~=`, `~=?` via `app/regex.blood`), nested filter brackets (depth-capped), `--video-multistreams`/`--audio-multistreams` single-pass `ffmpeg` merging (up to `MAX_MERGE_INPUTS`), and expanded format fields (`dynamic_range`, `language`, `aspect_ratio`, `audio_channels`, `filesize_approx`) are wired across YouTube, HLS/DASH manifests, and `-F --json`. Unquoted regexes with quotes or unescaped `]` need quoting/escaping; `config` keys for multistreams and remaining long-tail `yt-dlp` format fields are still gaps. |
 | Metadata, templates & archive | Live | `--dump-json` emits 51 deterministic typed fields (preserving the original 14 keys/types first, omitting signed media/subtitle URLs, and redacting URL secrets). Templates support `%%` and backslash escapes, nested field lookup (`%(channel.name)s`, `%(chapters.0.title)s`), fallback chains (`%(uploader,channel\|Unknown)s`), slicing (`%(title).40s`, `%(title.0:10)s`, `%(id)s[0:4]`), width/precision/zero-padding (`%03d`, `%05.1f`), `strftime` (`%(upload_date>%Y-%m-%d)s`), and arithmetic (`%(playlist_index+1)d`) while enforcing `UnsafePath` containment. On YouTube mobile Innertube responses, `microformat.playerMicroformatRenderer` fields (`upload_date`, `timestamp`, `like_count`, `categories`, `uploader_id`, `uploader_url`, `age_limit`) may be `null`/`[]`; `comment_count` and `requested_subtitles` are populated only when present. `--download-archive` validates lines strictly and rewrites atomically. |
 | Search, playlists & channels | Live | Early-stop paging, `resolve_url` caching, channel tabs (`/videos`, `/shorts`, `/streams`, `/playlists`, `/featured`) via `browseEndpoint` `params` + root-browse `tabs` fallback, `shortsLockupViewModel` & `gridPlaylistRenderer` parsing, localized count parsing (NBSP/narrow-NBSP/space/dot/apostrophe separators, comma decimals, `K`/`M`/`B`/`Tsd`/`Mil`/`Mio`/`Mrd`/`bn`), protobuf-encoded search filter/sort `params` (`--search-sort`, `--search-type`, `--search-date`, `--search-duration`), configurable `--max-pages` (`1..=100`, default 20 browse / 10 search), lazy `--dateafter`/`--datebefore` on non-flat live browse (keeping `--flat-playlist` exit `2`), and `--flat-playlist` with `ytsearch:` and `-O`/`--print` work live. Unsupported tabs (`/about`, `/community`, etc.) return exit `2`. |
-| Transcripts | Live | Supports `text`, `timestamps`, `json`, `srt`, `vtt`, `--list`, `--lang`, `--prefer-auto`, `--translate`, and batched targets. Bounded, entity-safe TTML (`<p begin end>`, `HH:MM:SS.mmm`/`Xh`/`Xm`/`Xs`/`Xms`, `<br/>`, `<span/>`, XML entities, DTD/entity-expansion rejected) and WebVTT (`WEBVTT`, cue timing/settings stripping, inline tags, `NOTE`/`STYLE`/`REGION` skipping) parsers are wired across transcript and subtitle sidecar fetches. `--lang` and `--sub-langs` support exact codes, prefixes (`en-`), wildcards (`*`, `all`, `en*`), bounded linear-time regexes via `app/regex.blood` (`en.*`, `^en(-[a-z]{2})?$`, `en|de`), and `-exclude` negations (such as `-live_chat`). **Auth & PO-token boundary:** `yt-blood` never bypasses `LOGIN_REQUIRED` or bot checks and has no JS/browser PO-token generator; pass authorized Netscape cookies via `--cookies FILE` (never printed or logged) for gated videos. PO-token–gated clients/tracks remain outside scope. |
+| Transcripts | Live | Supports `text`, `timestamps`, `json`, `srt`, `vtt`, `--list`, `--lang`, `--prefer-auto`, `--translate`, and batched targets. Bounded, entity-safe TTML (`<p begin end>`, `HH:MM:SS.mmm`/`Xh`/`Xm`/`Xs`/`Xms`, `<br/>`, `<span/>`, XML entities, DTD/entity-expansion rejected) and WebVTT (`WEBVTT`, cue timing/settings stripping, inline tags, `NOTE`/`STYLE`/`REGION` skipping) parsers are wired across transcript and subtitle sidecar fetches. `--lang` and `--sub-langs` support exact codes, prefixes (`en-`), wildcards (`*`, `all`, `en*`), bounded linear-time regexes via `app/regex.blood` (`en.*`, `^en(-[a-z]{2})?$`, `en|de`), and `-exclude` negations (such as `-live_chat`). **Auth & PO-token boundary:** `yt-blood` never bypasses `LOGIN_REQUIRED` or bot checks and has no JS/browser PO-token generator; pass authorized Netscape cookies via `--cookies FILE` (never printed or logged) for gated videos. For public content blocked by `LOGIN_REQUIRED` or empty timedtext, configurable cookie-free third-party fallbacks (`--fallback`, `--no-fallback`, `yt-blood fallbacks`) cover 20 transcript endpoints and 35 translation routes across 16 hosts. PO-token–gated clients/tracks remain outside scope. |
 | HLS, DASH, `ffmpeg` & sidecars | Live | Concurrent HLS/DASH windowing (default `-N 4`), bounded per-segment retries (HTTP `408`/`425`/`429`/`5xx`, curl timeout/reset/truncation, `Retry-After` & backoff), duration-based DASH `SegmentTemplate`, T-table AES-128-CBC, single-pass `ffmpeg` merge+embed, sidecars, `--download-sections`, and validated shell-free `--video-crf` (`0..=51`) / `--video-preset` (allow-listed x264/x265 presets) for `--recode-video` work live. Arbitrary `--postprocessor-args`, `Period`-level `SegmentTemplate` inheritance, and unbounded dynamic (`r=-1`) timelines remain gaps. |
 | JavaScript challenges | Live (bounded subset) | Covers basic cipher/decipher flows without Python or Node. No closures (`this`, `new`, prototypes), regex, template literals, arrow functions, `switch`, `try`, bitwise ops, or `async`/`await`. Step-budgeted rather than wall-clock timed. |
 | Extractors & plugins | Generic + pilot extractors | Live non-YouTube routing covers direct media, `.m3u8`/`.mpd`, generic HTML, and pilot extractors (Vimeo, SoundCloud, Twitter/X, TikTok, Instagram, Twitch). Site auth/anti-bot walls and long-tail `yt-dlp` extractors remain gaps. Plugins are Blood callbacks only (no Python/Node loading). |

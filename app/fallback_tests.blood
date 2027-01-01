@@ -1,0 +1,714 @@
+namespace app.fallback_tests
+
+priv fn test_net_with_secrets() -> app.live.NetworkContext {
+    app.live.NetworkContext {
+        headers: [
+            ("Cookie", "SID=SECRET_COOKIE_1; HSID=SECRET_COOKIE_2"),
+            ("Authorization", "Bearer SECRET_BEARER_TOKEN"),
+            ("Proxy-Authorization", "Basic SECRET_PROXY_AUTH"),
+            ("X-YouTube-Client-Name", "28"),
+            ("X-Goog-Visitor-Id", "SECRET_VISITOR"),
+            ("X-CSRF-Token", "OLD_CSRF"),
+            ("X-API-Key", "OLD_KEY"),
+            ("Accept-Language", "en-US"),
+        ],
+        proxy: .None,
+        cookies_file: .Some("/tmp/user_cookies.txt"),
+        force_ip: .Any,
+    }
+}
+
+priv fn count_distinct_hosts(providers: Vec<app.fallback.FallbackProvider>) -> u64 {
+    let hosts: Vec<str> = []
+    let i: u64 = 0
+    while i < providers.len() {
+        let h = app.fallback.provider_host(providers[i])
+        let seen = false
+        let j: u64 = 0
+        while j < hosts.len() {
+            if hosts[j] == h {
+                seen = true
+                break
+            }
+            j += 1
+        }
+        if !seen {
+            hosts.push(h)
+        }
+        i += 1
+    }
+    hosts.len()
+}
+
+test "fallback registry integrity and verified inventory counts" {
+    let all = app.fallback.all_providers()
+    assert all.len() >= 60
+
+    let seen_ids: Vec<str> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let p = all[i].clone()
+        assert !p.id.is_empty()
+        assert !p.name.is_empty()
+        assert !p.capabilities.is_empty()
+        assert p.base_url.starts_with("https://")
+        assert !p.endpoint.is_empty()
+        assert !app.fallback.provider_host(p).is_empty()
+        assert !app.fallback.protocol_name(p.protocol).is_empty()
+        assert !p.base_url.contains("ftapi.pythonanywhere.com")
+        assert !p.base_url.contains("simplytranslate.birdcat.cafe")
+        let j: u64 = 0
+        while j < seen_ids.len() {
+            assert seen_ids[j] != p.id
+            j += 1
+        }
+        seen_ids.push(p.id.clone())
+        i += 1
+    }
+
+    let transcripts = app.fallback.providers_for_capability(.Transcript)
+    assert transcripts.len() == 20
+    let tr_defaults = app.fallback.default_providers_for_capability(.Transcript)
+    assert tr_defaults.len() == 8
+    let di: u64 = 0
+    while di < tr_defaults.len() {
+        assert tr_defaults[di].bot_resilient
+        assert app.fallback.find_provider(tr_defaults[di].id).is_some()
+        di += 1
+    }
+
+    let translations = app.fallback.providers_for_capability(.Translation)
+    assert translations.len() == 35
+    assert count_distinct_hosts(translations) == 16
+
+    let metadata = app.fallback.providers_for_capability(.Metadata)
+    assert metadata.len() >= 24
+    assert count_distinct_hosts(metadata) >= 24
+
+    let media = app.fallback.providers_for_capability(.Media)
+    assert media.len() == 5
+    assert count_distinct_hosts(media) == 5
+
+    assert app.fallback.find_provider("getyoutubetranscript").is_some()
+    let gyt = app.fallback.find_provider("getyoutubetranscript") ?? all[0].clone()
+    assert !gyt.default_enabled
+    assert gyt.quota_note.contains("10")
+
+    let pp = app.fallback.find_provider("piped-private") ?? all[0].clone()
+    assert !pp.default_enabled
+    assert !pp.bot_resilient
+}
+
+test "fallback selection precedence CLI > env > config > default" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let env = std.sys.EnvMap.empty()
+        let cfg_text = "fallback = quicktube,transcriptnote\nfallback-default = youtubescribe\n"
+        let merged_cfg = app.config.merged_argv(.Some(cfg_text.clone()), env, ["capabilities"], .Default)?
+        let opts_cfg = app.options.parse(merged_cfg)?
+        let pol_cfg = app.fallback.resolve_policy(opts_cfg)?
+        let cfg_tr = app.fallback.selected_providers_for_capability(.Transcript, pol_cfg)
+        assert cfg_tr.len() == 2
+        assert cfg_tr[0].id == "quicktube"
+        assert cfg_tr[1].id == "transcriptnote"
+
+        let env2 = std.sys.EnvMap.from([("YT_BLOOD_FALLBACK", "transcribeyoutube,quicktube,transcribeyoutube")]) ?? std.sys.EnvMap.empty()
+        let merged_env = app.config.merged_argv(.Some(cfg_text.clone()), env2, ["capabilities"], .Default)?
+        let opts_env = app.options.parse(merged_env)?
+        let pol_env = app.fallback.resolve_policy(opts_env)?
+        let env_tr = app.fallback.selected_providers_for_capability(.Transcript, pol_env)
+        assert env_tr.len() == 2
+        assert env_tr[0].id == "transcribeyoutube"
+        assert env_tr[1].id == "quicktube"
+
+        let merged_cli = app.config.merged_argv(.Some(cfg_text.clone()), env2, ["--fallback", "default", "capabilities"], .Default)?
+        let opts_cli = app.options.parse(merged_cli)?
+        let pol_cli = app.fallback.resolve_policy(opts_cli)?
+        let cli_tr = app.fallback.selected_providers_for_capability(.Transcript, pol_cli)
+        assert cli_tr.len() == 1
+        assert cli_tr[0].id == "youtubescribe"
+
+        let merged_off = app.config.merged_argv(.Some(cfg_text.clone()), env2, ["--no-fallback", "capabilities"], .Default)?
+        let opts_off = app.options.parse(merged_off)?
+        let pol_off = app.fallback.resolve_policy(opts_off)?
+        assert pol_off.mode == .None
+        assert app.fallback.selected_providers_for_capability(.Transcript, pol_off).is_empty()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_code = app.run(["--fallback", "no-such-provider", "fallbacks"])
+        assert bad_code == app.EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("yt-blood fallbacks")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_json = app.run(["--json", "--fallback", "no-such-provider", "fallbacks"])
+        assert bad_json == app.EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage_error")
+    }
+}
+
+test "fallbacks command and --list-fallbacks support text, json, and capability filters" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = app.run(["fallbacks", "transcript"])
+        assert code == app.EXIT_SUCCESS
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("filter: transcript")
+        assert text.contains("count: 20")
+        assert text.contains("invidious-chocolatemoo")
+        assert text.contains("transcriptnote")
+        assert text.contains("ID")
+        assert text.contains("ADAPTER")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let jcode = app.run(["fallbacks", "translate", "--json"])
+        assert jcode == app.EXIT_SUCCESS
+        let jout = std.sys.Stdio.Capture.stdout_text()?
+        let env = std.json.decode<app.output.ResultEnvelope<app.fallback.FallbackListData>>(jout)?
+        assert env.ok
+        assert env.command == "fallbacks"
+        assert env.data.count == 35
+        assert env.data.filter == .Some("translate")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let lcode = app.run(["--list-fallbacks", "--capability", "media", "--fallback", "cobalt-liubquanti", "--json"])
+        assert lcode == app.EXIT_SUCCESS
+        let lout = std.sys.Stdio.Capture.stdout_text()?
+        let lenv = std.json.decode<app.output.ResultEnvelope<app.fallback.FallbackListData>>(lout)?
+        assert lenv.data.count == 5
+        assert lenv.data.policy == "cobalt-liubquanti"
+        let active_count: u64 = 0
+        let i: u64 = 0
+        while i < lenv.data.providers.len() {
+            if lenv.data.providers[i].active {
+                active_count += 1
+                assert lenv.data.providers[i].id == "cobalt-liubquanti"
+            }
+            i += 1
+        }
+        assert active_count == 1
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_cap = app.run(["fallbacks", "invalidcap"])
+        assert bad_cap == app.EXIT_USAGE
+    }
+}
+
+test "cookie-free transport strips cookies and auth headers from third-party requests" {
+    let net = test_net_with_secrets()
+    let req = app.fallback.build_third_party_request(
+        "https://transcriptnote.com/api/transcript?url=x",
+        "GET",
+        .None,
+        [("Content-Type", "application/json")],
+        net,
+        5000,
+        false,
+    )
+    assert req.cookies_file.is_none()
+    let saw_accept_lang = false
+    let saw_ct = false
+    let i: u64 = 0
+    while i < req.headers.len() {
+        let k = app.fallback.lower_ascii(req.headers[i].0)
+        assert k != "cookie"
+        assert k != "cookie2"
+        assert k != "set-cookie"
+        assert k != "authorization"
+        assert k != "proxy-authorization"
+        assert k != "x-csrf-token"
+        assert k != "x-api-key"
+        assert !k.starts_with("x-youtube-")
+        assert !k.starts_with("x-goog-")
+        if k == "accept-language" { saw_accept_lang = true }
+        if k == "content-type" { saw_ct = true }
+        i += 1
+    }
+    assert saw_accept_lang
+    assert saw_ct
+}
+
+test "redaction strips csrf, demo keys, bearer tokens, cookies, and signed googlevideo URLs" {
+    let raw = "X-CSRF-Token: SECRET_CSRF\nx-api-key: SECRET_API\ndemo_key=SECRET_DEMO\nAuthorization: Bearer ABC\nhttps://rr1---sn-abc.googlevideo.com/videoplayback?expire=999&sig=SECRET_SIG&id=1"
+    let clean = app.fallback.redact_provider_text(raw)
+    assert !clean.contains("SECRET_CSRF")
+    assert !clean.contains("SECRET_API")
+    assert !clean.contains("SECRET_DEMO")
+    assert !clean.contains("SECRET_SIG")
+    assert !clean.contains("Bearer ABC")
+    assert clean.contains("[REDACTED]")
+}
+
+test "transcript adapter fixtures parse all major wire formats" {
+    let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHello VTT\n"
+    let vtt_doc = app.fallback.parse_vtt_document(vtt, "en")?
+    assert vtt_doc.segments.len() == 1
+    assert vtt_doc.segments[0].text == "Hello VTT"
+
+    let inv_list = "{\"captions\":[{\"label\":\"Spanish\",\"language_code\":\"es\"},{\"label\":\"English\",\"language_code\":\"en\"}]}"
+    let inv_pick = app.fallback.parse_invidious_captions_list(inv_list, .Some("en"))
+    assert inv_pick == .Some(("English", "en"))
+
+    let qt = app.fallback.parse_quicktube_transcript("{\"language_code\":\"ko\",\"transcript\":[{\"text\":\"Annyeong\",\"start\":0.5,\"duration\":1.2}]}")?
+    assert qt.language_code == "ko"
+    assert qt.segments[0].start_ms == 500
+    assert qt.segments[0].text == "Annyeong"
+
+    let net = app.fallback.parse_yt_transcript_gen_net("{\"lines\":[{\"offset\":1.2,\"duration\":0.8,\"text\":\"Line 1\",\"lang\":\"en\"}]}", "en")?
+    assert net.segments[0].start_ms == 1200
+
+    let tn = app.fallback.parse_transcriptnote("{\"language\":\"es-419\",\"segments\":[{\"start\":0,\"duration\":1,\"text\":\"Hola\"}]}", "en")?
+    assert tn.language_code == "es-419"
+    assert tn.segments[0].text == "Hola"
+
+    let org = app.fallback.parse_yt_transcript_gen_org("{\"segments\":[{\"text\":\"Org\",\"start_ms\":1500,\"duration_ms\":500}]}", "en")?
+    assert org.segments[0].start_ms == 1500
+
+    let com = app.fallback.parse_yt_transcript_com("{\"subtitles\":[{\"subtitle\":\"Sub\",\"start\":2.0,\"dur\":1.5}]}", "en")?
+    assert com.segments[0].text == "Sub"
+    assert com.segments[0].start_ms == 2000
+
+    let y2t_key = app.fallback.parse_youtube2text_demo_key("{\"apiKey\":\"demo123\"}")?
+    assert y2t_key == "demo123"
+    let y2t_doc = app.fallback.parse_youtube2text("{\"result\":{\"content\":\"Plain summary text\"}}", "en")?
+    assert y2t_doc.segments[0].text == "Plain summary text"
+
+    let csrf = app.fallback.extract_csrf_meta("<html><head><meta name=\"csrf-token\" content=\"tok_xyz\"></head></html>")
+    assert csrf == .Some("tok_xyz")
+
+    let vercel = app.fallback.parse_vercel_transcript("[{\"text\":\"Hi\",\"start\":0.0,\"duration\":1.0}]", "en", "vercel-edwp")?
+    assert vercel.segments[0].text == "Hi"
+
+    let piped = app.fallback.parse_piped_subtitle_choice("{\"subtitles\":[{\"url\":\"/sub/en\",\"code\":\"en\"}]}", .Some("en"))
+    assert piped == .Some(("/sub/en", "en"))
+}
+
+test "translation adapter fixtures parse all 8 wire protocols" {
+    assert app.fallback.parse_translation_response(.GoogleTranslateAT, "[\"Hola mundo\"]")? == "Hola mundo"
+    assert app.fallback.parse_translation_response(.GoogleTranslateASingle, "[[[\"Hola \",\"Hello \"],[\"mundo\",\"world\"]]]")? == "Hola mundo"
+    assert app.fallback.parse_translation_response(.MozhiApi, "{\"translated-text\":\"Hola\"}")? == "Hola"
+    assert app.fallback.parse_translation_response(.MyMemory, "{\"responseData\":{\"translatedText\":\"Hola\"}}")? == "Hola"
+    assert app.fallback.parse_translation_response(.Apertium, "{\"responseData\":{\"translatedText\":\"Hola\"}}")? == "Hola"
+    assert app.fallback.parse_translation_response(.YandexBrowserTr, "{\"text\":[\"Hola\"]}")? == "Hola"
+    assert app.fallback.parse_translation_response(.LaraTranslate, "{\"content\":{\"translation\":\"Hola\"}}")? == "Hola"
+    assert app.fallback.parse_translation_response(.BingTTranslateV3, "[{\"translations\":[{\"text\":\"Hola\"}]}]")? == "Hola"
+
+    let bing_html = "IG:\"IG123\" data-iid=\"translator.5023\" params_AbusePreventionHelper = [12345,\"TOK_BING\",3600000]"
+    let bp = app.fallback.extract_bing_params(bing_html)
+    assert bp == .Some(("IG123", "translator.5023", "12345", "TOK_BING"))
+
+    assert app.fallback.iso639_2_to_3("en-US") == "eng"
+    assert app.fallback.iso639_2_to_3("es") == "spa"
+    assert app.fallback.validate_two_letter_lang("es-419") == .Some("es")
+    assert app.fallback.validate_two_letter_lang("en") == .Some("en")
+}
+
+test "metadata and media adapter fixtures parse cleanly" {
+    let oembed_p = app.fallback.find_provider("youtube-oembed") ?? app.fallback.all_providers()[0].clone()
+    let oe = app.fallback.parse_metadata_response(oembed_p, "dQw4w9WgXcQ", "{\"title\":\"Never Gonna\",\"author_name\":\"Rick\"}")?
+    assert oe.title == .Some("Never Gonna")
+    assert oe.uploader == .Some("Rick")
+    assert oe.extractor == "fallback-youtube-oembed"
+
+    let micro_p = app.fallback.find_provider("microlink") ?? app.fallback.all_providers()[0].clone()
+    let mi = app.fallback.parse_metadata_response(micro_p, "dQw4w9WgXcQ", "{\"data\":{\"title\":\"ML Title\",\"publisher\":\"YT\",\"image\":{\"url\":\"https://img/a.jpg\"}}}")?
+    assert mi.title == .Some("ML Title")
+    assert mi.thumbnail == .Some("https://img/a.jpg")
+
+    let dearrow_p = app.fallback.find_provider("dearrow-branding") ?? app.fallback.all_providers()[0].clone()
+    let da = app.fallback.parse_metadata_response(dearrow_p, "dQw4w9WgXcQ", "{\"titles\":[{\"title\":\"Clean Title\"}]}")?
+    assert da.title == .Some("Clean Title")
+
+    let watch_p = app.fallback.find_provider("youtube-watch-meta") ?? app.fallback.all_providers()[0].clone()
+    let wm = app.fallback.parse_metadata_response(watch_p, "dQw4w9WgXcQ", "<meta property=\"og:title\" content=\"OG Title\"><meta property=\"og:description\" content=\"Desc\">")?
+    assert wm.title == .Some("OG Title")
+    assert wm.description == .Some("Desc")
+
+    let wb_p = app.fallback.find_provider("wayback-available") ?? app.fallback.all_providers()[0].clone()
+    let wb = app.fallback.parse_metadata_response(wb_p, "dQw4w9WgXcQ", "{\"archived_snapshots\":{\"closest\":{\"url\":\"https://web.archive.org/web/1/x\"}}}")?
+    assert wb.webpage_url == .Some("https://web.archive.org/web/1/x")
+
+    assert app.fallback.invidious_local_media_url("https://yt.chocolatemoo53.com", "9bZkp7q19f0", 140)
+        == "https://yt.chocolatemoo53.com/latest_version?id=9bZkp7q19f0&itag=140&local=true"
+    assert app.fallback.invidious_local_dash_url("https://yt.chocolatemoo53.com", "9bZkp7q19f0")
+        == "https://yt.chocolatemoo53.com/api/manifest/dash/id/9bZkp7q19f0?local=true"
+
+    let cobalt_url = app.fallback.parse_cobalt_response("{\"status\":\"tunnel\",\"url\":\"https://tunnel.example/file.mp4\"}")?
+    assert cobalt_url == "https://tunnel.example/file.mp4"
+
+    let piped_m = app.fallback.parse_piped_media_choice("{\"videoStreams\":[{\"videoOnly\":false,\"url\":\"https://p.example/v.mp4\",\"format\":\"MP4\",\"quality\":\"360p\"}]}")
+    assert piped_m == .Some(("https://p.example/v.mp4", "mp4", "360p"))
+}
+
+priv fn fake_fallback_chain_transport(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#,
+        }
+    }
+    assert req.cookies_file.is_none()
+    let i: u64 = 0
+    while i < req.headers.len() {
+        let k = app.fallback.lower_ascii(req.headers[i].0)
+        assert k != "authorization"
+        assert !k.starts_with("x-youtube-")
+        i += 1
+    }
+    if req.url.contains("transcriptnote.com") {
+        return app.http.ExchangeResult.Response {
+            status: 503,
+            headers: [],
+            body: "service unavailable",
+        }
+    }
+    if req.url.contains("quicktube.ai/api/auth/csrf-token") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [("Set-Cookie", "csrf_token=SECRET_QT_COOKIE; Path=/; HttpOnly")],
+            body: "{\"csrf_token\":\"SECRET_QT_TOK\"}",
+        }
+    }
+    if req.url.contains("quicktube.ai/api/transcript") {
+        let saw_csrf = false
+        let saw_cookie = false
+        let j: u64 = 0
+        while j < req.headers.len() {
+            if req.headers[j].0 == "X-CSRF-Token" && req.headers[j].1 == "SECRET_QT_TOK" {
+                saw_csrf = true
+            }
+            if req.headers[j].0 == "Cookie" && req.headers[j].1.contains("csrf_token=SECRET_QT_COOKIE") {
+                saw_cookie = true
+            }
+            j += 1
+        }
+        assert saw_csrf
+        assert saw_cookie
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "{\"language_code\":\"en\",\"transcript\":[{\"text\":\"Fallback works\",\"start\":0.0,\"duration\":1.5}]}",
+        }
+    }
+    if req.url.contains("translate.googleapis.com/translate_a/t") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "[\"El respaldo funciona\"]",
+        }
+    }
+    if req.url.contains("www.youtube.com/oembed") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "{\"title\":\"Fallback Meta Title\",\"author_name\":\"Fallback Author\"}",
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+test "runner chains fallbacks, preserves primary error, and never forwards user cookies" {
+    let net = test_net_with_secrets()
+    let pol = app.fallback.FallbackPolicy {
+        mode: .Explicit { ids: ["transcriptnote", "quicktube"] },
+        default_ids: .None,
+    }
+    let out = app.fallback.run_transcript_fallbacks(
+        "9bZkp7q19f0",
+        .Some("en"),
+        pol,
+        .Some(app.errors.make(.Extraction, "LOGIN_REQUIRED")),
+        5000,
+        net,
+        fake_fallback_chain_transport,
+    )?
+    assert out.fallback_used
+    assert out.source == "quicktube"
+    assert out.attempts.len() == 2
+    assert out.attempts[0].status == "error"
+    assert out.attempts[1].status == "ok"
+    assert out.value.segments[0].text == "Fallback works"
+
+    let fail_pol = app.fallback.FallbackPolicy {
+        mode: .Explicit { ids: ["transcriptnote"] },
+        default_ids: .None,
+    }
+    let fail_res: std.Result<app.fallback.FallbackOutcome<app.transcript.TranscriptDocument>, app.errors.AppError> = try {
+        .Ok {
+            value: app.fallback.run_transcript_fallbacks(
+                "9bZkp7q19f0",
+                .Some("en"),
+                fail_pol,
+                .Some(app.errors.make(.Extraction, "LOGIN_REQUIRED: Sign in")),
+                5000,
+                net,
+                fake_fallback_chain_transport,
+            )?,
+        }
+    } catch {
+        e => .Err { error: e },
+    }
+    match fail_res {
+        .Err { error: err } => {
+            assert err.message.contains("LOGIN_REQUIRED")
+            assert err.message.contains("transcriptnote")
+            assert err.message.contains("yt-blood fallbacks")
+        },
+        .Ok { .. } => assert false,
+    }
+}
+
+test "end-to-end CLI transcript, translate, metadata fallback and --no-fallback" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ok_code = app.run_with_transport(
+            ["transcript", "--fallback", "transcriptnote,quicktube", "9bZkp7q19f0"],
+            fake_fallback_chain_transport,
+        )
+        assert ok_code == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == "Fallback works\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let tr_code = app.run_with_transport(
+            ["transcript", "--fallback", "quicktube,google-gtx-t", "--translate", "es", "9bZkp7q19f0"],
+            fake_fallback_chain_transport,
+        )
+        assert tr_code == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == "El respaldo funciona\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let meta_code = app.run_with_transport(
+            ["--dump-json", "--fallback", "youtube-oembed", "9bZkp7q19f0"],
+            fake_fallback_chain_transport,
+        )
+        assert meta_code == app.EXIT_SUCCESS
+        let meta_out = std.sys.Stdio.Capture.stdout_text()?
+        assert meta_out.contains("Fallback Meta Title")
+        assert meta_out.contains("fallback-youtube-oembed")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let off_code = app.run_with_transport(
+            ["transcript", "--no-fallback", "--json", "9bZkp7q19f0"],
+            fake_fallback_chain_transport,
+        )
+        assert off_code == app.EXIT_RUNTIME
+        let off_out = std.sys.Stdio.Capture.stdout_text()?
+        assert off_out.contains("LOGIN_REQUIRED")
+        assert !off_out.contains("fallbacks failed")
+    }
+}
+
+test "registry contract check: defaults, no unresolved placeholders, and cobalt audio mode" {
+    assert app.fallback.default_providers_for_capability(.Transcript).len() == 8
+    assert app.fallback.default_providers_for_capability(.Translation).len() == 5
+    assert app.fallback.default_providers_for_capability(.Metadata).len() == 7
+    assert app.fallback.default_providers_for_capability(.Media).len() == 2
+
+    let net = test_net_with_secrets()
+    let all = app.fallback.all_providers()
+    let i: u64 = 0
+    while i < all.len() {
+        let p = all[i].clone()
+        if app.fallback.has_capability(p, .Translation) && p.protocol != .BingTTranslateV3 {
+            let req = app.fallback.build_translation_request(p, "Hello world", "en", "es", net, 5000)
+            assert !req.url.contains("{")
+            assert !req.url.contains("}")
+            assert req.method == app.fallback.method_name(p.method)
+            assert req.cookies_file.is_none()
+        }
+        if app.fallback.has_capability(p, .Metadata)
+            && p.protocol != .Youtube2TextDemo
+            && p.protocol != .RegiaiCsrf
+            && p.protocol != .YoutubeRss {
+            let req = app.fallback.build_metadata_request(p, "dQw4w9WgXcQ", net, 5000)
+            assert !req.url.contains("{")
+            assert !req.url.contains("}")
+            assert req.method == app.fallback.method_name(p.method)
+            assert req.cookies_file.is_none()
+        }
+        i += 1
+    }
+
+    let cobalt = app.fallback.find_provider("cobalt-liubquanti") ?? all[0].clone()
+    let cobalt_audio = app.fallback.build_cobalt_request(cobalt, "9bZkp7q19f0", "360", true, net, 5000)
+    assert (cobalt_audio.body ?? "").contains("\"downloadMode\":\"audio\"")
+    let cobalt_video = app.fallback.build_cobalt_request(cobalt, "9bZkp7q19f0", "360", false, net, 5000)
+    assert (cobalt_video.body ?? "").contains("\"videoQuality\":\"360\"")
+    assert !(cobalt_video.body ?? "").contains("\"downloadMode\":\"audio\"")
+}
+
+test "translate chunking, multi-line flattening, underflow guard, and session redirect lock" {
+    let segs: Vec<app.transcript.TranscriptSegment> = []
+    segs.push(app.transcript.TranscriptSegment { start_ms: 5000, duration_ms: 1000, text: "line one\ncontinued" })
+    segs.push(app.transcript.TranscriptSegment { start_ms: 1000, duration_ms: 500, text: "out of order" })
+    let doc = app.transcript.TranscriptDocument { language_code: "en", translation_language: .None, segments: segs }
+    let pol = app.fallback.FallbackPolicy { mode: .Explicit { ids: ["google-gtx-t"] }, default_ids: .None }
+    let net = test_net_with_secrets()
+    let collapsed = app.fallback.translate_document_with_fallbacks(
+        doc,
+        "es",
+        pol,
+        .None,
+        5000,
+        net,
+        |req: app.live.TransportRequest| {
+            assert !req.url.contains("%0A") || req.url.contains("line%20one%20continued")
+            app.http.ExchangeResult.Response { status: 200, headers: [], body: "[\"only one line\"]" }
+        },
+    )?
+    assert collapsed.value.segments.len() == 1
+    assert collapsed.value.segments[0].duration_ms == 500
+
+    let big_segs: Vec<app.transcript.TranscriptSegment> = []
+    let k: u64 = 0
+    while k < 120 {
+        big_segs.push(app.transcript.TranscriptSegment {
+            start_ms: k * 1000,
+            duration_ms: 500,
+            text: "segment words here for chunking test",
+        })
+        k += 1
+    }
+    let big_doc = app.transcript.TranscriptDocument { language_code: "en", translation_language: .None, segments: big_segs }
+    let chunked = app.fallback.translate_document_with_fallbacks(
+        big_doc,
+        "es",
+        pol,
+        .None,
+        5000,
+        net,
+        |req: app.live.TransportRequest| {
+            assert req.url.len() < 4096
+            app.http.ExchangeResult.Response { status: 200, headers: [], body: "[\"ok\"]" }
+        },
+    )?
+    assert chunked.value.segments.len() >= 2
+
+    let qt = app.fallback.find_provider("quicktube") ?? app.fallback.all_providers()[0].clone()
+    let _ = app.fallback.fetch_transcript_via_provider(
+        qt,
+        "9bZkp7q19f0",
+        .None,
+        5000,
+        net,
+        |req: app.live.TransportRequest| {
+            if req.url.contains("/csrf-token") {
+                return app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [("Set-Cookie", "csrf_token=C1; Path=/")],
+                    body: "{\"csrf_token\":\"T1\"}",
+                }
+            }
+            assert req.max_redirects == 0
+            app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: "{\"language_code\":\"en\",\"transcript\":[{\"text\":\"Safe\",\"start\":0,\"duration\":1}]}",
+            }
+        },
+    )?
+}
+
+test "no-fallback=false preserves explicit fallback list and --list-fallbacks rejects update" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let cfg = "fallback = quicktube,transcriptnote\n"
+        let env = std.sys.EnvMap.from([("YT_BLOOD_NO_FALLBACK", "false")]) ?? std.sys.EnvMap.empty()
+        let merged = app.config.merged_argv(.Some(cfg), env, ["capabilities"], .Default)?
+        let opts = app.options.parse(merged)?
+        let pol = app.fallback.resolve_policy(opts)?
+        let tr = app.fallback.selected_providers_for_capability(.Transcript, pol)
+        assert tr.len() == 2
+        assert tr[0].id == "quicktube"
+        assert tr[1].id == "transcriptnote"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad = app.run(["--list-fallbacks", "--check-update"])
+        assert bad == app.EXIT_USAGE
+    }
+}
+
+test "single-target transcript falls back on select_track empty captions and timedtext HTTP 429" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let empty_code = app.run_with_transport(
+            ["transcript", "--fallback", "transcriptnote", "9bZkp7q19f0"],
+            |req: app.live.TransportRequest| {
+                if req.url.contains("youtubei/v1/player") {
+                    return app.http.ExchangeResult.Response {
+                        status: 200,
+                        headers: [],
+                        body: "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"9bZkp7q19f0\",\"title\":\"T\"}}",
+                    }
+                }
+                app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [],
+                    body: "{\"language\":\"en\",\"segments\":[{\"start\":0,\"duration\":1,\"text\":\"From fallback\"}]}",
+                }
+            },
+        )
+        assert empty_code == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == "From fallback\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let tt_code = app.run_with_transport(
+            ["transcript", "--fallback", "transcriptnote", "9bZkp7q19f0"],
+            |req: app.live.TransportRequest| {
+                if req.url.contains("youtubei/v1/player") {
+                    return app.http.ExchangeResult.Response {
+                        status: 200,
+                        headers: [],
+                        body: "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"9bZkp7q19f0\",\"title\":\"T\"},\"captions\":{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://www.youtube.com/api/timedtext?v=9bZkp7q19f0&lang=en\",\"languageCode\":\"en\",\"name\":{\"simpleText\":\"English\"}}]}}}",
+                    }
+                }
+                if req.url.contains("api/timedtext") {
+                    return app.http.ExchangeResult.Response { status: 429, headers: [], body: "" }
+                }
+                app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [],
+                    body: "{\"language\":\"en\",\"segments\":[{\"start\":0,\"duration\":1,\"text\":\"After 429\"}]}",
+                }
+            },
+        )
+        assert tt_code == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == "After 429\n"
+    }
+}
+
+test "youtube-rss metadata guard rejects video IDs cleanly" {
+    let pol = app.fallback.FallbackPolicy { mode: .Explicit { ids: ["youtube-rss"] }, default_ids: .None }
+    let res: std.Result<app.fallback.FallbackOutcome<app.info.MediaInfo>, app.errors.AppError> = try {
+        .Ok {
+            value: app.fallback.run_metadata_fallbacks(
+                "9bZkp7q19f0",
+                pol,
+                .None,
+                5000,
+                test_net_with_secrets(),
+                |_req: app.live.TransportRequest| {
+                    assert false
+                    app.http.ExchangeResult.Response { status: 200, headers: [], body: "" }
+                },
+            )?,
+        }
+    } catch {
+        e => .Err { error: e },
+    }
+    match res {
+        .Err { error: err } => assert err.message.contains("channel ID"),
+        .Ok { .. } => assert false,
+    }
+}

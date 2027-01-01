@@ -1,0 +1,1455 @@
+namespace app.fallback
+
+@derive(Copy, Eq, Show)
+pub enum Capability {
+    Transcript
+    Translation
+    Metadata
+    Media
+}
+
+@derive(Copy, Eq, Show)
+pub enum HttpMethod {
+    Get
+    Post
+}
+
+@derive(Copy, Eq, Show)
+pub enum Protocol {
+    InvidiousCaptions
+    InvidiousVideo
+    QuicktubeCsrf
+    QuicktubeMeta
+    YtTranscriptGenNet
+    TranscriptNote
+    YtTranscriptGenOrg
+    TranscribeYoutube
+    YtTranscriptCom
+    YoutubeScribe
+    GetYoutubeTranscript
+    TubeToTranscript
+    Youtube2TextDemo
+    RegiaiCsrf
+    YoutubeTextConverter
+    Scrapier
+    YtTranscriptAi
+    PipedStreams
+    VercelTranscriptPost
+    VercelTranscriptGet
+    GoogleTranslateAT
+    GoogleTranslateASingle
+    MozhiApi
+    MyMemory
+    Apertium
+    YandexBrowserTr
+    LaraTranslate
+    BingTTranslateV3
+    OEmbed
+    NoEmbed
+    Microlink
+    JinaReader
+    YoutubeWatchMeta
+    YoutubeRss
+    YtimgThumbnail
+    ReturnYoutubeDislike
+    DeArrowBranding
+    WaybackCdx
+    WaybackAvailable
+    OpenGraphNinja
+    SponsorBlockSkipSegments
+    CobaltV1
+}
+
+@derive(Eq, Show)
+pub struct FallbackProvider {
+    pub id: str
+    pub name: str
+    pub capabilities: Vec<Capability>
+    pub protocol: Protocol
+    pub base_url: str
+    pub endpoint: str
+    pub method: HttpMethod
+    pub default_enabled: bool
+    pub priority: u64
+    pub supports_lang: bool
+    pub bot_resilient: bool
+    pub quota_note: str
+    pub experimental: bool
+    pub engine: Option<str> = .None
+    pub notes: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FallbackError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum FallbackMode {
+    Default
+    None
+    Explicit { ids: Vec<str> }
+}
+
+@derive(Eq, Show)
+pub struct FallbackPolicy {
+    pub mode: FallbackMode
+    pub default_ids: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+pub struct FallbackListItem {
+    pub id: str
+    pub name: str
+    pub capabilities: Vec<str>
+    pub protocol: str
+    pub host: str
+    pub method: str
+    pub default_enabled: bool
+    pub active: bool
+    pub priority: u64
+    pub supports_lang: bool
+    pub bot_resilient: bool
+    pub experimental: bool
+    pub quota_note: str
+    pub notes: str
+}
+
+@derive(std.Json)
+pub struct FallbackListData {
+    pub filter: Option<str>
+    pub policy: str
+    pub count: u64
+    pub providers: Vec<FallbackListItem>
+}
+
+pub fn capability_name(cap: Capability) -> str {
+    match cap {
+        .Transcript => "transcript",
+        .Translation => "translate",
+        .Metadata => "metadata",
+        .Media => "media",
+    }
+}
+
+pub fn parse_capability(raw: str) -> Option<Capability> {
+    let lower = lower_ascii(raw.trim())
+    if lower == "transcript" || lower == "transcripts" || lower == "captions" {
+        return .Some(.Transcript)
+    }
+    if lower == "translate" || lower == "translation" {
+        return .Some(.Translation)
+    }
+    if lower == "metadata" || lower == "meta" {
+        return .Some(.Metadata)
+    }
+    if lower == "media" || lower == "download" || lower == "downloads" {
+        return .Some(.Media)
+    }
+    .None
+}
+
+pub fn method_name(method: HttpMethod) -> str {
+    match method {
+        .Get => "GET",
+        .Post => "POST",
+    }
+}
+
+pub fn protocol_name(protocol: Protocol) -> str {
+    match protocol {
+        .InvidiousCaptions => "invidious_captions",
+        .InvidiousVideo => "invidious_video",
+        .QuicktubeCsrf => "quicktube_csrf",
+        .QuicktubeMeta => "quicktube_meta",
+        .YtTranscriptGenNet => "yt_transcript_gen_net",
+        .TranscriptNote => "transcriptnote",
+        .YtTranscriptGenOrg => "yt_transcript_gen_org",
+        .TranscribeYoutube => "transcribeyoutube",
+        .YtTranscriptCom => "yt_transcript_com",
+        .YoutubeScribe => "youtubescribe",
+        .GetYoutubeTranscript => "getyoutubetranscript",
+        .TubeToTranscript => "tubetotranscript",
+        .Youtube2TextDemo => "youtube2text_demo",
+        .RegiaiCsrf => "regiai_csrf",
+        .YoutubeTextConverter => "youtubetextconverter",
+        .Scrapier => "scrapier",
+        .YtTranscriptAi => "yttranscript_ai",
+        .PipedStreams => "piped_streams",
+        .VercelTranscriptPost => "vercel_transcript_post",
+        .VercelTranscriptGet => "vercel_transcript_get",
+        .GoogleTranslateAT => "google_translate_a_t",
+        .GoogleTranslateASingle => "google_translate_a_single",
+        .MozhiApi => "mozhi_api",
+        .MyMemory => "mymemory",
+        .Apertium => "apertium",
+        .YandexBrowserTr => "yandex_browser_tr",
+        .LaraTranslate => "lara_translate",
+        .BingTTranslateV3 => "bing_ttranslatev3",
+        .OEmbed => "oembed",
+        .NoEmbed => "noembed",
+        .Microlink => "microlink",
+        .JinaReader => "jina_reader",
+        .YoutubeWatchMeta => "youtube_watch_meta",
+        .YoutubeRss => "youtube_rss",
+        .YtimgThumbnail => "ytimg_thumbnail",
+        .ReturnYoutubeDislike => "returnyoutubedislike",
+        .DeArrowBranding => "dearrow_branding",
+        .WaybackCdx => "wayback_cdx",
+        .WaybackAvailable => "wayback_available",
+        .OpenGraphNinja => "opengraph_ninja",
+        .SponsorBlockSkipSegments => "sponsorblock_skipsegments",
+        .CobaltV1 => "cobalt_v1",
+    }
+}
+
+pub fn has_capability(provider: FallbackProvider, cap: Capability) -> bool {
+    let i: u64 = 0
+    while i < provider.capabilities.len() {
+        if provider.capabilities[i] == cap {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn provider_host(provider: FallbackProvider) -> str {
+    let url = provider.base_url
+    let start: u64 = if url.starts_with("https://") {
+        8
+    } else if url.starts_with("http://") {
+        7
+    } else {
+        0
+    }
+    let end = start
+    while end < url.len() {
+        let b = url.byte(end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        end += 1
+    }
+    url[start..end].clone()
+}
+
+priv fn make_mozhi_provider(
+    id: str,
+    host: str,
+    engine: str,
+    priority: u64,
+    default_enabled: bool,
+    notes: str,
+) -> FallbackProvider {
+    FallbackProvider {
+        id: id.clone(),
+        name: "Mozhi (${host} / ${engine})",
+        capabilities: [.Translation],
+        protocol: .MozhiApi,
+        base_url: "https://${host}",
+        endpoint: "/api/translate?engine=${engine}&from={src}&to={tgt}&text={text}",
+        method: .Get,
+        default_enabled,
+        priority,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "public instance",
+        experimental: false,
+        engine: .Some(engine.clone()),
+        notes: notes.clone(),
+    }
+}
+
+priv fn make_google_tr_provider(
+    id: str,
+    name: str,
+    protocol: Protocol,
+    base_url: str,
+    endpoint: str,
+    client_tag: str,
+    priority: u64,
+    default_enabled: bool,
+) -> FallbackProvider {
+    FallbackProvider {
+        id: id.clone(),
+        name: name.clone(),
+        capabilities: [.Translation],
+        protocol,
+        base_url: base_url.clone(),
+        endpoint: endpoint.clone(),
+        method: .Get,
+        default_enabled,
+        priority,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "keyless; rate limits may apply",
+        experimental: false,
+        engine: .Some(client_tag.clone()),
+        notes: "",
+    }
+}
+
+pub fn all_providers() -> Vec<FallbackProvider> {
+    let out: Vec<FallbackProvider> = []
+    out.push(FallbackProvider {
+        id: "transcriptnote",
+        name: "TranscriptNote",
+        capabilities: [.Transcript],
+        protocol: .TranscriptNote,
+        base_url: "https://transcriptnote.com",
+        endpoint: "/api/transcript?url=https://www.youtube.com/watch?v={id}",
+        method: .Get,
+        default_enabled: true,
+        priority: 10,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "0.08-0.17s; optional &lang=",
+    })
+    out.push(FallbackProvider {
+        id: "yt-transcript-gen-net",
+        name: "YouTubeTranscriptGenerator.net",
+        capabilities: [.Transcript],
+        protocol: .YtTranscriptGenNet,
+        base_url: "https://youtubetranscriptgenerator.net",
+        endpoint: "/api/transcript?v={id}",
+        method: .Get,
+        default_enabled: true,
+        priority: 20,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "0.28-0.34s",
+    })
+    out.push(FallbackProvider {
+        id: "invidious-chocolatemoo",
+        name: "Invidious (chocolatemoo53)",
+        capabilities: [.Transcript, .Metadata, .Media],
+        protocol: .InvidiousCaptions,
+        base_url: "https://yt.chocolatemoo53.com",
+        endpoint: "/api/v1/captions/{id}",
+        method: .Get,
+        default_enabled: true,
+        priority: 30,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "public instance",
+        experimental: false,
+        notes: "WebVTT captions, full metadata, local=true media",
+    })
+    out.push(FallbackProvider {
+        id: "youtubescribe",
+        name: "YouTubeScribe",
+        capabilities: [.Transcript, .Metadata],
+        protocol: .YoutubeScribe,
+        base_url: "https://youtubescribe.com",
+        endpoint: "/api/transcript?v={id}",
+        method: .Get,
+        default_enabled: true,
+        priority: 40,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "0.11-1.22s; optional &lang=",
+    })
+    out.push(FallbackProvider {
+        id: "quicktube",
+        name: "QuickTube Transcript",
+        capabilities: [.Transcript],
+        protocol: .QuicktubeCsrf,
+        base_url: "https://quicktube.ai",
+        endpoint: "/api/transcript",
+        method: .Post,
+        default_enabled: true,
+        priority: 50,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless CSRF session",
+        experimental: false,
+        notes: "returns language_code and is_generated",
+    })
+    out.push(FallbackProvider {
+        id: "transcribeyoutube",
+        name: "TranscribeYouTube",
+        capabilities: [.Transcript, .Metadata],
+        protocol: .TranscribeYoutube,
+        base_url: "https://transcribeyoutube.com",
+        endpoint: "/api/transcript",
+        method: .Post,
+        default_enabled: true,
+        priority: 60,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "0.7-1.9s; 2-letter lang code only",
+    })
+    out.push(FallbackProvider {
+        id: "tubetotranscript",
+        name: "TubeToTranscript",
+        capabilities: [.Transcript, .Metadata],
+        protocol: .TubeToTranscript,
+        base_url: "https://tubetotranscript.com",
+        endpoint: "/api/transcript",
+        method: .Post,
+        default_enabled: true,
+        priority: 70,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "may 429 on rapid burst",
+        experimental: false,
+        notes: "0.4-0.6s; full metadata bundle",
+    })
+    out.push(FallbackProvider {
+        id: "yt-transcript-gen-org",
+        name: "YouTubeTranscriptGenerator.org",
+        capabilities: [.Transcript],
+        protocol: .YtTranscriptGenOrg,
+        base_url: "https://youtubetranscriptgenerator.org",
+        endpoint: "/api/transcript",
+        method: .Post,
+        default_enabled: true,
+        priority: 80,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "1.1-1.5s; lang param ignored",
+    })
+    out.push(FallbackProvider {
+        id: "yt-transcript-com",
+        name: "YT-Transcript.com",
+        capabilities: [.Transcript, .Metadata],
+        protocol: .YtTranscriptCom,
+        base_url: "https://yt-transcript.com",
+        endpoint: "/api/transcript",
+        method: .Post,
+        default_enabled: false,
+        priority: 110,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless; slower",
+        experimental: false,
+        notes: "6.6-9.2s",
+    })
+    out.push(FallbackProvider {
+        id: "youtube2text",
+        name: "YouTube2Text",
+        capabilities: [.Transcript, .Metadata],
+        protocol: .Youtube2TextDemo,
+        base_url: "https://youtube2text.org",
+        endpoint: "/api/transcribe?url=https://www.youtube.com/watch?v={id}&maxChars=5000",
+        method: .Get,
+        default_enabled: false,
+        priority: 120,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "demo key; slower",
+        experimental: false,
+        notes: "6.5-13.7s; plain text only",
+    })
+    out.push(FallbackProvider {
+        id: "getyoutubetranscript",
+        name: "GetYouTubeTranscript",
+        capabilities: [.Transcript, .Metadata],
+        protocol: .GetYoutubeTranscript,
+        base_url: "https://getyoutubetranscript.com",
+        endpoint: "/api/transcript?url=https://www.youtube.com/watch?v={id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 130,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "free quota: 10 requests",
+        experimental: false,
+        notes: "0.14-0.44s; includes video_metadata",
+    })
+    out.push(FallbackProvider {
+        id: "regiai",
+        name: "RegiAI",
+        capabilities: [.Transcript, .Metadata],
+        protocol: .RegiaiCsrf,
+        base_url: "https://regiai.com",
+        endpoint: "/youtube/process",
+        method: .Post,
+        default_enabled: false,
+        priority: 140,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "free quota: 2 notes/session",
+        experimental: false,
+        notes: "5.6-6.6s; CSRF session",
+    })
+    out.push(FallbackProvider {
+        id: "scrapier",
+        name: "Scrapier",
+        capabilities: [.Transcript, .Metadata],
+        protocol: .Scrapier,
+        base_url: "https://scrapier.io",
+        endpoint: "/api/tools/youtube-transcript/",
+        method: .Post,
+        default_enabled: false,
+        priority: 150,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "free quota: 429 on 3rd video",
+        experimental: false,
+        notes: "full metadata + wordCount",
+    })
+    out.push(FallbackProvider {
+        id: "yttranscript-ai",
+        name: "YTTranscript.ai",
+        capabilities: [.Transcript],
+        protocol: .YtTranscriptAi,
+        base_url: "https://yttranscript.ai",
+        endpoint: "/api/transcript",
+        method: .Post,
+        default_enabled: false,
+        priority: 160,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "free quota: 2/month",
+        experimental: false,
+        notes: "returns availableLangs + segments",
+    })
+    out.push(FallbackProvider {
+        id: "youtubetextconverter",
+        name: "YouTubeTextConverter",
+        capabilities: [.Transcript, .Metadata],
+        protocol: .YoutubeTextConverter,
+        base_url: "https://youtubetextconverter.com",
+        endpoint: "/api/public/v1/transcript?url={id}&format=json",
+        method: .Get,
+        default_enabled: false,
+        priority: 170,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "2/3 verified (502 on some IDs)",
+        experimental: false,
+        notes: "supports format=json|txt|srt|vtt and &lang=",
+    })
+    out.push(FallbackProvider {
+        id: "piped-private",
+        name: "Piped (private.coffee)",
+        capabilities: [.Transcript, .Metadata, .Media],
+        protocol: .PipedStreams,
+        base_url: "https://api.piped.private.coffee",
+        endpoint: "/streams/{id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 200,
+        supports_lang: true,
+        bot_resilient: false,
+        quota_note: "dQw-only (500 on bot-gated IDs)",
+        experimental: true,
+        notes: "subtitle tracks, metadata, proxied streams",
+    })
+    out.push(FallbackProvider {
+        id: "piped-ducks",
+        name: "Piped (ducks.party)",
+        capabilities: [.Transcript, .Metadata, .Media],
+        protocol: .PipedStreams,
+        base_url: "https://pipedapi.ducks.party",
+        endpoint: "/streams/{id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 210,
+        supports_lang: true,
+        bot_resilient: false,
+        quota_note: "dQw-only (500 on bot-gated IDs)",
+        experimental: true,
+        notes: "subtitle tracks, metadata, proxied streams",
+    })
+    out.push(FallbackProvider {
+        id: "invidious-ducks",
+        name: "Invidious (ducks.party)",
+        capabilities: [.Transcript, .Metadata, .Media],
+        protocol: .InvidiousVideo,
+        base_url: "https://invidious.ducks.party",
+        endpoint: "/api/v1/videos/{id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 220,
+        supports_lang: true,
+        bot_resilient: false,
+        quota_note: "dQw-only (404 on bot-gated IDs)",
+        experimental: true,
+        notes: "captions, metadata, local=true media",
+    })
+    out.push(FallbackProvider {
+        id: "vercel-fawn",
+        name: "Vercel Transcript (fawn)",
+        capabilities: [.Transcript],
+        protocol: .VercelTranscriptPost,
+        base_url: "https://youtube-transcript-fawn-nu.vercel.app",
+        endpoint: "/api/transcript",
+        method: .Post,
+        default_enabled: false,
+        priority: 230,
+        supports_lang: false,
+        bot_resilient: false,
+        quota_note: "dQw-only (422 on bot-gated IDs)",
+        experimental: true,
+        notes: "serverless IP block on gated videos",
+    })
+    out.push(FallbackProvider {
+        id: "vercel-edwp",
+        name: "Vercel Transcript (edwp)",
+        capabilities: [.Transcript],
+        protocol: .VercelTranscriptGet,
+        base_url: "https://youtube-transcript-api-edwp.vercel.app",
+        endpoint: "/transcript?video_id={id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 240,
+        supports_lang: false,
+        bot_resilient: false,
+        quota_note: "dQw-only (IP block on bot-gated IDs)",
+        experimental: true,
+        notes: "serverless IP block on gated videos",
+    })
+
+    out.push(FallbackProvider {
+        id: "quicktube-meta",
+        name: "QuickTube Metadata",
+        capabilities: [.Metadata],
+        protocol: .QuicktubeMeta,
+        base_url: "https://quicktube.ai",
+        endpoint: "/api/video/metadata/{id}",
+        method: .Get,
+        default_enabled: true,
+        priority: 20,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "full metadata without CSRF",
+    })
+    out.push(FallbackProvider {
+        id: "youtube-oembed",
+        name: "YouTube oEmbed",
+        capabilities: [.Metadata],
+        protocol: .OEmbed,
+        base_url: "https://www.youtube.com",
+        endpoint: "/oembed?url=https://www.youtube.com/watch?v={id}&format=json",
+        method: .Get,
+        default_enabled: true,
+        priority: 35,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "0.05-0.16s; title, author, thumbnail",
+    })
+    out.push(FallbackProvider {
+        id: "noembed",
+        name: "NoEmbed",
+        capabilities: [.Metadata],
+        protocol: .NoEmbed,
+        base_url: "https://noembed.com",
+        endpoint: "/embed?url=https://www.youtube.com/watch?v={id}",
+        method: .Get,
+        default_enabled: true,
+        priority: 50,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "0.03-0.17s; oEmbed proxy",
+    })
+    out.push(FallbackProvider {
+        id: "music-youtube-oembed",
+        name: "YouTube Music oEmbed",
+        capabilities: [.Metadata],
+        protocol: .OEmbed,
+        base_url: "https://music.youtube.com",
+        endpoint: "/oembed?url=https://www.youtube.com/watch?v={id}&format=json",
+        method: .Get,
+        default_enabled: false,
+        priority: 110,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "title, author, thumbnail",
+    })
+    out.push(FallbackProvider {
+        id: "m-youtube-oembed",
+        name: "YouTube Mobile oEmbed",
+        capabilities: [.Metadata],
+        protocol: .OEmbed,
+        base_url: "https://m.youtube.com",
+        endpoint: "/oembed?url=https://www.youtube.com/watch?v={id}&format=json",
+        method: .Get,
+        default_enabled: false,
+        priority: 120,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "title, author, thumbnail",
+    })
+    out.push(FallbackProvider {
+        id: "nocookie-youtube-oembed",
+        name: "YouTube NoCookie oEmbed",
+        capabilities: [.Metadata],
+        protocol: .OEmbed,
+        base_url: "https://www.youtube-nocookie.com",
+        endpoint: "/oembed?url=https://www.youtube.com/watch?v={id}&format=json",
+        method: .Get,
+        default_enabled: false,
+        priority: 130,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "title, author, thumbnail",
+    })
+    out.push(FallbackProvider {
+        id: "microlink",
+        name: "Microlink",
+        capabilities: [.Metadata],
+        protocol: .Microlink,
+        base_url: "https://api.microlink.io",
+        endpoint: "/?url=https://www.youtube.com/watch?v={id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 140,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "free rate limit (429 on bursts)",
+        experimental: false,
+        notes: "OpenGraph metadata",
+    })
+    out.push(FallbackProvider {
+        id: "jina-reader",
+        name: "Jina Reader",
+        capabilities: [.Metadata],
+        protocol: .JinaReader,
+        base_url: "https://r.jina.ai",
+        endpoint: "/https://www.youtube.com/watch?v={id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 150,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless; slower",
+        experimental: false,
+        notes: "1.7-4.7s; markdown page title",
+    })
+    out.push(FallbackProvider {
+        id: "youtube-watch-meta",
+        name: "YouTube Watch HTML Meta",
+        capabilities: [.Metadata],
+        protocol: .YoutubeWatchMeta,
+        base_url: "https://www.youtube.com",
+        endpoint: "/watch?v={id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 160,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "0.62-0.85s; og/meta tags",
+    })
+    out.push(FallbackProvider {
+        id: "youtube-rss",
+        name: "YouTube Channel RSS",
+        capabilities: [.Metadata],
+        protocol: .YoutubeRss,
+        base_url: "https://www.youtube.com",
+        endpoint: "/feeds/videos.xml?channel_id={channel_id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 170,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless; requires channel_id",
+        experimental: false,
+        notes: "channel Atom feed",
+    })
+    out.push(FallbackProvider {
+        id: "ytimg-thumbnail",
+        name: "YouTube Thumbnail CDN",
+        capabilities: [.Metadata],
+        protocol: .YtimgThumbnail,
+        base_url: "https://i.ytimg.com",
+        endpoint: "/vi/{id}/hqdefault.jpg",
+        method: .Get,
+        default_enabled: false,
+        priority: 180,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "thumbnail availability check only",
+    })
+    out.push(FallbackProvider {
+        id: "returnyoutubedislike",
+        name: "ReturnYouTubeDislike",
+        capabilities: [.Metadata],
+        protocol: .ReturnYoutubeDislike,
+        base_url: "https://returnyoutubedislikeapi.com",
+        endpoint: "/votes?videoId={id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 190,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless; rate limits apply",
+        experimental: false,
+        notes: "enrichment: views, likes, dislikes, rating",
+    })
+    out.push(FallbackProvider {
+        id: "dearrow-branding",
+        name: "DeArrow Branding",
+        capabilities: [.Metadata],
+        protocol: .DeArrowBranding,
+        base_url: "https://sponsor.ajay.app",
+        endpoint: "/api/branding?videoID={id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 200,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless",
+        experimental: false,
+        notes: "community titles and thumbnail timestamps",
+    })
+    out.push(FallbackProvider {
+        id: "wayback-cdx",
+        name: "Wayback CDX",
+        capabilities: [.Metadata],
+        protocol: .WaybackCdx,
+        base_url: "https://web.archive.org",
+        endpoint: "/cdx/search/cdx?url=https://www.youtube.com/watch?v={id}&output=json&limit=1",
+        method: .Get,
+        default_enabled: false,
+        priority: 210,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless; slower",
+        experimental: false,
+        notes: "1.8-2.1s; archive snapshot metadata",
+    })
+    out.push(FallbackProvider {
+        id: "wayback-available",
+        name: "Wayback Available",
+        capabilities: [.Metadata],
+        protocol: .WaybackAvailable,
+        base_url: "https://archive.org",
+        endpoint: "/wayback/available?url=https://www.youtube.com/watch?v={id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 220,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "keyless; slower",
+        experimental: false,
+        notes: "0.64-3.95s; latest snapshot",
+    })
+    out.push(FallbackProvider {
+        id: "opengraph-ninja",
+        name: "OpenGraph.ninja",
+        capabilities: [.Metadata],
+        protocol: .OpenGraphNinja,
+        base_url: "https://opengraph.ninja",
+        endpoint: "/api/v1?url=https://www.youtube.com/watch?v={id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 230,
+        supports_lang: false,
+        bot_resilient: false,
+        quota_note: "1/3 verified (dQw-only)",
+        experimental: true,
+        notes: "OpenGraph JSON",
+    })
+    out.push(FallbackProvider {
+        id: "sponsorblock-skipsegments",
+        name: "SponsorBlock SkipSegments",
+        capabilities: [.Metadata],
+        protocol: .SponsorBlockSkipSegments,
+        base_url: "https://sponsor.ajay.app",
+        endpoint: "/api/skipSegments?videoID={id}",
+        method: .Get,
+        default_enabled: false,
+        priority: 240,
+        supports_lang: false,
+        bot_resilient: false,
+        quota_note: "conditional (only when segments exist)",
+        experimental: true,
+        notes: "enrichment only",
+    })
+
+    out.push(FallbackProvider {
+        id: "cobalt-liubquanti",
+        name: "Cobalt (liubquanti)",
+        capabilities: [.Media],
+        protocol: .CobaltV1,
+        base_url: "https://api.cobalt.liubquanti.click",
+        endpoint: "/",
+        method: .Post,
+        default_enabled: true,
+        priority: 90,
+        supports_lang: false,
+        bot_resilient: true,
+        quota_note: "relay 429 on rapid bursts",
+        experimental: false,
+        notes: "returns tunnel URL; bot-resilient",
+    })
+
+    out.push(make_google_tr_provider(
+        "google-gtx-t",
+        "Google Translate (googleapis gtx/t)",
+        .GoogleTranslateAT,
+        "https://translate.googleapis.com",
+        "/translate_a/t?client=gtx&sl={src}&tl={tgt}&q={text}",
+        "gtx",
+        10,
+        true,
+    ))
+    out.push(make_google_tr_provider(
+        "google-clients5-t",
+        "Google Translate (clients5 dict/t)",
+        .GoogleTranslateAT,
+        "https://clients5.google.com",
+        "/translate_a/t?client=dict-chrome-ex&sl={src}&tl={tgt}&q={text}",
+        "dict-chrome-ex",
+        20,
+        true,
+    ))
+    out.push(FallbackProvider {
+        id: "yandex-browser",
+        name: "Yandex Browser Video Translation",
+        capabilities: [.Translation],
+        protocol: .YandexBrowserTr,
+        base_url: "https://translate.yandex.net",
+        endpoint: "/api/v1/tr.json/translate?srv=browser_video_translation&lang={src}-{tgt}",
+        method: .Post,
+        default_enabled: true,
+        priority: 30,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "keyless; rate limits may apply",
+        experimental: false,
+        notes: "form text=; ko->en verified",
+    })
+    out.push(FallbackProvider {
+        id: "lara-translate",
+        name: "Lara Translate",
+        capabilities: [.Translation],
+        protocol: .LaraTranslate,
+        base_url: "https://webapi.laratranslate.com",
+        endpoint: "/translate",
+        method: .Post,
+        default_enabled: true,
+        priority: 40,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "keyless; rate limits may apply",
+        experimental: false,
+        notes: "JSON API; ko->en verified",
+    })
+    out.push(make_mozhi_provider("mozhi-adminforge-libre", "mozhi.adminforge.de", "libre", 50, true, "ko->en verified"))
+    out.push(make_google_tr_provider(
+        "google-clients4-t",
+        "Google Translate (clients4 dict/t)",
+        .GoogleTranslateAT,
+        "https://clients4.google.com",
+        "/translate_a/t?client=dict-chrome-ex&sl={src}&tl={tgt}&q={text}",
+        "dict-chrome-ex",
+        60,
+        false,
+    ))
+    out.push(make_google_tr_provider(
+        "google-web-dict-t",
+        "Google Translate (web dict/t)",
+        .GoogleTranslateAT,
+        "https://translate.google.com",
+        "/translate_a/t?client=dict-chrome-ex&sl={src}&tl={tgt}&q={text}",
+        "dict-chrome-ex",
+        70,
+        false,
+    ))
+    out.push(make_google_tr_provider(
+        "google-web-gtx-t",
+        "Google Translate (web gtx/t)",
+        .GoogleTranslateAT,
+        "https://translate.google.com",
+        "/translate_a/t?client=gtx&sl={src}&tl={tgt}&q={text}",
+        "gtx",
+        80,
+        false,
+    ))
+    out.push(make_google_tr_provider(
+        "google-it-t",
+        "Google Translate (googleapis it/t)",
+        .GoogleTranslateAT,
+        "https://translate.googleapis.com",
+        "/translate_a/t?client=it&sl={src}&tl={tgt}&q={text}",
+        "it",
+        90,
+        false,
+    ))
+    out.push(make_google_tr_provider(
+        "google-gtx-single",
+        "Google Translate (googleapis gtx/single)",
+        .GoogleTranslateASingle,
+        "https://translate.googleapis.com",
+        "/translate_a/single?client=gtx&sl={src}&tl={tgt}&dt=t&q={text}",
+        "gtx",
+        100,
+        false,
+    ))
+    out.push(make_google_tr_provider(
+        "google-clients5-single",
+        "Google Translate (clients5 dict/single)",
+        .GoogleTranslateASingle,
+        "https://clients5.google.com",
+        "/translate_a/single?client=dict-chrome-ex&sl={src}&tl={tgt}&dt=t&q={text}",
+        "dict-chrome-ex",
+        110,
+        false,
+    ))
+    out.push(make_google_tr_provider(
+        "google-web-gtx-single",
+        "Google Translate (web gtx/single)",
+        .GoogleTranslateASingle,
+        "https://translate.google.com",
+        "/translate_a/single?client=gtx&sl={src}&tl={tgt}&dt=t&q={text}",
+        "gtx",
+        120,
+        false,
+    ))
+    out.push(FallbackProvider {
+        id: "mymemory",
+        name: "MyMemory",
+        capabilities: [.Translation],
+        protocol: .MyMemory,
+        base_url: "https://api.mymemory.translated.net",
+        endpoint: "/get?q={text}&langpair={src}|{tgt}",
+        method: .Get,
+        default_enabled: false,
+        priority: 130,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "free anonymous daily word quota",
+        experimental: false,
+        notes: "0.66s",
+    })
+    out.push(FallbackProvider {
+        id: "apertium",
+        name: "Apertium",
+        capabilities: [.Translation],
+        protocol: .Apertium,
+        base_url: "https://apertium.org",
+        endpoint: "/apy/translate?langpair={src3}|{tgt3}&q={text}",
+        method: .Get,
+        default_enabled: false,
+        priority: 140,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "keyless; ISO 639-3 language pairs",
+        experimental: false,
+        notes: "0.31s; limited language pairs",
+    })
+    out.push(FallbackProvider {
+        id: "apertium-beta",
+        name: "Apertium Beta",
+        capabilities: [.Translation],
+        protocol: .Apertium,
+        base_url: "https://beta.apertium.org",
+        endpoint: "/apy/translate?langpair={src3}|{tgt3}&q={text}",
+        method: .Get,
+        default_enabled: false,
+        priority: 150,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "keyless; ISO 639-3 language pairs",
+        experimental: false,
+        notes: "0.64s; limited language pairs",
+    })
+    out.push(FallbackProvider {
+        id: "bing-translator",
+        name: "Bing Translator",
+        capabilities: [.Translation],
+        protocol: .BingTTranslateV3,
+        base_url: "https://www.bing.com",
+        endpoint: "/ttranslatev3",
+        method: .Post,
+        default_enabled: false,
+        priority: 160,
+        supports_lang: true,
+        bot_resilient: true,
+        quota_note: "requires /translator param bootstrap",
+        experimental: false,
+        notes: "0.65s",
+    })
+
+    out.push(make_mozhi_provider("mozhi-adminforge-google", "mozhi.adminforge.de", "google", 200, false, ""))
+    out.push(make_mozhi_provider("mozhi-adminforge-yandex", "mozhi.adminforge.de", "yandex", 210, false, ""))
+    out.push(make_mozhi_provider("mozhi-adminforge-duckduckgo", "mozhi.adminforge.de", "duckduckgo", 220, false, ""))
+    out.push(make_mozhi_provider("mozhi-adminforge-reverso", "mozhi.adminforge.de", "reverso", 230, false, ""))
+
+    out.push(make_mozhi_provider("mozhi-catsarch-google", "mozhi.catsarch.com", "google", 240, false, "may hit 429 Anubis on bursts"))
+    out.push(make_mozhi_provider("mozhi-catsarch-yandex", "mozhi.catsarch.com", "yandex", 250, false, ""))
+    out.push(make_mozhi_provider("mozhi-catsarch-duckduckgo", "mozhi.catsarch.com", "duckduckgo", 260, false, ""))
+    out.push(make_mozhi_provider("mozhi-catsarch-reverso", "mozhi.catsarch.com", "reverso", 270, false, ""))
+
+    out.push(make_mozhi_provider("mozhi-ducks-google", "mozhi.ducks.party", "google", 280, false, ""))
+    out.push(make_mozhi_provider("mozhi-ducks-yandex", "mozhi.ducks.party", "yandex", 290, false, ""))
+    out.push(make_mozhi_provider("mozhi-ducks-duckduckgo", "mozhi.ducks.party", "duckduckgo", 300, false, ""))
+    out.push(make_mozhi_provider("mozhi-ducks-reverso", "mozhi.ducks.party", "reverso", 310, false, ""))
+
+    out.push(make_mozhi_provider("mozhi-pussthecat-yandex", "mozhi.pussthecat.org", "yandex", 320, false, ""))
+    out.push(make_mozhi_provider("mozhi-pussthecat-duckduckgo", "mozhi.pussthecat.org", "duckduckgo", 330, false, ""))
+    out.push(make_mozhi_provider("mozhi-pussthecat-reverso", "mozhi.pussthecat.org", "reverso", 340, false, ""))
+
+    out.push(make_mozhi_provider("mozhi-aryak-yandex", "mozhi.aryak.me", "yandex", 350, false, ""))
+    out.push(make_mozhi_provider("mozhi-aryak-duckduckgo", "mozhi.aryak.me", "duckduckgo", 360, false, ""))
+
+    out.push(make_mozhi_provider("mozhi-projectsegfau-yandex", "translate.projectsegfau.lt", "yandex", 370, false, ""))
+    out.push(make_mozhi_provider("mozhi-projectsegfau-duckduckgo", "translate.projectsegfau.lt", "duckduckgo", 380, false, ""))
+
+    out
+}
+
+pub fn find_provider(id: str) -> Option<FallbackProvider> {
+    let wanted = lower_ascii(id.trim())
+    let providers = all_providers()
+    let i: u64 = 0
+    while i < providers.len() {
+        if providers[i].id == wanted {
+            return .Some(providers[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn sort_by_priority(items: Vec<FallbackProvider>) -> Vec<FallbackProvider> {
+    let out: Vec<FallbackProvider> = []
+    let k: u64 = 0
+    while k < items.len() {
+        out.push(items[k].clone())
+        k += 1
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let j = i + 1
+        while j < out.len() {
+            let swap = out[j].priority < out[i].priority
+                || (out[j].priority == out[i].priority && out[j].id < out[i].id)
+            if swap {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn providers_for_capability(cap: Capability) -> Vec<FallbackProvider> {
+    let all = all_providers()
+    let out: Vec<FallbackProvider> = []
+    let i: u64 = 0
+    while i < all.len() {
+        if has_capability(all[i], cap) {
+            out.push(all[i].clone())
+        }
+        i += 1
+    }
+    sort_by_priority(out)
+}
+
+pub fn default_providers_for_capability(cap: Capability) -> Vec<FallbackProvider> {
+    let candidates = providers_for_capability(cap)
+    let out: Vec<FallbackProvider> = []
+    let i: u64 = 0
+    while i < candidates.len() {
+        if candidates[i].default_enabled {
+            out.push(candidates[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn contains_str(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == ',' {
+            out.push(raw[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn parse_id_list(raw: str, flag_name: str) -> Vec<str> fails { FallbackError } {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        fail FallbackError { message: "option ${flag_name} requires a non-empty value" }
+    }
+    let parts = split_csv(trimmed)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let token = lower_ascii(parts[i])
+        if token.is_empty() {
+            fail FallbackError { message: "empty fallback ID in ${flag_name}; run 'yt-blood fallbacks' to list valid IDs" }
+        }
+        if find_provider(token).is_none() {
+            fail FallbackError { message: "unknown fallback provider '${token}'; run 'yt-blood fallbacks' to list valid IDs" }
+        }
+        if !contains_str(out, token) {
+            out.push(token)
+        }
+        i += 1
+    }
+    if out.is_empty() {
+        fail FallbackError { message: "option ${flag_name} requires at least one provider ID" }
+    }
+    out
+}
+
+pub fn parse_fallback_mode(raw: str, flag_name: str) -> FallbackMode fails { FallbackError } {
+    let trimmed = lower_ascii(raw.trim())
+    if trimmed.is_empty() {
+        fail FallbackError { message: "option ${flag_name} requires a non-empty value (default, none, or comma-separated IDs)" }
+    }
+    if trimmed == "default" {
+        return .Default
+    }
+    if trimmed == "none" || trimmed == "off" || trimmed == "false" || trimmed == "disabled" {
+        return .None
+    }
+    let ids = parse_id_list(trimmed, flag_name)?
+    .Explicit { ids }
+}
+
+pub fn resolve_policy(opts: app.options.Options) -> FallbackPolicy fails { FallbackError } {
+    let default_ids: Option<Vec<str>> = match opts.fallback_default {
+        .Some(raw) => {
+            let lower = lower_ascii(raw.trim())
+            if lower == "default" {
+                .None
+            } else if lower == "none" || lower == "off" || lower == "false" || lower == "disabled" {
+                .Some([])
+            } else {
+                .Some(parse_id_list(raw, "--fallback-default")?)
+            }
+        },
+        .None => .None,
+    }
+    if opts.no_fallback {
+        return FallbackPolicy { mode: .None, default_ids }
+    }
+    let mode: FallbackMode = match opts.fallback_spec {
+        .Some(raw) => parse_fallback_mode(raw, "--fallback")?,
+        .None => FallbackMode.Default,
+    }
+    FallbackPolicy { mode, default_ids }
+}
+
+pub fn policy_name(policy: FallbackPolicy) -> str {
+    match policy.mode {
+        .Default => {
+            match policy.default_ids {
+                .Some(ids) => {
+                    if ids.is_empty() {
+                        "default(none)"
+                    } else {
+                        "default(${std.text.join(ids, ",")})"
+                    }
+                },
+                .None => "default",
+            }
+        },
+        .None => "none",
+        .Explicit { ids } => std.text.join(ids, ","),
+    }
+}
+
+priv fn providers_from_ids(ids: Vec<str>, cap: Capability) -> Vec<FallbackProvider> {
+    let out: Vec<FallbackProvider> = []
+    let i: u64 = 0
+    while i < ids.len() {
+        if find_provider(ids[i]) is .Some(p) {
+            if has_capability(p, cap) {
+                out.push(p)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn selected_providers_for_capability(cap: Capability, policy: FallbackPolicy) -> Vec<FallbackProvider> {
+    match policy.mode {
+        .None => [],
+        .Default => {
+            match policy.default_ids {
+                .Some(ids) => providers_from_ids(ids, cap),
+                .None => default_providers_for_capability(cap),
+            }
+        },
+        .Explicit { ids } => providers_from_ids(ids, cap),
+    }
+}
+
+pub fn is_provider_active(provider: FallbackProvider, policy: FallbackPolicy) -> bool {
+    match policy.mode {
+        .None => false,
+        .Default => {
+            match policy.default_ids {
+                .Some(ids) => contains_str(ids, provider.id),
+                .None => provider.default_enabled,
+            }
+        },
+        .Explicit { ids } => contains_str(ids, provider.id),
+    }
+}
+
+pub fn build_list_data(cap_filter: Option<Capability>, policy: FallbackPolicy) -> FallbackListData {
+    let base = match cap_filter {
+        .Some(cap) => providers_for_capability(cap),
+        .None => sort_by_priority(all_providers()),
+    }
+    let items: Vec<FallbackListItem> = []
+    let i: u64 = 0
+    while i < base.len() {
+        let p = base[i].clone()
+        let caps: Vec<str> = []
+        let ci: u64 = 0
+        while ci < p.capabilities.len() {
+            caps.push(capability_name(p.capabilities[ci]))
+            ci += 1
+        }
+        items.push(FallbackListItem {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            capabilities: caps,
+            protocol: protocol_name(p.protocol),
+            host: provider_host(p),
+            method: method_name(p.method),
+            default_enabled: p.default_enabled,
+            active: is_provider_active(p, policy),
+            priority: p.priority,
+            supports_lang: p.supports_lang,
+            bot_resilient: p.bot_resilient,
+            experimental: p.experimental,
+            quota_note: p.quota_note.clone(),
+            notes: p.notes.clone(),
+        })
+        i += 1
+    }
+    let filter_name: Option<str> = match cap_filter {
+        .Some(cap) => .Some(capability_name(cap)),
+        .None => .None,
+    }
+    FallbackListData {
+        filter: filter_name,
+        policy: policy_name(policy),
+        count: items.len(),
+        providers: items,
+    }
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    if text.len() >= width {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(text)
+    let rem = width - text.len()
+    let i: u64 = 0
+    while i < rem {
+        out.push_byte(' ')
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+pub fn format_list_human(data: FallbackListData) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.providers.len() * 120 + 160)
+    let scope = match data.filter {
+        .Some(f) => f,
+        .None => "all",
+    }
+    out.push_str("yt-blood fallbacks (filter: ${scope}, policy: ${data.policy}, count: ${data.count})\n")
+    if data.providers.is_empty() {
+        out.push_str("no fallback providers matched\n")
+        return out.to_str() ?? ""
+    }
+    out.push_str("ID                              CAPABILITIES                 DEF  ACT  PRI  LANG  HOST                              ADAPTER                 NOTES\n")
+    let i: u64 = 0
+    while i < data.providers.len() {
+        let item = data.providers[i].clone()
+        let caps = std.text.join(item.capabilities, ",")
+        let def_s = if item.default_enabled { "yes" } else { "no" }
+        let act_s = if item.active { "yes" } else { "no" }
+        let lang_s = if item.supports_lang { "yes" } else { "no" }
+        let pri_s = "${item.priority}"
+        let note_s = if item.quota_note.is_empty() {
+            item.notes.clone()
+        } else if item.notes.is_empty() {
+            item.quota_note.clone()
+        } else {
+            "${item.quota_note}; ${item.notes}"
+        }
+        out.push_str(pad_right(item.id, 32))
+        out.push_str(pad_right(caps, 29))
+        out.push_str(pad_right(def_s, 5))
+        out.push_str(pad_right(act_s, 5))
+        out.push_str(pad_right(pri_s, 5))
+        out.push_str(pad_right(lang_s, 6))
+        out.push_str(pad_right(item.host, 34))
+        out.push_str(pad_right(item.protocol, 24))
+        out.push_str(note_s)
+        out.push_byte('\n')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_list_json(move data: FallbackListData) -> str {
+    app.output.result_document("fallbacks", data)
+}

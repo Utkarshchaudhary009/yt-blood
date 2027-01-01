@@ -104,12 +104,15 @@ priv fn is_sensitive_name(name: str) -> bool {
         || n == "cookie"
         || n == "set-cookie"
         || n.contains("token")
+        || n.contains("csrf")
         || n.contains("secret")
         || n.contains("password")
         || n.contains("passwd")
         || n.contains("api-key")
         || n.contains("api_key")
         || n.contains("apikey")
+        || n.contains("demo-key")
+        || n.contains("demo_key")
         || n.contains("signature")
         || n == "sig"
         || n.contains("credential")
