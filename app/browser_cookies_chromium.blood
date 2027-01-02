@@ -494,6 +494,7 @@ pub fn read_chromium_cookies_bytes(
     let enc_idx = find_column_index(columns, "encrypted_value")
     let secure_idx = find_column_index(columns, "is_secure")
     let http_only_idx = find_column_index(columns, "is_httponly")
+    let partition_idx = find_column_index(columns, "top_frame_site_key")
 
     let meta_version = read_meta_version(db, tables)
     let expect_host_hash = meta_version >= 24
@@ -512,6 +513,21 @@ pub fn read_chromium_cookies_bytes(
     let ri: u64 = 0
     while ri < rows.len() {
         let row = rows[ri]
+        // Skip partitioned (CHIPS) cookies because Netscape jars cannot preserve top_frame_site_key scope.
+        if partition_idx is .Some(pidx) {
+            match cell_as_text(row, pidx) {
+                .Some(site_key) => {
+                    if !site_key.trim().is_empty() {
+                        ri += 1
+                        continue
+                    }
+                },
+                .None => {
+                    ri += 1
+                    continue
+                },
+            }
+        }
         let host = match cell_as_text(row, host_idx) {
             .Some(s) => s,
             .None => {
@@ -824,6 +840,28 @@ pub fn discover_chromium_profiles(
     profiles
 }
 
+priv fn inspect_wal_error(wal_path: str) -> Option<str> needs { std.sys.Fs } {
+    let wal_size: u64 = try {
+        let wst = std.sys.Fs.lstat(wal_path)?
+        if wst.kind != .File {
+            return .Some("chromium Cookies-wal path is not a regular file")
+        }
+        wst.len
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                0
+            } else {
+                return .Some("chromium Cookies-wal could not be inspected (${std.text.show(kind)})")
+            }
+        },
+    }
+    if wal_size > 0 {
+        return .Some("chromium Cookies database has a non-empty WAL file (WAL replay is not yet supported); close the browser to checkpoint or use --cookies FILE")
+    }
+    .None
+}
+
 priv fn read_profile_cookies_reply(
     browser: app.browser_cookies.BrowserKind,
     profile: app.browser_cookies.BrowserProfile,
@@ -860,29 +898,8 @@ priv fn read_profile_cookies_reply(
         .None => return .MissingProfile { browser, profile: profile.id.clone() },
     }
 
-    let wal_size: u64 = try {
-        let wst = std.sys.Fs.lstat(wal_path)?
-        if wst.kind != .File {
-            return .Failed {
-                message: "chromium Cookies-wal path is not a regular file",
-            }
-        }
-        wst.len
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .NotFound {
-                0
-            } else {
-                return .Failed {
-                    message: "chromium Cookies-wal could not be inspected (${std.text.show(kind)})",
-                }
-            }
-        },
-    }
-    if wal_size > 0 {
-        return .Failed {
-            message: "chromium Cookies database has a non-empty WAL file (WAL replay is not yet supported); close the browser to checkpoint or use --cookies FILE",
-        }
+    if inspect_wal_error(wal_path) is .Some(wal_err) {
+        return .Failed { message: wal_err }
     }
 
     let db_lstat = try {
@@ -910,6 +927,26 @@ priv fn read_profile_cookies_reply(
             .FileTooLarge => return .Failed { message: "chromium Cookies database exceeds maximum supported size" },
             _ => return .Failed { message: "chromium Cookies database could not be read (${std.text.show(e.kind)})" },
         },
+    }
+
+    // Re-check WAL and DB size after reading so concurrent browser writes fail closed instead of importing stale cookies.
+    if inspect_wal_error(wal_path) is .Some(wal_err_after) {
+        return .Failed { message: wal_err_after }
+    }
+    let db_after = try {
+        std.sys.Fs.lstat(db_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                return .MissingProfile { browser, profile: profile.id.clone() }
+            }
+            return .LockedStore { browser }
+        },
+    }
+    if db_after.kind != .File || db_after.len != db_lstat.len || db_after.modified != db_lstat.modified {
+        return .Failed {
+            message: "chromium Cookies database changed while reading; close the browser and retry or use --cookies FILE",
+        }
     }
 
     let records = try {
@@ -1012,13 +1049,17 @@ pub fn import_chromium_cookies_for_os(
         }
     }
 
-    // 2. Discover standard profile directories across candidate Linux config dirs.
+    // 2. Discover matching profiles across ALL candidate Linux config dirs so an earlier
+    // stale installation cannot silently shadow an active Snap/Flatpak/XDG installation.
     let base_dirs = chromium_base_dirs(browser, env)
     let saw_base = false
+    let matched_bases: Vec<str> = []
+    let matched_profiles: Vec<app.browser_cookies.BrowserProfile> = []
     let i: u64 = 0
     while i < base_dirs.len() {
         if resolve_existing_dir(base_dirs[i]) is .Some(resolved_base) {
             saw_base = true
+            let candidate_profile: Option<app.browser_cookies.BrowserProfile> = .None
             let profiles = discover_chromium_profiles(resolved_base)?
             if !profiles.is_empty() {
                 let selected_res: std.Result<app.browser_cookies.BrowserProfile, app.browser_cookies.BrowserCookieError> = try {
@@ -1028,8 +1069,7 @@ pub fn import_chromium_cookies_for_os(
                 }
                 match selected_res {
                     .Ok { value: selected } => {
-                        let reply = read_profile_cookies_reply(browser, selected, .Some(resolved_base))
-                        return import_from_single_reply(source, selected, reply)?
+                        candidate_profile = .Some(selected)
                     },
                     .Err { error: err } => {
                         if err.kind != .ProfileNotFound {
@@ -1039,26 +1079,51 @@ pub fn import_chromium_cookies_for_os(
                 }
             }
             // Allow an explicit custom subdirectory name inside resolved_base if safe.
-            if source.profile is .Some(raw_sel) {
-                let sel = raw_sel.trim().clone()
-                if is_safe_profile_dirname(sel) {
-                    let candidate = std.path.join_in(std.path.host_flavor(), resolved_base, sel)
-                    if resolve_existing_dir(candidate) is .Some(resolved_sub) {
-                        if is_within_base(resolved_base, resolved_sub) && locate_cookie_db(resolved_sub).is_some() {
-                            let custom = app.browser_cookies.BrowserProfile {
-                                id: sel.clone(),
-                                name: sel.clone(),
-                                path: resolved_sub,
-                                is_default: true,
+            if candidate_profile.is_none() {
+                if source.profile is .Some(raw_sel) {
+                    let sel = raw_sel.trim().clone()
+                    if is_safe_profile_dirname(sel) {
+                        let candidate = std.path.join_in(std.path.host_flavor(), resolved_base, sel)
+                        if resolve_existing_dir(candidate) is .Some(resolved_sub) {
+                            if is_within_base(resolved_base, resolved_sub) && locate_cookie_db(resolved_sub).is_some() {
+                                candidate_profile = .Some(app.browser_cookies.BrowserProfile {
+                                    id: sel.clone(),
+                                    name: sel.clone(),
+                                    path: resolved_sub,
+                                    is_default: true,
+                                })
                             }
-                            let reply = read_profile_cookies_reply(browser, custom, .Some(resolved_base))
-                            return import_from_single_reply(source, custom, reply)?
                         }
                     }
                 }
             }
+            if candidate_profile is .Some(found) {
+                let dup = false
+                let mi: u64 = 0
+                while mi < matched_profiles.len() {
+                    if matched_profiles[mi].path == found.path {
+                        dup = true
+                        break
+                    }
+                    mi += 1
+                }
+                if !dup {
+                    matched_bases.push(resolved_base)
+                    matched_profiles.push(found)
+                }
+            }
         }
         i += 1
+    }
+    if matched_profiles.len() > 1 {
+        fail cr_error(
+            .InvalidProfile,
+            "multiple '${label}' installations contain a matching profile; pass an explicit profile directory path (e.g. '${label}:/path/to/profile')",
+        )
+    }
+    if matched_profiles.len() == 1 {
+        let reply = read_profile_cookies_reply(browser, matched_profiles[0], .Some(matched_bases[0].clone()))
+        return import_from_single_reply(source, matched_profiles[0], reply)?
     }
 
     // 3. Fallback: direct relative directory containing Cookies or Network/Cookies.

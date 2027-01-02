@@ -459,6 +459,26 @@ test "read_chromium_cookies_bytes reads unencrypted, v10, v24+ v10, and fails cl
     let v20_err = expect_read_err(v20_db.view_of())
     assert v20_err.kind == .ReaderFailed
     assert !v20_err.message.contains("CIPHERTEXT")
+
+    // 7. Partitioned (CHIPS) cookies with non-empty top_frame_site_key are skipped.
+    let chips_sql = "CREATE TABLE cookies (host_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, path TEXT NOT NULL, expires_utc INTEGER NOT NULL, is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL, encrypted_value BLOB NOT NULL, top_frame_site_key TEXT NOT NULL)"
+    let chips_db = init_sqlite_db(page_size, 2)
+    write_leaf_page(mut chips_db, 1, page_size, [make_schema_cell(1, "cookies", 2, chips_sql)])
+    let unpart_rec = encode_record([
+        .Text { s: ".example.com" }, .Text { s: "normal" }, .Text { s: "ok" }, .Text { s: "/" },
+        .I64 { v: win_us(2000000000) }, .One, .One, .Blob { b: [] }, .Text { s: "" },
+    ])
+    let part_rec = encode_record([
+        .Text { s: ".example.com" }, .Text { s: "chips" }, .Text { s: "scoped" }, .Text { s: "/" },
+        .I64 { v: win_us(2000000000) }, .One, .One, .Blob { b: [] }, .Text { s: "https://top.example" },
+    ])
+    write_leaf_page(mut chips_db, 2, page_size, [
+        make_leaf_cell(1, unpart_rec),
+        make_leaf_cell(2, part_rec),
+    ])
+    let chips_records = app.browser_cookies_chromium.read_chromium_cookies_bytes(chips_db.view_of())?
+    assert chips_records.len() == 1
+    assert chips_records[0].name == "normal"
 }
 
 priv fn build_many_rows_db(valid_count: u64) -> Vec<u8> {
@@ -622,6 +642,20 @@ test "profile discovery, OS/keyring/container rejection, fallback isolation, and
         let abs_imp = app.browser_cookies_chromium.import_chromium_cookies_for_os(abs_src, env, .Linux)?
         assert abs_imp.cookies.cookies.len() == 1
         assert abs_imp.cookies.cookies[0].name == "cr_prof1"
+
+        // 3b. Ambiguous matching profile across two installations (e.g. XDG and Snap) fails closed.
+        let snap_def = std.path.join_in(flavor, home_dir, "snap/chromium/common/chromium/Default")
+        std.sys.Fs.make_dir_all(snap_def)?
+        std.sys.Fs.write(std.path.join_in(flavor, snap_def, "Cookies"), def_db)?
+        let amb_err = expect_import_err(cr_src, env, .Linux)
+        assert amb_err.kind == .InvalidProfile
+        assert amb_err.message.contains("multiple")
+        // Non-ambiguous profile present only in XDG still succeeds.
+        let p1_src = app.browser_cookies.parse_browser_cookie_source("chromium:Profile 1")?
+        let p1_imp = app.browser_cookies_chromium.import_chromium_cookies_for_os(p1_src, env, .Linux)?
+        assert p1_imp.cookies.cookies.len() == 1
+        assert p1_imp.cookies.cookies[0].name == "cr_prof1"
+        std.sys.Fs.remove(std.path.join_in(flavor, snap_def, "Cookies"))?
 
         // 4-9. Linux-only CLI execution paths (gated so macOS/Windows dev hosts pass).
         if std.os.target() == .Linux {
