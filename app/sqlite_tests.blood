@@ -607,6 +607,54 @@ test "cycle detection, out-of-bounds pages, row limits, and depth limits are enf
     assert schema_entries.len() == 2
     assert schema_entries[0].rootpage == 0
     assert app.sqlite.list_tables(null_rp_db)?.len() == 1
+
+    // Virtual / rootpage-0 table entry returns InvalidSql instead of InvalidPageNumber.
+    let vtab_bytes = init_db_bytes(ps, 1, 0, 1)
+    let vtab_cell = make_schema_cell(1, "table", "vtab", "vtab", 0, "CREATE VIRTUAL TABLE vtab USING fts5(x)")
+    write_leaf_page(mut vtab_bytes, 1, ps, 0, [vtab_cell])
+    let vtab_db = app.sqlite.parse_database(vtab_bytes.view_of())?
+    let vtab_err = try {
+        let _ = app.sqlite.scan_table(vtab_db, "vtab")?
+        assert false
+        app.sqlite.SqliteError { kind: .IoError, message: "unreachable" }
+    } catch {
+        e => e,
+    }
+    assert vtab_err.kind == .InvalidSql
+
+    // Truncated overflow chain: next_page = 0 before payload bytes are complete.
+    let trunc_ov = init_db_bytes(ps, 3, 0, 1)
+    let trunc_cell = std.bytes.Bytes.new()
+    encode_varint(ov_payload_len, mut trunc_cell)
+    encode_varint(1, mut trunc_cell)
+    trunc_cell.push_bytes(repeated_byte('B', ov_local))
+    trunc_cell.push_u32_be(3)
+    write_leaf_page(mut trunc_ov, 2, ps, 0, [std.bytes.Bytes.into_vec(trunc_cell)])
+    trunc_ov.put_u32_be(2 * ps, 0)
+    let trunc_ov_db = app.sqlite.parse_database(trunc_ov.view_of())?
+    assert scan_error(trunc_ov_db, 2, 100).kind == .InvalidPageNumber
+
+    // Overflow next_page out of bounds (0xffffffff).
+    let oob_ov = init_db_bytes(ps, 3, 0, 1)
+    let oob_cell = std.bytes.Bytes.new()
+    encode_varint(ov_payload_len, mut oob_cell)
+    encode_varint(1, mut oob_cell)
+    oob_cell.push_bytes(repeated_byte('C', ov_local))
+    oob_cell.push_u32_be(3)
+    write_leaf_page(mut oob_ov, 2, ps, 0, [std.bytes.Bytes.into_vec(oob_cell)])
+    oob_ov.put_u32_be(2 * ps, 0xffffffff)
+    let oob_ov_db = app.sqlite.parse_database(oob_ov.view_of())?
+    assert scan_error(oob_ov_db, 2, 100).kind == .InvalidPageNumber
+
+    // Spilling leaf cell whose local area ends before the 4-byte overflow link.
+    let short_local = init_db_bytes(ps, 3, 0, 1)
+    let short_cell = std.bytes.Bytes.new()
+    encode_varint(ov_payload_len, mut short_cell)
+    encode_varint(1, mut short_cell)
+    short_cell.push_bytes(repeated_byte('D', 8))
+    write_leaf_page(mut short_local, 2, ps, 0, [std.bytes.Bytes.into_vec(short_cell)])
+    let short_local_db = app.sqlite.parse_database(short_local.view_of())?
+    assert scan_error(short_local_db, 2, 100).kind == .CorruptPage
 }
 
 test "table_columns_from_sql extracts ordered columns across real DDL shapes" {
@@ -633,9 +681,21 @@ test "table_columns_from_sql extracts ordered columns across real DDL shapes" {
     assert cols3[1] == "café"
     assert cols3[2] == "名前"
 
+    let ddl4 = "CREATE TABLE kw_cols (primary TEXT, unique INT, check INT, foreign TEXT, constraint TEXT)"
+    let cols4 = app.sqlite.table_columns_from_sql(ddl4)?
+    assert cols4.len() == 5
+    assert cols4[0] == "primary"
+    assert cols4[1] == "unique"
+    assert cols4[2] == "check"
+    assert cols4[3] == "foreign"
+    assert cols4[4] == "constraint"
+
     assert sql_error("CREATE TABLE broken").kind == .InvalidSql
     assert sql_error("CREATE TABLE broken (id INT").kind == .InvalidSql
     assert sql_error("CREATE TABLE broken (\"unterminated INT)").kind == .InvalidSql
+    assert sql_error("CREATE TABLE t AS SELECT max(x) FROM u").kind == .InvalidSql
+    assert sql_error("CREATE VIEW v AS SELECT max(x) FROM u").kind == .InvalidSql
+    assert sql_error("CREATE VIRTUAL TABLE vt USING fts5(x)").kind == .InvalidSql
 }
 
 test "open_file reads database via Fs capability" {

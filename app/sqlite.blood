@@ -644,21 +644,34 @@ pub fn scan_table(db: Database, table_name: str) -> Vec<Row> fails { SqliteError
         return scan_table_by_rootpage(db, 1, MAX_ROWS)?
     }
     let tables = list_tables(db)?
+    let matched: Option<u32> = .None
     let i: u64 = 0
     while i < tables.len() {
         if tables[i].name == table_name {
-            return scan_table_by_rootpage(db, tables[i].rootpage, MAX_ROWS)?
+            matched = .Some(tables[i].rootpage)
+            break
         }
         i += 1
     }
-    i = 0
-    while i < tables.len() {
-        if ascii_lower(tables[i].name) == target_lower {
-            return scan_table_by_rootpage(db, tables[i].rootpage, MAX_ROWS)?
+    if matched.is_none() {
+        i = 0
+        while i < tables.len() {
+            if ascii_lower(tables[i].name) == target_lower {
+                matched = .Some(tables[i].rootpage)
+                break
+            }
+            i += 1
         }
-        i += 1
     }
-    fail err(.TableNotFound, "SQLite table was not found")
+    match matched {
+        .Some(rootpage) => {
+            if rootpage == 0 {
+                fail err(.InvalidSql, "SQLite virtual or non-backed table has no B-tree rootpage")
+            }
+            scan_table_by_rootpage(db, rootpage, MAX_ROWS)?
+        }
+        .None => fail err(.TableNotFound, "SQLite table was not found"),
+    }
 }
 
 priv fn is_ws(b: u8) -> bool {
@@ -729,36 +742,137 @@ priv fn read_quoted_ident(sql: str, start: u64, close: u8) -> (str, u64) fails {
     fail err(.InvalidSql, "unterminated quoted identifier in CREATE TABLE SQL")
 }
 
-priv fn is_table_constraint_keyword(word_lower: str) -> bool {
-    word_lower == "constraint"
-        || word_lower == "primary"
-        || word_lower == "unique"
-        || word_lower == "check"
-        || word_lower == "foreign"
+priv fn read_unquoted_word(sql: str, start: u64) -> (str, u64) {
+    let pos = start
+    let len = sql.len()
+    while pos < len && is_ident_char(sql.byte(pos)) {
+        pos += 1
+    }
+    (sql[start..pos].clone(), pos)
+}
+
+priv fn read_ddl_ident(sql: str, start: u64) -> (str, bool, u64, u64) fails { SqliteError } {
+    let pos = skip_ws_and_comments(sql, start)
+    let len = sql.len()
+    if pos >= len {
+        return ("", false, pos, pos)
+    }
+    let b = sql.byte(pos)
+    if b == '"' || b == '`' || b == '\'' {
+        let (name, next) = read_quoted_ident(sql, pos, b)?
+        (name, true, pos, next)
+    } else if b == '[' {
+        let (name, next) = read_quoted_ident(sql, pos, ']')?
+        (name, true, pos, next)
+    } else if is_ident_char(b) {
+        let (word, next) = read_unquoted_word(sql, pos)
+        (word, false, pos, next)
+    } else {
+        (sql[pos .. pos + 1].clone(), false, pos, pos + 1)
+    }
+}
+
+priv fn is_table_constraint_start(sql: str, word_lower: str, after_word: u64) -> bool fails { SqliteError } {
+    let pos = skip_ws_and_comments(sql, after_word)
+    let len = sql.len()
+    if pos >= len {
+        return false
+    }
+    if word_lower == "unique" || word_lower == "check" {
+        return sql.byte(pos) == '('
+    }
+    if word_lower == "primary" || word_lower == "foreign" {
+        if !is_ident_char(sql.byte(pos)) {
+            return false
+        }
+        let (next_word, after_next) = read_unquoted_word(sql, pos)
+        if ascii_lower(next_word) != "key" {
+            return false
+        }
+        let paren_pos = skip_ws_and_comments(sql, after_next)
+        return paren_pos < len && sql.byte(paren_pos) == '('
+    }
+    if word_lower == "constraint" {
+        let (name, quoted, _, after_name) = read_ddl_ident(sql, pos)?
+        if !is_ident_token(name, quoted) {
+            return false
+        }
+        let kw_pos = skip_ws_and_comments(sql, after_name)
+        if kw_pos >= len || !is_ident_char(sql.byte(kw_pos)) {
+            return false
+        }
+        let (kw, after_kw) = read_unquoted_word(sql, kw_pos)
+        let kw_lower = ascii_lower(kw)
+        if kw_lower == "constraint" {
+            return false
+        }
+        return is_table_constraint_start(sql, kw_lower, after_kw)?
+    }
+    false
+}
+
+priv fn is_ident_token(tok: str, quoted: bool) -> bool {
+    if tok.is_empty() {
+        return false
+    }
+    quoted || is_ident_char(tok.byte(0))
 }
 
 priv fn find_column_list_open(sql: str) -> u64 fails { SqliteError } {
-    let pos: u64 = 0
-    let len = sql.len()
-    while pos < len {
-        pos = skip_ws_and_comments(sql, pos)
-        if pos >= len {
-            break
-        }
-        let b = sql.byte(pos)
-        if b == '(' {
-            return pos
-        } else if b == '"' || b == '`' || b == '\'' {
-            let (_, next) = read_quoted_ident(sql, pos, b)?
-            pos = next
-        } else if b == '[' {
-            let (_, next) = read_quoted_ident(sql, pos, ']')?
-            pos = next
-        } else {
-            pos += 1
-        }
+    let (tok, quoted, _, next) = read_ddl_ident(sql, 0)?
+    if quoted || ascii_lower(tok) != "create" {
+        fail err(.InvalidSql, "SQL statement is not a CREATE TABLE definition")
     }
-    fail err(.InvalidSql, "missing column list opening parenthesis in CREATE TABLE SQL")
+    let (t2, q2, _, n2) = read_ddl_ident(sql, next)?
+    let mut_tok = t2
+    let mut_quoted = q2
+    let mut_next = n2
+    if !mut_quoted && (ascii_lower(mut_tok) == "temp" || ascii_lower(mut_tok) == "temporary") {
+        let (t3, q3, _, n3) = read_ddl_ident(sql, mut_next)?
+        mut_tok = t3
+        mut_quoted = q3
+        mut_next = n3
+    }
+    if mut_quoted || ascii_lower(mut_tok) != "table" {
+        fail err(.InvalidSql, "SQL statement is not a CREATE TABLE definition")
+    }
+    let (t4, q4, _, n4) = read_ddl_ident(sql, mut_next)?
+    mut_tok = t4
+    mut_quoted = q4
+    mut_next = n4
+    if !mut_quoted && ascii_lower(mut_tok) == "if" {
+        let (tn, qn, _, nn) = read_ddl_ident(sql, mut_next)?
+        if qn || ascii_lower(tn) != "not" {
+            fail err(.InvalidSql, "malformed CREATE TABLE IF NOT EXISTS clause")
+        }
+        let (te, qe, _, ne) = read_ddl_ident(sql, nn)?
+        if qe || ascii_lower(te) != "exists" {
+            fail err(.InvalidSql, "malformed CREATE TABLE IF NOT EXISTS clause")
+        }
+        let (t5, q5, _, n5) = read_ddl_ident(sql, ne)?
+        mut_tok = t5
+        mut_quoted = q5
+        mut_next = n5
+    }
+    if !is_ident_token(mut_tok, mut_quoted) {
+        fail err(.InvalidSql, "missing table name in CREATE TABLE SQL")
+    }
+    let (t6, q6, start6, n6) = read_ddl_ident(sql, mut_next)?
+    if !q6 && t6 == "." {
+        let (t7, q7, _, n7) = read_ddl_ident(sql, n6)?
+        if !is_ident_token(t7, q7) {
+            fail err(.InvalidSql, "missing qualified table name in CREATE TABLE SQL")
+        }
+        let (t8, q8, start8, _) = read_ddl_ident(sql, n7)?
+        if q8 || t8 != "(" {
+            fail err(.InvalidSql, "missing column list opening parenthesis in CREATE TABLE SQL")
+        }
+        return start8
+    }
+    if q6 || t6 != "(" {
+        fail err(.InvalidSql, "missing column list opening parenthesis in CREATE TABLE SQL")
+    }
+    start6
 }
 
 /// Extracts ordered column names from a SQLite `CREATE TABLE` DDL statement.
@@ -809,12 +923,9 @@ pub fn table_columns_from_sql(create_sql: str) -> Vec<str> fails { SqliteError }
                 pos = next
                 continue
             } else if is_ident_char(b) {
-                let start = pos
-                while pos < len && is_ident_char(create_sql.byte(pos)) {
-                    pos += 1
-                }
-                let word = create_sql[start..pos].clone()
-                if !is_table_constraint_keyword(ascii_lower(word)) {
+                let (word, after_word) = read_unquoted_word(create_sql, pos)
+                pos = after_word
+                if !is_table_constraint_start(create_sql, ascii_lower(word), after_word)? {
                     columns.push(word)
                 }
                 continue
