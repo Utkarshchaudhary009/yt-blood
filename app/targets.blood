@@ -80,17 +80,21 @@ priv fn is_video_id(text: str) -> bool {
     text.len() == 11 && all_allowed_from(text, 0)
 }
 
-priv fn is_playlist_id(text: str) -> bool {
+pub fn classify_bare_playlist_id(text: str) -> Option<bool> {
     if text == "RDMM" || text == "WL" || text == "LL" || text == "LM" {
-        return true
+        return .Some(true)
     }
     let prefixes = ["PL", "LL", "EC", "UU", "FL", "RD", "UL", "TL", "PU", "OLAK5uy_"]
     for prefix in prefixes {
-        if text.starts_with(prefix) {
-            return text.len() >= prefix.len() + 10 && all_allowed_from(text, prefix.len())
+        if text.starts_with(prefix) && text.len() >= prefix.len() + 10 {
+            return .Some(all_allowed_from(text, prefix.len()))
         }
     }
-    false
+    .None
+}
+
+priv fn is_playlist_id(text: str) -> bool {
+    classify_bare_playlist_id(text) == .Some(true)
 }
 
 priv fn has_space_or_control(text: str) -> bool {
@@ -397,14 +401,16 @@ pub fn normalize(raw: str) -> Target fails { TargetError } {
     if trimmed.is_empty() {
         fail .Empty
     }
-    if has_space_or_control(trimmed) {
-        fail .MalformedUrl
-    }
     if is_video_id(trimmed) {
         return video_target(raw, trimmed)
     }
-    if is_playlist_id(trimmed) {
-        return playlist_target(raw, trimmed)
+    match classify_bare_playlist_id(trimmed) {
+        .Some(true) => return playlist_target(raw, trimmed),
+        .Some(false) => fail .InvalidPlaylistId,
+        .None => {},
+    }
+    if has_space_or_control(trimmed) {
+        fail .MalformedUrl
     }
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("//") {
         let parts = parse_url(trimmed)?

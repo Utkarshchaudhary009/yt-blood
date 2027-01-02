@@ -73,6 +73,7 @@ test "no arguments is a usage error on stderr" {
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert err.contains("error: no URL provided")
         assert err.contains("Usage: yt-blood [OPTIONS] URL...")
+        assert err.contains("yt-blood fallbacks [CAPABILITY] [--json]")
         assert err.contains("Run 'yt-blood --help'")
     }
 }

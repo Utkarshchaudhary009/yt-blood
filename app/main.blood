@@ -711,6 +711,7 @@ priv fn usage_error(message: str, json: bool) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("       yt-blood transcript [OPTIONS] URL_OR_ID...")
     std.sys.Stdio.eprintln("       yt-blood search [OPTIONS] QUERY...")
     std.sys.Stdio.eprintln("       yt-blood update [OPTIONS]")
+    std.sys.Stdio.eprintln("       yt-blood fallbacks [CAPABILITY] [--json]")
     std.sys.Stdio.eprintln("       yt-blood capabilities [--json]")
     std.sys.Stdio.eprintln("Run 'yt-blood --help' for the pipeline and options.")
     app.errors.exit_code(err)

@@ -1065,3 +1065,33 @@ test "cobalt and media fallbacks reject HTTP 429, status error, empty, HTML, and
     let redacted_utf8 = app.fallback.redact_provider_text("é https://rr1.googlevideo.com/videoplayback?sig=TOPSECRET")
     assert !redacted_utf8.contains("TOPSECRET")
 }
+
+test "fallback list human output shows EXP column without changing JSON schema" {
+    let opts = app.options.parse(["fallbacks", "media"])?
+    let pol = app.fallback.resolve_policy(opts)?
+    let data = app.fallback.build_list_data(.Some(.Media), pol)
+    let human = app.fallback.format_list_human(data)
+    assert human.contains("DEF  ACT  EXP  PRI  LANG")
+    let lines = human.split("\n")
+    let saw_rue = false
+    let saw_liub = false
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li]
+        if line.starts_with("cobalt-rue-xenon ") {
+            saw_rue = true
+            assert line.contains("no   no   yes  250")
+        }
+        if line.starts_with("cobalt-liubquanti ") {
+            saw_liub = true
+            assert line.contains("yes  yes  no   90")
+        }
+        li += 1
+    }
+    assert saw_rue
+    assert saw_liub
+    let json_text = app.fallback.format_list_json(move data)
+    assert json_text.contains("\"id\":\"cobalt-rue-xenon\"")
+    assert json_text.contains("\"experimental\":true")
+    assert json_text.contains("\"experimental\":false")
+}

@@ -1435,13 +1435,14 @@ pub fn format_list_human(data: FallbackListData) -> str {
         out.push_str("no fallback providers matched\n")
         return out.to_str() ?? ""
     }
-    out.push_str("ID                              CAPABILITIES                 DEF  ACT  PRI  LANG  HOST                              ADAPTER                 NOTES\n")
+    out.push_str("ID                              CAPABILITIES                 DEF  ACT  EXP  PRI  LANG  HOST                              ADAPTER                 NOTES\n")
     let i: u64 = 0
     while i < data.providers.len() {
         let item = data.providers[i].clone()
         let caps = std.text.join(item.capabilities, ",")
         let def_s = if item.default_enabled { "yes" } else { "no" }
         let act_s = if item.active { "yes" } else { "no" }
+        let exp_s = if item.experimental { "yes" } else { "no" }
         let lang_s = if item.supports_lang { "yes" } else { "no" }
         let pri_s = "${item.priority}"
         let note_s = if item.quota_note.is_empty() {
@@ -1455,6 +1456,7 @@ pub fn format_list_human(data: FallbackListData) -> str {
         out.push_str(pad_right(caps, 29))
         out.push_str(pad_right(def_s, 5))
         out.push_str(pad_right(act_s, 5))
+        out.push_str(pad_right(exp_s, 5))
         out.push_str(pad_right(pri_s, 5))
         out.push_str(pad_right(lang_s, 6))
         out.push_str(pad_right(item.host, 34))
