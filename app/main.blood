@@ -85,6 +85,7 @@ priv fn capabilities_report() -> CapabilityReport {
             CommandCapability { name: "transcript", implemented: true },
             CommandCapability { name: "search", implemented: true },
             CommandCapability { name: "update", implemented: true },
+            CommandCapability { name: "fallbacks", implemented: true },
         ],
         global_flags: [
             "-h",
@@ -214,6 +215,13 @@ priv fn capabilities_report() -> CapabilityReport {
             "--no-check-update",
             "--update-channel",
             "--update-version",
+            "--fallback",
+            "--fallback-default",
+            "--no-fallback",
+            "--enable-fallback",
+            "--list-fallbacks",
+            "--no-list-fallbacks",
+            "--capability",
             "--skip-download",
             "-j",
             "--no-check-certificate",
@@ -251,7 +259,7 @@ priv fn capabilities_json() -> str {
 }
 
 priv fn capabilities_human() -> str {
-    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript, search, inspection/paging, metadata/templates/archive/batch/network, format selection/ffmpeg merge/remux/recode/extract-audio/resume, and self-update\nmodes: download (default, available), transcript (available)\ncommands: capabilities (available), transcript (available), search (available), update (available)\nautomation: aliases, presets, batch files, library facade, and self-update available\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
+    "yt-blood ${version()} capabilities\nstatus: live YouTube transcript, search, inspection/paging, metadata/templates/archive/batch/network, format selection/ffmpeg merge/remux/recode/extract-audio/resume, third-party fallbacks, and self-update\nmodes: download (default, available), transcript (available)\ncommands: capabilities (available), transcript (available), search (available), update (available), fallbacks (available)\nautomation: aliases, presets, batch files, library facade, and self-update available\npipeline: normalize -> resolve -> select -> fetch -> postprocess -> render\nrun 'yt-blood capabilities --json' for machine-readable feature flags\n"
 }
 
 priv fn version_line() -> str {
@@ -274,11 +282,13 @@ Usage:
   yt-blood transcript [OPTIONS] URL_OR_ID...
   yt-blood search [OPTIONS] QUERY...
   yt-blood update [OPTIONS]
+  yt-blood fallbacks [CAPABILITY] [--json]
   yt-blood capabilities [--json]
 
 Commands:
   transcript      Fetch captions and transcripts instead of media
   search          Search YouTube live and print titles, IDs, and URLs
+  fallbacks       List third-party fallback providers and active selection
   update          Check for or install a verified standalone yt-blood release
   capabilities    Report version, modes, flags, exits, and feature status
 
@@ -383,6 +393,11 @@ Global options:
       --no-check-update      Disable update check (default)
       --update-channel CH    Release channel: nightly (default) or stable
       --update-version TAG   Pin update to a specific release tag (e.g. v0.1.0)
+      --fallback SPEC        Fallback providers: default, none, or comma-separated IDs
+      --no-fallback          Disable all third-party fallbacks
+      --fallback-default SPEC Override the default fallback ID list
+      --list-fallbacks       List registered fallback providers and exit
+      --capability CAP       Filter fallback listing: transcript, translate, metadata, media
 
 Compatibility aliases:
   --skip-download -> --simulate, -j -> --dump-json, --no-check-certificate -> --no-check-certificates
@@ -559,6 +574,11 @@ Options:
       --no-check-update      Disable check-only mode
       --update-channel CH    Release channel: nightly (default) or stable
       --update-version TAG   Pin update to a specific release tag (e.g. v0.1.0)
+      --fallback SPEC        Fallback providers: default, none, or comma-separated IDs
+      --no-fallback          Disable all third-party fallbacks
+      --fallback-default SPEC Override the default fallback ID list
+      --list-fallbacks       List registered fallback providers and exit
+      --capability CAP       Filter fallback listing: transcript, translate, metadata, media
       --timeout SECONDS      Network timeout in seconds (default 30)
       --json, --no-json      Emit deterministic JSON envelope (schema_version 1)
   -q, --quiet                Suppress non-error diagnostics
@@ -576,6 +596,49 @@ Streams and exit codes:
   stderr          Diagnostics and human-mode errors
   exit codes      0 success, 1 runtime/network/checksum failure, 2 usage/config error
 "#
+}
+
+priv fn fallbacks_help_text() -> str {
+    r#"yt-blood fallbacks - inspect third-party fallback providers
+
+Usage:
+  yt-blood fallbacks [transcript|translate|metadata|media] [OPTIONS]
+  yt-blood --list-fallbacks [--capability CAP] [--json]
+
+Options:
+      --capability CAP       Filter by capability: transcript, translate, metadata, media
+      --fallback SPEC        Preview active providers for SPEC (default, none, or a,b,c)
+      --fallback-default SPEC Override default fallback list for preview
+      --no-fallback          Show no providers as active
+      --json                 Emit deterministic JSON envelope
+  -h, --help                 Show this help
+      --version              Show version
+
+Privacy:
+  Third-party fallbacks only run after direct YouTube extraction fails on public
+  content (or when explicitly selected). User cookies (--cookies,
+  --cookies-from-browser) and auth headers are never sent to fallback hosts.
+"#
+}
+
+priv fn render_fallbacks(cap_raw: Option<str>, opts: app.options.Options) -> u8 needs { std.sys.Stdio } {
+    let cap_opt: Option<app.fallback.Capability> = match cap_raw {
+        .Some(raw) => match app.fallback.parse_capability(raw) {
+            .Some(c) => .Some(c),
+            .None => return usage_error("unknown fallback capability '${raw}'; expected transcript, translate, metadata, or media", opts.json),
+        },
+        .None => .None,
+    }
+    let policy = try {
+        app.fallback.resolve_policy(opts)?
+    } catch {
+        e => return usage_error(e.message, opts.json),
+    }
+    let data = app.fallback.build_list_data(cap_opt, policy)
+    if opts.json {
+        return write_stdout(app.fallback.format_list_json(move data))
+    }
+    write_stdout(app.fallback.format_list_human(data))
 }
 
 priv fn capabilities_help_text() -> str {
@@ -864,6 +927,7 @@ pub fn run_with_live_batch_updater(
             .Transcript => transcript_help_text(),
             .Search => search_help_text(),
             .Update => update_help_text(),
+            .Fallbacks => fallbacks_help_text(),
             .Capabilities => capabilities_help_text(),
             .Download => help_text(),
         }
@@ -897,6 +961,9 @@ pub fn run_with_live_batch_updater(
     }
     let update_inputs = !opts.targets.is_empty() || !opts.batch_files.is_empty()
     let update_requested = opts.command == .Update || opts.update || opts.check_update
+    if opts.list_fallbacks && update_requested {
+        return usage_error("options --list-fallbacks and update flags cannot be combined", opts.json)
+    }
     try {
         app.update.check_self_update(app.update.UpdateRequest { requested: update_requested, has_inputs: update_inputs })?
     } catch {
@@ -958,9 +1025,24 @@ pub fn run_with_live_batch_updater(
     }
     let targets = app.batch.collect_targets(opts.targets, batch_entries)
 
+    if opts.list_fallbacks && opts.command != .Fallbacks {
+        return render_fallbacks(opts.fallback_capability, opts)
+    }
+
     match opts.command {
         .Update => {
             return emit_error(app.errors.make(.Internal, "unreachable update command branch"), opts.json)
+        },
+        .Fallbacks => {
+            if targets.len() > 1 {
+                return usage_error("fallbacks accepts at most one capability filter (transcript, translate, metadata, or media)", opts.json)
+            }
+            let cap_raw: Option<str> = if !targets.is_empty() {
+                .Some(targets[0].clone())
+            } else {
+                opts.fallback_capability.clone()
+            }
+            render_fallbacks(cap_raw, opts)
         },
         .Capabilities => {
             if !targets.is_empty() {
@@ -1866,6 +1948,12 @@ priv fn run_inspect_targets_with_playlist(
     send_batch: app.live.SendBatchRequest -> Vec<app.http.ExchangeResult>,
 ) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let player_cache = prefetch_cache_for_targets(targets, opts, true, use_send_batch, send_batch)
+    let fb_policy = try {
+        app.fallback.resolve_policy(opts)?
+    } catch {
+        e => return usage_error(e.message, opts.json),
+    }
+    let fb_enabled = fb_policy.mode != .None
     let out_buf = std.bytes.Bytes.with_capacity(targets.len() * 256)
     let failed: u64 = 0
     let ti: u64 = 0
@@ -1882,7 +1970,17 @@ priv fn run_inspect_targets_with_playlist(
             Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
         }
         let res: std.Result<Option<app.info.MediaInfo>, app.errors.AppError> = match cached_opt {
-            .Some(.Err { error: err }) => .Err { error: err },
+            .Some(.Err { error: err }) => {
+                if fb_enabled && app.fallback.should_trigger_fallback(err) {
+                    try {
+                        .Ok { value: app.live.inspect_youtube_metadata(tgt, opts, send)? }
+                    } catch {
+                        e => .Err { error: e },
+                    }
+                } else {
+                    .Err { error: err }
+                }
+            },
             .Some(.Ok { value: pair }) => try {
                 .Ok { value: app.live.inspect_youtube_metadata_with_cache(tgt, opts, Option<(str, std.json.Value)>.Some(pair), send)? }
             } catch {

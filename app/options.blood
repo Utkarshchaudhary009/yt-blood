@@ -6,6 +6,7 @@ pub enum Command {
     Transcript
     Search
     Capabilities
+    Fallbacks
     Update
 }
 
@@ -122,6 +123,11 @@ pub struct Options {
     pub check_update: bool
     pub update_channel: Option<str>
     pub update_version: Option<str>
+    pub fallback_spec: Option<str>
+    pub fallback_default: Option<str>
+    pub no_fallback: bool
+    pub list_fallbacks: bool
+    pub fallback_capability: Option<str>
     pub targets: Vec<str>
 }
 
@@ -284,6 +290,11 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
     let saw_check_flag = false
     let update_channel: Option<str> = .None
     let update_version: Option<str> = .None
+    let fallback_spec: Option<str> = .None
+    let fallback_default: Option<str> = .None
+    let no_fallback = false
+    let list_fallbacks = false
+    let fallback_capability: Option<str> = .None
     let targets: Vec<str> = []
     let saw_command = false
     let after_separator = false
@@ -760,6 +771,35 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 saw_check_flag = true
                 continue
             }
+            if name == "--no-fallback" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-fallback does not take a value")
+                }
+                no_fallback = true
+                fallback_spec = .None
+                continue
+            }
+            if name == "--enable-fallback" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --enable-fallback does not take a value")
+                }
+                no_fallback = false
+                continue
+            }
+            if name == "--list-fallbacks" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --list-fallbacks does not take a value")
+                }
+                list_fallbacks = true
+                continue
+            }
+            if name == "--no-list-fallbacks" {
+                if has_value {
+                    fail parse_error(.UnexpectedValue, "option --no-list-fallbacks does not take a value")
+                }
+                list_fallbacks = false
+                continue
+            }
 
             let is_value_option = app.compat.option_takes_value(name)
             if !is_value_option {
@@ -1044,6 +1084,43 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                 update_version = .Some(validated_ver)
                 continue
             }
+            if name == "--fallback" {
+                let validated_fb = try {
+                    app.fallback.parse_fallback_mode(value, "--fallback")?
+                } catch {
+                    e => fail parse_error(.InvalidValue, e.message.clone()),
+                }
+                match validated_fb {
+                    .None => {
+                        no_fallback = true
+                        fallback_spec = .None
+                    },
+                    _ => {
+                        no_fallback = false
+                        fallback_spec = .Some(value.trim().clone())
+                    },
+                }
+                continue
+            }
+            if name == "--fallback-default" {
+                let lower_fb = app.fallback.lower_ascii(value.trim())
+                if lower_fb != "default" && lower_fb != "none" && lower_fb != "off" && lower_fb != "false" && lower_fb != "disabled" {
+                    try {
+                        let _ = app.fallback.parse_id_list(value, "--fallback-default")?
+                    } catch {
+                        e => fail parse_error(.InvalidValue, e.message.clone()),
+                    }
+                }
+                fallback_default = .Some(value.trim().clone())
+                continue
+            }
+            if name == "--capability" {
+                if app.fallback.parse_capability(value).is_none() {
+                    fail parse_error(.InvalidValue, "option --capability must be transcript, translate, metadata, or media")
+                }
+                fallback_capability = .Some(app.fallback.lower_ascii(value.trim()))
+                continue
+            }
             if name == "-a" || name == "--batch-file" {
                 batch_files.push(value)
                 continue
@@ -1064,6 +1141,11 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
             }
             if token == "capabilities" {
                 command = Command.Capabilities
+                saw_command = true
+                continue
+            }
+            if token == "fallbacks" {
+                command = Command.Fallbacks
                 saw_command = true
                 continue
             }
@@ -1179,6 +1261,11 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
         check_update,
         update_channel,
         update_version,
+        fallback_spec,
+        fallback_default,
+        no_fallback,
+        list_fallbacks,
+        fallback_capability,
         targets,
     }
 }

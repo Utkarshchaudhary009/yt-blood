@@ -1,0 +1,1484 @@
+namespace app.fallback
+
+pub const THIRD_PARTY_MAX_BODY_BYTES: u64 = 8 * 1024 * 1024
+pub const THIRD_PARTY_MAX_REDIRECTS: u64 = 5
+
+@derive(Eq, Show)
+pub struct MediaFallbackPlan {
+    pub provider_id: str
+    pub url: str
+    pub ext: str
+    pub format_id: str
+    pub title: str
+    pub is_manifest: bool
+    pub protocol: str
+}
+
+priv fn find_opt(hay: str, needle: str) -> Option<u64> {
+    try {
+        .Some(hay.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn is_stripped_auth_header(name: str) -> bool {
+    let lower = lower_ascii(name.trim())
+    lower == "cookie"
+        || lower == "cookie2"
+        || lower == "set-cookie"
+        || lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower == "x-cookie"
+        || lower == "x-auth-token"
+        || lower == "x-api-key"
+        || lower == "x-csrf-token"
+        || lower == "x-xsrf-token"
+        || lower.starts_with("x-youtube-")
+        || lower.starts_with("x-goog-")
+}
+
+pub fn strip_auth_headers(headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < headers.len() {
+        let key = headers[i].0
+        let val = headers[i].1
+        if !is_stripped_auth_header(key) {
+            out.push((key.clone(), val.clone()))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn build_third_party_request(
+    url: str,
+    method: str,
+    body: Option<str>,
+    extra_headers: Vec<(str, str)>,
+    net: app.live.NetworkContext,
+    timeout_ms: u64,
+    capture_headers: bool,
+) -> app.live.TransportRequest {
+    let safe_base = strip_auth_headers(net.headers)
+    let merged = app.request.merge_headers(safe_base, extra_headers)
+    app.live.TransportRequest {
+        url: url.clone(),
+        method: method.clone(),
+        headers: merged,
+        body: body.clone(),
+        timeout_ms,
+        max_redirects: THIRD_PARTY_MAX_REDIRECTS,
+        max_body_bytes: THIRD_PARTY_MAX_BODY_BYTES,
+        proxy: net.proxy.clone(),
+        cookies_file: Option<str>.None,
+        force_ip: net.force_ip,
+        capture_headers,
+    }
+}
+
+pub fn redact_provider_text(text: str) -> str {
+    let base = app.errors.redact(text)
+    if !base.contains("googlevideo.com") {
+        return base
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len())
+    let i: u64 = 0
+    while i < base.len() {
+        if base[i..].starts_with("https://") || base[i..].starts_with("http://") {
+            let j = i
+            while j < base.len() {
+                let b = base.byte(j)
+                if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '"' || b == '\'' || b == ')' || b == ']' {
+                    break
+                }
+                j += 1
+            }
+            let url = base[i..j]
+            if url.contains("googlevideo.com") {
+                if find_opt(url, "?") is .Some(q) {
+                    out.push_bytes(url[..q])
+                    out.push_str("?[REDACTED]")
+                } else {
+                    out.push_bytes(url)
+                }
+                i = j
+                continue
+            }
+        }
+        out.push_byte(base.byte(i))
+        i += 1
+    }
+    out.to_str() ?? base
+}
+
+pub fn extract_cookie_header(headers: Vec<(str, str)>) -> Option<str> {
+    let pairs: Vec<str> = []
+    let i: u64 = 0
+    while i < headers.len() {
+        if lower_ascii(headers[i].0) == "set-cookie" {
+            let raw = headers[i].1.trim()
+            let semi = raw.find(";") ?? raw.len()
+            let pair = raw[..semi].trim().clone()
+            if pair.contains("=") && !pair.is_empty() {
+                pairs.push(pair)
+            }
+        }
+        i += 1
+    }
+    if pairs.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(pairs, "; "))
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        '0' + n
+    } else {
+        'A' + (n - 10)
+    }
+}
+
+pub fn is_channel_id(raw: str) -> bool {
+    let trimmed = raw.trim()
+    trimmed.len() == 24 && trimmed.starts_with("UC")
+}
+
+pub fn url_encode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 3)
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit((b >> 4) & 0x0F))
+            out.push_byte(hex_digit(b & 0x0F))
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn json_escape_str(raw: str) -> str {
+    std.json.encode(raw)
+}
+
+pub fn iso639_2_to_3(code: str) -> str {
+    let lower = lower_ascii(code.trim())
+    let base = if find_opt(lower, "-") is .Some(d) {
+        lower[..d].clone()
+    } else {
+        lower.clone()
+    }
+    if base == "en" { return "eng" }
+    if base == "es" { return "spa" }
+    if base == "fr" { return "fra" }
+    if base == "de" { return "deu" }
+    if base == "it" { return "ita" }
+    if base == "pt" { return "por" }
+    if base == "ru" { return "rus" }
+    if base == "ja" { return "jpn" }
+    if base == "ko" { return "kor" }
+    if base == "zh" { return "zho" }
+    if base == "ar" { return "ara" }
+    if base == "hi" { return "hin" }
+    if base == "nl" { return "nld" }
+    if base == "pl" { return "pol" }
+    if base == "sv" { return "swe" }
+    if base == "tr" { return "tur" }
+    if base == "uk" { return "ukr" }
+    if base == "vi" { return "vie" }
+    if base == "id" { return "ind" }
+    if base == "ca" { return "cat" }
+    if base == "eu" { return "eus" }
+    if base == "gl" { return "glg" }
+    base
+}
+
+pub fn validate_two_letter_lang(raw: str) -> Option<str> {
+    let lower = lower_ascii(raw.trim())
+    let base = if find_opt(lower, "-") is .Some(d) {
+        lower[..d].clone()
+    } else {
+        lower
+    }
+    if base.len() == 2
+        && base.byte(0) >= 'a' && base.byte(0) <= 'z'
+        && base.byte(1) >= 'a' && base.byte(1) <= 'z' {
+        return .Some(base)
+    }
+    .None
+}
+
+priv fn j_parse(body: str, label: str) -> std.json.Value fails { app.errors.AppError } {
+    try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => fail app.errors.make(.Extraction, "${label} returned invalid JSON"),
+    }
+}
+
+priv fn j_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn j_str_val(v: Option<std.json.Value>) -> Option<str> {
+    match v {
+        .Some(.Str { value }) => {
+            let trimmed = value.trim().clone()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed)
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn j_str(v: std.json.Value, key: str) -> Option<str> {
+    j_str_val(j_field(v, key))
+}
+
+priv fn j_str_raw(v: std.json.Value, key: str) -> Option<str> {
+    match j_field(v, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn j_list(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    match j_field(v, key) {
+        .Some(.List { items }) => {
+            let out: Vec<std.json.Value> = []
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_u64_loose(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let dot = trimmed.find(".") ?? trimmed.len()
+    let head = trimmed[..dot]
+    try {
+        .Some(std.num.parse_u64(head)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn j_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match j_field(v, key) {
+        .Some(.Number { value }) => parse_u64_loose(value.text),
+        .Some(.Str { value }) => parse_u64_loose(value),
+        _ => .None,
+    }
+}
+
+priv fn parse_f64_loose(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn j_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match j_field(v, key) {
+        .Some(.Number { value }) => parse_f64_loose(value.text),
+        .Some(.Str { value }) => parse_f64_loose(value),
+        _ => .None,
+    }
+}
+
+priv fn j_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match j_field(v, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn parse_colon_time_ms(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if !trimmed.contains(":") {
+        return .None
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= trimmed.len() {
+        if i == trimmed.len() || trimmed.byte(i) == ':' {
+            parts.push(trimmed[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if parts.len() == 2 {
+        let m = parse_u64_loose(parts[0]) ?? return .None
+        let s = parse_f64_loose(parts[1]) ?? return .None
+        return .Some(m * 60_000 + (s * 1000.0).to_u64())
+    }
+    if parts.len() == 3 {
+        let h = parse_u64_loose(parts[0]) ?? return .None
+        let m = parse_u64_loose(parts[1]) ?? return .None
+        let s = parse_f64_loose(parts[2]) ?? return .None
+        return .Some((h * 3600 + m * 60) * 1000 + (s * 1000.0).to_u64())
+    }
+    .None
+}
+
+priv fn parse_ms_field(v: std.json.Value, keys: Vec<str>, is_ms: bool) -> Option<u64> {
+    let i: u64 = 0
+    while i < keys.len() {
+        match j_field(v, keys[i]) {
+            .Some(.Number { value }) => {
+                if parse_f64_loose(value.text) is .Some(f) {
+                    if f < 0.0 {
+                        return .Some(0)
+                    }
+                    let scaled = if is_ms { f } else { f * 1000.0 }
+                    return .Some(scaled.to_u64())
+                }
+            },
+            .Some(.Str { value }) => {
+                if parse_colon_time_ms(value) is .Some(ms) {
+                    return .Some(ms)
+                }
+                if parse_f64_loose(value) is .Some(f) {
+                    if f < 0.0 {
+                        return .Some(0)
+                    }
+                    let scaled = if is_ms { f } else { f * 1000.0 }
+                    return .Some(scaled.to_u64())
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn first_non_empty_field(v: std.json.Value, keys: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < keys.len() {
+        if j_str(v, keys[i]) is .Some(val) {
+            return .Some(val)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_segments_array(
+    items: Vec<std.json.Value>,
+    text_keys: Vec<str>,
+    start_keys: Vec<str>,
+    dur_keys: Vec<str>,
+    starts_in_ms: bool,
+) -> Vec<app.transcript.TranscriptSegment> {
+    let out: Vec<app.transcript.TranscriptSegment> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        if first_non_empty_field(item, text_keys) is .Some(text) {
+            let start_ms = parse_ms_field(item, start_keys, starts_in_ms) ?? 0
+            let duration_ms = parse_ms_field(item, dur_keys, starts_in_ms) ?? 0
+            out.push(app.transcript.TranscriptSegment {
+                start_ms,
+                duration_ms,
+                text,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn doc_from_plain_text(text: str, lang_code: str) -> app.transcript.TranscriptDocument {
+    let segs: Vec<app.transcript.TranscriptSegment> = []
+    let trimmed = text.trim().clone()
+    if !trimmed.is_empty() {
+        segs.push(app.transcript.TranscriptSegment {
+            start_ms: 0,
+            duration_ms: 0,
+            text: trimmed,
+        })
+    }
+    app.transcript.TranscriptDocument {
+        language_code: lang_code.clone(),
+        translation_language: .None,
+        segments: segs,
+    }
+}
+
+priv fn require_non_empty_doc(
+    doc: app.transcript.TranscriptDocument,
+    label: str,
+) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    if doc.segments.is_empty() {
+        fail app.errors.make(.Transcript, "${label} returned empty transcript")
+    }
+    doc.clone()
+}
+
+priv fn extract_segments_generic(
+    root: std.json.Value,
+    lang_code: str,
+    label: str,
+) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let array_keys: Vec<str> = ["transcript", "segments", "lines", "subtitles", "captions", "items"]
+    let text_keys: Vec<str> = ["text", "subtitle", "content", "caption"]
+    let start_ms_keys: Vec<str> = ["start_ms", "startMs", "offset_ms", "offsetMs"]
+    let dur_ms_keys: Vec<str> = ["duration_ms", "durationMs", "dur_ms"]
+    let start_sec_keys: Vec<str> = ["start", "offset", "time", "startTime"]
+    let dur_sec_keys: Vec<str> = ["duration", "dur"]
+
+    let target_roots: Vec<std.json.Value> = [root.clone()]
+    if j_field(root, "data") is .Some(d) {
+        target_roots.push(d)
+    }
+    if j_field(root, "result") is .Some(r) {
+        target_roots.push(r)
+    }
+
+    let ri: u64 = 0
+    while ri < target_roots.len() {
+        let obj = target_roots[ri].clone()
+        let ki: u64 = 0
+        while ki < array_keys.len() {
+            if j_list(obj, array_keys[ki]) is .Some(items) {
+                let is_ms_arr = false
+                if items.len() > 0 {
+                    if parse_ms_field(items[0], start_ms_keys, true).is_some() {
+                        is_ms_arr = true
+                    }
+                }
+                let segs = if is_ms_arr {
+                    parse_segments_array(items, text_keys, start_ms_keys, dur_ms_keys, true)
+                } else {
+                    parse_segments_array(items, text_keys, start_sec_keys, dur_sec_keys, false)
+                }
+                if !segs.is_empty() {
+                    return app.transcript.TranscriptDocument {
+                        language_code: lang_code.clone(),
+                        translation_language: .None,
+                        segments: segs,
+                    }
+                }
+            }
+            ki += 1
+        }
+        ri += 1
+    }
+
+    ri = 0
+    while ri < target_roots.len() {
+        let obj = target_roots[ri].clone()
+        let text_opt = first_non_empty_field(obj, ["text", "transcript", "transcription", "content", "plain_text"])
+        if text_opt is .Some(t) {
+            return doc_from_plain_text(t, lang_code)
+        }
+        ri += 1
+    }
+    fail app.errors.make(.Transcript, "${label} response contained no transcript segments")
+}
+
+pub fn parse_vtt_document(body: str, lang_code: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let segs = try {
+        app.transcript.parse_transcript_payload(body, .Vtt)?
+    } catch {
+        e => fail app.errors.make(.Transcript, "WebVTT parse failed: ${e.message}"),
+    }
+    require_non_empty_doc(
+        app.transcript.TranscriptDocument {
+            language_code: lang_code.clone(),
+            translation_language: .None,
+            segments: segs,
+        },
+        "WebVTT caption",
+    )?
+}
+
+pub fn parse_invidious_captions_list(body: str, preferred_lang: Option<str>) -> Option<(str, str)> {
+    let root = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let items = j_list(root, "captions") ?? return .None
+    if items.is_empty() {
+        return .None
+    }
+    let wanted = match preferred_lang {
+        .Some(l) => lower_ascii(l.trim()),
+        .None => "",
+    }
+    let fallback_label = ""
+    let fallback_lang = ""
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        let label = j_str(item, "label") ?? ""
+        let lcode = j_str(item, "language_code") ?? j_str(item, "languageCode") ?? "en"
+        if !label.is_empty() {
+            if fallback_label.is_empty() {
+                fallback_label = label.clone()
+                fallback_lang = lcode.clone()
+            }
+            if !wanted.is_empty() {
+                let lc = lower_ascii(lcode)
+                if lc == wanted || lc.starts_with("${wanted}-") {
+                    return .Some((label, lcode))
+                }
+            }
+        }
+        i += 1
+    }
+    if fallback_label.is_empty() {
+        .None
+    } else {
+        .Some((fallback_label, fallback_lang))
+    }
+}
+
+pub fn parse_invidious_video_caption_choice(body: str, preferred_lang: Option<str>) -> Option<(str, str)> {
+    parse_invidious_captions_list(body, preferred_lang)
+}
+
+pub fn parse_quicktube_transcript(body: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "quicktube")?
+    let lang = j_str(root, "language_code") ?? j_str(root, "language") ?? "en"
+    if j_list(root, "transcript") is .Some(items) {
+        let segs = parse_segments_array(items, ["text"], ["start"], ["duration"], false)
+        if !segs.is_empty() {
+            return app.transcript.TranscriptDocument {
+                language_code: lang,
+                translation_language: .None,
+                segments: segs,
+            }
+        }
+    }
+    if j_str(root, "text") is .Some(text) {
+        return require_non_empty_doc(doc_from_plain_text(text, lang), "quicktube")?
+    }
+    fail app.errors.make(.Transcript, "quicktube response missing transcript")
+}
+
+pub fn parse_yt_transcript_gen_net(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "yt-transcript-gen-net")?
+    let lang = lang_hint.clone()
+    if j_list(root, "lines") is .Some(items) {
+        if !items.is_empty() {
+            if j_str(items[0], "lang") is .Some(l) {
+                lang = l
+            }
+        }
+        let segs = parse_segments_array(items, ["text"], ["offset", "time"], ["duration"], false)
+        if !segs.is_empty() {
+            return app.transcript.TranscriptDocument {
+                language_code: lang,
+                translation_language: .None,
+                segments: segs,
+            }
+        }
+    }
+    require_non_empty_doc(extract_segments_generic(root, lang, "yt-transcript-gen-net")?, "yt-transcript-gen-net")?
+}
+
+pub fn parse_transcriptnote(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "transcriptnote")?
+    let lang = j_str(root, "language") ?? j_str(root, "language_code") ?? j_str(root, "lang") ?? lang_hint.clone()
+    require_non_empty_doc(extract_segments_generic(root, lang, "transcriptnote")?, "transcriptnote")?
+}
+
+pub fn parse_yt_transcript_gen_org(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "yt-transcript-gen-org")?
+    let lang = j_str(root, "language") ?? j_str(root, "lang") ?? lang_hint.clone()
+    if j_list(root, "segments") is .Some(items) {
+        let segs = parse_segments_array(items, ["text"], ["start_ms", "start"], ["duration_ms", "duration"], true)
+        if !segs.is_empty() {
+            return app.transcript.TranscriptDocument {
+                language_code: lang,
+                translation_language: .None,
+                segments: segs,
+            }
+        }
+    }
+    require_non_empty_doc(extract_segments_generic(root, lang, "yt-transcript-gen-org")?, "yt-transcript-gen-org")?
+}
+
+pub fn parse_transcribeyoutube(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "transcribeyoutube")?
+    let lang = j_str(root, "language") ?? j_str(root, "lang") ?? lang_hint.clone()
+    require_non_empty_doc(extract_segments_generic(root, lang, "transcribeyoutube")?, "transcribeyoutube")?
+}
+
+pub fn parse_yt_transcript_com(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "yt-transcript-com")?
+    let lang = j_str(root, "language") ?? j_str(root, "lang") ?? lang_hint.clone()
+    if j_list(root, "subtitles") is .Some(items) {
+        let segs = parse_segments_array(items, ["subtitle", "text"], ["start"], ["dur", "duration"], false)
+        if !segs.is_empty() {
+            return app.transcript.TranscriptDocument {
+                language_code: lang,
+                translation_language: .None,
+                segments: segs,
+            }
+        }
+    }
+    require_non_empty_doc(extract_segments_generic(root, lang, "yt-transcript-com")?, "yt-transcript-com")?
+}
+
+pub fn parse_youtubescribe(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "youtubescribe")?
+    let lang = j_str(root, "language") ?? j_str(root, "lang") ?? lang_hint.clone()
+    require_non_empty_doc(extract_segments_generic(root, lang, "youtubescribe")?, "youtubescribe")?
+}
+
+pub fn parse_getyoutubetranscript(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "getyoutubetranscript")?
+    let lang = j_str(root, "language") ?? j_str(root, "language_code") ?? lang_hint.clone()
+    require_non_empty_doc(extract_segments_generic(root, lang, "getyoutubetranscript")?, "getyoutubetranscript")?
+}
+
+pub fn parse_tubetotranscript(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "tubetotranscript")?
+    let lang = j_str(root, "language") ?? j_str(root, "lang") ?? lang_hint.clone()
+    require_non_empty_doc(extract_segments_generic(root, lang, "tubetotranscript")?, "tubetotranscript")?
+}
+
+pub fn parse_youtube2text_demo_key(body: str) -> str fails { app.errors.AppError } {
+    let root = j_parse(body, "youtube2text demo-key")?
+    if j_str(root, "apiKey") is .Some(k) {
+        return k
+    }
+    if j_str(root, "key") is .Some(k) {
+        return k
+    }
+    if j_str(root, "api_key") is .Some(k) {
+        return k
+    }
+    fail app.errors.make(.Extraction, "youtube2text demo-key missing key")
+}
+
+pub fn parse_youtube2text(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "youtube2text")?
+    if j_field(root, "result") is .Some(res) {
+        if j_str(res, "content") is .Some(content) {
+            return require_non_empty_doc(doc_from_plain_text(content, lang_hint), "youtube2text")?
+        }
+        if j_str(res, "text") is .Some(content) {
+            return require_non_empty_doc(doc_from_plain_text(content, lang_hint), "youtube2text")?
+        }
+    }
+    require_non_empty_doc(extract_segments_generic(root, lang_hint, "youtube2text")?, "youtube2text")?
+}
+
+pub fn extract_csrf_meta(html: str) -> Option<str> {
+    extract_html_meta_content(html, "csrf-token")
+}
+
+pub fn parse_regiai(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "regiai")?
+    let lang = j_str(root, "language") ?? lang_hint.clone()
+    require_non_empty_doc(extract_segments_generic(root, lang, "regiai")?, "regiai")?
+}
+
+pub fn parse_youtubetextconverter(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "youtubetextconverter")?
+    let lang = j_str(root, "language") ?? lang_hint.clone()
+    require_non_empty_doc(extract_segments_generic(root, lang, "youtubetextconverter")?, "youtubetextconverter")?
+}
+
+pub fn parse_scrapier(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "scrapier")?
+    let lang = j_str(root, "language") ?? j_str(root, "lang") ?? lang_hint.clone()
+    require_non_empty_doc(extract_segments_generic(root, lang, "scrapier")?, "scrapier")?
+}
+
+pub fn parse_yttranscript_ai(body: str, lang_hint: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, "yttranscript-ai")?
+    let lang = j_str(root, "language") ?? j_str(root, "lang") ?? lang_hint.clone()
+    require_non_empty_doc(extract_segments_generic(root, lang, "yttranscript-ai")?, "yttranscript-ai")?
+}
+
+pub fn parse_vercel_transcript(body: str, lang_hint: str, label: str) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let root = j_parse(body, label)?
+    match root {
+        .List { items } => {
+            let vec_items: Vec<std.json.Value> = []
+            let k: u64 = 0
+            while k < items.len() {
+                vec_items.push(items[k].clone())
+                k += 1
+            }
+            let segs = parse_segments_array(vec_items, ["text"], ["start", "offset"], ["duration", "dur"], false)
+            if !segs.is_empty() {
+                return app.transcript.TranscriptDocument {
+                    language_code: lang_hint.clone(),
+                    translation_language: .None,
+                    segments: segs,
+                }
+            }
+            fail app.errors.make(.Transcript, "${label} returned empty transcript list")
+        },
+        _ => require_non_empty_doc(extract_segments_generic(root, lang_hint, label)?, label)?,
+    }
+}
+
+pub fn parse_piped_subtitle_choice(body: str, preferred_lang: Option<str>) -> Option<(str, str)> {
+    let root = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let items = j_list(root, "subtitles") ?? return .None
+    let wanted = match preferred_lang {
+        .Some(l) => lower_ascii(l.trim()),
+        .None => "",
+    }
+    let fb_url = ""
+    let fb_lang = ""
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        let url = j_str(item, "url") ?? ""
+        let code = j_str(item, "code") ?? "en"
+        if !url.is_empty() {
+            if fb_url.is_empty() {
+                fb_url = url.clone()
+                fb_lang = code.clone()
+            }
+            if !wanted.is_empty() {
+                let lc = lower_ascii(code)
+                if lc == wanted || lc.starts_with("${wanted}-") {
+                    return .Some((url, code))
+                }
+            }
+        }
+        i += 1
+    }
+    if fb_url.is_empty() {
+        .None
+    } else {
+        .Some((fb_url, fb_lang))
+    }
+}
+
+pub fn parse_piped_media_choice(body: str) -> Option<(str, str, str)> {
+    let root = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if j_list(root, "videoStreams") is .Some(items) {
+        let i: u64 = 0
+        while i < items.len() {
+            let item = items[i].clone()
+            let video_only = j_bool(item, "videoOnly") ?? false
+            let url = j_str(item, "url") ?? ""
+            if !video_only && !url.is_empty() {
+                let ext = j_str(item, "format") ?? "mp4"
+                let q = j_str(item, "quality") ?? "piped"
+                return .Some((url, lower_ascii(ext), q))
+            }
+            i += 1
+        }
+    }
+    if j_list(root, "audioStreams") is .Some(items) {
+        let i: u64 = 0
+        while i < items.len() {
+            let item = items[i].clone()
+            let url = j_str(item, "url") ?? ""
+            if !url.is_empty() {
+                let ext = j_str(item, "format") ?? "m4a"
+                let q = j_str(item, "quality") ?? "piped-audio"
+                return .Some((url, lower_ascii(ext), q))
+            }
+            i += 1
+        }
+    }
+    .None
+}
+
+pub fn build_translation_request(
+    provider: FallbackProvider,
+    text: str,
+    src_lang: str,
+    tgt_lang: str,
+    net: app.live.NetworkContext,
+    timeout_ms: u64,
+) -> app.live.TransportRequest {
+    let src = if src_lang.trim().is_empty() { "auto" } else { src_lang.trim().clone() }
+    let tgt = tgt_lang.trim().clone()
+    let enc_text = url_encode(text)
+    let enc_src = url_encode(src)
+    let enc_tgt = url_encode(tgt)
+    let client_tag = provider.engine ?? "gtx"
+    match provider.protocol {
+        .GoogleTranslateAT => {
+            let url = "${provider.base_url}/translate_a/t?client=${url_encode(client_tag)}&sl=${enc_src}&tl=${enc_tgt}&q=${enc_text}"
+            build_third_party_request(url, "GET", .None, [], net, timeout_ms, false)
+        },
+        .GoogleTranslateASingle => {
+            let url = "${provider.base_url}/translate_a/single?client=${url_encode(client_tag)}&sl=${enc_src}&tl=${enc_tgt}&dt=t&q=${enc_text}"
+            build_third_party_request(url, "GET", .None, [], net, timeout_ms, false)
+        },
+        .MozhiApi => {
+            let engine = provider.engine ?? "yandex"
+            let url = "${provider.base_url}/api/translate?engine=${url_encode(engine)}&from=${enc_src}&to=${enc_tgt}&text=${enc_text}"
+            build_third_party_request(url, "GET", .None, [], net, timeout_ms, false)
+        },
+        .MyMemory => {
+            let pair_src = if src == "auto" { "en" } else { src }
+            let url = "${provider.base_url}/get?q=${enc_text}&langpair=${url_encode(pair_src)}%7C${enc_tgt}"
+            build_third_party_request(url, "GET", .None, [], net, timeout_ms, false)
+        },
+        .Apertium => {
+            let s3 = iso639_2_to_3(if src == "auto" { "en" } else { src })
+            let t3 = iso639_2_to_3(tgt)
+            let url = "${provider.base_url}/apy/translate?langpair=${url_encode(s3)}%7C${url_encode(t3)}&q=${enc_text}"
+            build_third_party_request(url, "GET", .None, [], net, timeout_ms, false)
+        },
+        .YandexBrowserTr => {
+            let pair = if src == "auto" { enc_tgt.clone() } else { "${enc_src}-${enc_tgt}" }
+            let url = "${provider.base_url}/api/v1/tr.json/translate?srv=browser_video_translation&lang=${pair}"
+            let body = "text=${enc_text}"
+            build_third_party_request(
+                url,
+                "POST",
+                .Some(body),
+                [("Content-Type", "application/x-www-form-urlencoded")],
+                net,
+                timeout_ms,
+                false,
+            )
+        },
+        .LaraTranslate => {
+            let lara_src = if src == "auto" { "" } else { src }
+            let body = "{\"q\":${json_escape_str(text)},\"source\":${json_escape_str(lara_src)},\"target\":${json_escape_str(tgt)}}"
+            build_third_party_request(
+                "${provider.base_url}/translate",
+                "POST",
+                .Some(body),
+                [("Content-Type", "application/json")],
+                net,
+                timeout_ms,
+                false,
+            )
+        },
+        .BingTTranslateV3 => {
+            build_third_party_request("${provider.base_url}/translator", "GET", .None, [], net, timeout_ms, true)
+        },
+        _ => {
+            build_third_party_request(provider.base_url, "GET", .None, [], net, timeout_ms, false)
+        },
+    }
+}
+
+priv fn parse_google_t(body: str) -> str fails { app.errors.AppError } {
+    let root = j_parse(body, "google_translate_a_t")?
+    match root {
+        .List { items } => {
+            if items.len() == 0 {
+                fail app.errors.make(.Extraction, "google_translate_a_t returned empty list")
+            }
+            match items[0].clone() {
+                .Str { value } => {
+                    let out = value.trim().clone()
+                    if out.is_empty() {
+                        fail app.errors.make(.Extraction, "google_translate_a_t returned empty text")
+                    }
+                    out
+                },
+                .List { items: inner } => {
+                    if inner.len() > 0 {
+                        if j_str_val(.Some(inner[0].clone())) is .Some(text) {
+                            return text
+                        }
+                    }
+                    fail app.errors.make(.Extraction, "google_translate_a_t nested response missing text")
+                },
+                _ => fail app.errors.make(.Extraction, "google_translate_a_t unexpected response shape"),
+            }
+        },
+        .Str { value } => {
+            let out = value.trim().clone()
+            if out.is_empty() {
+                fail app.errors.make(.Extraction, "google_translate_a_t returned empty text")
+            }
+            out
+        },
+        _ => fail app.errors.make(.Extraction, "google_translate_a_t unexpected response shape"),
+    }
+}
+
+priv fn parse_google_single(body: str) -> str fails { app.errors.AppError } {
+    let root = j_parse(body, "google_translate_a_single")?
+    match root {
+        .List { items } => {
+            if items.len() == 0 {
+                fail app.errors.make(.Extraction, "google_translate_a_single returned empty list")
+            }
+            match items[0].clone() {
+                .List { items: chunks } => {
+                    let buf = std.bytes.Bytes.with_capacity(body.len())
+                    let i: u64 = 0
+                    while i < chunks.len() {
+                        match chunks[i].clone() {
+                            .List { items: parts } => {
+                                if parts.len() > 0 {
+                                    match parts[0].clone() {
+                                        .Str { value } => buf.push_str(value),
+                                        _ => {},
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                        i += 1
+                    }
+                    let result = (buf.to_str() ?? "").trim().clone()
+                    if result.is_empty() {
+                        fail app.errors.make(.Extraction, "google_translate_a_single returned empty translation")
+                    }
+                    result
+                },
+                _ => fail app.errors.make(.Extraction, "google_translate_a_single missing chunk array"),
+            }
+        },
+        _ => fail app.errors.make(.Extraction, "google_translate_a_single unexpected response shape"),
+    }
+}
+
+priv fn parse_mozhi(body: str) -> str fails { app.errors.AppError } {
+    let root = j_parse(body, "mozhi_api")?
+    if j_str(root, "translated-text") is .Some(t) {
+        return t
+    }
+    if j_str(root, "translated_text") is .Some(t) {
+        return t
+    }
+    if j_str(root, "translation") is .Some(t) {
+        return t
+    }
+    fail app.errors.make(.Extraction, "mozhi_api response missing translated text")
+}
+
+priv fn parse_mymemory(body: str) -> str fails { app.errors.AppError } {
+    let root = j_parse(body, "mymemory")?
+    if j_field(root, "responseData") is .Some(rd) {
+        if j_str(rd, "translatedText") is .Some(t) {
+            return t
+        }
+    }
+    fail app.errors.make(.Extraction, "mymemory response missing translatedText")
+}
+
+priv fn parse_apertium(body: str) -> str fails { app.errors.AppError } {
+    let root = j_parse(body, "apertium")?
+    if j_field(root, "responseData") is .Some(rd) {
+        if j_str(rd, "translatedText") is .Some(t) {
+            return t
+        }
+    }
+    fail app.errors.make(.Extraction, "apertium response missing translatedText")
+}
+
+priv fn parse_yandex_tr(body: str) -> str fails { app.errors.AppError } {
+    let root = j_parse(body, "yandex_browser_tr")?
+    if j_list(root, "text") is .Some(items) {
+        if !items.is_empty() {
+            if j_str_val(.Some(items[0].clone())) is .Some(t) {
+                return t
+            }
+        }
+    }
+    fail app.errors.make(.Extraction, "yandex_browser_tr response missing text")
+}
+
+priv fn parse_lara(body: str) -> str fails { app.errors.AppError } {
+    let root = j_parse(body, "lara_translate")?
+    if j_field(root, "content") is .Some(c) {
+        if j_str(c, "translation") is .Some(t) {
+            return t
+        }
+    }
+    if j_str(root, "translation") is .Some(t) {
+        return t
+    }
+    fail app.errors.make(.Extraction, "lara_translate response missing translation")
+}
+
+pub fn extract_bing_params(html: str) -> Option<(str, str, str, str)> {
+    let ig = ""
+    if find_opt(html, "IG:\"") is .Some(pos) {
+        let start = pos + 4
+        if find_opt(html[start..], "\"") is .Some(end_off) {
+            ig = html[start..start + end_off].clone()
+        }
+    }
+    let iid = ""
+    if find_opt(html, "data-iid=\"") is .Some(pos) {
+        let start = pos + 10
+        if find_opt(html[start..], "\"") is .Some(end_off) {
+            iid = html[start..start + end_off].clone()
+        }
+    }
+    let key = ""
+    let token = ""
+    if find_opt(html, "params_AbusePreventionHelper = [") is .Some(pos) {
+        let start = pos + 32
+        if find_opt(html[start..], "]") is .Some(end_off) {
+            let inner = html[start..start + end_off]
+            if find_opt(inner, ",") is .Some(c1) {
+                key = inner[..c1].trim().clone()
+                let rest = inner[c1 + 1..].trim()
+                if rest.starts_with("\"") {
+                    let after = rest[1..]
+                    if find_opt(after, "\"") is .Some(q_end) {
+                        token = after[..q_end].clone()
+                    }
+                }
+            }
+        }
+    }
+    if ig.is_empty() || iid.is_empty() || key.is_empty() || token.is_empty() {
+        return .None
+    }
+    .Some((ig, iid, key, token))
+}
+
+priv fn parse_bing_tr(body: str) -> str fails { app.errors.AppError } {
+    let root = j_parse(body, "bing_ttranslatev3")?
+    match root {
+        .List { items } => {
+            if items.len() > 0 {
+                if j_list(items[0], "translations") is .Some(trs) {
+                    if !trs.is_empty() {
+                        if j_str(trs[0], "text") is .Some(t) {
+                            return t
+                        }
+                    }
+                }
+            }
+            fail app.errors.make(.Extraction, "bing_ttranslatev3 response missing translation")
+        },
+        _ => fail app.errors.make(.Extraction, "bing_ttranslatev3 unexpected response shape"),
+    }
+}
+
+pub fn parse_translation_response(protocol: Protocol, body: str) -> str fails { app.errors.AppError } {
+    match protocol {
+        .GoogleTranslateAT => parse_google_t(body)?,
+        .GoogleTranslateASingle => parse_google_single(body)?,
+        .MozhiApi => parse_mozhi(body)?,
+        .MyMemory => parse_mymemory(body)?,
+        .Apertium => parse_apertium(body)?,
+        .YandexBrowserTr => parse_yandex_tr(body)?,
+        .LaraTranslate => parse_lara(body)?,
+        .BingTTranslateV3 => parse_bing_tr(body)?,
+        _ => fail app.errors.make(.Extraction, "protocol does not support translation"),
+    }
+}
+
+priv fn find_attr_value(tag: str, attr: str) -> Option<str> {
+    let lower_tag = lower_ascii(tag)
+    let lower_attr = "${lower_ascii(attr)}=\""
+    if find_opt(lower_tag, lower_attr) is .Some(pos) {
+        let start = pos + lower_attr.len()
+        if find_opt(tag[start..], "\"") is .Some(end_off) {
+            return .Some(tag[start..start + end_off].clone())
+        }
+    }
+    let single_attr = "${lower_ascii(attr)}='"
+    if find_opt(lower_tag, single_attr) is .Some(pos) {
+        let start = pos + single_attr.len()
+        if find_opt(tag[start..], "'") is .Some(end_off) {
+            return .Some(tag[start..start + end_off].clone())
+        }
+    }
+    .None
+}
+
+pub fn extract_html_meta_content(html: str, wanted_name: str) -> Option<str> {
+    let target = lower_ascii(wanted_name)
+    let pos: u64 = 0
+    while pos < html.len() {
+        let rel = html[pos..].find("<meta") ?? break
+        let start = pos + rel
+        let close = html[start..].find(">") ?? break
+        let tag = html[start..start + close + 1]
+        let name_match = false
+        if find_attr_value(tag, "name") is .Some(n) {
+            if lower_ascii(n) == target {
+                name_match = true
+            }
+        }
+        if !name_match {
+            if find_attr_value(tag, "property") is .Some(p) {
+                if lower_ascii(p) == target {
+                    name_match = true
+                }
+            }
+        }
+        if name_match {
+            if find_attr_value(tag, "content") is .Some(c) {
+                let trimmed = c.trim().clone()
+                if !trimmed.is_empty() {
+                    return .Some(trimmed)
+                }
+            }
+        }
+        pos = start + close + 1
+    }
+    .None
+}
+
+priv fn base_media_info(video_id: str, extractor: str) -> app.info.MediaInfo {
+    app.info.MediaInfo {
+        id: video_id.clone(),
+        extractor: extractor.clone(),
+        webpage_url: .Some("https://www.youtube.com/watch?v=${video_id}"),
+    }
+}
+
+pub fn build_metadata_request(
+    provider: FallbackProvider,
+    video_id: str,
+    net: app.live.NetworkContext,
+    timeout_ms: u64,
+) -> app.live.TransportRequest {
+    let watch = "https://www.youtube.com/watch?v=${video_id}"
+    let enc_watch = url_encode(watch)
+    match provider.protocol {
+        .InvidiousCaptions => build_third_party_request("${provider.base_url}/api/v1/videos/${video_id}", "GET", .None, [], net, timeout_ms, false),
+        .InvidiousVideo => build_third_party_request("${provider.base_url}/api/v1/videos/${video_id}", "GET", .None, [], net, timeout_ms, false),
+        .QuicktubeMeta => build_third_party_request("${provider.base_url}/api/video/metadata/${video_id}", "GET", .None, [], net, timeout_ms, false),
+        .PipedStreams => build_third_party_request("${provider.base_url}/streams/${video_id}", "GET", .None, [], net, timeout_ms, false),
+        .OEmbed => build_third_party_request("${provider.base_url}/oembed?url=${enc_watch}&format=json", "GET", .None, [], net, timeout_ms, false),
+        .NoEmbed => build_third_party_request("${provider.base_url}/embed?url=${enc_watch}", "GET", .None, [], net, timeout_ms, false),
+        .Microlink => build_third_party_request("${provider.base_url}/?url=${enc_watch}", "GET", .None, [], net, timeout_ms, false),
+        .JinaReader => build_third_party_request("${provider.base_url}/${watch}", "GET", .None, [], net, timeout_ms, false),
+        .YoutubeWatchMeta => build_third_party_request(watch, "GET", .None, [], net, timeout_ms, false),
+        .YoutubeRss => build_third_party_request("${provider.base_url}/feeds/videos.xml?channel_id=${video_id}", "GET", .None, [], net, timeout_ms, false),
+        .YtimgThumbnail => build_third_party_request("${provider.base_url}/vi/${video_id}/hqdefault.jpg", "GET", .None, [], net, timeout_ms, false),
+        .ReturnYoutubeDislike => build_third_party_request("${provider.base_url}/votes?videoId=${video_id}", "GET", .None, [], net, timeout_ms, false),
+        .DeArrowBranding => build_third_party_request("${provider.base_url}/api/branding?videoID=${video_id}", "GET", .None, [], net, timeout_ms, false),
+        .WaybackCdx => build_third_party_request("${provider.base_url}/cdx/search/cdx?url=${enc_watch}&output=json&limit=1", "GET", .None, [], net, timeout_ms, false),
+        .WaybackAvailable => build_third_party_request("${provider.base_url}/wayback/available?url=${enc_watch}", "GET", .None, [], net, timeout_ms, false),
+        .OpenGraphNinja => build_third_party_request("${provider.base_url}/api/v1?url=${enc_watch}", "GET", .None, [], net, timeout_ms, false),
+        .SponsorBlockSkipSegments => build_third_party_request("${provider.base_url}/api/skipSegments?videoID=${video_id}", "GET", .None, [], net, timeout_ms, false),
+        .TranscribeYoutube => build_third_party_request("${provider.base_url}/api/transcript", "POST", .Some("{\"url\":${json_escape_str(watch)}}"), [("Content-Type", "application/json")], net, timeout_ms, false),
+        .TubeToTranscript => build_third_party_request("${provider.base_url}/api/transcript", "POST", .Some("{\"url\":${json_escape_str(watch)}}"), [("Content-Type", "application/json")], net, timeout_ms, false),
+        .YoutubeScribe => build_third_party_request("${provider.base_url}/api/transcript?v=${video_id}", "GET", .None, [], net, timeout_ms, false),
+        .YtTranscriptCom => build_third_party_request("${provider.base_url}/api/transcript", "POST", .Some("{\"url\":${json_escape_str(watch)}}"), [("Content-Type", "application/json")], net, timeout_ms, false),
+        .GetYoutubeTranscript => build_third_party_request("${provider.base_url}/api/transcript?url=${enc_watch}", "GET", .None, [], net, timeout_ms, false),
+        .YoutubeTextConverter => build_third_party_request("${provider.base_url}/api/public/v1/transcript?url=${video_id}&format=json", "GET", .None, [], net, timeout_ms, false),
+        .Scrapier => build_third_party_request("${provider.base_url}/api/tools/youtube-transcript/", "POST", .Some("{\"videoId\":${json_escape_str(video_id)},\"url\":${json_escape_str(watch)}}"), [("Content-Type", "application/json")], net, timeout_ms, false),
+        _ => build_third_party_request("${provider.base_url}${provider.endpoint}", "GET", .None, [], net, timeout_ms, false),
+    }
+}
+
+priv fn parse_metadata_from_json_bundle(
+    provider: FallbackProvider,
+    video_id: str,
+    root: std.json.Value,
+) -> app.info.MediaInfo fails { app.errors.AppError } {
+    let meta = j_field(root, "video_metadata") ?? j_field(root, "metadata") ?? root.clone()
+    let info = base_media_info(video_id, "fallback-${provider.id}")
+    info.title = first_non_empty_field(meta, ["title", "name"])
+    info.fulltitle = info.title.clone()
+    info.uploader = first_non_empty_field(meta, ["author", "channel", "channelName", "channel_title", "author_name", "uploader"])
+    info.channel = info.uploader.clone()
+    info.channel_id = first_non_empty_field(meta, ["channelId", "channel_id", "authorId"])
+    info.description = first_non_empty_field(meta, ["description", "shortDescription"])
+    info.thumbnail = first_non_empty_field(meta, ["thumbnail", "thumbnailUrl", "thumbnail_url", "thumb"])
+    if j_u64(meta, "duration") is .Some(d) {
+        info.duration = .Some(d)
+    } else if j_u64(meta, "lengthSeconds") is .Some(d) {
+        info.duration = .Some(d)
+    } else if j_u64(meta, "durationMs") is .Some(ms) {
+        info.duration = .Some(ms / 1000)
+    }
+    if info.duration is .Some(d) {
+        info.duration_string = app.info.format_duration_string(.Some(d))
+    }
+    info.view_count = match j_u64(meta, "viewCount") {
+        .Some(v) => .Some(v),
+        .None => match j_u64(meta, "view_count") {
+            .Some(v) => .Some(v),
+            .None => j_u64(meta, "views"),
+        },
+    }
+    info.like_count = match j_u64(meta, "likeCount") {
+        .Some(v) => .Some(v),
+        .None => match j_u64(meta, "like_count") {
+            .Some(v) => .Some(v),
+            .None => j_u64(meta, "likes"),
+        },
+    }
+    info.comment_count = match j_u64(meta, "commentCount") {
+        .Some(v) => .Some(v),
+        .None => j_u64(meta, "comment_count"),
+    }
+    if info.title.is_none() && info.uploader.is_none() && info.view_count.is_none() {
+        fail app.errors.make(.Extraction, "${provider.id} returned no metadata fields")
+    }
+    info
+}
+
+pub fn parse_metadata_response(
+    provider: FallbackProvider,
+    video_id: str,
+    body: str,
+) -> app.info.MediaInfo fails { app.errors.AppError } {
+    match provider.protocol {
+        .InvidiousCaptions | .InvidiousVideo | .QuicktubeMeta | .PipedStreams | .OEmbed | .NoEmbed | .ReturnYoutubeDislike
+        | .TranscribeYoutube | .TubeToTranscript | .YoutubeScribe | .YtTranscriptCom | .GetYoutubeTranscript
+        | .YoutubeTextConverter | .Scrapier | .Youtube2TextDemo | .RegiaiCsrf => {
+            let root = j_parse(body, provider.id)?
+            parse_metadata_from_json_bundle(provider, video_id, root)?
+        },
+        .Microlink => {
+            let root = j_parse(body, provider.id)?
+            let data = j_field(root, "data") ?? root
+            let info = base_media_info(video_id, "fallback-${provider.id}")
+            info.title = j_str(data, "title")
+            info.fulltitle = info.title.clone()
+            info.description = j_str(data, "description")
+            info.uploader = match j_str(data, "publisher") {
+                .Some(p) => .Some(p),
+                .None => j_str(data, "author"),
+            }
+            if j_field(data, "image") is .Some(img) {
+                info.thumbnail = j_str(img, "url")
+            }
+            if info.title.is_none() {
+                fail app.errors.make(.Extraction, "microlink returned no title")
+            }
+            info
+        },
+        .OpenGraphNinja => {
+            let root = j_parse(body, provider.id)?
+            let info = base_media_info(video_id, "fallback-${provider.id}")
+            info.title = j_str(root, "title")
+            info.fulltitle = info.title.clone()
+            info.description = j_str(root, "description")
+            if j_field(root, "image") is .Some(img) {
+                info.thumbnail = j_str(img, "url")
+            }
+            if info.title.is_none() {
+                fail app.errors.make(.Extraction, "opengraph-ninja returned no title")
+            }
+            info
+        },
+        .DeArrowBranding => {
+            let root = j_parse(body, provider.id)?
+            let info = base_media_info(video_id, "fallback-${provider.id}")
+            if j_list(root, "titles") is .Some(titles) {
+                if !titles.is_empty() {
+                    info.title = j_str(titles[0], "title")
+                    info.fulltitle = info.title.clone()
+                }
+            }
+            if info.title.is_none() {
+                fail app.errors.make(.Extraction, "dearrow-branding returned no titles")
+            }
+            info
+        },
+        .YoutubeWatchMeta => {
+            let info = base_media_info(video_id, "fallback-${provider.id}")
+            info.title = match extract_html_meta_content(body, "og:title") {
+                .Some(t) => .Some(t),
+                .None => extract_html_meta_content(body, "title"),
+            }
+            info.fulltitle = info.title.clone()
+            info.description = match extract_html_meta_content(body, "og:description") {
+                .Some(d) => .Some(d),
+                .None => extract_html_meta_content(body, "description"),
+            }
+            info.thumbnail = extract_html_meta_content(body, "og:image")
+            if info.title.is_none() {
+                fail app.errors.make(.Extraction, "youtube-watch-meta found no meta title")
+            }
+            info
+        },
+        .JinaReader => {
+            let info = base_media_info(video_id, "fallback-${provider.id}")
+            for line in body.lines() {
+                if line.starts_with("Title:") {
+                    let t = line[6..].trim().clone()
+                    if !t.is_empty() {
+                        info.title = .Some(t.clone())
+                        info.fulltitle = .Some(t)
+                        break
+                    }
+                }
+            }
+            if info.title.is_none() {
+                fail app.errors.make(.Extraction, "jina-reader returned no Title line")
+            }
+            info
+        },
+        .WaybackAvailable => {
+            let root = j_parse(body, provider.id)?
+            let info = base_media_info(video_id, "fallback-${provider.id}")
+            if j_field(root, "archived_snapshots") is .Some(snaps) {
+                if j_field(snaps, "closest") is .Some(closest) {
+                    if j_str(closest, "url") is .Some(u) {
+                        info.webpage_url = .Some(u)
+                        info.title = .Some("Archived snapshot ${video_id}")
+                        info.fulltitle = info.title.clone()
+                        return info
+                    }
+                }
+            }
+            fail app.errors.make(.Extraction, "wayback-available returned no snapshot")
+        },
+        .WaybackCdx => {
+            let root = j_parse(body, provider.id)?
+            match root {
+                .List { items } => {
+                    if items.len() >= 2 {
+                        let info = base_media_info(video_id, "fallback-${provider.id}")
+                        info.title = .Some("Wayback CDX snapshot ${video_id}")
+                        info.fulltitle = info.title.clone()
+                        return info
+                    }
+                    fail app.errors.make(.Extraction, "wayback-cdx returned no rows")
+                },
+                _ => fail app.errors.make(.Extraction, "wayback-cdx unexpected shape"),
+            }
+        },
+        .YtimgThumbnail => {
+            if body.is_empty() {
+                fail app.errors.make(.Extraction, "ytimg-thumbnail returned empty body")
+            }
+            let info = base_media_info(video_id, "fallback-${provider.id}")
+            info.thumbnail = .Some("https://i.ytimg.com/vi/${video_id}/hqdefault.jpg")
+            info
+        },
+        .YoutubeRss => {
+            if !body.contains("<feed") {
+                fail app.errors.make(.Extraction, "youtube-rss response is not an Atom feed")
+            }
+            let info = base_media_info(video_id, "fallback-${provider.id}")
+            if find_opt(body, "<title>") is .Some(s) {
+                let after = body[s + 7..]
+                if find_opt(after, "</title>") is .Some(e) {
+                    let t = after[..e].trim().clone()
+                    if !t.is_empty() {
+                        info.title = .Some(t.clone())
+                        info.fulltitle = .Some(t)
+                    }
+                }
+            }
+            info
+        },
+        .SponsorBlockSkipSegments => {
+            let root = j_parse(body, provider.id)?
+            match root {
+                .List { items } => {
+                    if items.len() == 0 {
+                        fail app.errors.make(.Extraction, "sponsorblock returned no segments")
+                    }
+                    let info = base_media_info(video_id, "fallback-${provider.id}")
+                    info.title = .Some("${video_id} (${items.len()} SponsorBlock segment(s))")
+                    info.fulltitle = info.title.clone()
+                    info
+                },
+                _ => fail app.errors.make(.Extraction, "sponsorblock unexpected shape"),
+            }
+        },
+        _ => fail app.errors.make(.Extraction, "protocol does not support metadata"),
+    }
+}
+
+pub fn invidious_local_media_url(base_url: str, video_id: str, itag: u64) -> str {
+    "${base_url}/latest_version?id=${video_id}&itag=${itag}&local=true"
+}
+
+pub fn invidious_local_dash_url(base_url: str, video_id: str) -> str {
+    "${base_url}/api/manifest/dash/id/${video_id}?local=true"
+}
+
+pub fn build_cobalt_request(
+    provider: FallbackProvider,
+    video_id: str,
+    quality: str,
+    audio_only: bool,
+    net: app.live.NetworkContext,
+    timeout_ms: u64,
+) -> app.live.TransportRequest {
+    let watch = "https://www.youtube.com/watch?v=${video_id}"
+    let body = if audio_only {
+        "{\"url\":${json_escape_str(watch)},\"downloadMode\":\"audio\",\"audioFormat\":\"mp3\"}"
+    } else {
+        "{\"url\":${json_escape_str(watch)},\"videoQuality\":${json_escape_str(quality)}}"
+    }
+    build_third_party_request(
+        "${provider.base_url}/",
+        "POST",
+        .Some(body),
+        [("Content-Type", "application/json"), ("Accept", "application/json")],
+        net,
+        timeout_ms,
+        false,
+    )
+}
+
+pub fn parse_cobalt_response(body: str) -> str fails { app.errors.AppError } {
+    let root = j_parse(body, "cobalt_v1")?
+    let status = j_str(root, "status") ?? ""
+    if status == "error" {
+        let code = if j_field(root, "error") is .Some(e) {
+            j_str(e, "code") ?? "error"
+        } else {
+            "error"
+        }
+        fail app.errors.make(.Extraction, "cobalt error: ${redact_provider_text(code)}")
+    }
+    if j_str(root, "url") is .Some(u) {
+        return u
+    }
+    fail app.errors.make(.Extraction, "cobalt response missing download url (status: ${status})")
+}

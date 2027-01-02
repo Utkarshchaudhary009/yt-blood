@@ -42,6 +42,7 @@ pub struct TransportRequest {
     pub proxy: Option<str> = Option<str>.None
     pub cookies_file: Option<str> = Option<str>.None
     pub force_ip: app.options.ForceIp = app.options.ForceIp.Any
+    pub capture_headers: bool = false
 }
 
 pub struct NetworkContext {
@@ -308,6 +309,80 @@ priv fn parse_curl_status_body(raw: Vec<u8>) -> Option<(u16, str)> {
     Option<(u16, str)>.Some((code_u64.to_u16(), body))
 }
 
+priv fn find_opt(hay: str, needle: str) -> Option<u64> {
+    try {
+        .Some(hay.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn parse_include_headers_body(raw: str) -> (Vec<(str, str)>, str) {
+    let headers: Vec<(str, str)> = []
+    let pos: u64 = 0
+    while pos + 5 <= raw.len() {
+        let is_http = (raw.byte(pos) == 'H' || raw.byte(pos) == 'h')
+            && (raw.byte(pos + 1) == 'T' || raw.byte(pos + 1) == 't')
+            && (raw.byte(pos + 2) == 'T' || raw.byte(pos + 2) == 't')
+            && (raw.byte(pos + 3) == 'P' || raw.byte(pos + 3) == 'p')
+            && raw.byte(pos + 4) == '/'
+        if !is_http {
+            break
+        }
+        let sep_pos: u64 = raw.len()
+        let sep_len: u64 = 0
+        let i = pos
+        while i < raw.len() {
+            if i + 4 <= raw.len()
+                && raw.byte(i) == '\r'
+                && raw.byte(i + 1) == '\n'
+                && raw.byte(i + 2) == '\r'
+                && raw.byte(i + 3) == '\n' {
+                sep_pos = i
+                sep_len = 4
+                break
+            }
+            if i + 2 <= raw.len()
+                && raw.byte(i) == '\n'
+                && raw.byte(i + 1) == '\n' {
+                sep_pos = i
+                sep_len = 2
+                break
+            }
+            i += 1
+        }
+        if sep_len == 0 {
+            break
+        }
+        let block = raw[pos..sep_pos]
+        headers = []
+        let first = true
+        for raw_line in block.lines() {
+            let line = if raw_line.ends_with("\r") {
+                raw_line[..raw_line.len() - 1]
+            } else {
+                raw_line
+            }
+            if first {
+                first = false
+                continue
+            }
+            if line.is_empty() {
+                continue
+            }
+            if find_opt(line, ":") is .Some(colon) {
+                let k = line[..colon].trim().clone()
+                let v = line[colon + 1..].trim().clone()
+                if !k.is_empty() {
+                    headers.push((k, v))
+                }
+            }
+        }
+        pos = sep_pos + sep_len
+    }
+    (headers, raw[pos..].clone())
+}
+
 priv fn decode_stderr_lossy(raw: Vec<u8>) -> str {
     if raw.is_empty() {
         return ""
@@ -353,6 +428,9 @@ pub fn curl_send(req: TransportRequest) -> app.http.ExchangeResult needs { std.s
     let net_err = append_curl_network_args(mut args, req.headers, req.proxy, req.cookies_file, req.force_ip)
     if net_err is .Some(err_msg) {
         return app.http.ExchangeResult.Network { message: err_msg }
+    }
+    if req.capture_headers {
+        args.push("--include")
     }
     if req.body is .Some(body) {
         if body.len() > MAX_REQUEST_BODY_BYTES || has_nul_byte(body) {
@@ -429,6 +507,14 @@ pub fn curl_send(req: TransportRequest) -> app.http.ExchangeResult needs { std.s
                 .Some((status, body)) => {
                     if status == 0 {
                         return app.http.ExchangeResult.Network { message: "HTTP request received no response status" }
+                    }
+                    if req.capture_headers {
+                        let (resp_headers, resp_body) = parse_include_headers_body(body)
+                        return app.http.ExchangeResult.Response {
+                            status,
+                            headers: resp_headers,
+                            body: resp_body,
+                        }
                     }
                     app.http.ExchangeResult.Response {
                         status,
@@ -952,6 +1038,53 @@ priv fn http_get_with_transport(
     )?
 }
 
+priv fn transcript_fallback_or_fail(
+    video_id: str,
+    languages: Vec<str>,
+    translation_language: Option<str>,
+    opts: app.options.Options,
+    primary_err: app.errors.AppError,
+    config: app.http.ClientConfig,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> app.transcript.TranscriptDocument fails { app.errors.AppError } {
+    let policy = try {
+        app.fallback.resolve_policy(opts)?
+    } catch {
+        fe => fail app.errors.usage(fe.message),
+    }
+    if !app.fallback.should_trigger_fallback(primary_err) || policy.mode == .None {
+        fail primary_err.clone()
+    }
+    let pref_lang: Option<str> = if languages.is_empty() {
+        .None
+    } else {
+        .Some(languages[0].clone())
+    }
+    let fb = app.fallback.run_transcript_fallbacks(
+        video_id,
+        pref_lang,
+        policy,
+        .Some(primary_err.clone()),
+        config.timeout_ms,
+        net,
+        send,
+    )?
+    if translation_language is .Some(tgt_lang) {
+        let tr = app.fallback.translate_document_with_fallbacks(
+            fb.value,
+            tgt_lang,
+            policy,
+            .None,
+            config.timeout_ms,
+            net,
+            send,
+        )?
+        return tr.value
+    }
+    fb.value
+}
+
 pub fn fetch_transcript_document(
     raw_target: str,
     opts: app.options.Options,
@@ -1002,62 +1135,217 @@ pub fn fetch_transcript_document(
         backoff_cap_ms: 0,
         retry_after_cap_ms: 0,
     }
-    let (_raw, player_root) = fetch_youtube_player_with_raw_net(input.video_id, config, net, send)?
-    let source = try {
-        app.youtube.parse_transcript_source(player_root)?
+    let player_res: std.Result<(str, std.json.Value), app.errors.AppError> = try {
+        .Ok { value: fetch_youtube_player_with_raw_net(input.video_id, config, net, send)? }
     } catch {
-        e => fail app.errors.make(.Transcript, e.message),
+        e => .Err { error: e },
     }
-    let selection = try {
-        app.transcript.select_track(
-            source,
-            app.transcript.TranscriptSelectionOptions {
+    let (_raw, player_root) = match player_res {
+        .Ok { value } => value,
+        .Err { error: primary_err } => {
+            return transcript_fallback_or_fail(
+                input.video_id,
                 languages,
-                prefer_auto: opts.prefer_auto,
-            },
-        )?
+                translation_language,
+                opts,
+                primary_err,
+                config,
+                net,
+                send,
+            )?
+        },
+    }
+    let source_res: std.Result<app.transcript.TranscriptSource, app.errors.AppError> = try {
+        .Ok { value: app.youtube.parse_transcript_source(player_root)? }
     } catch {
-        e => fail app.errors.make(.Transcript, e.message),
+        e => .Err { error: app.errors.make(.Transcript, e.message) },
+    }
+    let source = match source_res {
+        .Ok { value } => value,
+        .Err { error: src_err } => {
+            return transcript_fallback_or_fail(
+                input.video_id,
+                languages,
+                translation_language,
+                opts,
+                src_err,
+                config,
+                net,
+                send,
+            )?
+        },
+    }
+    let sel_res: std.Result<app.transcript.TranscriptSelection, app.errors.AppError> = try {
+        .Ok {
+            value: app.transcript.select_track(
+                source,
+                app.transcript.TranscriptSelectionOptions {
+                    languages: languages.clone(),
+                    prefer_auto: opts.prefer_auto,
+                },
+            )?,
+        }
+    } catch {
+        e => .Err { error: app.errors.make(.Transcript, e.message) },
+    }
+    let selection = match sel_res {
+        .Ok { value } => value,
+        .Err { error: sel_err } => {
+            return transcript_fallback_or_fail(
+                input.video_id,
+                languages,
+                translation_language,
+                opts,
+                sel_err,
+                config,
+                net,
+                send,
+            )?
+        },
     }
     let track = selection.track.clone()
     let fetch_opts = app.transcript.TranscriptFetchOptions {
-        translation_language,
+        translation_language: translation_language.clone(),
     }
-    let request = try {
-        app.transcript.transcript_request(source, track, fetch_opts)?
+    let needs_translation_fallback = false
+    let direct_tr_err = Option<app.errors.AppError>.None
+    let request_res: std.Result<app.transcript.TranscriptRequest, app.errors.AppError> = try {
+        .Ok { value: app.transcript.transcript_request(source, track, fetch_opts)? }
     } catch {
-        e => fail app.errors.make(.Transcript, e.message),
+        e => .Err { error: app.errors.make(.Transcript, e.message) },
     }
-    let response = try {
-        http_get_with_transport(
-            config,
-            app.http.Request {
-                url: request.url.clone(),
-                method: "GET",
-                headers: [],
-                range: Option<app.http.ByteRange>.None,
-                timeout_ms: config.timeout_ms,
-            },
-            net,
-            send,
-        )?
+    let request = match request_res {
+        .Ok { value } => value,
+        .Err { error: req_err } => {
+            if translation_language.is_some() {
+                let policy = try {
+                    app.fallback.resolve_policy(opts)?
+                } catch {
+                    fe => fail app.errors.usage(fe.message),
+                }
+                if policy.mode != .None && app.fallback.should_trigger_fallback(req_err) {
+                    needs_translation_fallback = true
+                    direct_tr_err = .Some(req_err)
+                    try {
+                        app.transcript.transcript_request(
+                            source,
+                            track,
+                            app.transcript.TranscriptFetchOptions { translation_language: .None },
+                        )?
+                    } catch {
+                        e2 => fail app.errors.make(.Transcript, e2.message),
+                    }
+                } else {
+                    fail req_err
+                }
+            } else {
+                fail req_err
+            }
+        },
+    }
+    let resp_res: std.Result<app.http.Response, app.errors.AppError> = try {
+        .Ok {
+            value: http_get_with_transport(
+                config,
+                app.http.Request {
+                    url: request.url.clone(),
+                    method: "GET",
+                    headers: [],
+                    range: Option<app.http.ByteRange>.None,
+                    timeout_ms: config.timeout_ms,
+                },
+                net,
+                send,
+            )?,
+        }
     } catch {
-        e => fail app.errors.make(.Transcript, e.message),
+        e => .Err { error: app.errors.make(.Transcript, e.message) },
+    }
+    let response = match resp_res {
+        .Ok { value } => value,
+        .Err { error: http_err } => {
+            return transcript_fallback_or_fail(
+                input.video_id,
+                languages,
+                translation_language,
+                opts,
+                http_err,
+                config,
+                net,
+                send,
+            )?
+        },
     }
     if response.body.len() > app.transcript.MAX_TRANSCRIPT_BODY_BYTES {
         fail app.errors.make(.Transcript, "transcript payload exceeds ${app.transcript.MAX_TRANSCRIPT_BODY_BYTES} bytes")
     }
     let detected = app.transcript.detect_transcript_format(response.body, request.format)
-    let segments = try {
-        app.transcript.parse_transcript_payload(response.body, detected)?
+    let segs_res: std.Result<Vec<app.transcript.TranscriptSegment>, app.errors.AppError> = try {
+        .Ok { value: app.transcript.parse_transcript_payload(response.body, detected)? }
     } catch {
-        e => fail app.errors.make(.Transcript, e.message),
+        e => .Err { error: app.errors.make(.Transcript, e.message) },
     }
-    app.transcript.TranscriptDocument {
+    let segments = match segs_res {
+        .Ok { value } => {
+            if value.is_empty() {
+                let policy_enabled = try {
+                    app.fallback.resolve_policy(opts)?.mode != .None
+                } catch {
+                    fe => fail app.errors.usage(fe.message),
+                }
+                if policy_enabled {
+                    return transcript_fallback_or_fail(
+                        input.video_id,
+                        languages,
+                        translation_language,
+                        opts,
+                        app.errors.make(.Transcript, "timedtext returned empty transcript"),
+                        config,
+                        net,
+                        send,
+                    )?
+                }
+            }
+            value
+        },
+        .Err { error: parse_err } => {
+            return transcript_fallback_or_fail(
+                input.video_id,
+                languages,
+                translation_language,
+                opts,
+                parse_err,
+                config,
+                net,
+                send,
+            )?
+        },
+    }
+    let base_doc = app.transcript.TranscriptDocument {
         language_code: track.language_code.clone(),
         translation_language: request.translation_language.clone(),
         segments,
     }
+    if needs_translation_fallback {
+        if translation_language is .Some(tgt_lang) {
+            let policy = try {
+                app.fallback.resolve_policy(opts)?
+            } catch {
+                fe => fail app.errors.usage(fe.message),
+            }
+            let tr = app.fallback.translate_document_with_fallbacks(
+                base_doc,
+                tgt_lang,
+                policy,
+                direct_tr_err,
+                config.timeout_ms,
+                net,
+                send,
+            )?
+            return tr.value
+        }
+    }
+    base_doc
 }
 
 pub fn fetch_formatted_transcript(
@@ -3222,7 +3510,35 @@ pub fn inspect_youtube_metadata_with_cache(
     }
     let (raw_player, root) = match prefetched_player {
         .Some(pair) => pair.clone(),
-        .None => fetch_youtube_player_with_raw_net(target.id, config, net, send)?,
+        .None => {
+            let meta_res: std.Result<(str, std.json.Value), app.errors.AppError> = try {
+                .Ok { value: fetch_youtube_player_with_raw_net(target.id, config, net, send)? }
+            } catch {
+                e => .Err { error: e },
+            }
+            match meta_res {
+                .Ok { value } => value,
+                .Err { error: primary_err } => {
+                    let policy = try {
+                        app.fallback.resolve_policy(opts)?
+                    } catch {
+                        fe => fail app.errors.usage(fe.message),
+                    }
+                    if policy.mode != .None && app.fallback.should_trigger_fallback(primary_err) {
+                        let fb = app.fallback.run_metadata_fallbacks(
+                            target.id,
+                            policy,
+                            .Some(primary_err.clone()),
+                            config.timeout_ms,
+                            net,
+                            send,
+                        )?
+                        return Option<app.info.MediaInfo>.Some(fb.value)
+                    }
+                    fail primary_err
+                },
+            }
+        },
     }
     let video = try {
         app.youtube.parse_player_response_value(root, raw_player.len())?
@@ -6273,7 +6589,61 @@ priv fn download_youtube_video_inner(
         }
     }
     match last_err {
-        .Some(e) => fail e,
+        .Some(e) => {
+            let policy = try {
+                app.fallback.resolve_policy(opts)?
+            } catch {
+                fe => fail app.errors.usage(fe.message),
+            }
+            if policy.mode != .None && app.fallback.should_trigger_fallback(e) {
+                let outcome = app.fallback.run_media_fallbacks(
+                    target.id,
+                    opts.extract_audio,
+                    policy,
+                    Option<app.errors.AppError>.Some(e),
+                    config.timeout_ms,
+                    net,
+                    send,
+                )?
+                let plan = outcome.value
+                emit_dl_progress(opts, "[download] Using media fallback ${outcome.source} (${plan.format_id})")
+                let cookie_free_net = NetworkContext {
+                    headers: app.fallback.strip_auth_headers(net.headers),
+                    proxy: net.proxy.clone(),
+                    cookies_file: Option<str>.None,
+                    force_ip: net.force_ip,
+                }
+                let meta = MediaItemMeta {
+                    id: target.id.clone(),
+                    title: plan.title.clone(),
+                    url: plan.url.clone(),
+                }
+                if plan.is_manifest {
+                    return download_manifest_url_with_tools(
+                        meta,
+                        opts,
+                        cookie_free_net,
+                        hook_env,
+                        send,
+                        runner,
+                        hook_runner,
+                        fetch_batch,
+                    )?
+                }
+                return download_direct_media_with_tools(
+                    meta,
+                    plan.ext,
+                    plan.format_id,
+                    opts,
+                    cookie_free_net,
+                    hook_env,
+                    download,
+                    runner,
+                    hook_runner,
+                )?
+            }
+            fail e
+        },
         .None => fail app.errors.make(.Download, "no direct downloadable format available"),
     }
 }
@@ -10688,6 +11058,16 @@ pub fn fetch_transcript_documents_batch(
                             } catch {
                                 e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
                             }
+                            if segments.is_empty() {
+                                let policy_enabled = try {
+                                    app.fallback.resolve_policy(opts)?.mode != .None
+                                } catch {
+                                    fe => fail app.errors.usage(fe.message),
+                                }
+                                if policy_enabled {
+                                    fail app.errors.make(.Transcript, "timedtext returned empty transcript")
+                                }
+                            }
                             .Ok {
                                 value: app.transcript.TranscriptDocument {
                                     language_code: tr.language_code.clone(),
@@ -10708,15 +11088,65 @@ pub fn fetch_transcript_documents_batch(
             bi += 1
         }
     }
+    let fb_policy_res: std.Result<app.fallback.FallbackPolicy, app.fallback.FallbackError> = try {
+        .Ok { value: app.fallback.resolve_policy(opts)? }
+    } catch {
+        fe => .Err { error: fe },
+    }
+    let fb_enabled = match fb_policy_res {
+        .Ok { value: p } => p.mode != .None,
+        .Err { error: _ } => false,
+    }
+    let fb_cfg = app.http.ClientConfig {
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_retries: opts.retries,
+        max_body_bytes: clamp_max_body_bytes(opts.max_filesize, app.transcript.MAX_TRANSCRIPT_BODY_BYTES),
+        backoff_base_ms: 0,
+        backoff_cap_ms: 0,
+        retry_after_cap_ms: 0,
+    }
     let out_i: u64 = 0
     while out_i < targets.len() {
-        if slot_errs[out_i] is .Some(err) {
-            results.push(.Err { error: err.clone() })
+        let slot_res: std.Result<app.transcript.TranscriptDocument, app.errors.AppError> = if slot_errs[out_i] is .Some(err) {
+            .Err { error: err.clone() }
         } else {
             match docs_by_slot.lookup(out_i) {
-                .Some(r) => results.push(r),
-                .None => results.push(.Err { error: app.errors.make(.Transcript, "missing transcript result") }),
+                .Some(r) => r,
+                .None => .Err { error: app.errors.make(.Transcript, "missing transcript result") },
             }
+        }
+        match slot_res {
+            .Ok { value } => results.push(.Ok { value }),
+            .Err { error: err } => {
+                if fb_enabled && app.fallback.should_trigger_fallback(err) {
+                    let fb_res: std.Result<app.transcript.TranscriptDocument, app.errors.AppError> = try {
+                        let input = try {
+                            app.transcript.parse_input(targets[out_i])?
+                        } catch {
+                            pe => fail app.errors.usage(pe.message),
+                        }
+                        .Ok {
+                            value: transcript_fallback_or_fail(
+                                input.video_id,
+                                languages,
+                                translation_language,
+                                opts,
+                                err,
+                                fb_cfg,
+                                net,
+                                send,
+                            )?,
+                        }
+                    } catch {
+                        e => .Err { error: e },
+                    }
+                    results.push(fb_res)
+                    out_i += 1
+                    continue
+                }
+                results.push(.Err { error: err })
+            },
         }
         out_i += 1
     }
