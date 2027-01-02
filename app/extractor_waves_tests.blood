@@ -184,7 +184,67 @@ test "extractor wave vimeo pilot reports empty, malformed, and unsupported fixtu
             empty_body,
         ))
         assert bad_type.kind == .InvalidContentType
+
+        let turnstile_html = "<html><body><div id=\"turnstile-wrapper\"></div><script>function turnstileLoad() { turnstile.render(\"#turnstile-wrapper\", {}); }</script></body></html>"
+        let turnstile = wave_require_error(wave_extract_error(
+            "https://vimeo.com/123456789",
+            .Some("text/html"),
+            turnstile_html,
+        ))
+        assert turnstile.kind == .NoMedia
+        assert turnstile.message.contains("Turnstile")
+        assert turnstile.message.contains("https://player.vimeo.com/video/123456789")
+
+        let embed_turnstile = wave_require_error(wave_extract_error(
+            "https://player.vimeo.com/video/123456789",
+            .Some("text/html"),
+            turnstile_html,
+        ))
+        assert embed_turnstile.kind == .NoMedia
+        assert embed_turnstile.message.contains("/video/123456789/config")
+
+        let config_bad_type = wave_require_error(wave_extract_error(
+            "https://player.vimeo.com/video/123456789/config",
+            .Some("text/html"),
+            "{\"video\":{\"id\":123456789}}",
+        ))
+        assert config_bad_type.kind == .InvalidContentType
+
+        let config_bad_json = wave_require_error(wave_extract_error(
+            "https://player.vimeo.com/video/123456789/config",
+            .Some("application/json"),
+            "{not valid json",
+        ))
+        assert config_bad_json.kind == .InvalidHtml
+        assert config_bad_json.message.contains("Vimeo player config")
+
+        let config_extra = wave_require_error(wave_extract_error(
+            "https://player.vimeo.com/video/123456789/extra",
+            .Some("text/html"),
+            empty_body,
+        ))
+        assert config_extra.kind == .UnsupportedUrl
     }
+}
+
+test "extractor wave vimeo player config JSON endpoint extracts formats offline" {
+    let config_json = "{\"video\":{\"id\":123456789,\"title\":\"Config Vimeo Clip\",\"duration\":62,\"owner\":{\"name\":\"Config Owner\"},\"thumbnail_url\":\"https://i.vimeocdn.com/video/123456789.jpg\"},\"request\":{\"files\":{\"progressive\":[],\"hls\":{\"cdns\":{\"akfire\":{\"url\":\"https://cdn.example/vimeo/123456789/master.m3u8\"}}}}}}"
+    let media = wave_extract_media(
+        "https://player.vimeo.com/video/123456789/config",
+        .Some("application/json"),
+        config_json,
+    )?
+    assert media.extractor_key == "vimeo"
+    assert media.extractor == "Vimeo"
+    assert media.id == "123456789"
+    assert media.title == .Some("Config Vimeo Clip")
+    assert media.uploader == .Some("Config Owner")
+    assert media.duration == .Some(62)
+    assert media.thumbnail_url == .Some("https://i.vimeocdn.com/video/123456789.jpg")
+    assert media.formats.len() == 1
+    assert media.formats[0].format_id == "hls-1"
+    assert media.formats[0].url == "https://cdn.example/vimeo/123456789/master.m3u8"
+    assert media.formats[0].protocol == "m3u8_native"
 }
 
 test "extractor wave soundcloud pilot fixture extracts progressive and HLS formats offline" {
@@ -216,6 +276,31 @@ test "extractor wave soundcloud pilot fixture extracts progressive and HLS forma
         assert media.formats[1].protocol == "m3u8_native"
         assert media.formats[1].mime_type == .Some("application/vnd.apple.mpegurl")
     }
+}
+
+test "extractor wave soundcloud attaches hydration apiClient id to api-v2 media URLs" {
+    let html_after = "<html><script>window.__sc_hydration = [{\"hydratable\":\"sound\",\"data\":{\"id\":42,\"title\":\"Track\",\"media\":{\"transcodings\":[{\"url\":\"https://api-v2.soundcloud.com/media/soundcloud:tracks:42/abc/stream/hls\",\"format\":{\"protocol\":\"hls\",\"mime_type\":\"audio/mpegurl\"}},{\"url\":\"https://api-v2.soundcloud.com/media/soundcloud:tracks:42/def/stream/hls?client_id=existing\",\"format\":{\"protocol\":\"hls\",\"mime_type\":\"audio/mpegurl\"}},{\"url\":\"https://api-v2.soundcloud.com/media/soundcloud:tracks:42/ghi/stream/hls?other=1#frag\",\"format\":{\"protocol\":\"hls\",\"mime_type\":\"audio/mpegurl\"}},{\"url\":\"https://api-v2.soundcloud.com/media/soundcloud:tracks:42/jkl/stream/hls?my_client_id=1\",\"format\":{\"protocol\":\"hls\",\"mime_type\":\"audio/mpegurl\"}},{\"url\":\"https://other.example/media/soundcloud:tracks:42/xyz/stream/hls\",\"format\":{\"protocol\":\"hls\",\"mime_type\":\"audio/mpegurl\"}},{\"url\":\"http://api-v2.soundcloud.com/media/soundcloud:tracks:42/http/stream/hls\",\"format\":{\"protocol\":\"hls\",\"mime_type\":\"audio/mpegurl\"}},{\"url\":\"https://api-v2.soundcloud.com/media/soundcloud:tracks:42/frag/stream/hls#frag?client_id=1\",\"format\":{\"protocol\":\"hls\",\"mime_type\":\"audio/mpegurl\"}}]}}},{\"hydratable\":\"apiClient\",\"data\":{\"id\":\"pub_cid-1.2\",\"isExpiring\":true}}];</script></html>"
+    let media = wave_extract_media(
+        "https://soundcloud.com/demo-artist/demo-track",
+        .Some("text/html"),
+        html_after,
+    )?
+    assert media.formats.len() == 7
+    assert media.formats[0].url == "https://api-v2.soundcloud.com/media/soundcloud:tracks:42/abc/stream/hls?client_id=pub_cid-1.2"
+    assert media.formats[1].url == "https://api-v2.soundcloud.com/media/soundcloud:tracks:42/def/stream/hls?client_id=existing"
+    assert media.formats[2].url == "https://api-v2.soundcloud.com/media/soundcloud:tracks:42/ghi/stream/hls?other=1&client_id=pub_cid-1.2#frag"
+    assert media.formats[3].url == "https://api-v2.soundcloud.com/media/soundcloud:tracks:42/jkl/stream/hls?my_client_id=1&client_id=pub_cid-1.2"
+    assert media.formats[4].url == "https://other.example/media/soundcloud:tracks:42/xyz/stream/hls"
+    assert media.formats[5].url == "http://api-v2.soundcloud.com/media/soundcloud:tracks:42/http/stream/hls"
+    assert media.formats[6].url == "https://api-v2.soundcloud.com/media/soundcloud:tracks:42/frag/stream/hls?client_id=pub_cid-1.2#frag?client_id=1"
+
+    let unsafe_html = "<html><script>window.__sc_hydration = [{\"hydratable\":\"apiClient\",\"data\":{\"id\":\"bad&evil=1\"}},{\"hydratable\":\"sound\",\"data\":{\"id\":43,\"title\":\"Unsafe\",\"media\":{\"transcodings\":[{\"url\":\"https://api-v2.soundcloud.com/media/soundcloud:tracks:43/abc/stream/hls\",\"format\":{\"protocol\":\"hls\",\"mime_type\":\"audio/mpegurl\"}}]}}}];</script></html>"
+    let unsafe_media = wave_extract_media(
+        "https://soundcloud.com/demo-artist/demo-track",
+        .Some("text/html"),
+        unsafe_html,
+    )?
+    assert unsafe_media.formats[0].url == "https://api-v2.soundcloud.com/media/soundcloud:tracks:43/abc/stream/hls"
 }
 
 test "extractor wave soundcloud pilot reports empty, malformed, and unsupported fixtures clearly" {
@@ -328,6 +413,16 @@ test "extractor wave twitter pilot reports empty, malformed, and unsupported fix
             empty_body,
         ))
         assert unsupported_id.kind == .UnsupportedUrl
+
+        let ssr_shell = "<html><script>window.__INITIAL_DATA__={\"isSsrDisabled\":true};</script></html>"
+        let shell_err = wave_require_error(wave_extract_error(
+            "https://x.com/demo/status/1234567890123456789",
+            .Some("text/html"),
+            ssr_shell,
+        ))
+        assert shell_err.kind == .NoMedia
+        assert shell_err.message.contains("isSsrDisabled")
+        assert shell_err.message.contains("did not contain tweet state")
     }
 }
 
