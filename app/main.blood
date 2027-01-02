@@ -342,7 +342,7 @@ Global options:
       --add-header LINE      Alias for --header
       --cookies FILE         Netscape cookie file
       --cookie FILE          Alias for --cookies
-      --cookies-from-browser SPEC  Read cookies from firefox[:PROFILE][::CONTAINER] (others: use --cookies FILE)
+      --cookies-from-browser SPEC  Read cookies from firefox[:PROFILE][::CONTAINER] or Linux chromium/chrome/brave/edge/vivaldi[:PROFILE]
       --proxy URL            HTTP/SOCKS proxy URL
       --retries N            Retry attempts for transient failures (default 3)
       --timeout SECONDS      Connect/read timeout in seconds (default 30)

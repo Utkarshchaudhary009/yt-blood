@@ -855,7 +855,7 @@ test "browser cookie flags validate before gaps and never echo values" {
         std.sys.Stdio.Capture.clear_stderr()
         let rejected_json = run([
             "--json",
-            "--cookies-from-browser", "chrome",
+            "--cookies-from-browser", "safari",
             "https://example.com/v",
         ])
         assert rejected_json == EXIT_USAGE

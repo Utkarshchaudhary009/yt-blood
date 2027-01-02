@@ -653,8 +653,8 @@ test "CLI wires Firefox cookies into transport, isolates fallbacks, cleans temp 
         assert conflict_rc == app.EXIT_USAGE
         assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be combined")
 
-        // 5. All non-Firefox browsers return exit 2 stating only firefox is supported.
-        let others: Vec<str> = ["chrome", "chromium", "edge", "brave", "opera", "safari", "vivaldi", "whale"]
+        // 5. Unsupported browsers return exit 2 listing supported browsers.
+        let others: Vec<str> = ["opera", "safari", "whale"]
         let oi: u64 = 0
         while oi < others.len() {
             std.sys.Stdio.Capture.clear_stdout()
@@ -662,7 +662,7 @@ test "CLI wires Firefox cookies into transport, isolates fallbacks, cleans temp 
             let rc = app.run(["--cookies-from-browser", others[oi].clone(), "https://example.com/v"])
             assert rc == app.EXIT_USAGE
             let err_msg = std.sys.Stdio.Capture.stderr_text()?
-            assert err_msg.contains("only 'firefox' is supported")
+            assert err_msg.contains("supported browsers are 'firefox'")
             assert err_msg.contains("--cookies FILE")
             oi += 1
         }

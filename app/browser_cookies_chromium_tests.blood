@@ -1,0 +1,836 @@
+namespace app.browser_cookies_chromium_tests
+
+priv fn encode_varint(value: u64, mut out: std.bytes.Bytes) {
+    if value <= 0x7f {
+        out.push_byte(value.to_u8())
+        return
+    }
+    let tmp: Vec<u8> = []
+    let v = value
+    tmp.push((v & 0x7f).to_u8())
+    v = v >> 7
+    while v > 0 {
+        tmp.push(((v & 0x7f) | 0x80).to_u8())
+        v = v >> 7
+    }
+    let k = tmp.len()
+    while k > 0 {
+        k -= 1
+        out.push_byte(tmp[k])
+    }
+}
+
+priv enum FixtureCell {
+    Null
+    I32 { v: u32 }
+    I64 { v: u64 }
+    Zero
+    One
+    Text { s: str }
+    Blob { b: Vec<u8> }
+}
+
+priv fn encode_record(cells: [FixtureCell]) -> Vec<u8> {
+    let st_buf = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < cells.len() {
+        match cells[i] {
+            .Null => encode_varint(0, mut st_buf),
+            .I32 { v } => {
+                encode_varint(4, mut st_buf)
+                body.push_u32_be(v)
+            },
+            .I64 { v } => {
+                encode_varint(6, mut st_buf)
+                body.push_u64_be(v)
+            },
+            .Zero => encode_varint(8, mut st_buf),
+            .One => encode_varint(9, mut st_buf),
+            .Text { s } => {
+                encode_varint(13 + s.len() * 2, mut st_buf)
+                body.push_str(s)
+            },
+            .Blob { b } => {
+                encode_varint(12 + b.len() * 2, mut st_buf)
+                body.push_bytes(b)
+            },
+        }
+        i += 1
+    }
+    let header_len = st_buf.len() + 1
+    if header_len > 127 {
+        header_len += 1
+    }
+    let full = std.bytes.Bytes.new()
+    encode_varint(header_len, mut full)
+    full.push_bytes(st_buf.view_of())
+    full.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(full)
+}
+
+priv fn make_leaf_cell(rowid: u64, payload: [u8]) -> Vec<u8> {
+    let cell = std.bytes.Bytes.new()
+    encode_varint(payload.len(), mut cell)
+    encode_varint(rowid, mut cell)
+    cell.push_bytes(payload)
+    std.bytes.Bytes.into_vec(cell)
+}
+
+priv fn make_interior_cell(left_child: u32, key_rowid: u64) -> Vec<u8> {
+    let cell = std.bytes.Bytes.new()
+    cell.push_u32_be(left_child)
+    encode_varint(key_rowid, mut cell)
+    std.bytes.Bytes.into_vec(cell)
+}
+
+priv fn init_sqlite_db(page_size: u64, page_count: u32) -> std.bytes.Bytes {
+    let total = page_size * page_count.to_u64()
+    let db = std.bytes.Bytes.zeroed(total)
+    let hdr = std.bytes.Bytes.zeroed(100)
+    let magic = "SQLite format 3"
+    let i: u64 = 0
+    while i < magic.len() {
+        hdr.set(i, magic.byte(i))
+        i += 1
+    }
+    hdr.set(15, 0)
+    hdr.put_u16_be(16, page_size.to_u16())
+    hdr.set(18, 1)
+    hdr.set(19, 1)
+    hdr.set(20, 0)
+    hdr.set(21, 64)
+    hdr.set(22, 32)
+    hdr.set(23, 32)
+    hdr.put_u32_be(28, page_count)
+    hdr.put_u32_be(56, 1)
+    db.copy_from_slice(0, hdr.view_of(), 0, 100)
+    db
+}
+
+priv fn write_leaf_page(mut db: std.bytes.Bytes, page_no: u64, page_size: u64, cells: [Vec<u8>]) {
+    let page_start = (page_no - 1) * page_size
+    let hdr_offset: u64 = if page_no == 1 { 100 } else { 0 }
+    let hdr = page_start + hdr_offset
+    db.set(hdr, 0x0d)
+    db.put_u16_be(hdr + 1, 0)
+    db.put_u16_be(hdr + 3, cells.len().to_u16())
+    let content_end = page_size
+    let i: u64 = 0
+    while i < cells.len() {
+        content_end -= cells[i].len()
+        db.copy_from_slice(page_start + content_end, cells[i], 0, cells[i].len())
+        db.put_u16_be(hdr + 8 + i * 2, content_end.to_u16())
+        i += 1
+    }
+    db.put_u16_be(hdr + 5, content_end.to_u16())
+    db.set(hdr + 7, 0)
+}
+
+priv fn write_interior_page(
+    mut db: std.bytes.Bytes,
+    page_no: u64,
+    page_size: u64,
+    cells: [Vec<u8>],
+    right_child: u32,
+) {
+    let page_start = (page_no - 1) * page_size
+    let hdr_offset: u64 = if page_no == 1 { 100 } else { 0 }
+    let hdr = page_start + hdr_offset
+    db.set(hdr, 0x05)
+    db.put_u16_be(hdr + 1, 0)
+    db.put_u16_be(hdr + 3, cells.len().to_u16())
+    db.put_u32_be(hdr + 8, right_child)
+    let content_end = page_size
+    let i: u64 = 0
+    while i < cells.len() {
+        content_end -= cells[i].len()
+        db.copy_from_slice(page_start + content_end, cells[i], 0, cells[i].len())
+        db.put_u16_be(hdr + 12 + i * 2, content_end.to_u16())
+        i += 1
+    }
+    db.put_u16_be(hdr + 5, content_end.to_u16())
+    db.set(hdr + 7, 0)
+}
+
+priv fn make_schema_cell(rowid: u64, table_name: str, rootpage: u32, sql: str) -> Vec<u8> {
+    let rec = encode_record([
+        .Text { s: "table" },
+        .Text { s: table_name.clone() },
+        .Text { s: table_name.clone() },
+        .I32 { v: rootpage },
+        .Text { s: sql.clone() },
+    ])
+    make_leaf_cell(rowid, rec)
+}
+
+priv fn make_chromium_cookie_cell(
+    rowid: u64,
+    host_key: str,
+    name: str,
+    value: str,
+    path: str,
+    expires_utc: u64,
+    is_secure: bool,
+    is_httponly: bool,
+    encrypted_value: Vec<u8>,
+) -> Vec<u8> {
+    let rec = encode_record([
+        .Text { s: host_key.clone() },
+        .Text { s: name.clone() },
+        .Text { s: value.clone() },
+        .Text { s: path.clone() },
+        .I64 { v: expires_utc },
+        if is_secure { .One } else { .Zero },
+        if is_httponly { .One } else { .Zero },
+        .Blob { b: encrypted_value.clone() },
+    ])
+    make_leaf_cell(rowid, rec)
+}
+
+priv fn make_meta_cell(rowid: u64, key: str, value: str) -> Vec<u8> {
+    let rec = encode_record([
+        .Text { s: key.clone() },
+        .Text { s: value.clone() },
+    ])
+    make_leaf_cell(rowid, rec)
+}
+
+priv fn standard_cookies_sql() -> str {
+    "CREATE TABLE cookies (host_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, path TEXT NOT NULL, expires_utc INTEGER NOT NULL, is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL, encrypted_value BLOB NOT NULL)"
+}
+
+priv fn standard_meta_sql() -> str {
+    "CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)"
+}
+
+priv fn aes128_cbc_encrypt_pkcs7(key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> fails { app.fragments.FragmentError } {
+    let pad_len: u64 = 16 - (plain.len() % 16)
+    let padded = std.bytes.Bytes.with_capacity(plain.len() + pad_len)
+    padded.push_bytes(plain)
+    let p: u64 = 0
+    while p < pad_len {
+        padded.push_byte(pad_len.to_u8())
+        p += 1
+    }
+    let data = std.bytes.Bytes.into_vec(padded)
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let prev: [u8; 16] = [
+        iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7],
+        iv[8], iv[9], iv[10], iv[11], iv[12], iv[13], iv[14], iv[15],
+    ]
+    let off: u64 = 0
+    while off < data.len() {
+        let block: [u8; 16] = [
+            data[off] ^ prev[0], data[off + 1] ^ prev[1], data[off + 2] ^ prev[2], data[off + 3] ^ prev[3],
+            data[off + 4] ^ prev[4], data[off + 5] ^ prev[5], data[off + 6] ^ prev[6], data[off + 7] ^ prev[7],
+            data[off + 8] ^ prev[8], data[off + 9] ^ prev[9], data[off + 10] ^ prev[10], data[off + 11] ^ prev[11],
+            data[off + 12] ^ prev[12], data[off + 13] ^ prev[13], data[off + 14] ^ prev[14], data[off + 15] ^ prev[15],
+        ]
+        let ct = app.fragments.aes128_encrypt_block(key, block)?
+        let j: u64 = 0
+        while j < 16 {
+            out.push_byte(ct[j])
+            prev[j] = ct[j]
+            j += 1
+        }
+        off += 16
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+priv fn make_v10_blob(plain: [u8]) -> Vec<u8> fails { app.browser_cookies.BrowserCookieError, app.fragments.FragmentError } {
+    let key = app.browser_cookies_chromium.derive_v10_key()?
+    let iv: [u8; 16] = [
+        0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+        0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    ]
+    let ct = aes128_cbc_encrypt_pkcs7(key, iv, plain)?
+    let out = std.bytes.Bytes.with_capacity(3 + ct.len())
+    out.push_str("v10")
+    out.push_bytes(ct)
+    std.bytes.Bytes.into_vec(out)
+}
+
+priv fn make_v24_v10_blob(host_key: str, value: str) -> Vec<u8> fails { app.browser_cookies.BrowserCookieError, app.fragments.FragmentError } {
+    let hash = std.crypto.sha256(std.bytes.of_str(host_key))
+    let buf = std.bytes.Bytes.with_capacity(32 + value.len())
+    buf.push_bytes(hash)
+    buf.push_str(value)
+    make_v10_blob(buf.view_of())?
+}
+
+priv fn win_us(unix_secs: u64) -> u64 {
+    (unix_secs + app.browser_cookies_chromium.CHROMIUM_EPOCH_OFFSET_SECS) * 1000000
+}
+
+priv fn expect_read_err(db_bytes: [u8]) -> app.browser_cookies.BrowserCookieError {
+    try {
+        let _ = app.browser_cookies_chromium.read_chromium_cookies_bytes(db_bytes)?
+        app.browser_cookies.BrowserCookieError { kind: .InvalidSource, message: "unexpected ok" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn expect_import_err(
+    src: app.browser_cookies.BrowserCookieSource,
+    env: std.sys.EnvMap,
+    os: std.os.Os,
+) -> app.browser_cookies.BrowserCookieError needs { std.sys.Fs } {
+    try {
+        let _ = app.browser_cookies_chromium.import_chromium_cookies_for_os(src, env, os)?
+        app.browser_cookies.BrowserCookieError { kind: .InvalidSource, message: "unexpected ok" }
+    } catch {
+        e => e,
+    }
+}
+
+test "v10 key derivation and AES-128-CBC round-trip decryption" {
+    let key = app.browser_cookies_chromium.derive_v10_key()?
+    assert key.len() == 16
+    assert app.fragments.encode_hex(key) == "fd621fe5a2b402539dfa147ca9272778"
+
+    let samples: Vec<str> = [
+        "",
+        "a",
+        "hello-world-tok",
+        "sixteen-byte-val",
+        "seventeen-byte-vv",
+        "thirty-two-bytes-of-cookie-val!!",
+    ]
+    let i: u64 = 0
+    while i < samples.len() {
+        let blob = make_v10_blob(std.bytes.of_str(samples[i]))?
+        let dec = app.browser_cookies_chromium.decrypt_v10_with_key(blob, key)?
+        assert std.text.from_utf8(dec)? == samples[i]
+        i += 1
+    }
+
+    // Wrong prefix, empty ciphertext, and tampered padding fail closed.
+    let bad_prefix_err = try {
+        let _ = app.browser_cookies_chromium.decrypt_v10_with_key(std.bytes.of_str("v110123456789abcdef"), key)?
+        false
+    } catch {
+        e => e.kind == .ReaderFailed,
+    }
+    assert bad_prefix_err
+
+    let empty_ct_err = try {
+        let _ = app.browser_cookies_chromium.decrypt_v10_with_key(std.bytes.of_str("v10"), key)?
+        false
+    } catch {
+        e => e.kind == .ReaderFailed,
+    }
+    assert empty_ct_err
+
+    let tampered = make_v10_blob(std.bytes.of_str("secret-cookie"))?
+    let last = tampered.len() - 1
+    tampered[last] = tampered[last] ^ 0xff
+    let bad_pad_err = try {
+        let _ = app.browser_cookies_chromium.decrypt_v10_with_key(tampered, key)?
+        false
+    } catch {
+        e => !e.message.contains("secret-cookie"),
+    }
+    assert bad_pad_err
+}
+
+test "strip_v24_host_hash verifies SHA-256(host_key) prefix" {
+    let hash = std.crypto.sha256(std.bytes.of_str(".example.com"))
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(hash)
+    buf.push_str("tok123")
+    let stripped = app.browser_cookies_chromium.strip_v24_host_hash(buf.view_of(), ".example.com")
+    assert stripped.is_some()
+    if stripped is .Some(val) {
+        assert std.text.from_utf8(val)? == "tok123"
+    }
+    assert app.browser_cookies_chromium.strip_v24_host_hash(buf.view_of(), "other.com").is_none()
+    assert app.browser_cookies_chromium.strip_v24_host_hash(std.bytes.of_str("short"), ".example.com").is_none()
+}
+
+test "chromium_expires_utc_to_unix converts FILETIME micros and clamps safely" {
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Null) == 0
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Int { value: 0 }) == 0
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Int { value: -1000000 }) == 0
+    // Pre-1970 and exact Unix epoch map to 0 (session cookie).
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Int { value: 11644473600000000 }) == 0
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Int { value: 10000000000000 }) == 0
+    // Exact Unix timestamp with sub-second micros truncated.
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Int { value: (win_us(1700000000) + 999999).to_i64() }) == 1700000000
+    // Huge positive integer clamps safely to MAX_EXPIRY_SECS.
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Int { value: 9000000000000000000 }) == app.browser_cookies_chromium.MAX_EXPIRY_SECS
+    // Float handling including negative, NaN, normal, and huge.
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Float { value: -5.0 }) == 0
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Float { value: 0.0 / 0.0 }) == 0
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Float { value: win_us(1700000000).to_f64() }) == 1700000000
+    assert app.browser_cookies_chromium.chromium_expires_utc_to_unix(.Float { value: 1.0e25 }) == app.browser_cookies_chromium.MAX_EXPIRY_SECS
+}
+
+test "read_chromium_cookies_bytes reads unencrypted, v10, v24+ v10, and fails closed on v11" {
+    let page_size: u64 = 4096
+    // 1. Pre-v24 DB with unencrypted + v10 cookies + non-strict rows skipped.
+    let db = init_sqlite_db(page_size, 2)
+    let schema = make_schema_cell(1, "cookies", 2, standard_cookies_sql())
+    write_leaf_page(mut db, 1, page_size, [schema])
+    let enc_v10 = make_v10_blob(std.bytes.of_str("encrypted-val-123"))?
+    let c1 = make_chromium_cookie_cell(1, ".example.com", "plain_sid", "plain-val", "/", win_us(2000000000), true, true, [])
+    let c2 = make_chromium_cookie_cell(2, "api.example.com", "enc_sid", "", "/v1", win_us(2000000100), true, false, enc_v10)
+    let c3 = make_chromium_cookie_cell(3, "bad.example", "bad_sp", "has space", "/", win_us(2000000200), false, false, [])
+    let c4 = make_chromium_cookie_cell(4, "bad.example", "bad_semi", "a;b", "/", win_us(2000000200), false, false, [])
+    let c5 = make_chromium_cookie_cell(5, "bad.example", "bad_ctrl", "a\nb", "/", win_us(2000000200), false, false, [])
+    write_leaf_page(mut db, 2, page_size, [c1, c2, c3, c4, c5])
+
+    let records = app.browser_cookies_chromium.read_chromium_cookies_bytes(db.view_of())?
+    assert records.len() == 2
+    assert records[0].name == "plain_sid"
+    assert records[0].value == "plain-val"
+    assert records[0].include_subdomains
+    assert records[0].secure
+    assert records[0].http_only
+    assert records[0].expires == 2000000000
+    assert records[1].name == "enc_sid"
+    assert records[1].value == "encrypted-val-123"
+    assert !records[1].include_subdomains
+    assert records[1].expires == 2000000100
+
+    // 2. v24+ DB with meta.version = 24 and SHA-256(host_key) prefix.
+    let v24_db = init_sqlite_db(page_size, 3)
+    let s1 = make_schema_cell(1, "cookies", 2, standard_cookies_sql())
+    let s2 = make_schema_cell(2, "meta", 3, standard_meta_sql())
+    write_leaf_page(mut v24_db, 1, page_size, [s1, s2])
+    let enc_v24 = make_v24_v10_blob(".example.com", "v24-secret-value")?
+    let v24_row = make_chromium_cookie_cell(1, ".example.com", "sid24", "", "/", win_us(2000000500), true, true, enc_v24)
+    write_leaf_page(mut v24_db, 2, page_size, [v24_row])
+    let meta_row = make_meta_cell(1, "version", "24")
+    write_leaf_page(mut v24_db, 3, page_size, [meta_row])
+
+    let v24_records = app.browser_cookies_chromium.read_chromium_cookies_bytes(v24_db.view_of())?
+    assert v24_records.len() == 1
+    assert v24_records[0].value == "v24-secret-value"
+
+    // 3. v11 keyring-encrypted cookie fails closed without echoing secrets.
+    let v11_db = init_sqlite_db(page_size, 2)
+    write_leaf_page(mut v11_db, 1, page_size, [make_schema_cell(1, "cookies", 2, standard_cookies_sql())])
+    let v11_blob = std.bytes.of_str("v11SUPERSECRETCIPHERTEXT")
+    let v11_row = make_chromium_cookie_cell(1, "secret.example.com", "MY_SECRET_NAME", "", "/", win_us(2000000000), true, true, v11_blob)
+    write_leaf_page(mut v11_db, 2, page_size, [v11_row])
+
+    let v11_err = expect_read_err(v11_db.view_of())
+    assert v11_err.kind == .ReaderFailed
+    assert v11_err.message.contains("v11")
+    assert v11_err.message.contains("libsecret/kwallet")
+    assert !v11_err.message.contains("MY_SECRET_NAME")
+    assert !v11_err.message.contains("SUPERSECRETCIPHERTEXT")
+    assert !v11_err.message.contains("secret.example.com")
+
+    // 4. Only undecryptable v10 rows fail closed.
+    let bad_v10_db = init_sqlite_db(page_size, 2)
+    write_leaf_page(mut bad_v10_db, 1, page_size, [make_schema_cell(1, "cookies", 2, standard_cookies_sql())])
+    let bad_v10_blob = std.bytes.of_str("v100123456789abcdef")
+    let bad_v10_row = make_chromium_cookie_cell(1, "example.com", "corrupt", "", "/", 0, false, false, bad_v10_blob)
+    write_leaf_page(mut bad_v10_db, 2, page_size, [bad_v10_row])
+    let bad_v10_err = expect_read_err(bad_v10_db.view_of())
+    assert bad_v10_err.kind == .ReaderFailed
+    assert bad_v10_err.message.contains("v10")
+
+    // 5. v24+ mismatched host_key hash fails closed when it is the only row.
+    let mismatch_db = init_sqlite_db(page_size, 3)
+    write_leaf_page(mut mismatch_db, 1, page_size, [
+        make_schema_cell(1, "cookies", 2, standard_cookies_sql()),
+        make_schema_cell(2, "meta", 3, standard_meta_sql()),
+    ])
+    let wrong_hash_blob = make_v24_v10_blob("other.example.com", "secret-val")?
+    write_leaf_page(mut mismatch_db, 2, page_size, [
+        make_chromium_cookie_cell(1, ".example.com", "sid", "", "/", win_us(2000000500), true, true, wrong_hash_blob),
+    ])
+    write_leaf_page(mut mismatch_db, 3, page_size, [make_meta_cell(1, "version", "24")])
+    let mismatch_err = expect_read_err(mismatch_db.view_of())
+    assert mismatch_err.kind == .ReaderFailed
+    assert !mismatch_err.message.contains("secret-val")
+
+    // 6. Unknown encryption prefix (e.g. v20) fails closed when it is the only row.
+    let v20_db = init_sqlite_db(page_size, 2)
+    write_leaf_page(mut v20_db, 1, page_size, [make_schema_cell(1, "cookies", 2, standard_cookies_sql())])
+    write_leaf_page(mut v20_db, 2, page_size, [
+        make_chromium_cookie_cell(1, "example.com", "v20_tok", "", "/", 0, true, true, std.bytes.of_str("v20CIPHERTEXT")),
+    ])
+    let v20_err = expect_read_err(v20_db.view_of())
+    assert v20_err.kind == .ReaderFailed
+    assert !v20_err.message.contains("CIPHERTEXT")
+
+    // 7. Partitioned (CHIPS) cookies with non-empty top_frame_site_key are skipped.
+    let chips_sql = "CREATE TABLE cookies (host_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, path TEXT NOT NULL, expires_utc INTEGER NOT NULL, is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL, encrypted_value BLOB NOT NULL, top_frame_site_key TEXT NOT NULL)"
+    let chips_db = init_sqlite_db(page_size, 2)
+    write_leaf_page(mut chips_db, 1, page_size, [make_schema_cell(1, "cookies", 2, chips_sql)])
+    let unpart_rec = encode_record([
+        .Text { s: ".example.com" }, .Text { s: "normal" }, .Text { s: "ok" }, .Text { s: "/" },
+        .I64 { v: win_us(2000000000) }, .One, .One, .Blob { b: [] }, .Text { s: "" },
+    ])
+    let part_rec = encode_record([
+        .Text { s: ".example.com" }, .Text { s: "chips" }, .Text { s: "scoped" }, .Text { s: "/" },
+        .I64 { v: win_us(2000000000) }, .One, .One, .Blob { b: [] }, .Text { s: "https://top.example" },
+    ])
+    write_leaf_page(mut chips_db, 2, page_size, [
+        make_leaf_cell(1, unpart_rec),
+        make_leaf_cell(2, part_rec),
+    ])
+    let chips_records = app.browser_cookies_chromium.read_chromium_cookies_bytes(chips_db.view_of())?
+    assert chips_records.len() == 1
+    assert chips_records[0].name == "normal"
+}
+
+priv fn build_many_rows_db(valid_count: u64) -> Vec<u8> {
+    let page_size: u64 = 4096
+    let leaf_pages: u64 = 45
+    let total_pages: u32 = (2 + leaf_pages).to_u32()
+    let db = init_sqlite_db(page_size, total_pages)
+    write_leaf_page(mut db, 1, page_size, [make_schema_cell(1, "cookies", 2, standard_cookies_sql())])
+
+    let interior_cells: Vec<Vec<u8>> = []
+    let rowid: u64 = 1
+    let p: u64 = 0
+    while p < leaf_pages {
+        let leaf_page_no = 3 + p
+        let cells: Vec<Vec<u8>> = []
+        let k: u64 = 0
+        while k < 95 {
+            if rowid <= valid_count {
+                cells.push(make_chromium_cookie_cell(rowid, "example.com", "b", "ok", "/", 0, false, false, []))
+            } else {
+                // Space in value -> non-strict row, must be skipped before MAX_COOKIE_RECORDS.
+                cells.push(make_chromium_cookie_cell(rowid, "example.com", "b", "x y", "/", 0, false, false, []))
+            }
+            rowid += 1
+            k += 1
+        }
+        write_leaf_page(mut db, leaf_page_no, page_size, cells)
+        if p + 1 < leaf_pages {
+            interior_cells.push(make_interior_cell(leaf_page_no.to_u32(), rowid - 1))
+        }
+        p += 1
+    }
+    write_interior_page(mut db, 2, page_size, interior_cells, total_pages)
+    std.bytes.Bytes.into_vec(db)
+}
+
+test "non-strict rows are skipped before enforcing MAX_COOKIE_RECORDS" {
+    let limit = app.browser_cookies.MAX_COOKIE_RECORDS
+    let exact_db = build_many_rows_db(limit)
+    let records = app.browser_cookies_chromium.read_chromium_cookies_bytes(exact_db)?
+    assert records.len() == limit
+
+    let over_db = build_many_rows_db(limit + 1)
+    let over_err = expect_read_err(over_db)
+    assert over_err.kind == .TooManyCookies
+}
+
+test "chromium_base_dirs maps all five Linux browsers with XDG, HOME, Snap, and Flatpak" {
+    provide { std.sys.Env.Test } {
+        let flavor = std.path.host_flavor()
+        let xdg = if flavor == .Windows { "C:\\custom-xdg" } else { "/tmp/custom-xdg" }
+        let home = if flavor == .Windows { "C:\\Users\\alice" } else { "/home/alice" }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+        std.sys.Env.Test.set("HOME", home)
+        let env = std.sys.Env.snapshot()
+        let chrome_dirs = app.browser_cookies_chromium.chromium_base_dirs(.Chrome, env)
+        assert chrome_dirs[0] == std.path.join_in(flavor, xdg, "google-chrome")
+        assert chrome_dirs[1] == std.path.join_in(flavor, home, ".var/app/com.google.Chrome/config/google-chrome")
+        let chromium_dirs = app.browser_cookies_chromium.chromium_base_dirs(.Chromium, env)
+        assert chromium_dirs[0] == std.path.join_in(flavor, xdg, "chromium")
+        assert chromium_dirs[1] == std.path.join_in(flavor, home, "snap/chromium/common/chromium")
+        assert chromium_dirs[2] == std.path.join_in(flavor, home, ".var/app/org.chromium.Chromium/config/chromium")
+        let brave_dirs = app.browser_cookies_chromium.chromium_base_dirs(.Brave, env)
+        assert brave_dirs[0] == std.path.join_in(flavor, xdg, "BraveSoftware/Brave-Browser")
+        assert brave_dirs[1] == std.path.join_in(flavor, home, ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser")
+        let edge_dirs = app.browser_cookies_chromium.chromium_base_dirs(.Edge, env)
+        assert edge_dirs[0] == std.path.join_in(flavor, xdg, "microsoft-edge")
+        assert edge_dirs[1] == std.path.join_in(flavor, home, ".var/app/com.microsoft.Edge/config/microsoft-edge")
+        let vivaldi_dirs = app.browser_cookies_chromium.chromium_base_dirs(.Vivaldi, env)
+        assert vivaldi_dirs[0] == std.path.join_in(flavor, xdg, "vivaldi")
+        assert vivaldi_dirs[1] == std.path.join_in(flavor, home, ".var/app/com.vivaldi.Vivaldi/config/vivaldi")
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        let env_no_xdg = std.sys.Env.snapshot()
+        let fallback_dirs = app.browser_cookies_chromium.chromium_base_dirs(.Chromium, env_no_xdg)
+        assert fallback_dirs[0] == std.path.join_in(flavor, std.path.join_in(flavor, home, ".config"), "chromium")
+    }
+}
+
+priv fn build_loopback_chromium_db(host: str, cookie_name: str, cookie_val: str) -> Vec<u8> fails { app.browser_cookies.BrowserCookieError, app.fragments.FragmentError } {
+    let page_size: u64 = 4096
+    let db = init_sqlite_db(page_size, 2)
+    write_leaf_page(mut db, 1, page_size, [make_schema_cell(1, "cookies", 2, standard_cookies_sql())])
+    let enc = make_v10_blob(std.bytes.of_str(cookie_val))?
+    let c1 = make_chromium_cookie_cell(1, host, cookie_name, "", "/", win_us(2000000000), false, true, enc)
+    write_leaf_page(mut db, 2, page_size, [c1])
+    std.bytes.Bytes.into_vec(db)
+}
+
+test "profile discovery, OS/keyring/container rejection, fallback isolation, and temp jar cleanup" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let ws = std.r#test.TempDir.with_prefix("yt-blood-chromium-e2e")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let flavor = std.path.host_flavor()
+        let xdg_dir = std.path.join_in(flavor, ws.path(), "xdg")
+        let home_dir = std.path.join_in(flavor, ws.path(), "home")
+        let tmp_dir = std.path.join_in(flavor, ws.path(), "tmp")
+        std.sys.Fs.make_dir_all(xdg_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(tmp_dir)?
+
+        // Seed Chromium Default (legacy Cookies) and Profile 1 (Network/Cookies).
+        let cr_base = std.path.join_in(flavor, xdg_dir, "chromium")
+        let def_dir = std.path.join_in(flavor, cr_base, "Default")
+        let p1_net = std.path.join_in(flavor, std.path.join_in(flavor, cr_base, "Profile 1"), "Network")
+        std.sys.Fs.make_dir_all(def_dir)?
+        std.sys.Fs.make_dir_all(p1_net)?
+        let def_db = build_loopback_chromium_db("127.0.0.1", "cr_default", "def_v10_val")?
+        let p1_db = build_loopback_chromium_db("127.0.0.1", "cr_prof1", "p1_v10_val")?
+        std.sys.Fs.write(std.path.join_in(flavor, def_dir, "Cookies"), def_db)?
+        std.sys.Fs.write(std.path.join_in(flavor, p1_net, "Cookies"), p1_db)?
+
+        // Seed Chrome Default with Network/Cookies for +basic smoke check.
+        let chrome_net = std.path.join_in(flavor, std.path.join_in(flavor, xdg_dir, "google-chrome"), "Default")
+        let chrome_net_sub = std.path.join_in(flavor, chrome_net, "Network")
+        std.sys.Fs.make_dir_all(chrome_net_sub)?
+        std.sys.Fs.write(std.path.join_in(flavor, chrome_net_sub, "Cookies"), def_db)?
+
+        // Seed Brave Default with v11 cookie DB.
+        let brave_def = std.path.join_in(flavor, std.path.join_in(flavor, xdg_dir, "BraveSoftware/Brave-Browser"), "Default")
+        std.sys.Fs.make_dir_all(brave_def)?
+        let v11_db = init_sqlite_db(4096, 2)
+        write_leaf_page(mut v11_db, 1, 4096, [make_schema_cell(1, "cookies", 2, standard_cookies_sql())])
+        write_leaf_page(mut v11_db, 2, 4096, [
+            make_chromium_cookie_cell(1, "127.0.0.1", "SECRET_V11", "", "/", 0, true, true, std.bytes.of_str("v11CIPHER")),
+        ])
+        std.sys.Fs.write(std.path.join_in(flavor, brave_def, "Cookies"), std.bytes.Bytes.into_vec(v11_db))?
+
+        // Seed Edge Default with non-empty WAL.
+        let edge_def = std.path.join_in(flavor, std.path.join_in(flavor, xdg_dir, "microsoft-edge"), "Default")
+        std.sys.Fs.make_dir_all(edge_def)?
+        std.sys.Fs.write(std.path.join_in(flavor, edge_def, "Cookies"), def_db)?
+        std.sys.Fs.write(std.path.join_in(flavor, edge_def, "Cookies-wal"), std.bytes.of_str("wal"))?
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg_dir)
+        std.sys.Env.Test.set("HOME", home_dir)
+        std.sys.Env.Test.set("TMPDIR", tmp_dir)
+        let env = std.sys.Env.snapshot()
+
+        // 1. Discover profiles deterministically (Default first, then Profile 1).
+        let discovered = app.browser_cookies_chromium.discover_chromium_profiles(cr_base)?
+        assert discovered.len() == 2
+        assert discovered[0].name == "Default"
+        assert discovered[0].is_default
+        assert discovered[1].name == "Profile 1"
+        assert !discovered[1].is_default
+
+        // 2. Non-Linux OS, non-basic keyring, and container specs rejected (exit 2 / .Usage).
+        let cr_src = app.browser_cookies.parse_browser_cookie_source("chromium")?
+        assert expect_import_err(cr_src, env, .MacOs).kind == .InvalidBrowser
+        assert expect_import_err(cr_src, env, .Windows).kind == .InvalidBrowser
+        let kr_src = app.browser_cookies.parse_browser_cookie_source("chrome+kwallet:Default")?
+        let kr_err = expect_import_err(kr_src, env, .Linux)
+        assert kr_err.kind == .InvalidKeyring
+        assert !kr_err.message.contains("kwallet")
+        let ct_src = app.browser_cookies.parse_browser_cookie_source("chromium::Work")?
+        assert expect_import_err(ct_src, env, .Linux).kind == .InvalidContainer
+
+        // 3. Direct absolute path works.
+        let abs_src = app.browser_cookies.parse_browser_cookie_source("chromium:${std.path.join_in(flavor, cr_base, "Profile 1")}")?
+        let abs_imp = app.browser_cookies_chromium.import_chromium_cookies_for_os(abs_src, env, .Linux)?
+        assert abs_imp.cookies.cookies.len() == 1
+        assert abs_imp.cookies.cookies[0].name == "cr_prof1"
+
+        // 3b. Ambiguous matching profile across two installations (e.g. XDG and Snap) fails closed
+        // and names both conflicting directories.
+        let snap_def = std.path.join_in(flavor, home_dir, "snap/chromium/common/chromium/Default")
+        std.sys.Fs.make_dir_all(snap_def)?
+        std.sys.Fs.write(std.path.join_in(flavor, snap_def, "Cookies"), def_db)?
+        let amb_err = expect_import_err(cr_src, env, .Linux)
+        assert amb_err.kind == .InvalidProfile
+        assert amb_err.message.contains("multiple")
+        assert amb_err.message.contains(std.sys.Fs.resolve(def_dir)?)
+        assert amb_err.message.contains(std.sys.Fs.resolve(snap_def)?)
+        // Non-ambiguous profile present only in XDG still succeeds.
+        let p1_src = app.browser_cookies.parse_browser_cookie_source("chromium:Profile 1")?
+        let p1_imp = app.browser_cookies_chromium.import_chromium_cookies_for_os(p1_src, env, .Linux)?
+        assert p1_imp.cookies.cookies.len() == 1
+        assert p1_imp.cookies.cookies[0].name == "cr_prof1"
+        std.sys.Fs.remove(std.path.join_in(flavor, snap_def, "Cookies"))?
+
+        // 3c. An unreadable extra installation directory does not break a unique readable match.
+        if flavor != .Windows {
+            let flatpak_cr = std.path.join_in(flavor, home_dir, ".var/app/org.chromium.Chromium/config/chromium")
+            std.sys.Fs.make_dir_all(flatpak_cr)?
+            let fp_fd = std.sys.Fs.open(flatpak_cr, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fp_fd)
+            std.sys.set_file_mode(fp_fd, 0o000)?
+            let iso_res: std.Result<app.browser_cookies.BrowserCookieImport, app.browser_cookies.BrowserCookieError> = try {
+                .Ok { value: app.browser_cookies_chromium.import_chromium_cookies_for_os(cr_src, env, .Linux)? }
+            } catch {
+                e => .Err { error: e },
+            }
+            std.sys.set_file_mode(fp_fd, 0o755)?
+            let isolated_imp = match iso_res {
+                .Ok { value: imp } => imp,
+                .Err { error: e } => fail e,
+            }
+            assert isolated_imp.cookies.cookies.len() == 1
+            assert isolated_imp.cookies.cookies[0].name == "cr_default"
+        }
+
+        // 4-9. Linux-only CLI execution paths (gated so macOS/Windows dev hosts pass).
+        if std.os.target() == .Linux {
+            // 4. End-to-end CLI download path gets 0600 private jar and cleans up temp dir.
+            let saw_content = ""
+            let saw_path = ""
+            let saw_mode: u32 = 0
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let _ = app.run_with_live(
+                ["--cookies-from-browser", "chromium", "http://127.0.0.1:9999/page"],
+                |req| {
+                    if req.cookies_file is .Some(path) {
+                        saw_path = path.clone()
+                        saw_content = try {
+                            std.sys.Fs.read_text(path)?
+                        } catch {
+                            std.sys.IoError { .. } => "<io-error>",
+                            std.Malformed { .. } => "<utf8-error>",
+                        }
+                        saw_mode = try {
+                            (std.sys.Fs.stat(path)?.mode & 0o777).to_u32()
+                        } catch {
+                            std.sys.IoError { .. } => 0u32,
+                        }
+                    }
+                    app.http.ExchangeResult.Network { message: "stop" }
+                },
+                app.live.offline_download_file,
+            )
+            assert saw_content.contains("cr_default\tdef_v10_val")
+            assert !saw_content.contains("cr_prof1")
+            assert !saw_path.is_empty()
+            assert !std.sys.Fs.exists(saw_path)?
+            assert std.sys.Fs.list(tmp_dir)?.is_empty()
+            assert saw_mode == 0o600
+
+            // 5. Explicit profile selector reads Profile 1's Network/Cookies.
+            let p1_content = ""
+            let _ = app.run_with_live(
+                ["--cookies-from-browser", "chromium:Profile 1", "http://127.0.0.1:9999/page"],
+                |req| {
+                    if req.cookies_file is .Some(path) {
+                        p1_content = try {
+                            std.sys.Fs.read_text(path)?
+                        } catch {
+                            std.sys.IoError { .. } => "<io-error>",
+                            std.Malformed { .. } => "<utf8-error>",
+                        }
+                    }
+                    app.http.ExchangeResult.Network { message: "stop" }
+                },
+                app.live.offline_download_file,
+            )
+            assert p1_content.contains("cr_prof1\tp1_v10_val")
+            assert std.sys.Fs.list(tmp_dir)?.is_empty()
+
+            // 6. chrome+basic works for v10 cookies.
+            let basic_content = ""
+            let _ = app.run_with_live(
+                ["--cookies-from-browser", "chrome+basic:Default", "http://127.0.0.1:9999/page"],
+                |req| {
+                    if req.cookies_file is .Some(path) {
+                        basic_content = try {
+                            std.sys.Fs.read_text(path)?
+                        } catch {
+                            std.sys.IoError { .. } => "<io-error>",
+                            std.Malformed { .. } => "<utf8-error>",
+                        }
+                    }
+                    app.http.ExchangeResult.Network { message: "stop" }
+                },
+                app.live.offline_download_file,
+            )
+            assert basic_content.contains("cr_default\tdef_v10_val")
+            assert std.sys.Fs.list(tmp_dir)?.is_empty()
+
+            // 7. Third-party fallback hosts NEVER receive browser cookies.
+            let primary_had_cookie = false
+            let fallback_had_cookie = false
+            let _ = app.run_with_live(
+                ["--cookies-from-browser", "chromium", "--fallback", "youtube-rss", "transcript", "dQw4w9WgXcQ"],
+                |req| {
+                    if req.url.contains("youtube.com/youtubei") {
+                        if req.cookies_file.is_some() {
+                            primary_had_cookie = true
+                        }
+                        return app.http.ExchangeResult.Response {
+                            status: 200,
+                            headers: [],
+                            body: r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in"}}"#,
+                        }
+                    }
+                    if req.cookies_file.is_some() {
+                        fallback_had_cookie = true
+                    }
+                    app.http.ExchangeResult.Network { message: "fallback stop" }
+                },
+                app.live.offline_download_file,
+            )
+            assert primary_had_cookie
+            assert !fallback_had_cookie
+            assert std.sys.Fs.list(tmp_dir)?.is_empty()
+
+            // 8. v11 store returns runtime exit 1 and does not echo secrets.
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let v11_rc = app.run(["--cookies-from-browser", "brave", "https://example.com/v"])
+            assert v11_rc == app.EXIT_RUNTIME
+            let v11_msg = std.sys.Stdio.Capture.stderr_text()?
+            assert v11_msg.contains("v11")
+            assert !v11_msg.contains("SECRET_V11")
+            assert !v11_msg.contains("v11CIPHER")
+
+            // 9. Non-empty WAL returns runtime exit 1.
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let wal_rc = app.run(["--cookies-from-browser", "edge", "https://example.com/v"])
+            assert wal_rc == app.EXIT_RUNTIME
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("WAL")
+
+            // 9b. Symlinked Cookies-wal (even to an empty file outside profile) is refused.
+            let wal_sym_def = std.path.join_in(flavor, std.path.join_in(flavor, xdg_dir, "vivaldi"), "Default")
+            std.sys.Fs.make_dir_all(wal_sym_def)?
+            std.sys.Fs.write(std.path.join_in(flavor, wal_sym_def, "Cookies"), def_db)?
+            let empty_outside = std.path.join_in(flavor, home_dir, "empty-wal")
+            std.sys.Fs.write(empty_outside, [])?
+            let wal_link = std.path.join_in(flavor, wal_sym_def, "Cookies-wal")
+            if std.test.try_make_file_link(wal_link, empty_outside)? {
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let sym_rc = app.run(["--cookies-from-browser", "vivaldi", "https://example.com/v"])
+                assert sym_rc == app.EXIT_RUNTIME
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("not a regular file")
+            }
+
+            // 9c. CLI container rejection exits 2 (usage error).
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let container_rc = app.run(["--cookies-from-browser", "chromium::Work", "https://example.com/v"])
+            assert container_rc == app.EXIT_USAGE
+        }
+
+        // 10. Direct network_context_from_options refuses unresolved chromium spec.
+        let opts = app.options.parse(["--cookies-from-browser", "chromium", "https://example.com/v"])?
+        let direct_ctx_failed = try {
+            let _ = app.live.network_context_from_options(opts)?
+            false
+        } catch {
+            e => e.category == .Usage,
+        }
+        assert direct_ctx_failed
+    }
+}
