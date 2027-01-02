@@ -9,8 +9,6 @@ and AI agents.
 - Use Blood for the CLI, library, scripts, and tests. Never add a Python or Node runtime.
 - Match upstream behavior from real `yt-dlp` and transcript use, not guesses. Document capabilities and limitations accurately in `README.md`.
 - Never push red or unverified work. `blood check`, `blood lint`, `blood test`, and `blood build` must pass before pushing.
-- Keep one focused task per pull request off up-to-date `main`. Never push directly to `main`.
-- Use `.github/PULL_REQUEST_TEMPLATE.md` for PRs: state the problem, the fix, and a `Verification:` line with the exact commands run.
 - Keep secrets, cookies, tokens, and signed URLs out of the repository and out of logs.
 
 ## UX
