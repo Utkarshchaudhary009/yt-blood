@@ -1,0 +1,1089 @@
+namespace app.browser_cookies_chromium
+
+pub const MAX_COOKIE_DB_BYTES: u64 = app.sqlite.MAX_DB_BYTES
+/// Upper bound for cookie expiry in seconds since Unix epoch (9999-12-31T23:59:59Z).
+pub const MAX_EXPIRY_SECS: u64 = 253402300799
+/// Difference in seconds between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+pub const CHROMIUM_EPOCH_OFFSET_SECS: u64 = 11644473600
+/// Upper bound for a single encrypted cookie value blob (ciphertext + prefix + v24 hash + padding).
+priv const MAX_ENCRYPTED_COOKIE_BYTES: u64 = app.browser_cookies.MAX_COOKIE_FIELD_BYTES + 64
+priv const MAX_BASE_DIRS: u64 = 8
+priv const PBKDF2_ITERATIONS: u32 = 1
+priv const AES128_KEY_LEN: u64 = 16
+priv const V24_HOST_HASH_LEN: u64 = 32
+
+priv fn ascii_lower(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn has_windows_drive_prefix(path: str) -> bool {
+    path.len() >= 2 && is_ascii_alpha(path.byte(0)) && path.byte(1) == ':'
+}
+
+priv fn contains_path_sep(path: str) -> bool {
+    path.contains("/") || path.contains("\\")
+}
+
+priv fn is_explicit_abs_path(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    if path.starts_with("/") || path.starts_with("\\") || has_windows_drive_prefix(path) {
+        return true
+    }
+    std.path.OsPath.from_str(path).is_absolute()
+}
+
+priv fn is_safe_profile_dirname(name: str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !contains_path_sep(name)
+        && !has_control(name)
+        && name.len() <= app.browser_cookies.MAX_PROFILE_FIELD_BYTES
+}
+
+priv fn split_path_segments(raw_path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw_path.len() {
+        let is_sep = i == raw_path.len() || raw_path.byte(i) == '/' || raw_path.byte(i) == '\\'
+        if is_sep {
+            if i > start {
+                out.push(raw_path[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn path_basename(raw_path: str) -> str {
+    let segments = split_path_segments(raw_path)
+    if segments.is_empty() {
+        return "profile"
+    }
+    segments[segments.len() - 1].clone()
+}
+
+priv fn push_unique_dir(mut out: Vec<str>, candidate: str) {
+    if out.len() >= MAX_BASE_DIRS {
+        return
+    }
+    let trimmed = candidate.trim().clone()
+    if trimmed.is_empty() || has_control(trimmed) {
+        return
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i] == trimmed {
+            return
+        }
+        i += 1
+    }
+    out.push(trimmed)
+}
+
+priv fn cr_error(kind: app.browser_cookies.BrowserCookieErrorKind, message: str) -> app.browser_cookies.BrowserCookieError {
+    app.browser_cookies.BrowserCookieError { kind, message: app.errors.redact(message) }
+}
+
+/// Returns true for Chromium-family browsers supported by this reader on Linux.
+pub fn is_chromium_browser(browser: app.browser_cookies.BrowserKind) -> bool {
+    match browser {
+        .Chrome => true,
+        .Chromium => true,
+        .Brave => true,
+        .Edge => true,
+        .Vivaldi => true,
+        _ => false,
+    }
+}
+
+priv fn chromium_browser_label(browser: app.browser_cookies.BrowserKind) -> str {
+    match browser {
+        .Chrome => "chrome",
+        .Chromium => "chromium",
+        .Brave => "brave",
+        .Edge => "edge",
+        .Vivaldi => "vivaldi",
+        _ => "chromium",
+    }
+}
+
+priv fn linux_config_rel_dir(browser: app.browser_cookies.BrowserKind) -> Option<str> {
+    match browser {
+        .Chrome => .Some("google-chrome"),
+        .Chromium => .Some("chromium"),
+        .Brave => .Some("BraveSoftware/Brave-Browser"),
+        .Edge => .Some("microsoft-edge"),
+        .Vivaldi => .Some("vivaldi"),
+        _ => .None,
+    }
+}
+
+/// Discovers candidate Linux Chromium-family user data directories from environment.
+/// Checks `$XDG_CONFIG_HOME` (or `$HOME/.config`) plus standard Snap/Flatpak paths.
+pub fn chromium_base_dirs(browser: app.browser_cookies.BrowserKind, env: std.sys.EnvMap) -> Vec<str> {
+    let out: Vec<str> = []
+    let rel = match linux_config_rel_dir(browser) {
+        .Some(r) => r,
+        .None => return out,
+    }
+    let flavor = std.path.host_flavor()
+    if env.get("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.trim().is_empty() {
+        push_unique_dir(mut out, std.path.join_in(flavor, xdg, rel))
+    } else if env.get("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            let cfg = std.path.join_in(flavor, home, ".config")
+            push_unique_dir(mut out, std.path.join_in(flavor, cfg, rel))
+        }
+    }
+    if env.get("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            match browser {
+                .Chromium => {
+                    push_unique_dir(mut out, std.path.join_in(flavor, home, "snap/chromium/common/chromium"))
+                    push_unique_dir(mut out, std.path.join_in(flavor, home, ".var/app/org.chromium.Chromium/config/chromium"))
+                },
+                .Chrome => {
+                    push_unique_dir(mut out, std.path.join_in(flavor, home, ".var/app/com.google.Chrome/config/google-chrome"))
+                },
+                .Brave => {
+                    push_unique_dir(mut out, std.path.join_in(flavor, home, ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"))
+                },
+                .Edge => {
+                    push_unique_dir(mut out, std.path.join_in(flavor, home, ".var/app/com.microsoft.Edge/config/microsoft-edge"))
+                },
+                .Vivaldi => {
+                    push_unique_dir(mut out, std.path.join_in(flavor, home, ".var/app/com.vivaldi.Vivaldi/config/vivaldi"))
+                },
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+/// Derives Chromium Linux `v10` AES-128 key using PBKDF2-HMAC-SHA1("peanuts", "saltysalt", 1, 16).
+pub fn derive_v10_key() -> Vec<u8> fails { app.browser_cookies.BrowserCookieError } {
+    let key = try {
+        std.crypto.pbkdf2_hmac_sha1(
+            std.bytes.of_str("peanuts"),
+            std.bytes.of_str("saltysalt"),
+            PBKDF2_ITERATIONS,
+            AES128_KEY_LEN,
+        )?
+    } catch {
+        _ => fail cr_error(.ReaderFailed, "failed to derive chromium v10 decryption key"),
+    }
+    if key.len() != AES128_KEY_LEN {
+        fail cr_error(.ReaderFailed, "derived chromium v10 decryption key has unexpected length")
+    }
+    key
+}
+
+priv fn starts_with_prefix(bytes: [u8], p0: u8, p1: u8, p2: u8) -> bool {
+    bytes.len() >= 3 && bytes[0] == p0 && bytes[1] == p1 && bytes[2] == p2
+}
+
+priv fn is_v10_blob(bytes: [u8]) -> bool {
+    starts_with_prefix(bytes, 'v', '1', '0')
+}
+
+priv fn is_v11_blob(bytes: [u8]) -> bool {
+    starts_with_prefix(bytes, 'v', '1', '1')
+}
+
+/// Decrypts a Chromium Linux `v10` encrypted cookie blob using the supplied 16-byte key.
+/// Uses AES-128-CBC with IV = 16 ASCII space bytes (0x20) and PKCS#7 unpadding via `app.fragments`.
+pub fn decrypt_v10_with_key(encrypted: [u8], key: [u8]) -> Vec<u8> fails { app.browser_cookies.BrowserCookieError } {
+    if !is_v10_blob(encrypted) {
+        fail cr_error(.ReaderFailed, "chromium cookie blob does not start with v10 prefix")
+    }
+    if encrypted.len() > MAX_ENCRYPTED_COOKIE_BYTES {
+        fail cr_error(.ReaderFailed, "chromium encrypted cookie value exceeds size limit")
+    }
+    if encrypted.len() <= 3 {
+        fail cr_error(.ReaderFailed, "chromium v10 cookie ciphertext is empty")
+    }
+    let iv: [u8; 16] = [
+        0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+        0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    ]
+    try {
+        app.fragments.aes128_cbc_decrypt(key, iv, encrypted[3..])?
+    } catch {
+        _ => fail cr_error(.ReaderFailed, "failed to decrypt chromium v10 cookie value"),
+    }
+}
+
+/// Verifies and strips Chromium's v24+ 32-byte `SHA-256(host_key)` plaintext prefix.
+/// Returns `.None` if the prefix is missing or does not match `host_key`.
+pub fn strip_v24_host_hash(plain: [u8], host_key: str) -> Option<Vec<u8>> {
+    if plain.len() < V24_HOST_HASH_LEN {
+        return .None
+    }
+    let expected = std.crypto.sha256(std.bytes.of_str(host_key))
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < V24_HOST_HASH_LEN {
+        diff = diff | (plain[i] ^ expected[i])
+        i += 1
+    }
+    if diff != 0 {
+        return .None
+    }
+    .Some(plain[V24_HOST_HASH_LEN..].to_vec())
+}
+
+/// Converts Chromium `expires_utc` (Windows FILETIME microseconds since 1601-01-01 UTC)
+/// into Unix epoch seconds. Null, negative, zero, NaN, and pre-1970 values map to `0`.
+/// Huge values are safely clamped to `MAX_EXPIRY_SECS`.
+pub fn chromium_expires_utc_to_unix(val: app.sqlite.Value) -> u64 {
+    match val {
+        .Null => 0,
+        .Int { value } => {
+            if value <= 0 {
+                return 0
+            }
+            let secs = value.to_u64() / 1000000
+            if secs <= CHROMIUM_EPOCH_OFFSET_SECS {
+                return 0
+            }
+            let unix = secs - CHROMIUM_EPOCH_OFFSET_SECS
+            if unix > MAX_EXPIRY_SECS { MAX_EXPIRY_SECS } else { unix }
+        },
+        .Float { value } => {
+            if !(value > 0.0) {
+                return 0
+            }
+            let secs = value / 1000000.0
+            let offset_f = CHROMIUM_EPOCH_OFFSET_SECS.to_f64()
+            if secs <= offset_f {
+                return 0
+            }
+            let max_win_f = (MAX_EXPIRY_SECS + CHROMIUM_EPOCH_OFFSET_SECS).to_f64()
+            if secs >= max_win_f {
+                return MAX_EXPIRY_SECS
+            }
+            (secs - offset_f).to_u64()
+        },
+        _ => 0,
+    }
+}
+
+priv fn is_strict_cookie_text(s: str, allow_empty: bool, forbid_semicolon: bool) -> bool {
+    if !allow_empty && s.is_empty() {
+        return false
+    }
+    if s.len() > app.browser_cookies.MAX_COOKIE_FIELD_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 0x20 || b == 0x7f || (forbid_semicolon && b == ';') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn find_column_index(columns: [str], target_lower: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < columns.len() {
+        if ascii_lower(columns[i]) == target_lower {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn cell_as_text(row: app.sqlite.Row, idx: u64) -> Option<str> {
+    if idx >= row.values.len() {
+        return .None
+    }
+    match row.values[idx] {
+        .Text { value } => .Some(value.clone()),
+        .Null => .Some(""),
+        _ => .None,
+    }
+}
+
+priv fn cell_as_blob(row: app.sqlite.Row, idx_opt: Option<u64>) -> Option<Vec<u8>> {
+    match idx_opt {
+        .Some(idx) => {
+            if idx >= row.values.len() {
+                return .None
+            }
+            match row.values[idx] {
+                .Blob { value } => .Some(value.clone()),
+                .Null => .Some([]),
+                _ => .None,
+            }
+        },
+        .None => .Some([]),
+    }
+}
+
+priv fn cell_as_bool(row: app.sqlite.Row, idx_opt: Option<u64>) -> bool {
+    match idx_opt {
+        .Some(idx) => {
+            if idx >= row.values.len() {
+                return false
+            }
+            match row.values[idx] {
+                .Int { value } => value != 0,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn read_meta_version(db: app.sqlite.Database, tables: [app.sqlite.SchemaEntry]) -> u64 {
+    let meta_entry: Option<app.sqlite.SchemaEntry> = .None
+    let ti: u64 = 0
+    while ti < tables.len() {
+        if ascii_lower(tables[ti].name) == "meta" {
+            meta_entry = .Some(tables[ti].clone())
+            break
+        }
+        ti += 1
+    }
+    let entry = match meta_entry {
+        .Some(e) => e,
+        .None => return 0,
+    }
+    if entry.rootpage == 0 {
+        return 0
+    }
+    let columns: Vec<str> = try {
+        app.sqlite.table_columns_from_sql(entry.sql)?
+    } catch {
+        app.sqlite.SqliteError { .. } => return 0,
+    }
+    let key_idx = match find_column_index(columns, "key") {
+        .Some(i) => i,
+        .None => return 0,
+    }
+    let val_idx = match find_column_index(columns, "value") {
+        .Some(i) => i,
+        .None => return 0,
+    }
+    let rows: Vec<app.sqlite.Row> = try {
+        app.sqlite.scan_table_by_rootpage(db, entry.rootpage, 256)?
+    } catch {
+        app.sqlite.SqliteError { .. } => return 0,
+    }
+    let ri: u64 = 0
+    while ri < rows.len() {
+        let row = rows[ri]
+        if cell_as_text(row, key_idx) is .Some(k) {
+            if k == "version" && val_idx < row.values.len() {
+                match row.values[val_idx] {
+                    .Int { value } => return if value > 0 { value.to_u64() } else { 0 },
+                    .Text { value } => {
+                        return try {
+                            std.num.parse_u64(value.trim())?
+                        } catch {
+                            std.Malformed { .. } => 0,
+                            std.Overflow { .. } => 0,
+                        }
+                    },
+                    _ => return 0,
+                }
+            }
+        }
+        ri += 1
+    }
+    0
+}
+
+/// Parses Chromium `cookies` records from raw SQLite v3 bytes without modifying data.
+/// Supports unencrypted values and Linux `v10` AES-128-CBC values (including v24+
+/// `SHA-256(host_key)` prefix stripping when `meta.version >= 24`). Fails closed on
+/// `v11` keyring-encrypted cookies. Skips non-strict individual rows before enforcing
+/// `MAX_COOKIE_RECORDS`. Never echoes cookie values, names, hosts, keys, or raw SQL.
+pub fn read_chromium_cookies_bytes(
+    db_bytes: [u8],
+) -> Vec<app.browser_cookies.BrowserCookieRecord> fails { app.browser_cookies.BrowserCookieError } {
+    let db = try {
+        app.sqlite.parse_database(db_bytes)?
+    } catch {
+        e => fail cr_error(.ReaderFailed, "chromium Cookies database could not be parsed (${std.text.show(e.kind)})"),
+    }
+    let tables = try {
+        app.sqlite.list_tables(db)?
+    } catch {
+        e => fail cr_error(.ReaderFailed, "chromium Cookies schema could not be read (${std.text.show(e.kind)})"),
+    }
+    let target_entry: Option<app.sqlite.SchemaEntry> = .None
+    let ti: u64 = 0
+    while ti < tables.len() {
+        if ascii_lower(tables[ti].name) == "cookies" {
+            target_entry = .Some(tables[ti].clone())
+            break
+        }
+        ti += 1
+    }
+    let entry = match target_entry {
+        .Some(found) => found,
+        .None => fail cr_error(.ReaderFailed, "chromium Cookies database is missing the cookies table"),
+    }
+    if entry.rootpage == 0 {
+        fail cr_error(.ReaderFailed, "chromium cookies table is not backed by a B-tree page")
+    }
+    let columns = try {
+        app.sqlite.table_columns_from_sql(entry.sql)?
+    } catch {
+        e => fail cr_error(.ReaderFailed, "chromium cookies schema could not be parsed (${std.text.show(e.kind)})"),
+    }
+    let host_idx = match find_column_index(columns, "host_key") {
+        .Some(idx) => idx,
+        .None => fail cr_error(.ReaderFailed, "chromium cookies schema is missing required column 'host_key'"),
+    }
+    let name_idx = match find_column_index(columns, "name") {
+        .Some(idx) => idx,
+        .None => fail cr_error(.ReaderFailed, "chromium cookies schema is missing required column 'name'"),
+    }
+    let value_idx = match find_column_index(columns, "value") {
+        .Some(idx) => idx,
+        .None => fail cr_error(.ReaderFailed, "chromium cookies schema is missing required column 'value'"),
+    }
+    let path_idx = match find_column_index(columns, "path") {
+        .Some(idx) => idx,
+        .None => fail cr_error(.ReaderFailed, "chromium cookies schema is missing required column 'path'"),
+    }
+    let expires_idx = match find_column_index(columns, "expires_utc") {
+        .Some(idx) => idx,
+        .None => fail cr_error(.ReaderFailed, "chromium cookies schema is missing required column 'expires_utc'"),
+    }
+    let enc_idx = find_column_index(columns, "encrypted_value")
+    let secure_idx = find_column_index(columns, "is_secure")
+    let http_only_idx = find_column_index(columns, "is_httponly")
+
+    let meta_version = read_meta_version(db, tables)
+    let expect_host_hash = meta_version >= 24
+
+    let rows = try {
+        app.sqlite.scan_table_by_rootpage(db, entry.rootpage, app.sqlite.MAX_ROWS)?
+    } catch {
+        e => fail cr_error(.ReaderFailed, "chromium cookies rows could not be read (${std.text.show(e.kind)})"),
+    }
+
+    let cached_v10_key: Option<Vec<u8>> = .None
+    let v10_ok: u64 = 0
+    let v10_failed: u64 = 0
+    let unknown_enc_failed: u64 = 0
+    let records: Vec<app.browser_cookies.BrowserCookieRecord> = []
+    let ri: u64 = 0
+    while ri < rows.len() {
+        let row = rows[ri]
+        let host = match cell_as_text(row, host_idx) {
+            .Some(s) => s,
+            .None => {
+                ri += 1
+                continue
+            },
+        }
+        let name = match cell_as_text(row, name_idx) {
+            .Some(s) => s,
+            .None => {
+                ri += 1
+                continue
+            },
+        }
+        let plain_value = match cell_as_text(row, value_idx) {
+            .Some(s) => s,
+            .None => {
+                ri += 1
+                continue
+            },
+        }
+        let raw_path = match cell_as_text(row, path_idx) {
+            .Some(s) => s,
+            .None => {
+                ri += 1
+                continue
+            },
+        }
+        let value = plain_value.clone()
+        if value.is_empty() {
+            let enc_blob = match cell_as_blob(row, enc_idx) {
+                .Some(b) => b,
+                .None => {
+                    ri += 1
+                    continue
+                },
+            }
+            if !enc_blob.is_empty() {
+                if is_v11_blob(enc_blob) {
+                    fail cr_error(
+                        .ReaderFailed,
+                        "chromium cookie store uses v11 keyring-encrypted cookies (libsecret/kwallet), which is not yet supported on Linux; only unencrypted and v10 cookies can be read — export Netscape cookies and pass --cookies FILE instead",
+                    )
+                }
+                if is_v10_blob(enc_blob) {
+                    let key_bytes = match cached_v10_key {
+                        .Some(k) => k,
+                        .None => {
+                            let derived = derive_v10_key()?
+                            cached_v10_key = .Some(derived.clone())
+                            derived
+                        },
+                    }
+                    let decrypted_opt: Option<Vec<u8>> = try {
+                        .Some(decrypt_v10_with_key(enc_blob, key_bytes)?)
+                    } catch {
+                        app.browser_cookies.BrowserCookieError { .. } => .None,
+                    }
+                    let decrypted = match decrypted_opt {
+                        .Some(d) => d,
+                        .None => {
+                            v10_failed += 1
+                            ri += 1
+                            continue
+                        },
+                    }
+                    let payload_bytes = if expect_host_hash {
+                        match strip_v24_host_hash(decrypted, host) {
+                            .Some(stripped) => stripped,
+                            .None => {
+                                v10_failed += 1
+                                ri += 1
+                                continue
+                            },
+                        }
+                    } else {
+                        decrypted
+                    }
+                    let decoded_opt: Option<str> = try {
+                        .Some(std.text.from_utf8(payload_bytes)?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    match decoded_opt {
+                        .Some(s) => {
+                            v10_ok += 1
+                            value = s
+                        },
+                        .None => {
+                            v10_failed += 1
+                            ri += 1
+                            continue
+                        },
+                    }
+                } else {
+                    unknown_enc_failed += 1
+                    ri += 1
+                    continue
+                }
+            }
+        }
+
+        let trimmed_host = host.trim().clone()
+        let host_body = if trimmed_host.starts_with(".") { trimmed_host[1..].clone() } else { trimmed_host.clone() }
+        let path = if raw_path.trim().is_empty() { "/" } else { raw_path.trim().clone() }
+        if !is_strict_cookie_text(host_body, false, false)
+            || !is_strict_cookie_text(path, false, false)
+            || !is_strict_cookie_text(name, false, true)
+            || !is_strict_cookie_text(value, true, true) {
+            ri += 1
+            continue
+        }
+        if records.len() >= app.browser_cookies.MAX_COOKIE_RECORDS {
+            fail cr_error(.TooManyCookies, "chromium cookie store exceeds ${app.browser_cookies.MAX_COOKIE_RECORDS} matching cookies")
+        }
+        let expires = if expires_idx < row.values.len() {
+            chromium_expires_utc_to_unix(row.values[expires_idx])
+        } else {
+            0
+        }
+        let include_subdomains = trimmed_host.starts_with(".")
+        records.push(app.browser_cookies.BrowserCookieRecord {
+            host,
+            name,
+            value,
+            path,
+            secure: cell_as_bool(row, secure_idx),
+            expires,
+            http_only: cell_as_bool(row, http_only_idx),
+            include_subdomains,
+        })
+        ri += 1
+    }
+
+    if records.is_empty() && v10_ok == 0 && v10_failed > 0 {
+        fail cr_error(
+            .ReaderFailed,
+            "failed to decrypt chromium v10 cookie values; export Netscape cookies and pass --cookies FILE instead",
+        )
+    }
+    if records.is_empty() && unknown_enc_failed > 0 {
+        fail cr_error(
+            .ReaderFailed,
+            "chromium cookie store uses an unsupported encryption format; export Netscape cookies and pass --cookies FILE instead",
+        )
+    }
+    records
+}
+
+priv fn is_within_base(resolved_base: str, resolved_child: str) -> bool {
+    if resolved_child == resolved_base {
+        return false
+    }
+    let prefix = if resolved_base.ends_with("/") || resolved_base.ends_with("\\") {
+        resolved_base.clone()
+    } else if std.path.host_flavor() == .Windows {
+        "${resolved_base}\\"
+    } else {
+        "${resolved_base}/"
+    }
+    resolved_child.starts_with(prefix)
+}
+
+priv fn resolve_existing_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let st = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if st.kind == .Dir {
+        .Some(resolved)
+    } else {
+        .None
+    }
+}
+
+priv fn locate_cookie_db(resolved_profile: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let network_dir = std.path.join_in(flavor, resolved_profile, "Network")
+    if resolve_existing_dir(network_dir) is .Some(resolved_network) {
+        if is_within_base(resolved_profile, resolved_network) {
+            let net_db = std.path.join_in(flavor, resolved_network, "Cookies")
+            let net_wal = std.path.join_in(flavor, resolved_network, "Cookies-wal")
+            let net_exists = try {
+                let _ = std.sys.Fs.lstat(net_db)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if net_exists {
+                return .Some((net_db, net_wal))
+            }
+        }
+    }
+    let legacy_db = std.path.join_in(flavor, resolved_profile, "Cookies")
+    let legacy_wal = std.path.join_in(flavor, resolved_profile, "Cookies-wal")
+    let legacy_exists = try {
+        let _ = std.sys.Fs.lstat(legacy_db)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if legacy_exists {
+        return .Some((legacy_db, legacy_wal))
+    }
+    .None
+}
+
+priv fn has_chromium_cookies(dir: str) -> bool needs { std.sys.Fs } {
+    if resolve_existing_dir(dir) is .Some(resolved) {
+        return locate_cookie_db(resolved).is_some()
+    }
+    false
+}
+
+priv fn is_standard_profile_name(name: str) -> bool {
+    if !is_safe_profile_dirname(name) {
+        return false
+    }
+    name == "Default" || name == "Guest Profile" || (name.starts_with("Profile ") && name.len() > 8)
+}
+
+priv fn profile_sort_rank(name: str) -> u64 {
+    if name == "Default" {
+        0
+    } else if name.starts_with("Profile ") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Discovers Chromium-family profile directories (`Default`, `Profile *`, `Guest Profile`)
+/// inside `base_dir` that contain a `Network/Cookies` or `Cookies` file.
+pub fn discover_chromium_profiles(
+    base_dir: str,
+) -> Vec<app.browser_cookies.BrowserProfile> needs { std.sys.Fs } fails { app.browser_cookies.BrowserCookieError } {
+    let resolved_base = match resolve_existing_dir(base_dir) {
+        .Some(b) => b,
+        .None => return [],
+    }
+    let entries = try {
+        std.sys.Fs.list(resolved_base)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cr_error(.ReaderFailed, "chromium profile directory could not be listed (${std.text.show(kind)})"),
+    }
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if is_standard_profile_name(name) {
+            let candidate = std.path.join_in(std.path.host_flavor(), resolved_base, name)
+            if resolve_existing_dir(candidate) is .Some(resolved_profile) {
+                if is_within_base(resolved_base, resolved_profile) && locate_cookie_db(resolved_profile).is_some() {
+                    names.push(name)
+                }
+            }
+        }
+        i += 1
+    }
+    names.sort_by(|a, b| {
+        let ra = profile_sort_rank(a)
+        let rb = profile_sort_rank(b)
+        if ra < rb {
+            .Less
+        } else if ra > rb {
+            .Greater
+        } else if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    if names.len() > app.browser_cookies.MAX_PROFILES {
+        fail cr_error(.TooManyProfiles, "chromium profile directory exceeds ${app.browser_cookies.MAX_PROFILES} profiles")
+    }
+    let has_default = false
+    let di: u64 = 0
+    while di < names.len() {
+        if names[di] == "Default" {
+            has_default = true
+            break
+        }
+        di += 1
+    }
+    let profiles: Vec<app.browser_cookies.BrowserProfile> = []
+    let flavor = std.path.host_flavor()
+    let pi: u64 = 0
+    while pi < names.len() {
+        let pname = names[pi]
+        let ppath = std.path.join_in(flavor, resolved_base, pname)
+        if ppath.len() <= app.browser_cookies.MAX_PROFILE_FIELD_BYTES {
+            let is_def = if has_default { pname == "Default" } else { pi == 0 }
+            profiles.push(app.browser_cookies.BrowserProfile {
+                id: pname.clone(),
+                name: pname.clone(),
+                path: ppath,
+                is_default: is_def,
+            })
+        }
+        pi += 1
+    }
+    profiles
+}
+
+priv fn read_profile_cookies_reply(
+    browser: app.browser_cookies.BrowserKind,
+    profile: app.browser_cookies.BrowserProfile,
+    expected_base_dir: Option<str>,
+) -> app.browser_cookies.BrowserReaderReply needs { std.sys.Fs } {
+    let resolved_profile = try {
+        std.sys.Fs.resolve(profile.path)?
+    } catch {
+        std.sys.IoError { .. } => return .MissingProfile { browser, profile: profile.id.clone() },
+    }
+    let profile_stat = try {
+        std.sys.Fs.stat(resolved_profile)?
+    } catch {
+        std.sys.IoError { .. } => return .MissingProfile { browser, profile: profile.id.clone() },
+    }
+    if profile_stat.kind != .Dir {
+        return .MissingProfile { browser, profile: profile.id.clone() }
+    }
+    if expected_base_dir is .Some(base_dir) {
+        let resolved_base = try {
+            std.sys.Fs.resolve(base_dir)?
+        } catch {
+            std.sys.IoError { .. } => return .MissingBrowser { browser },
+        }
+        if !is_within_base(resolved_base, resolved_profile) {
+            return .Failed {
+                message: "chromium profile path escapes the browser user data directory",
+            }
+        }
+    }
+
+    let (db_path, wal_path) = match locate_cookie_db(resolved_profile) {
+        .Some(pair) => pair,
+        .None => return .MissingProfile { browser, profile: profile.id.clone() },
+    }
+
+    let wal_size: u64 = try {
+        let wst = std.sys.Fs.lstat(wal_path)?
+        if wst.kind != .File {
+            return .Failed {
+                message: "chromium Cookies-wal path is not a regular file",
+            }
+        }
+        wst.len
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                0
+            } else {
+                return .Failed {
+                    message: "chromium Cookies-wal could not be inspected (${std.text.show(kind)})",
+                }
+            }
+        },
+    }
+    if wal_size > 0 {
+        return .Failed {
+            message: "chromium Cookies database has a non-empty WAL file (WAL replay is not yet supported); close the browser to checkpoint or use --cookies FILE",
+        }
+    }
+
+    let db_lstat = try {
+        std.sys.Fs.lstat(db_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                return .MissingProfile { browser, profile: profile.id.clone() }
+            }
+            return .LockedStore { browser }
+        },
+    }
+    if db_lstat.kind != .File {
+        return .Failed { message: "chromium Cookies path is not a regular file" }
+    }
+    if db_lstat.len > MAX_COOKIE_DB_BYTES {
+        return .Failed { message: "chromium Cookies database exceeds maximum supported size" }
+    }
+
+    let db_bytes = try {
+        app.sqlite.read_file(db_path, MAX_COOKIE_DB_BYTES)?
+    } catch {
+        e => match e.kind {
+            .IoError => return .LockedStore { browser },
+            .FileTooLarge => return .Failed { message: "chromium Cookies database exceeds maximum supported size" },
+            _ => return .Failed { message: "chromium Cookies database could not be read (${std.text.show(e.kind)})" },
+        },
+    }
+
+    let records = try {
+        read_chromium_cookies_bytes(db_bytes)?
+    } catch {
+        e => return .Failed { message: e.message },
+    }
+    .Records { records }
+}
+
+priv fn make_direct_profile(raw_dir: str) -> Option<app.browser_cookies.BrowserProfile> needs { std.sys.Fs } {
+    if resolve_existing_dir(raw_dir) is .Some(resolved) {
+        let base = path_basename(resolved)
+        let name = if base.is_empty() || base.len() > app.browser_cookies.MAX_PROFILE_FIELD_BYTES {
+            "custom"
+        } else {
+            base
+        }
+        if resolved.len() > app.browser_cookies.MAX_PROFILE_FIELD_BYTES {
+            return .None
+        }
+        return .Some(app.browser_cookies.BrowserProfile {
+            id: "direct",
+            name,
+            path: resolved,
+            is_default: true,
+        })
+    }
+    .None
+}
+
+priv fn import_from_single_reply(
+    source: app.browser_cookies.BrowserCookieSource,
+    profile: app.browser_cookies.BrowserProfile,
+    reply: app.browser_cookies.BrowserReaderReply,
+) -> app.browser_cookies.BrowserCookieImport fails { app.browser_cookies.BrowserCookieError } {
+    let single: Vec<app.browser_cookies.BrowserProfile> = [profile.clone()]
+    app.browser_cookies.import_browser_cookies(
+        app.browser_cookies.BrowserCookieSource {
+            browser: source.browser,
+            keyring: source.keyring,
+            profile: .Some(profile.id.clone()),
+            container: source.container.clone(),
+        },
+        |op| match op {
+            .Profiles { .. } => .Profiles { profiles: single.clone() },
+            .Cookies { .. } => reply.clone(),
+        },
+    )?
+}
+
+/// Imports live cookies from a Linux Chromium-family browser profile
+/// (`<chromium|chrome|brave|edge|vivaldi>[:PROFILE]`) parameterized by target OS
+/// so non-Linux rejection can be verified deterministically in tests.
+pub fn import_chromium_cookies_for_os(
+    source: app.browser_cookies.BrowserCookieSource,
+    env: std.sys.EnvMap,
+    os: std.os.Os,
+) -> app.browser_cookies.BrowserCookieImport needs { std.sys.Fs } fails { app.browser_cookies.BrowserCookieError } {
+    if !is_chromium_browser(source.browser) {
+        fail cr_error(
+            .InvalidBrowser,
+            "chromium cookie reader only supports chromium, chrome, brave, edge, and vivaldi",
+        )
+    }
+    if os != .Linux {
+        fail cr_error(
+            .InvalidBrowser,
+            "live Chromium-family cookie reading for --cookies-from-browser is currently supported on Linux only — export Netscape cookies and pass --cookies FILE instead",
+        )
+    }
+    if source.keyring is .Some(kr) {
+        if kr != .Basic {
+            fail cr_error(
+                .InvalidKeyring,
+                "system keyring decryption is not implemented yet for --cookies-from-browser (only unencrypted and v10 'basic' cookies on Linux are supported) — omit '+keyring' or export Netscape cookies and pass --cookies FILE instead",
+            )
+        }
+    }
+    if source.container.is_some() {
+        fail cr_error(
+            .InvalidContainer,
+            "browser containers ('::CONTAINER') are only supported for Firefox in --cookies-from-browser — omit '::CONTAINER' or use --cookies FILE instead",
+        )
+    }
+
+    let browser = source.browser
+    let label = chromium_browser_label(browser)
+
+    // 1. Direct absolute path selector bypasses config dir discovery.
+    if source.profile is .Some(raw_sel) {
+        let sel = raw_sel.trim().clone()
+        if is_explicit_abs_path(sel) {
+            let direct = match make_direct_profile(sel) {
+                .Some(p) => p,
+                .None => fail cr_error(.ProfileNotFound, "requested ${label} profile directory was not found"),
+            }
+            let reply = read_profile_cookies_reply(browser, direct, .None)
+            return import_from_single_reply(source, direct, reply)?
+        }
+    }
+
+    // 2. Discover standard profile directories across candidate Linux config dirs.
+    let base_dirs = chromium_base_dirs(browser, env)
+    let saw_base = false
+    let i: u64 = 0
+    while i < base_dirs.len() {
+        if resolve_existing_dir(base_dirs[i]) is .Some(resolved_base) {
+            saw_base = true
+            let profiles = discover_chromium_profiles(resolved_base)?
+            if !profiles.is_empty() {
+                let selected_res: std.Result<app.browser_cookies.BrowserProfile, app.browser_cookies.BrowserCookieError> = try {
+                    .Ok { value: app.browser_cookies.select_profile(profiles, source.profile)? }
+                } catch {
+                    e => .Err { error: e },
+                }
+                match selected_res {
+                    .Ok { value: selected } => {
+                        let reply = read_profile_cookies_reply(browser, selected, .Some(resolved_base))
+                        return import_from_single_reply(source, selected, reply)?
+                    },
+                    .Err { error: err } => {
+                        if err.kind != .ProfileNotFound {
+                            fail err
+                        }
+                    },
+                }
+            }
+            // Allow an explicit custom subdirectory name inside resolved_base if safe.
+            if source.profile is .Some(raw_sel) {
+                let sel = raw_sel.trim().clone()
+                if is_safe_profile_dirname(sel) {
+                    let candidate = std.path.join_in(std.path.host_flavor(), resolved_base, sel)
+                    if resolve_existing_dir(candidate) is .Some(resolved_sub) {
+                        if is_within_base(resolved_base, resolved_sub) && locate_cookie_db(resolved_sub).is_some() {
+                            let custom = app.browser_cookies.BrowserProfile {
+                                id: sel.clone(),
+                                name: sel.clone(),
+                                path: resolved_sub,
+                                is_default: true,
+                            }
+                            let reply = read_profile_cookies_reply(browser, custom, .Some(resolved_base))
+                            return import_from_single_reply(source, custom, reply)?
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    // 3. Fallback: direct relative directory containing Cookies or Network/Cookies.
+    if source.profile is .Some(raw_sel) {
+        let sel = raw_sel.trim().clone()
+        if contains_path_sep(sel) || has_chromium_cookies(sel) {
+            if make_direct_profile(sel) is .Some(direct) {
+                let reply = read_profile_cookies_reply(browser, direct, .None)
+                return import_from_single_reply(source, direct, reply)?
+            }
+        }
+    }
+
+    if !saw_base {
+        fail cr_error(.BrowserNotFound, "browser '${label}' is not installed or has no readable profile store")
+    }
+    fail cr_error(.ProfileNotFound, "no readable '${label}' profile cookie store was found")
+}
+
+/// Imports live cookies from a Linux Chromium-family browser profile
+/// (`<chromium|chrome|brave|edge|vivaldi>[:PROFILE]`). Read-only: never modifies
+/// the profile or database.
+pub fn import_chromium_cookies(
+    source: app.browser_cookies.BrowserCookieSource,
+    env: std.sys.EnvMap,
+) -> app.browser_cookies.BrowserCookieImport needs { std.sys.Fs } fails { app.browser_cookies.BrowserCookieError } {
+    import_chromium_cookies_for_os(source, env, std.os.target())?
+}

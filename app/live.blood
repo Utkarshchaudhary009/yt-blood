@@ -138,17 +138,37 @@ priv fn validate_browser_cookie_spec(
     if has_cookies_file {
         fail app.errors.usage("options --cookies and --cookies-from-browser cannot be combined; pass only one")
     }
-    if source.browser != .Firefox {
-        fail app.errors.usage(
-            "live browser cookie reading for --cookies-from-browser is not implemented yet for this browser; only 'firefox' is supported — export Netscape cookies and pass --cookies FILE instead",
-        )
+    if source.browser == .Firefox {
+        if source.keyring.is_some() {
+            fail app.errors.usage(
+                "firefox cookie store is unencrypted and does not use a keyring; omit '+keyring' from --cookies-from-browser",
+            )
+        }
+        return source
     }
-    if source.keyring.is_some() {
-        fail app.errors.usage(
-            "firefox cookie store is unencrypted and does not use a keyring; omit '+keyring' from --cookies-from-browser",
-        )
+    if app.browser_cookies_chromium.is_chromium_browser(source.browser) {
+        if std.os.target() != .Linux {
+            fail app.errors.usage(
+                "live Chromium-family cookie reading for --cookies-from-browser is currently supported on Linux only — export Netscape cookies and pass --cookies FILE instead",
+            )
+        }
+        if source.keyring is .Some(kr) {
+            if kr != .Basic {
+                fail app.errors.usage(
+                    "system keyring decryption is not implemented yet for --cookies-from-browser (only unencrypted and v10 'basic' cookies on Linux are supported) — omit '+keyring' or export Netscape cookies and pass --cookies FILE instead",
+                )
+            }
+        }
+        if source.container.is_some() {
+            fail app.errors.usage(
+                "browser containers ('::CONTAINER') are only supported for Firefox in --cookies-from-browser — omit '::CONTAINER' or use --cookies FILE instead",
+            )
+        }
+        return source
     }
-    source
+    fail app.errors.usage(
+        "live browser cookie reading for --cookies-from-browser is not implemented yet for this browser; supported browsers are 'firefox' and Linux 'chromium', 'chrome', 'brave', 'edge', 'vivaldi' — export Netscape cookies and pass --cookies FILE instead",
+    )
 }
 
 pub fn validate_cookie_options(opts: app.options.Options) -> () needs { std.sys.Fs } fails { app.errors.AppError } {
@@ -168,7 +188,11 @@ pub fn prepare_cookie_session(
     if opts.cookies_from_browser is .Some(raw_source) {
         let source = validate_browser_cookie_spec(raw_source, opts.cookies.is_some())?
         let imported = try {
-            app.browser_cookies_firefox.import_firefox_cookies(source, env)?
+            if source.browser == .Firefox {
+                app.browser_cookies_firefox.import_firefox_cookies(source, env)?
+            } else {
+                app.browser_cookies_chromium.import_chromium_cookies(source, env)?
+            }
         } catch {
             e => match e.kind {
                 .LockedStore => fail app.errors.make(.Network, e.message),
@@ -200,7 +224,7 @@ pub fn prepare_cookie_session(
 pub fn network_context_from_options(opts: app.options.Options) -> NetworkContext fails { app.errors.AppError } {
     if opts.cookies_from_browser is .Some(raw_source) {
         let _ = validate_browser_cookie_spec(raw_source, opts.cookies.is_some())?
-        fail app.errors.usage("firefox --cookies-from-browser must be loaded via prepare_cookie_session before building network context")
+        fail app.errors.usage("--cookies-from-browser must be loaded via prepare_cookie_session before building network context")
     }
     let headers = try {
         app.request.parse_headers(opts.headers)?
