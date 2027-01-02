@@ -39,6 +39,13 @@ pub struct SubtitleInfo {
     pub name: Option<str> = .None
 }
 
+@derive(Eq, Show)
+pub struct ParsedChapter {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub title: str
+}
+
 @derive(Eq, Show, std.Json)
 pub struct ChapterInfo {
     pub start_time: f64
@@ -258,6 +265,189 @@ priv fn lower_ascii(text: str) -> str {
         i += 1
     }
     out.to_str() ?? ""
+}
+
+priv fn is_ascii_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_ascii_u64(text: str) -> Option<u64> {
+    if !is_ascii_digits(text) {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn find_first_ascii_ws(text: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_chapter_separator(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2 {
+        let b0 = trimmed.byte(0)
+        let b1 = trimmed.byte(1)
+        if (b0 == '-' || b0 == ':' || b0 == '|') && (b1 == ' ' || b1 == '\t') {
+            return trimmed[2..].trim().clone()
+        }
+    }
+    trimmed.clone()
+}
+
+priv fn strip_chapter_control_bytes(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\t' || b == '\r' || b == '\n' {
+            out.push_byte(' ')
+        } else if b >= 0x20 && b != 0x7f {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    (out.to_str() ?? "").trim().clone()
+}
+
+priv fn parse_chapter_timestamp_ms(token: str) -> Option<u64> {
+    let parts = token.split(":")
+    if parts.len() != 2 && parts.len() != 3 {
+        return .None
+    }
+    if parts.len() == 2 {
+        let p0 = parts[0]
+        let p1 = parts[1]
+        if p0.is_empty() || p0.len() > 3 || p1.len() != 2 {
+            return .None
+        }
+        let mins = parse_ascii_u64(p0) ?? return .None
+        let secs = parse_ascii_u64(p1) ?? return .None
+        if secs >= 60 {
+            return .None
+        }
+        return .Some((mins * 60 + secs) * 1000)
+    }
+    let p0 = parts[0]
+    let p1 = parts[1]
+    let p2 = parts[2]
+    if p0.is_empty() || p0.len() > 3 || p1.len() != 2 || p2.len() != 2 {
+        return .None
+    }
+    let hours = parse_ascii_u64(p0) ?? return .None
+    let mins = parse_ascii_u64(p1) ?? return .None
+    let secs = parse_ascii_u64(p2) ?? return .None
+    if mins >= 60 || secs >= 60 {
+        return .None
+    }
+    .Some((hours * 3600 + mins * 60 + secs) * 1000)
+}
+
+pub fn parse_description_chapter_ranges(
+    description: Option<str>,
+    duration_secs: Option<u64>,
+) -> Vec<ParsedChapter> {
+    let text = match description {
+        .Some(d) => d,
+        .None => return [],
+    }
+    if text.trim().is_empty() {
+        return []
+    }
+    let starts: Vec<u64> = []
+    let titles: Vec<str> = []
+    let lines = text.split("\n")
+    for raw in lines {
+        if starts.len() >= MAX_CHAPTERS {
+            break
+        }
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        let sp = find_first_ascii_ws(line) ?? continue
+        let ts = line[..sp]
+        if parse_chapter_timestamp_ms(ts) is .Some(ms) {
+            if starts.is_empty() && ms != 0 {
+                continue
+            }
+            let title = strip_chapter_control_bytes(strip_chapter_separator(line[sp + 1..]))
+            if title.is_empty() || title.len() > MAX_TITLE_BYTES {
+                continue
+            }
+            if !starts.is_empty() && ms <= starts[starts.len() - 1] {
+                return []
+            }
+            starts.push(ms)
+            titles.push(title)
+        }
+    }
+    if starts.len() < 2 {
+        return []
+    }
+    let dur_ms: u64 = match duration_secs {
+        .Some(d) => if d < 10_000_000_000_000 { d * 1000 } else { 0 },
+        .None => 0,
+    }
+    let chapters: Vec<ParsedChapter> = []
+    let i: u64 = 0
+    while i < starts.len() {
+        let end_ms: u64 = if i + 1 < starts.len() {
+            starts[i + 1]
+        } else if dur_ms > starts[i] {
+            dur_ms
+        } else {
+            starts[i] + 1000
+        }
+        chapters.push(ParsedChapter {
+            start_ms: starts[i],
+            end_ms,
+            title: titles[i].clone(),
+        })
+        i += 1
+    }
+    chapters
+}
+
+pub fn parse_chapters_from_description(
+    description: Option<str>,
+    duration_secs: Option<u64>,
+) -> Vec<ChapterInfo> {
+    let parsed = parse_description_chapter_ranges(description, duration_secs)
+    let out: Vec<ChapterInfo> = []
+    let i: u64 = 0
+    while i < parsed.len() {
+        out.push(ChapterInfo {
+            start_time: parsed[i].start_ms.to_f64() / 1000.0,
+            end_time: parsed[i].end_ms.to_f64() / 1000.0,
+            title: parsed[i].title.clone(),
+        })
+        i += 1
+    }
+    out
 }
 
 priv fn is_extractor_byte(b: u8) -> bool {

@@ -288,3 +288,139 @@ test "per-segment retry re-queues only failed indices with backoff and preserves
         assert !can_use_curl_write_out_file("/tmp/bad%{dir}/f0.ec")
     }
 }
+
+test "curl download guards reject HTTP 429 and non-2xx bodies without polluting .part" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-http-429-guard")?
+        defer std.test.TempDir.close_quiet(move ws)
+
+        let part = std.path.join(ws.path(), "out.mp4.part")
+        let stage = std.path.join(ws.path(), "out.mp4.part.dl")
+        let req = FileDownloadRequest {
+            url: "http://127.0.0.1:9999/video.mp4",
+            part_path: part.clone(),
+            resume_offset: 0,
+        }
+
+        // build_curl_download_args and build_curl_parallel_pair_args pass --fail on every transfer
+        let single_args = build_curl_download_args(req, .None, stage, .None)?
+        assert single_args.contains("--fail")
+        let pair_args = build_curl_parallel_pair_args(
+            req,
+            req,
+            .None,
+            .None,
+            ParallelPairPaths { v_out: "v.part", a_out: "a.part", v_hdr: "v.hdr", a_hdr: "a.hdr" },
+        )?
+        let fail_count: u64 = 0
+        let ai: u64 = 0
+        while ai < pair_args.len() {
+            if pair_args[ai] == "--fail" {
+                fail_count += 1
+            }
+            ai += 1
+        }
+        assert fail_count == 2
+
+        // Exit 22 on HTTP 429 deletes stage file and leaves no .part file
+        let err_json = std.bytes.of_str("{\"status\":\"error\",\"secret\":\"SECRET_429\"}")
+        std.sys.Fs.write(stage, err_json)?
+        match finalize_curl_download_result(req, stage, true, .Some(429), 22, 1024) {
+            .Network { message } => {
+                assert message == "media download returned HTTP 429"
+                assert !message.contains("SECRET_429")
+            },
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists(stage)?
+        assert !std.sys.Fs.exists(part)?
+
+        // Exit 0 on HTTP 429 (e.g. wrapper ignoring --fail) still discards stage file
+        std.sys.Fs.write(stage, err_json)?
+        match finalize_curl_download_result(req, stage, true, .Some(429), 0, 1024) {
+            .Network { message } => assert message == "media download returned HTTP 429",
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists(stage)?
+        assert !std.sys.Fs.exists(part)?
+
+        // Exit 0 on HTTP 304 discards stage file
+        std.sys.Fs.write(stage, err_json)?
+        match finalize_curl_download_result(req, stage, true, .Some(304), 0, 1024) {
+            .Network { message } => assert message == "media download returned HTTP 304",
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists(stage)?
+        assert !std.sys.Fs.exists(part)?
+
+        // Retryable exit 18 with HTTP 429 discards stage file instead of promoting it
+        std.sys.Fs.write(stage, err_json)?
+        match finalize_curl_download_result(req, stage, true, .Some(429), 18, 1024) {
+            .Network { message } => assert message.contains("exit code 18"),
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists(stage)?
+        assert !std.sys.Fs.exists(part)?
+
+        // Retryable exit 18 with HTTP 200 promotes valid partial media bytes for resume
+        let valid_partial = std.bytes.of_str("MP4PART")
+        std.sys.Fs.write(stage, valid_partial)?
+        match finalize_curl_download_result(req, stage, true, .Some(200), 18, 1024) {
+            .Network { message } => assert message.contains("exit code 18"),
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists(stage)?
+        assert std.sys.Fs.read_text(part)? == "MP4PART"
+
+        // Resumed HTTP 429 (exit 22) and exit 33 preserve pre-existing valid .part bytes
+        let resume_req = FileDownloadRequest {
+            url: "http://127.0.0.1:9999/video.mp4",
+            part_path: part.clone(),
+            resume_offset: 7,
+        }
+        match finalize_curl_download_result(resume_req, part, false, .Some(429), 22, 1024) {
+            .Network { message } => assert message == "media download returned HTTP 429",
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(part)? == "MP4PART"
+        match finalize_curl_download_result(resume_req, part, false, .Some(200), 33, 1024) {
+            .Network { message } => assert message.contains("Range resume"),
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(part)? == "MP4PART"
+
+        // Parallel non-chunked 200 without Content-Length succeeds despite shared sibling exit 22
+        let hdr_200_chunked = std.path.join(ws.path(), "out200.hdr")
+        std.sys.Fs.write(hdr_200_chunked, std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"))?
+        std.sys.Fs.write(part, valid_partial)?
+        match finalize_non_chunked_parallel(req, hdr_200_chunked, 1024, false, .Some(22)) {
+            .Ok { status, bytes } => assert status == 200 && bytes == 7,
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(part)? == "MP4PART"
+
+        // Parallel non-chunked HTTP 429 preserves resumed .part and deletes fresh .part
+        let hdr_429 = std.path.join(ws.path(), "out.hdr")
+        std.sys.Fs.write(hdr_429, std.bytes.of_str("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n\r\n"))?
+        match finalize_non_chunked_parallel(resume_req, hdr_429, 1024, false, .Some(22)) {
+            .Network { message } => assert message == "media download returned HTTP 429",
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(part)? == "MP4PART"
+        match finalize_non_chunked_parallel(req, hdr_429, 1024, false, .Some(22)) {
+            .Network { message } => assert message == "media download returned HTTP 429",
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists(part)?
+
+        // Chunked exit 22 parses HTTP status from headers cleanly
+        match curl_chunk_http_error_outcome(std.bytes.of_str("HTTP/1.1 429 Too Many Requests\r\n\r\n"), 0) {
+            .Network { message } => assert message == "media download returned HTTP 429",
+            _ => assert false,
+        }
+        match curl_chunk_http_error_outcome(std.bytes.of_str("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\n\r\n"), 10) {
+            .Ok { status, bytes } => assert status == 206 && bytes == 10,
+            _ => assert false,
+        }
+    }
+}
