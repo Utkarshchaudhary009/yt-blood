@@ -1286,7 +1286,28 @@ pub fn fetch_transcript_document(
         e => .Err { error: app.errors.make(.Transcript, e.message) },
     }
     let segments = match segs_res {
-        .Ok { value } => value,
+        .Ok { value } => {
+            if value.is_empty() {
+                let policy_enabled = try {
+                    app.fallback.resolve_policy(opts)?.mode != .None
+                } catch {
+                    fe => fail app.errors.usage(fe.message),
+                }
+                if policy_enabled {
+                    return transcript_fallback_or_fail(
+                        input.video_id,
+                        languages,
+                        translation_language,
+                        opts,
+                        app.errors.make(.Transcript, "timedtext returned empty transcript"),
+                        config,
+                        net,
+                        send,
+                    )?
+                }
+            }
+            value
+        },
         .Err { error: parse_err } => {
             return transcript_fallback_or_fail(
                 input.video_id,
@@ -11036,6 +11057,16 @@ pub fn fetch_transcript_documents_batch(
                                 app.transcript.parse_transcript_payload(body, detected)?
                             } catch {
                                 e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+                            }
+                            if segments.is_empty() {
+                                let policy_enabled = try {
+                                    app.fallback.resolve_policy(opts)?.mode != .None
+                                } catch {
+                                    fe => fail app.errors.usage(fe.message),
+                                }
+                                if policy_enabled {
+                                    fail app.errors.make(.Transcript, "timedtext returned empty transcript")
+                                }
                             }
                             .Ok {
                                 value: app.transcript.TranscriptDocument {

@@ -685,6 +685,31 @@ test "single-target transcript falls back on select_track empty captions and tim
         )
         assert tt_code == app.EXIT_SUCCESS
         assert std.sys.Stdio.Capture.stdout_text()? == "After 429\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let empty_tt_code = app.run_with_transport(
+            ["transcript", "--fallback", "transcriptnote", "9bZkp7q19f0"],
+            |req: app.live.TransportRequest| {
+                if req.url.contains("youtubei/v1/player") {
+                    return app.http.ExchangeResult.Response {
+                        status: 200,
+                        headers: [],
+                        body: "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"9bZkp7q19f0\",\"title\":\"T\"},\"captions\":{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://www.youtube.com/api/timedtext?v=9bZkp7q19f0&lang=en\",\"languageCode\":\"en\",\"name\":{\"simpleText\":\"English\"}}]}}}",
+                    }
+                }
+                if req.url.contains("api/timedtext") {
+                    return app.http.ExchangeResult.Response { status: 200, headers: [], body: "<transcript></transcript>" }
+                }
+                app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [],
+                    body: "{\"language\":\"en\",\"segments\":[{\"start\":0,\"duration\":1,\"text\":\"After empty\"}]}",
+                }
+            },
+        )
+        assert empty_tt_code == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == "After empty\n"
     }
 }
 

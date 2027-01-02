@@ -156,18 +156,22 @@ yt-blood transcript --no-fallback URL_OR_ID   # or --fallback none
   - **Metadata (7 default / 24+ hosts registered):** `quicktube-meta`,
     `invidious-chocolatemoo`, `youtube-oembed`, `youtubescribe`, `noembed`,
     `transcribeyoutube`, `tubetotranscript` (plus other transcript bundle
-    providers, Microlink, Jina Reader, watch HTML meta, RSS,
+    providers, Microlink, Jina Reader, watch HTML meta, channel RSS
+    `youtube-rss` for `UC...` channel IDs only — video IDs are rejected,
     ReturnYouTubeDislike, DeArrow, Wayback, and OpenGraph.ninja).
   - **Media (2 default / 5 hosts across 3 platforms):** `invidious-chocolatemoo`
     (`local=true` proxy/DASH) and `cobalt-liubquanti` (tunnel; relay may 429 on
     bursts), plus `dQw`-only `invidious-ducks`, `piped-private`, and
     `piped-ducks`.
 - **Privacy & security:** When a fallback runs, the target video ID, URL, or
-  text being translated is sent to the selected third-party host. User cookies
-  (`--cookies`, `--cookies-from-browser`), `Cookie`, `Authorization`,
+  text being translated is sent to the selected third-party host. **User**
+  cookies (`--cookies`, `--cookies-from-browser`), `Cookie`, `Authorization`,
   `Proxy-Authorization`, `X-YouTube-*`, and `X-Goog-*` headers are **never**
-  sent to third-party fallback hosts. Signed URLs, tokens, CSRF values, and demo
-  keys are redacted from errors and attempt logs.
+  sent to third-party fallback hosts. Ephemeral cookies issued by a provider's
+  own anonymous bootstrap step (QuickTube, RegiAI, Bing) may be sent back only
+  to that same provider on step 2 with redirects disabled (`max_redirects: 0`).
+  Signed URLs, tokens, CSRF values, and demo keys are redacted from errors and
+  attempt logs.
 
 ### Streams and exit codes
 
