@@ -1323,5 +1323,32 @@ test "geo-bypass flags warn on stderr across live commands without breaking json
         ])
         assert off_code == EXIT_RUNTIME
         assert !std.sys.Stdio.Capture.stderr_text()?.contains("geo-bypass headers are not yet implemented")
+
+        // --no-geo-bypass also clears config-file and env geo-bypass values
+        let ws = config_workspace("yt-blood-geo-bypass-clear")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = ws.path().clone()
+        write_config(root, "geo.conf", "geo-bypass-country = gb\ngeo-bypass-ip-block = 198.51.100.0/24\n")?
+        let cfg = std.path.join(root, "geo.conf")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cfg_on = run(["--config-location", cfg.clone(), "dQw4w9WgXcQ"])
+        assert cfg_on == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("warning: --geo-bypass-country, --geo-bypass-ip-block accepted for compatibility, but geo-bypass headers are not yet implemented")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cfg_off = run(["--config-location", cfg, "--no-geo-bypass", "dQw4w9WgXcQ"])
+        assert cfg_off == EXIT_RUNTIME
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("geo-bypass headers are not yet implemented")
+
+        std.sys.Env.Test.set("YT_BLOOD_GEO_BYPASS_COUNTRY", "gb")
+        std.sys.Env.Test.set("YT_BLOOD_GEO_BYPASS_IP_BLOCK", "198.51.100.0/24")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let env_off = run(["--ignore-config", "--no-geo-bypass", "dQw4w9WgXcQ"])
+        assert env_off == EXIT_RUNTIME
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("geo-bypass headers are not yet implemented")
     }
 }
