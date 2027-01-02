@@ -705,3 +705,44 @@ test "read_moz_cookies_bytes skips non-strict cookie rows without failing the ja
     assert records.len() == 1
     assert records[0].name == "good"
 }
+
+test "import_firefox_cookies searches later profiles.ini locations" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let flavor = std.path.host_flavor()
+        if flavor == .Windows {
+            return
+        }
+        let ws = std.test.TempDir.with_prefix("yt-blood-ff-multi")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let home = std.path.join_in(flavor, ws.path(), "home")
+        let primary_base = std.path.join_in(flavor, home, ".mozilla/firefox")
+        let xdg = std.path.join_in(flavor, ws.path(), "xdg")
+        let secondary_base = std.path.join_in(flavor, xdg, "mozilla/firefox")
+        std.sys.Fs.make_dir_all(primary_base)?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, secondary_base, "alt.work"))?
+        std.sys.Fs.write(
+            std.path.join_in(flavor, primary_base, "profiles.ini"),
+            std.bytes.of_str("[Profile0]\nName=default\nIsRelative=1\nPath=missing.default\nDefault=1\n"),
+        )?
+        let db_bytes = build_fixture_db()
+        std.sys.Fs.write(
+            std.path.join_in(flavor, secondary_base, "profiles.ini"),
+            std.bytes.of_str("[Profile0]\nName=work\nIsRelative=1\nPath=alt.work\nDefault=1\n"),
+        )?
+        std.sys.Fs.write(std.path.join_in(flavor, secondary_base, "alt.work/cookies.sqlite"), db_bytes)?
+
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("APPDATA", std.path.join_in(flavor, home, "AppData\\Roaming"))
+        std.sys.Env.Test.set("USERPROFILE", home)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+        let src_default = app.browser_cookies.parse_browser_cookie_source("firefox")?
+        let env = std.sys.Env.snapshot()
+        let imported = app.browser_cookies_firefox.import_firefox_cookies(src_default, env)?
+        assert imported.cookies.cookies.len() == 2
+        assert imported.profile.name == "work"
+
+        let src_named = app.browser_cookies.parse_browser_cookie_source("firefox:work")?
+        let imported_named = app.browser_cookies_firefox.import_firefox_cookies(src_named, env)?
+        assert imported_named.cookies.cookies.len() == 2
+    }
+}

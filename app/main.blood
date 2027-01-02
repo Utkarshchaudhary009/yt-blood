@@ -847,6 +847,14 @@ priv fn normalize_video_id_opt(raw: str) -> Option<str> {
     }
 }
 
+priv fn cleanup_cookie_session_with_warning(temp_dir: Option<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    if !app.live.cleanup_cookie_session(temp_dir) {
+        if temp_dir is .Some(dir) {
+            std.sys.Stdio.eprintln("warning: failed to remove temporary browser cookie directory: ${dir}")
+        }
+    }
+}
+
 priv fn prefetch_cache_for_targets(
     raw_targets: Vec<str>,
     opts: app.options.Options,
@@ -1094,7 +1102,7 @@ pub fn run_with_live_batch_updater(
             } catch {
                 e => return emit_error(e, opts.json),
             }
-            defer app.live.cleanup_cookie_session(cookie_session.temp_dir)
+            defer cleanup_cookie_session_with_warning(cookie_session.temp_dir)
             opts = cookie_session.opts
             try {
                 let _ = app.extractors.parse_extractor_args(opts.extractor_args)?
@@ -1309,7 +1317,7 @@ pub fn run_with_live_batch_updater(
             } catch {
                 e => return emit_error(e, opts.json),
             }
-            defer app.live.cleanup_cookie_session(cookie_session.temp_dir)
+            defer cleanup_cookie_session_with_warning(cookie_session.temp_dir)
             opts = cookie_session.opts
             warn_geo_bypass_unimplemented(opts)
             let query = std.text.join(targets, " ")
@@ -1342,7 +1350,7 @@ pub fn run_with_live_batch_updater(
             } catch {
                 e => return emit_error(e, opts.json),
             }
-            defer app.live.cleanup_cookie_session(cookie_session.temp_dir)
+            defer cleanup_cookie_session_with_warning(cookie_session.temp_dir)
             opts = cookie_session.opts
             for raw_hook in opts.exec_hooks {
                 try {

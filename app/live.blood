@@ -119,10 +119,11 @@ pub struct ResolvedCookieSession {
     pub temp_dir: Option<str>
 }
 
-pub fn cleanup_cookie_session(temp_dir: Option<str>) needs { std.sys.Fs } {
+pub fn cleanup_cookie_session(temp_dir: Option<str>) -> bool needs { std.sys.Fs } {
     if temp_dir is .Some(dir) {
-        app.browser_cookies_firefox.cleanup_private_cookie_dir(dir)
+        return app.browser_cookies_firefox.cleanup_private_cookie_dir(dir)
     }
+    true
 }
 
 priv fn validate_browser_cookie_spec(

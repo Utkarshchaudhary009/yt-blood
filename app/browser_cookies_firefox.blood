@@ -965,29 +965,8 @@ priv fn read_profile_cookies_reply(
     let db_path = std.path.join_in(flavor, resolved_profile, "cookies.sqlite")
     let wal_path = std.path.join_in(flavor, resolved_profile, "cookies.sqlite-wal")
 
-    let wal_size: u64 = try {
-        let wst = std.sys.Fs.stat(wal_path)?
-        if wst.kind != .File {
-            return .Failed {
-                message: "firefox cookies.sqlite-wal path is not a regular file",
-            }
-        }
-        wst.len
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .NotFound {
-                0
-            } else {
-                return .Failed {
-                    message: "firefox cookies.sqlite-wal could not be inspected (${std.text.show(kind)})",
-                }
-            }
-        },
-    }
-    if wal_size > 0 {
-        return .Failed {
-            message: "firefox cookies.sqlite has a non-empty cookies.sqlite-wal (WAL replay is not yet supported); close Firefox to checkpoint or use --cookies FILE",
-        }
+    if check_wal_empty(wal_path) is .Some(wal_err) {
+        return wal_err
     }
 
     let db_stat = try {
@@ -1017,6 +996,11 @@ priv fn read_profile_cookies_reply(
         },
     }
 
+    // Re-check WAL after reading the main DB to catch concurrent writes/checkpoints.
+    if check_wal_empty(wal_path) is .Some(wal_err) {
+        return wal_err
+    }
+
     let records = try {
         read_moz_cookies_bytes(db_bytes, container_id)?
     } catch {
@@ -1025,18 +1009,93 @@ priv fn read_profile_cookies_reply(
     .Records { records }
 }
 
+priv fn check_wal_empty(wal_path: str) -> Option<app.browser_cookies.BrowserReaderReply> needs { std.sys.Fs } {
+    let wal_size: u64 = try {
+        let wst = std.sys.Fs.stat(wal_path)?
+        if wst.kind != .File {
+            return .Some(.Failed {
+                message: "firefox cookies.sqlite-wal path is not a regular file",
+            })
+        }
+        wst.len
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                0
+            } else {
+                return .Some(.Failed {
+                    message: "firefox cookies.sqlite-wal could not be inspected (${std.text.show(kind)})",
+                })
+            }
+        },
+    }
+    if wal_size > 0 {
+        return .Some(.Failed {
+            message: "firefox cookies.sqlite has a non-empty cookies.sqlite-wal (WAL replay is not yet supported); close Firefox to checkpoint or use --cookies FILE",
+        })
+    }
+    .None
+}
+
 priv struct DiscoveredProfile {
     profile: app.browser_cookies.BrowserProfile
     is_relative: bool
 }
 
+priv struct DiscoveredLocation {
+    profiles: Vec<app.browser_cookies.BrowserProfile>
+    base_dir: str
+    rel_flags: Vec<bool>
+}
+
+priv fn read_profiles_ini_location(
+    resolved_base: str,
+    ini_path: str,
+) -> std.Result<DiscoveredLocation, str> needs { std.sys.Fs } {
+    let ini_bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(ini_path, MAX_PROFILES_INI_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err { error: "firefox profiles.ini could not be read (${std.text.show(kind)})" }
+        },
+    }
+    let ini_text = try {
+        ini_bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            return .Err { error: "firefox profiles.ini is not valid UTF-8" }
+        },
+    }
+    let discovered = try {
+        parse_profiles_ini_detailed(ini_text, resolved_base)?
+    } catch {
+        e => return .Err { error: e.message },
+    }
+    let parsed: Vec<app.browser_cookies.BrowserProfile> = []
+    let rel_flags: Vec<bool> = []
+    let di: u64 = 0
+    while di < discovered.len() {
+        parsed.push(discovered[di].profile.clone())
+        rel_flags.push(discovered[di].is_relative)
+        di += 1
+    }
+    .Ok {
+        value: DiscoveredLocation {
+            profiles: parsed,
+            base_dir: resolved_base.clone(),
+            rel_flags,
+        },
+    }
+}
+
 priv fn list_profiles_from_env(
     env: std.sys.EnvMap,
-) -> (app.browser_cookies.BrowserReaderReply, Option<str>, Vec<bool>) needs { std.sys.Fs } {
+) -> (Vec<DiscoveredLocation>, app.browser_cookies.BrowserReaderReply) needs { std.sys.Fs } {
     let base_dirs = firefox_base_dirs(env)
     let flavor = std.path.host_flavor()
     let saw_base = false
-    let empty_flags: Vec<bool> = []
+    let locations: Vec<DiscoveredLocation> = []
+    let first_err: Option<app.browser_cookies.BrowserReaderReply> = .None
     let i: u64 = 0
     while i < base_dirs.len() {
         let base_dir = base_dirs[i]
@@ -1050,42 +1109,26 @@ priv fn list_profiles_from_env(
                 std.sys.IoError { .. } => false,
             }
             if ini_stat_ok {
-                let ini_bytes = try {
-                    std.sys.Fs.read_regular_bounded_nofollow(ini_path, MAX_PROFILES_INI_BYTES)?
-                } catch {
-                    std.sys.IoError { kind, .. } => {
-                        return (.Failed { message: "firefox profiles.ini could not be read (${std.text.show(kind)})" }, .None, empty_flags)
+                match read_profiles_ini_location(resolved_base, ini_path) {
+                    .Ok { value: loc } => locations.push(loc),
+                    .Err { error: msg } => {
+                        if first_err.is_none() {
+                            first_err = .Some(.Failed { message: msg })
+                        }
                     },
                 }
-                let ini_text = try {
-                    ini_bytes.to_str()?
-                } catch {
-                    std.Malformed { .. } => {
-                        return (.Failed { message: "firefox profiles.ini is not valid UTF-8" }, .None, empty_flags)
-                    },
-                }
-                let discovered = try {
-                    parse_profiles_ini_detailed(ini_text, resolved_base)?
-                } catch {
-                    e => return (.Failed { message: e.message }, .None, empty_flags),
-                }
-                let parsed: Vec<app.browser_cookies.BrowserProfile> = []
-                let rel_flags: Vec<bool> = []
-                let di: u64 = 0
-                while di < discovered.len() {
-                    parsed.push(discovered[di].profile.clone())
-                    rel_flags.push(discovered[di].is_relative)
-                    di += 1
-                }
-                return (.Profiles { profiles: parsed }, .Some(resolved_base), rel_flags)
             }
         }
         i += 1
     }
-    if !saw_base {
-        return (.MissingBrowser { browser: .Firefox }, .None, empty_flags)
+    let fallback_reply: app.browser_cookies.BrowserReaderReply = if first_err is .Some(err) {
+        err
+    } else if !saw_base {
+        .MissingBrowser { browser: .Firefox }
+    } else {
+        .MissingProfile { browser: .Firefox, profile: "profiles.ini" }
     }
-    (.MissingProfile { browser: .Firefox, profile: "profiles.ini" }, .None, empty_flags)
+    (locations, fallback_reply)
 }
 
 priv fn make_direct_profile(raw_dir: str) -> Option<app.browser_cookies.BrowserProfile> needs { std.sys.Fs } {
@@ -1139,13 +1182,15 @@ pub fn import_firefox_cookies(
         }
     }
 
-    // 2. Discover via profiles.ini across standard base dirs.
-    let (profiles_reply, base_dir_opt, rel_flags) = list_profiles_from_env(env)
-    match profiles_reply {
-        .Profiles { profiles } => {
-            // Try matching against profiles.ini first.
+    // 2. Discover via profiles.ini across all standard base dirs.
+    let (locations, fallback_reply) = list_profiles_from_env(env)
+    if !locations.is_empty() {
+        let first_err: Option<app.browser_cookies.BrowserCookieError> = .None
+        let li: u64 = 0
+        while li < locations.len() {
+            let loc = locations[li]
             let selected_res: std.Result<app.browser_cookies.BrowserProfile, app.browser_cookies.BrowserCookieError> = try {
-                .Ok { value: app.browser_cookies.select_profile(profiles, source.profile)? }
+                .Ok { value: app.browser_cookies.select_profile(loc.profiles, source.profile)? }
             } catch {
                 e => .Err { error: e },
             }
@@ -1153,60 +1198,83 @@ pub fn import_firefox_cookies(
                 .Ok { value: selected } => {
                     let selected_is_rel = true
                     let pi: u64 = 0
-                    while pi < profiles.len() && pi < rel_flags.len() {
-                        if profiles[pi].id == selected.id {
-                            selected_is_rel = rel_flags[pi]
+                    while pi < loc.profiles.len() && pi < loc.rel_flags.len() {
+                        if loc.profiles[pi].id == selected.id {
+                            selected_is_rel = loc.rel_flags[pi]
                             break
                         }
                         pi += 1
                     }
-                    let confine_base: Option<str> = if selected_is_rel { base_dir_opt } else { .None }
+                    let confine_base: Option<str> = if selected_is_rel {
+                        .Some(loc.base_dir.clone())
+                    } else {
+                        .None
+                    }
                     let reply = read_profile_cookies_reply(selected, confine_base, source.keyring, source.container)
-                    return import_from_single_reply(source, selected, reply)?
+                    match reply {
+                        .MissingProfile { .. } => {
+                            if first_err.is_none() {
+                                first_err = .Some(ff_error(.ProfileNotFound, "firefox profile directory or cookies.sqlite was not found"))
+                            }
+                        },
+                        _ => return import_from_single_reply(source, selected, reply)?,
+                    }
                 },
                 .Err { error: err } => {
-                    // Fallback: if selector is a relative existing directory path, allow it directly.
-                    if source.profile is .Some(raw_sel) {
-                        let sel = raw_sel.trim().clone()
-                        if err.kind == .ProfileNotFound && (contains_path_sep(sel) || has_cookies_sqlite(sel)) {
-                            if make_direct_profile(sel) is .Some(direct) {
-                                let reply = read_profile_cookies_reply(direct, .None, source.keyring, source.container)
-                                return import_from_single_reply(source, direct, reply)?
-                            }
-                        }
+                    if err.kind != .ProfileNotFound {
+                        fail err
                     }
-                    fail err
+                    if first_err.is_none() {
+                        first_err = .Some(err)
+                    }
                 },
             }
-        },
-        other => {
-            // If no Firefox install was found, still allow a direct relative directory containing cookies.sqlite.
-            if source.profile is .Some(raw_sel) {
-                let sel = raw_sel.trim().clone()
-                if contains_path_sep(sel) || has_cookies_sqlite(sel) {
-                    if make_direct_profile(sel) is .Some(direct) {
-                        let reply = read_profile_cookies_reply(direct, .None, source.keyring, source.container)
-                        return import_from_single_reply(source, direct, reply)?
-                    }
+            li += 1
+        }
+        // Fallback: if selector is a relative existing directory path, allow it directly.
+        if source.profile is .Some(raw_sel) {
+            let sel = raw_sel.trim().clone()
+            let not_found = match first_err {
+                .Some(e) => e.kind == .ProfileNotFound,
+                .None => true,
+            }
+            if not_found && (contains_path_sep(sel) || has_cookies_sqlite(sel)) {
+                if make_direct_profile(sel) is .Some(direct) {
+                    let reply = read_profile_cookies_reply(direct, .None, source.keyring, source.container)
+                    return import_from_single_reply(source, direct, reply)?
                 }
             }
-            match other {
-                .MissingBrowser { .. } => fail ff_error(
-                    .BrowserNotFound,
-                    "browser 'firefox' is not installed or has no readable profile store",
-                ),
-                .MissingProfile { .. } => fail ff_error(
-                    .ProfileNotFound,
-                    "no readable Firefox profile store (profiles.ini) was found",
-                ),
-                .LockedStore { .. } => fail ff_error(
-                    .LockedStore,
-                    "browser store for 'firefox' is locked; close the browser and retry",
-                ),
-                .Failed { message } => fail ff_error(.ReaderFailed, message),
-                _ => fail ff_error(.ReaderFailed, "failed to list Firefox profiles"),
+        }
+        if first_err is .Some(err) {
+            fail err
+        }
+        fail ff_error(.ProfileNotFound, "no usable Firefox profile was found")
+    }
+    // If no Firefox install was found, still allow a direct relative directory containing cookies.sqlite.
+    if source.profile is .Some(raw_sel) {
+        let sel = raw_sel.trim().clone()
+        if contains_path_sep(sel) || has_cookies_sqlite(sel) {
+            if make_direct_profile(sel) is .Some(direct) {
+                let reply = read_profile_cookies_reply(direct, .None, source.keyring, source.container)
+                return import_from_single_reply(source, direct, reply)?
             }
-        },
+        }
+    }
+    match fallback_reply {
+        .MissingBrowser { .. } => fail ff_error(
+            .BrowserNotFound,
+            "browser 'firefox' is not installed or has no readable profile store",
+        ),
+        .MissingProfile { .. } => fail ff_error(
+            .ProfileNotFound,
+            "no readable Firefox profile store (profiles.ini) was found",
+        ),
+        .LockedStore { .. } => fail ff_error(
+            .LockedStore,
+            "browser store for 'firefox' is locked; close the browser and retry",
+        ),
+        .Failed { message } => fail ff_error(.ReaderFailed, message),
+        _ => fail ff_error(.ReaderFailed, "failed to list Firefox profiles"),
     }
 }
 
@@ -1334,11 +1402,12 @@ pub fn write_private_cookie_jar(
 }
 
 /// Removes a private temporary cookie directory created by `write_private_cookie_jar`.
-pub fn cleanup_private_cookie_dir(dir_path: str) needs { std.sys.Fs } {
+/// Returns `true` if absent or removed cleanly, `false` if removal failed.
+pub fn cleanup_private_cookie_dir(dir_path: str) -> bool needs { std.sys.Fs } {
     if dir_path.is_empty() {
-        return
+        return true
     }
-    let _: bool = try {
+    try {
         std.sys.Fs.remove_tree(dir_path)?
         true
     } catch {
