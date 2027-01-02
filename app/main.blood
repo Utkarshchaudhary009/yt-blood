@@ -1119,19 +1119,19 @@ pub fn run_with_live_batch_updater(
                 let ti: u64 = 0
                 while ti < targets.len() {
                     let tgt = targets[ti].clone()
-                    let cached_opt: Option<std.Result<(str, std.json.Value), app.errors.AppError>> = if use_send_batch && targets.len() > 1 {
+                    let cached_opt: Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>> = if use_send_batch && targets.len() > 1 {
                         if normalize_video_id_opt(tgt) is .Some(vid) {
-                            app.live.player_prefetch_lookup(player_cache, vid)
+                            app.live.player_prefetch_lookup_indexed(player_cache, vid)
                         } else {
-                            Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
+                            Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>>.None
                         }
                     } else {
-                        Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
+                        Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>>.None
                     }
                     let res: std.Result<app.live.SubListData, app.errors.AppError> = match cached_opt {
                         .Some(.Err { error: err }) => .Err { error: err },
-                        .Some(.Ok { value: pair }) => try {
-                            .Ok { value: app.live.list_subs_youtube_with_cache(tgt, opts, Option<(str, std.json.Value)>.Some(pair), send)? }
+                        .Some(.Ok { value: triple }) => try {
+                            .Ok { value: app.live.list_subs_youtube_with_cache_indexed(tgt, opts, Option<(str, std.json.Value, u64)>.Some(triple), send)? }
                         } catch {
                             e => .Err { error: e },
                         },

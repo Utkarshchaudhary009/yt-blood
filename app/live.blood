@@ -891,6 +891,16 @@ pub fn fetch_youtube_player_with_raw_net(
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> (str, std.json.Value) fails { app.errors.AppError } {
+    let (raw, parsed, _idx) = fetch_youtube_player_with_raw_net_index(video_id, config, net, send)?
+    (raw, parsed)
+}
+
+priv fn fetch_youtube_player_with_raw_net_index(
+    video_id: str,
+    config: app.http.ClientConfig,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> (str, std.json.Value, u64) fails { app.errors.AppError } {
     if !is_video_id(video_id) {
         fail app.errors.usage("invalid YouTube video ID")
     }
@@ -905,7 +915,7 @@ pub fn fetch_youtube_player_with_raw_net(
             e => .Err { error: e },
         }
         match res {
-            .Ok { value } => return value,
+            .Ok { value: (raw, parsed) } => return (raw, parsed, i),
             .Err { error: err } => {
                 if err.message.contains("request cancelled") {
                     fail err
@@ -938,6 +948,69 @@ pub fn fetch_youtube_player_with_raw_net(
         fail app.errors.make(.Extraction, final_reason)
     }
     fail app.errors.make(.Extraction, "YouTube player request failed: ${final_reason}")
+}
+
+priv fn any_track_translatable(source: app.transcript.TranscriptSource) -> bool {
+    let i: u64 = 0
+    while i < source.tracks.len() {
+        if source.tracks[i].available && source.tracks[i].is_translatable {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn enrich_translation_languages(
+    video_id: str,
+    source: app.transcript.TranscriptSource,
+    start_client_idx: u64,
+    config: app.http.ClientConfig,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> app.transcript.TranscriptSource fails { app.errors.AppError } {
+    if !source.translation_languages.is_empty()
+        || source.availability != .Available
+        || !any_track_translatable(source) {
+        return source.clone()
+    }
+    let clients = player_clients()
+    let idx = start_client_idx
+    while idx < clients.len() {
+        let alt_res: std.Result<(str, std.json.Value), app.errors.AppError> = try {
+            .Ok { value: fetch_youtube_player_for_client(video_id, idx, config, net, send)? }
+        } catch {
+            e => .Err { error: e },
+        }
+        match alt_res {
+            .Ok { value: (_raw, alt_root) } => {
+                let alt_source_res: std.Result<app.transcript.TranscriptSource, app.youtube.YoutubeError> = try {
+                    .Ok { value: app.youtube.parse_transcript_source(alt_root)? }
+                } catch {
+                    e => .Err { error: e },
+                }
+                match alt_source_res {
+                    .Ok { value: alt_source } => {
+                        if !alt_source.translation_languages.is_empty() {
+                            return app.transcript.TranscriptSource {
+                                availability: source.availability,
+                                tracks: source.tracks.clone(),
+                                translation_languages: alt_source.translation_languages,
+                            }
+                        }
+                    },
+                    .Err { error: _ } => {},
+                }
+            },
+            .Err { error: err } => {
+                if err.message.contains("request cancelled") {
+                    fail err
+                }
+            },
+        }
+        idx += 1
+    }
+    source.clone()
 }
 
 priv fn fetch_youtube_player_for_client(
@@ -1135,12 +1208,12 @@ pub fn fetch_transcript_document(
         backoff_cap_ms: 0,
         retry_after_cap_ms: 0,
     }
-    let player_res: std.Result<(str, std.json.Value), app.errors.AppError> = try {
-        .Ok { value: fetch_youtube_player_with_raw_net(input.video_id, config, net, send)? }
+    let player_res: std.Result<(str, std.json.Value, u64), app.errors.AppError> = try {
+        .Ok { value: fetch_youtube_player_with_raw_net_index(input.video_id, config, net, send)? }
     } catch {
         e => .Err { error: e },
     }
-    let (_raw, player_root) = match player_res {
+    let (_raw, player_root, primary_client_idx) = match player_res {
         .Ok { value } => value,
         .Err { error: primary_err } => {
             return transcript_fallback_or_fail(
@@ -1204,6 +1277,18 @@ pub fn fetch_transcript_document(
         },
     }
     let track = selection.track.clone()
+    let source = if translation_language.is_some() && track.is_translatable {
+        enrich_translation_languages(
+            input.video_id,
+            source,
+            primary_client_idx + 1,
+            config,
+            net,
+            send,
+        )?
+    } else {
+        source
+    }
     let fetch_opts = app.transcript.TranscriptFetchOptions {
         translation_language: translation_language.clone(),
     }
@@ -6946,6 +7031,23 @@ pub fn list_subs_youtube_with_cache(
     prefetched_player: Option<(str, std.json.Value)>,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> SubListData fails { app.errors.AppError } {
+    let indexed: Option<(str, std.json.Value, u64)> = match prefetched_player {
+        .Some(pair) => {
+            let (raw, root) = pair.clone()
+            let idx0: u64 = 0
+            Option<(str, std.json.Value, u64)>.Some((raw, root, idx0))
+        },
+        .None => Option<(str, std.json.Value, u64)>.None,
+    }
+    list_subs_youtube_with_cache_indexed(raw_target, opts, indexed, send)?
+}
+
+pub fn list_subs_youtube_with_cache_indexed(
+    raw_target: str,
+    opts: app.options.Options,
+    prefetched_player: Option<(str, std.json.Value, u64)>,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> SubListData fails { app.errors.AppError } {
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
@@ -6960,9 +7062,9 @@ pub fn list_subs_youtube_with_cache(
         backoff_cap_ms: app.http.DEFAULT_BACKOFF_CAP_MS,
         retry_after_cap_ms: app.http.DEFAULT_RETRY_AFTER_CAP_MS,
     }
-    let (raw_player, parsed) = match prefetched_player {
-        .Some(pair) => pair.clone(),
-        .None => fetch_youtube_player_with_raw_net(video_id, config, net, send)?,
+    let (raw_player, parsed, primary_client_idx) = match prefetched_player {
+        .Some(triple) => triple.clone(),
+        .None => fetch_youtube_player_with_raw_net_index(video_id, config, net, send)?,
     }
     let title = match json_field(parsed, "videoDetails") {
         .Some(vd) => json_str(vd, "title") ?? video_id.clone(),
@@ -6974,6 +7076,15 @@ pub fn list_subs_youtube_with_cache(
     } catch {
         e => fail app.errors.make(.Extraction, e.message),
     }
+    let source = enrich_translation_languages(
+        video_id,
+        source,
+        primary_client_idx + 1,
+        config,
+        net,
+        send,
+    )?
+    let has_translation_langs = !source.translation_languages.is_empty()
     let tracks: Vec<SubTrackItem> = []
     let i: u64 = 0
     while i < source.tracks.len() {
@@ -6983,7 +7094,7 @@ pub fn list_subs_youtube_with_cache(
             name: tr.language_name.clone(),
             kind: transcript_kind_name(tr.kind),
             format: transcript_format_name(tr.format),
-            translatable: tr.is_translatable,
+            translatable: tr.available && tr.is_translatable && has_translation_langs,
             available: tr.available,
         })
         i += 1
@@ -10642,6 +10753,7 @@ pub struct PlayerPrefetchEntry {
     pub ok: bool
     pub raw_body: str
     pub parsed: Option<std.json.Value>
+    pub client_idx: u64 = 0
     pub error_message: str
     pub error_category: app.errors.Category
 }
@@ -10760,6 +10872,7 @@ pub fn prefetch_youtube_players_batch(
                                                 ok: true,
                                                 raw_body: body.clone(),
                                                 parsed: Option<std.json.Value>.Some(parsed),
+                                                client_idx: ci,
                                                 error_message: "",
                                                 error_category: app.errors.Category.Extraction,
                                             })
@@ -10815,21 +10928,32 @@ pub fn prefetch_youtube_players_batch(
     out
 }
 
-pub fn player_prefetch_lookup(
+pub fn player_prefetch_lookup_indexed(
     cache: std.Map<str, PlayerPrefetchEntry>,
     video_id: str,
-) -> Option<std.Result<(str, std.json.Value), app.errors.AppError>> {
+) -> Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>> {
     match cache.lookup(video_id) {
         .Some(entry) => {
             if entry.ok {
                 if entry.parsed is .Some(p) {
-                    return Option<std.Result<(str, std.json.Value), app.errors.AppError>>.Some(.Ok { value: (entry.raw_body.clone(), p) })
+                    return Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>>.Some(.Ok { value: (entry.raw_body.clone(), p, entry.client_idx) })
                 }
             }
-            Option<std.Result<(str, std.json.Value), app.errors.AppError>>.Some(.Err {
+            Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>>.Some(.Err {
                 error: app.errors.make(entry.error_category, entry.error_message),
             })
         },
+        .None => Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>>.None,
+    }
+}
+
+pub fn player_prefetch_lookup(
+    cache: std.Map<str, PlayerPrefetchEntry>,
+    video_id: str,
+) -> Option<std.Result<(str, std.json.Value), app.errors.AppError>> {
+    match player_prefetch_lookup_indexed(cache, video_id) {
+        .Some(.Ok { value: (raw, p, _idx) }) => Option<std.Result<(str, std.json.Value), app.errors.AppError>>.Some(.Ok { value: (raw, p) }),
+        .Some(.Err { error: err }) => Option<std.Result<(str, std.json.Value), app.errors.AppError>>.Some(.Err { error: err }),
         .None => Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None,
     }
 }
@@ -10945,8 +11069,12 @@ pub fn fetch_transcript_documents_batch(
             .Some(v) => v.clone(),
             .None => "",
         }
-        let player_root_opt: Option<std.json.Value> = match player_prefetch_lookup(cache, vid) {
-            .Some(.Ok { value: (_raw, root) }) => Option<std.json.Value>.Some(root),
+        let primary_client_idx: u64 = 0
+        let player_root_opt: Option<std.json.Value> = match player_prefetch_lookup_indexed(cache, vid) {
+            .Some(.Ok { value: (_raw, root, cidx) }) => {
+                primary_client_idx = cidx
+                Option<std.json.Value>.Some(root)
+            },
             .Some(.Err { error: err }) => {
                 slot_errs[si] = Option<app.errors.AppError>.Some(err)
                 Option<std.json.Value>.None
@@ -10961,14 +11089,17 @@ pub fn fetch_transcript_documents_batch(
                     backoff_cap_ms: 0,
                     retry_after_cap_ms: 0,
                 }
-                let p_res: std.Result<std.json.Value, app.errors.AppError> = try {
-                    let (_r, p) = fetch_youtube_player_with_raw_net(vid, config, net, send)?
-                    .Ok { value: p }
+                let p_res: std.Result<(std.json.Value, u64), app.errors.AppError> = try {
+                    let (_r, p, cidx) = fetch_youtube_player_with_raw_net_index(vid, config, net, send)?
+                    .Ok { value: (p, cidx) }
                 } catch {
                     e => .Err { error: e },
                 }
                 match p_res {
-                    .Ok { value: p } => Option<std.json.Value>.Some(p),
+                    .Ok { value: (p, cidx) } => {
+                        primary_client_idx = cidx
+                        Option<std.json.Value>.Some(p)
+                    },
                     .Err { error: err } => {
                         slot_errs[si] = Option<app.errors.AppError>.Some(err)
                         Option<std.json.Value>.None
@@ -10993,6 +11124,26 @@ pub fn fetch_transcript_documents_batch(
                     )?
                 } catch {
                     e => fail app.errors.make(.Transcript, app.errors.redact(e.message)),
+                }
+                let source = if translation_language.is_some() && selection.track.is_translatable {
+                    enrich_translation_languages(
+                        vid,
+                        source,
+                        primary_client_idx + 1,
+                        app.http.ClientConfig {
+                            timeout_ms,
+                            max_redirects,
+                            max_retries: opts.retries,
+                            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+                            backoff_base_ms: 0,
+                            backoff_cap_ms: 0,
+                            retry_after_cap_ms: 0,
+                        },
+                        net,
+                        send,
+                    )?
+                } else {
+                    source
                 }
                 let req = try {
                     app.transcript.transcript_request(
