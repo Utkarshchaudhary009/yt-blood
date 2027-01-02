@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       bump:
-        description: Semver bump strategy (ignored when version is set)
+        description: Semver bump strategy (ignored when version is set or before the first v* tag)
         required: false
         default: auto
         type: choice
@@ -24,6 +24,8 @@ on:
 permissions:
   contents: read
 
+# Single group with cancel-in-progress: false serializes tag allocation so rapid
+# merges to main cannot race on the same next vX.Y.Z tag.
 concurrency:
   group: stable-release
   cancel-in-progress: false
@@ -45,7 +47,9 @@ jobs:
       - name: Compute next stable semver version
         id: version
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          BUILD_REF: ${{ github.ref }}
           TARGET_SHA: ${{ github.sha }}
           BUMP_MODE: ${{ inputs.bump || 'auto' }}
           VERSION_OVERRIDE: ${{ inputs.version || '' }}
@@ -53,28 +57,77 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
 
+          # Only release commits on main (reject manual dispatches on other branches/tags).
+          if [ "$BUILD_REF" != "refs/heads/main" ]; then
+            echo "::error::stable-release may only run on refs/heads/main (got ${BUILD_REF})."
+            exit 1
+          fi
+
           git fetch --tags --force origin
           git fetch --force origin main
 
-          # On main pushes, skip superseded commits if a newer commit is already on origin/main.
-          if [ "$EVENT_NAME" = "push" ]; then
-            MAIN_HEAD="$(git rev-parse origin/main)"
-            if [ "$TARGET_SHA" != "$MAIN_HEAD" ] && git merge-base --is-ancestor "$TARGET_SHA" "$MAIN_HEAD"; then
+          # Require TARGET_SHA to match current origin/main (skips superseded runs).
+          MAIN_HEAD="$(git rev-parse origin/main)"
+          if [ "$TARGET_SHA" != "$MAIN_HEAD" ]; then
+            if git merge-base --is-ancestor "$TARGET_SHA" "$MAIN_HEAD"; then
               echo "::notice::Skipping stable release for superseded commit ${TARGET_SHA} (origin/main is ${MAIN_HEAD})."
               echo "should_release=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-          fi
-
-          # Idempotent re-run guard: skip if this commit already has a strict semver tag.
-          EXISTING_TAG="$(git tag --points-at "$TARGET_SHA" | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n 1 || true)"
-          if [ -n "$EXISTING_TAG" ]; then
-            echo "::notice::Commit ${TARGET_SHA} already has stable tag ${EXISTING_TAG}; skipping."
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::TARGET_SHA ${TARGET_SHA} does not match origin/main (${MAIN_HEAD})."
+            exit 1
           fi
 
           SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+          semver_gt() {
+            local a="${1#v}" b="${2#v}"
+            local a1 a2 a3 b1 b2 b3
+            IFS='.' read -r a1 a2 a3 <<< "$a"
+            IFS='.' read -r b1 b2 b3 <<< "$b"
+            if [ "$a1" -ne "$b1" ]; then [ "$a1" -gt "$b1" ]; return; fi
+            if [ "$a2" -ne "$b2" ]; then [ "$a2" -gt "$b2" ]; return; fi
+            [ "$a3" -gt "$b3" ]
+          }
+
+          release_is_complete() {
+            local tag="$1"
+            local json assets
+            if ! json="$(gh release view "$tag" --json assets 2>/dev/null)"; then
+              return 1
+            fi
+            assets="$(jq -r '.assets[].name' <<< "$json")"
+            for req in \
+              yt-blood-linux-x86_64.tar.gz \
+              yt-blood-macos-arm64.tar.gz \
+              yt-blood-windows-x86_64.zip \
+              SHA256SUMS.txt; do
+              if ! printf '%s\n' "$assets" | grep -Fxq "$req"; then
+                return 1
+              fi
+            done
+            return 0
+          }
+
+          # Idempotent re-run & repair guard: if this commit already has a strict semver tag,
+          # skip only when its release already contains all 4 required assets.
+          EXISTING_TAG="$(git tag --points-at "$TARGET_SHA" | grep -E "$TAG_RE" | sort -V | tail -n 1 || true)"
+          if [ -n "$EXISTING_TAG" ]; then
+            if release_is_complete "$EXISTING_TAG"; then
+              echo "::notice::Commit ${TARGET_SHA} already has complete stable release ${EXISTING_TAG}; skipping."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::notice::Commit ${TARGET_SHA} has tag ${EXISTING_TAG} with missing/incomplete release assets; proceeding to repair."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "version=${EXISTING_TAG#v}" >> "$GITHUB_OUTPUT"
+            echo "tag=${EXISTING_TAG}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          HIGHEST_TAG="$(git tag -l 'v*' | grep -E "$TAG_RE" | sort -V | tail -n 1 || true)"
+
           if [ -n "$VERSION_OVERRIDE" ]; then
             CLEAN_VER="${VERSION_OVERRIDE#v}"
             if ! printf '%s' "$CLEAN_VER" | grep -Eq "$SEMVER_RE"; then
@@ -83,8 +136,13 @@ jobs:
             fi
             NEXT_VERSION="$CLEAN_VER"
             NEXT_TAG="v${NEXT_VERSION}"
+            if [ -n "$HIGHEST_TAG" ] && ! semver_gt "$NEXT_TAG" "$HIGHEST_TAG"; then
+              echo "::error::Version override ${NEXT_TAG} must be greater than highest existing tag ${HIGHEST_TAG}."
+              exit 1
+            fi
           else
-            LAST_TAG="$(git tag -l 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n 1 || true)"
+            # Only consider strict semver tags that are ancestors of TARGET_SHA.
+            LAST_TAG="$(git tag --merged "$TARGET_SHA" -l 'v*' | grep -E "$TAG_RE" | sort -V | tail -n 1 || true)"
             if [ -z "$LAST_TAG" ]; then
               BASE_VER="$(awk -F'"' '/^pub const PACKAGE_VERSION: str = "[^"]+"$/ { print $2; found += 1 } END { if (found != 1) exit 1 }' app/library.blood)"
               if ! printf '%s' "$BASE_VER" | grep -Eq "$SEMVER_RE"; then
@@ -98,13 +156,8 @@ jobs:
               IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VER"
               BUMP="$BUMP_MODE"
               if [ "$BUMP" = "auto" ]; then
-                if git merge-base --is-ancestor "$LAST_TAG" "$TARGET_SHA"; then
-                  SUBJECTS="$(git log "${LAST_TAG}..${TARGET_SHA}" --pretty=format:%s)"
-                  BODIES="$(git log "${LAST_TAG}..${TARGET_SHA}" --pretty=format:%B)"
-                else
-                  SUBJECTS="$(git log -n 1 --pretty=format:%s "$TARGET_SHA")"
-                  BODIES="$(git log -n 1 --pretty=format:%B "$TARGET_SHA")"
-                fi
+                SUBJECTS="$(git log "${LAST_TAG}..${TARGET_SHA}" --pretty=format:%s)"
+                BODIES="$(git log "${LAST_TAG}..${TARGET_SHA}" --pretty=format:%B)"
                 if printf '%s\n' "$SUBJECTS" | grep -Eq '^[a-z]+(\([^)]+\))?!:' \
                   || printf '%s\n' "$BODIES" | grep -Eq '^(BREAKING CHANGE|BREAKING-CHANGE):'; then
                   BUMP="major"
@@ -215,6 +268,7 @@ jobs:
           if ($actual -ne $expected) { throw "install.ps1 SHA-256 mismatch: expected $expected, got $actual" }
           $root = Join-Path $env:RUNNER_TEMP "blood"
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.0.22 -InstallRoot $root -NoPathUpdate -SkipDoctor
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed with exit code $LASTEXITCODE" }
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $root "bin")
 
       - name: Stamp stable version (Unix)
@@ -273,6 +327,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           blood build --release app.main -o .\yt-blood.exe
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed with exit code $LASTEXITCODE" }
 
       - name: Smoke test standalone binary (Unix)
         if: runner.os != 'Windows'
@@ -304,14 +359,19 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = (.\yt-blood.exe --version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "--version failed with exit code $LASTEXITCODE" }
           Write-Output $ver
           if ($ver -ne "yt-blood $env:RELEASE_VERSION") {
             throw "Expected 'yt-blood $env:RELEASE_VERSION', got '$ver'"
           }
           .\yt-blood.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "--help failed with exit code $LASTEXITCODE" }
           .\yt-blood.exe transcript --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "transcript --help failed with exit code $LASTEXITCODE" }
           .\yt-blood.exe search --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "search --help failed with exit code $LASTEXITCODE" }
           $caps = .\yt-blood.exe capabilities --json
+          if ($LASTEXITCODE -ne 0) { throw "capabilities --json failed with exit code $LASTEXITCODE" }
           if ($caps -notmatch '"ok":true') { throw "capabilities --json failed: $caps" }
 
       - name: Package standalone archive (Unix)
@@ -343,7 +403,7 @@ jobs:
   publish:
     name: publish stable release
     needs: [prepare, build]
-    if: needs.prepare.outputs.should_release == 'true'
+    if: needs.prepare.outputs.should_release == 'true' && needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -386,16 +446,75 @@ jobs:
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
+
+          # Re-verify main has not moved while building so a stale commit cannot become latest.
+          git fetch --force origin main
+          MAIN_HEAD="$(git rev-parse origin/main)"
+          if [ "$TARGET_SHA" != "$MAIN_HEAD" ]; then
+            echo "::notice::Skipping stable publish for ${TARGET_SHA}; origin/main has advanced to ${MAIN_HEAD}."
+            exit 0
+          fi
+
+          # Re-verify remote tag is absent or already points to TARGET_SHA (supports annotated tags).
+          git fetch --tags --force origin
+          TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          REMOTE_TAG_PEEL="$(git ls-remote --tags origin "refs/tags/${TAG}^{}" | awk '{print $1}' | head -n 1 || true)"
+          REMOTE_TAG_REF="$(git ls-remote --tags origin "refs/tags/${TAG}" | awk '{print $1}' | head -n 1 || true)"
+          REMOTE_TAG_SHA="${REMOTE_TAG_PEEL:-$REMOTE_TAG_REF}"
+          if [ -n "$REMOTE_TAG_SHA" ] && [ "$REMOTE_TAG_SHA" != "$TARGET_SHA" ]; then
+            echo "::error::Remote tag ${TAG} points to ${REMOTE_TAG_SHA} (expected ${TARGET_SHA}); refusing to publish."
+            exit 1
+          fi
+
+          HIGHEST_TAG="$(git tag -l 'v*' | grep -E "$TAG_RE" | sort -V | tail -n 1 || true)"
+          semver_ge() {
+            local a="${1#v}" b="${2#v}"
+            local a1 a2 a3 b1 b2 b3
+            IFS='.' read -r a1 a2 a3 <<< "$a"
+            IFS='.' read -r b1 b2 b3 <<< "$b"
+            if [ "$a1" -ne "$b1" ]; then [ "$a1" -gt "$b1" ]; return; fi
+            if [ "$a2" -ne "$b2" ]; then [ "$a2" -gt "$b2" ]; return; fi
+            [ "$a3" -ge "$b3" ]
+          }
+          LATEST_FLAG="--latest"
+          if [ -n "$HIGHEST_TAG" ] && ! semver_ge "$TAG" "$HIGHEST_TAG"; then
+            LATEST_FLAG="--latest=false"
+          fi
+
           err_file="$(mktemp)"
           trap 'rm -f "$err_file"' EXIT
-          if RELEASE_JSON="$(gh release view "$TAG" --json targetCommitish 2>"$err_file")"; then
+          if RELEASE_JSON="$(gh release view "$TAG" --json targetCommitish,assets 2>"$err_file")"; then
             EXISTING_SHA="$(jq -r '.targetCommitish // ""' <<< "$RELEASE_JSON")"
-            if [ "$EXISTING_SHA" = "$TARGET_SHA" ]; then
-              echo "::notice::Stable release ${TAG} already exists for ${TARGET_SHA}; skipping."
+            if [ "$EXISTING_SHA" != "$TARGET_SHA" ]; then
+              echo "::error::Stable release ${TAG} already exists for ${EXISTING_SHA} (expected ${TARGET_SHA})."
+              exit 1
+            fi
+            ASSETS="$(jq -r '.assets[].name' <<< "$RELEASE_JSON")"
+            COMPLETE=true
+            for req in \
+              yt-blood-linux-x86_64.tar.gz \
+              yt-blood-macos-arm64.tar.gz \
+              yt-blood-windows-x86_64.zip \
+              SHA256SUMS.txt; do
+              if ! printf '%s\n' "$ASSETS" | grep -Fxq "$req"; then
+                COMPLETE=false
+                break
+              fi
+            done
+            if [ "$COMPLETE" = "true" ]; then
+              echo "::notice::Stable release ${TAG} is already complete for ${TARGET_SHA}; skipping."
               exit 0
             fi
-            echo "::error::Stable release ${TAG} already exists for ${EXISTING_SHA} (expected ${TARGET_SHA})."
-            exit 1
+            echo "::notice::Repairing incomplete stable release ${TAG} for ${TARGET_SHA}."
+            gh release upload "$TAG" \
+              release-assets/yt-blood-linux-x86_64.tar.gz \
+              release-assets/yt-blood-macos-arm64.tar.gz \
+              release-assets/yt-blood-windows-x86_64.zip \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+            gh release edit "$TAG" "$LATEST_FLAG"
+            exit 0
           elif ! grep -qi 'release not found' "$err_file"; then
             cat "$err_file" >&2
             exit 1
@@ -408,5 +527,5 @@ jobs:
             release-assets/SHA256SUMS.txt \
             --title "yt-blood ${TAG}" \
             --target "$TARGET_SHA" \
-            --latest \
+            "$LATEST_FLAG" \
             --generate-notes
