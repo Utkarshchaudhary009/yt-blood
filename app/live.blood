@@ -394,9 +394,9 @@ priv fn header_key_valid(key: str) -> bool {
     true
 }
 
-priv fn parse_curl_status_body(raw: Vec<u8>) -> Option<(u16, str)> {
+priv fn parse_curl_status_tail(raw: Vec<u8>) -> Option<(u16, u64)> {
     if raw.is_empty() {
-        return Option<(u16, str)>.None
+        return Option<(u16, u64)>.None
     }
     let i = raw.len()
     let found_nl = false
@@ -410,35 +410,30 @@ priv fn parse_curl_status_body(raw: Vec<u8>) -> Option<(u16, str)> {
         }
     }
     if !found_nl {
-        return Option<(u16, str)>.None
+        return Option<(u16, u64)>.None
     }
     let status_text = try {
         std.text.from_utf8_slice(raw[nl_pos + 1..raw.len()])?
     } catch {
-        std.Malformed { .. } => return Option<(u16, str)>.None,
+        std.Malformed { .. } => return Option<(u16, u64)>.None,
     }
     let trimmed = status_text.trim()
     if trimmed.len() != 3 {
-        return Option<(u16, str)>.None
+        return Option<(u16, u64)>.None
     }
     if !is_ascii_digit(trimmed.byte(0)) || !is_ascii_digit(trimmed.byte(1)) || !is_ascii_digit(trimmed.byte(2)) {
-        return Option<(u16, str)>.None
+        return Option<(u16, u64)>.None
     }
     let code_u64 = try {
         std.num.parse_u64(trimmed)?
     } catch {
-        std.Malformed { .. } => return Option<(u16, str)>.None,
-        std.Overflow { .. } => return Option<(u16, str)>.None,
+        std.Malformed { .. } => return Option<(u16, u64)>.None,
+        std.Overflow { .. } => return Option<(u16, u64)>.None,
     }
     if code_u64 < 100 || code_u64 > 599 {
-        return Option<(u16, str)>.None
+        return Option<(u16, u64)>.None
     }
-    let body = try {
-        std.text.from_utf8_slice(raw[0..nl_pos])?
-    } catch {
-        std.Malformed { .. } => return Option<(u16, str)>.None,
-    }
-    Option<(u16, str)>.Some((code_u64.to_u16(), body))
+    Option<(u16, u64)>.Some((code_u64.to_u16(), nl_pos))
 }
 
 priv fn find_opt(hay: str, needle: str) -> Option<u64> {
@@ -449,34 +444,34 @@ priv fn find_opt(hay: str, needle: str) -> Option<u64> {
     }
 }
 
-priv fn parse_include_headers_body(raw: str) -> (Vec<(str, str)>, str) {
+priv fn parse_include_headers_body_bytes(raw: Vec<u8>, end: u64) -> Option<(Vec<(str, str)>, str)> {
     let headers: Vec<(str, str)> = []
     let pos: u64 = 0
-    while pos + 5 <= raw.len() {
-        let is_http = (raw.byte(pos) == 'H' || raw.byte(pos) == 'h')
-            && (raw.byte(pos + 1) == 'T' || raw.byte(pos + 1) == 't')
-            && (raw.byte(pos + 2) == 'T' || raw.byte(pos + 2) == 't')
-            && (raw.byte(pos + 3) == 'P' || raw.byte(pos + 3) == 'p')
-            && raw.byte(pos + 4) == '/'
+    while pos + 5 <= end {
+        let is_http = (raw[pos] == 'H' || raw[pos] == 'h')
+            && (raw[pos + 1] == 'T' || raw[pos + 1] == 't')
+            && (raw[pos + 2] == 'T' || raw[pos + 2] == 't')
+            && (raw[pos + 3] == 'P' || raw[pos + 3] == 'p')
+            && raw[pos + 4] == '/'
         if !is_http {
             break
         }
-        let sep_pos: u64 = raw.len()
+        let sep_pos: u64 = end
         let sep_len: u64 = 0
         let i = pos
-        while i < raw.len() {
-            if i + 4 <= raw.len()
-                && raw.byte(i) == '\r'
-                && raw.byte(i + 1) == '\n'
-                && raw.byte(i + 2) == '\r'
-                && raw.byte(i + 3) == '\n' {
+        while i < end {
+            if i + 4 <= end
+                && raw[i] == '\r'
+                && raw[i + 1] == '\n'
+                && raw[i + 2] == '\r'
+                && raw[i + 3] == '\n' {
                 sep_pos = i
                 sep_len = 4
                 break
             }
-            if i + 2 <= raw.len()
-                && raw.byte(i) == '\n'
-                && raw.byte(i + 1) == '\n' {
+            if i + 2 <= end
+                && raw[i] == '\n'
+                && raw[i + 1] == '\n' {
                 sep_pos = i
                 sep_len = 2
                 break
@@ -486,7 +481,11 @@ priv fn parse_include_headers_body(raw: str) -> (Vec<(str, str)>, str) {
         if sep_len == 0 {
             break
         }
-        let block = raw[pos..sep_pos]
+        let block = try {
+            std.text.from_utf8_slice(raw[pos..sep_pos])?
+        } catch {
+            std.Malformed { .. } => return Option<(Vec<(str, str)>, str)>.None,
+        }
         headers = []
         let first = true
         for raw_line in block.lines() {
@@ -512,7 +511,28 @@ priv fn parse_include_headers_body(raw: str) -> (Vec<(str, str)>, str) {
         }
         pos = sep_pos + sep_len
     }
-    (headers, raw[pos..].clone())
+    let body_opt: Option<str> = try {
+        Option<str>.Some(std.text.from_utf8_slice(raw[pos..end])?)
+    } catch {
+        // Binary media bodies (e.g. MP4/WebM) are not UTF-8; preserve parsed headers.
+        std.Malformed { .. } => Option<str>.None,
+    }
+    let body = body_opt ?? ""
+    Option<(Vec<(str, str)>, str)>.Some((headers, body))
+}
+
+pub fn parse_curl_response_bytes(raw: Vec<u8>, capture_headers: bool) -> Option<(u16, Vec<(str, str)>, str)> {
+    let (status, nl_pos) = parse_curl_status_tail(raw)?
+    if capture_headers {
+        let (headers, body) = parse_include_headers_body_bytes(raw, nl_pos)?
+        return Option<(u16, Vec<(str, str)>, str)>.Some((status, headers, body))
+    }
+    let body = try {
+        std.text.from_utf8_slice(raw[0..nl_pos])?
+    } catch {
+        std.Malformed { .. } => return Option<(u16, Vec<(str, str)>, str)>.None,
+    }
+    Option<(u16, Vec<(str, str)>, str)>.Some((status, [], body))
 }
 
 priv fn decode_stderr_lossy(raw: Vec<u8>) -> str {
@@ -581,7 +601,7 @@ pub fn curl_send(req: TransportRequest) -> app.http.ExchangeResult needs { std.s
     } else {
         req.max_body_bytes
     }
-    let limit = max_body + MAX_STATUS_TAIL_BYTES
+    let limit = max_body + MAX_STATUS_TAIL_BYTES + (if req.capture_headers { MAX_HEADER_BYTES } else { 0 })
     let cmd = std.sys.Command {
         program: "curl",
         args,
@@ -635,23 +655,15 @@ pub fn curl_send(req: TransportRequest) -> app.http.ExchangeResult needs { std.s
                 }
                 return app.http.ExchangeResult.Network { message: msg }
             }
-            match parse_curl_status_body(out.stdout) {
-                .Some((status, body)) => {
+            match parse_curl_response_bytes(out.stdout, req.capture_headers) {
+                .Some((status, resp_headers, resp_body)) => {
                     if status == 0 {
                         return app.http.ExchangeResult.Network { message: "HTTP request received no response status" }
                     }
-                    if req.capture_headers {
-                        let (resp_headers, resp_body) = parse_include_headers_body(body)
-                        return app.http.ExchangeResult.Response {
-                            status,
-                            headers: resp_headers,
-                            body: resp_body,
-                        }
-                    }
                     app.http.ExchangeResult.Response {
                         status,
-                        headers: [],
-                        body,
+                        headers: resp_headers,
+                        body: resp_body,
                     }
                 },
                 .None => app.http.ExchangeResult.Network { message: "malformed HTTP response from curl" },
@@ -1225,11 +1237,12 @@ priv fn fetch_youtube_player_for_client(
     }
 }
 
-priv fn http_get_with_transport(
+priv fn http_get_with_transport_mode(
     config: app.http.ClientConfig,
     request: app.http.Request,
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
+    capture_headers: bool,
 ) -> app.http.Response fails { app.http.HttpError } {
     app.http.fetch(
         config,
@@ -1247,11 +1260,21 @@ priv fn http_get_with_transport(
                 proxy: net.proxy.clone(),
                 cookies_file: net.cookies_file.clone(),
                 force_ip: net.force_ip,
+                capture_headers,
             })
         },
         |_ms: u64| {},
         || false,
     )?
+}
+
+priv fn http_get_with_transport(
+    config: app.http.ClientConfig,
+    request: app.http.Request,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> app.http.Response fails { app.http.HttpError } {
+    http_get_with_transport_mode(config, request, net, send, false)?
 }
 
 priv fn transcript_fallback_or_fail(
@@ -3910,8 +3933,12 @@ pub fn inspect_youtube_metadata_with_cache_from_client(
     } catch {
         e => fail app.errors.usage(app.targets.error_message(e)),
     }
+    if target.kind == app.targets.TargetKind.Url {
+        let info = inspect_non_youtube_metadata(target, opts, net, send)?
+        return Option<app.info.MediaInfo>.Some(info)
+    }
     if target.kind != app.targets.TargetKind.Video {
-        fail app.errors.make(.Extraction, "live metadata inspection currently supports YouTube video URLs or IDs only")
+        fail app.errors.make(.Extraction, "live metadata inspection currently supports YouTube video URLs, IDs, or http(s) media URLs")
     }
     if is_video_archived(opts.download_archive, target.id)? {
         return Option<app.info.MediaInfo>.None
@@ -11059,6 +11086,218 @@ priv fn download_direct_media_with_tools(
     }
 }
 
+priv fn extract_content_type_header(headers: [(str, str)]) -> Option<str> {
+    let hi: u64 = 0
+    while hi < headers.len() {
+        if lower_ascii_simple(headers[hi].0) == "content-type" {
+            return Option<str>.Some(headers[hi].1.clone())
+        }
+        hi += 1
+    }
+    Option<str>.None
+}
+
+priv fn direct_media_ext_from_content_type(ct_lower: str) -> str {
+    if ct_lower.contains("webm") { "webm" }
+    else if ct_lower.contains("mpeg") && ct_lower.starts_with("audio/") { "mp3" }
+    else if ct_lower.contains("ogg") { "ogg" }
+    else if ct_lower.contains("matroska") { "mkv" }
+    else if ct_lower.starts_with("audio/") { "m4a" }
+    else { "mp4" }
+}
+
+priv fn url_scheme_label(url: str) -> str {
+    if lower_ascii_simple(url).starts_with("http://") { "http" } else { "https" }
+}
+
+priv fn extracted_format_resolution(ef: app.extractors.ExtractedFormat) -> str {
+    match ef.width {
+        .Some(w) => match ef.height {
+            .Some(h) => "${w}x${h}",
+            .None => "${w}x?",
+        },
+        .None => match ef.height {
+            .Some(h) => "${h}p",
+            .None => "unknown",
+        },
+    }
+}
+
+priv fn direct_media_info(
+    meta: MediaItemMeta,
+    ext: str,
+    protocol: str,
+    format_id: str,
+) -> app.info.MediaInfo {
+    let clean_ext = safe_ext(ext)
+    let fmt = app.info.FormatInfo {
+        format_id: format_id.clone(),
+        ext: clean_ext.clone(),
+        protocol: protocol.clone(),
+        vcodec: "unknown",
+        acodec: "unknown",
+        resolution: "unknown",
+    }
+    app.info.MediaInfo {
+        id: meta.id.clone(),
+        extractor: "generic",
+        title: Option<str>.Some(meta.title.clone()),
+        ext: Option<str>.Some(clean_ext.clone()),
+        webpage_url: Option<str>.Some(app.errors.redact(meta.url)),
+        fulltitle: Option<str>.Some(meta.title.clone()),
+        format_id: Option<str>.Some(format_id.clone()),
+        format: Option<str>.Some("${format_id} - unknown"),
+        resolution: Option<str>.Some("unknown"),
+        vcodec: Option<str>.Some("unknown"),
+        acodec: Option<str>.Some("unknown"),
+        protocol: Option<str>.Some(protocol.clone()),
+        formats: [fmt],
+        filename: Option<str>.Some("${sanitize_filename_component(meta.title)}.${clean_ext}"),
+    }
+}
+
+priv fn media_info_from_extracted(
+    extracted: app.extractors.ExtractedMedia,
+    fallback_id: str,
+) -> app.info.MediaInfo {
+    let item_title = extracted.title ?? fallback_id.clone()
+    let thumbnails: Vec<app.info.ThumbnailInfo> = []
+    let thumbnail: Option<str> = match extracted.thumbnail_url {
+        .Some(u) => {
+            thumbnails.push(app.info.ThumbnailInfo { url: u.clone() })
+            Option<str>.Some(u.clone())
+        },
+        .None => Option<str>.None,
+    }
+    let formats: Vec<app.info.FormatInfo> = []
+    let fi: u64 = 0
+    while fi < extracted.formats.len() && formats.len() < app.info.MAX_FORMATS {
+        let ef = extracted.formats[fi].clone()
+        let fid = ef.format_id.clone()
+        let fext = safe_ext(match ef.ext {
+            .Some(e) => if e.is_empty() { direct_media_ext_from_url(ef.url) ?? "mp4" } else { e.clone() },
+            .None => direct_media_ext_from_url(ef.url) ?? "mp4",
+        })
+        let fproto = if ef.protocol.is_empty() { url_scheme_label(ef.url) } else { ef.protocol.clone() }
+        let vcodec = match ef.mime_type {
+            .Some(m) => if lower_ascii_simple(m).starts_with("audio/") { "none" } else { "unknown" },
+            .None => "unknown",
+        }
+        formats.push(app.info.FormatInfo {
+            format_id: fid,
+            ext: fext,
+            protocol: fproto,
+            vcodec,
+            acodec: "unknown",
+            resolution: extracted_format_resolution(ef),
+            width: ef.width,
+            height: ef.height,
+        })
+        fi += 1
+    }
+    let chosen = formats[formats.len() - 1].clone()
+    app.info.MediaInfo {
+        id: extracted.id.clone(),
+        extractor: extracted.extractor_key.clone(),
+        title: Option<str>.Some(item_title.clone()),
+        uploader: extracted.uploader.clone(),
+        duration: extracted.duration,
+        ext: Option<str>.Some(chosen.ext.clone()),
+        webpage_url: Option<str>.Some(extracted.webpage_url.clone()),
+        fulltitle: Option<str>.Some(item_title.clone()),
+        description: extracted.description.clone(),
+        thumbnail,
+        thumbnails,
+        format_id: Option<str>.Some(chosen.format_id.clone()),
+        format: Option<str>.Some("${chosen.format_id} - ${chosen.resolution}"),
+        resolution: Option<str>.Some(chosen.resolution.clone()),
+        width: chosen.width,
+        height: chosen.height,
+        vcodec: Option<str>.Some(chosen.vcodec.clone()),
+        acodec: Option<str>.Some(chosen.acodec.clone()),
+        protocol: Option<str>.Some(chosen.protocol.clone()),
+        formats,
+        filename: Option<str>.Some("${sanitize_filename_component(item_title)}.${chosen.ext}"),
+    }
+}
+
+priv fn inspect_non_youtube_metadata(
+    target: app.targets.Target,
+    opts: app.options.Options,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> app.info.MediaInfo fails { app.errors.AppError } {
+    let stem = filename_stem_from_url(target.canonical)
+    if is_manifest_url(target.canonical) {
+        let proto = if url_path_lower(target.canonical).ends_with(".mpd") { "http_dash_segments" } else { "m3u8" }
+        return direct_media_info(MediaItemMeta { id: stem.clone(), title: stem, url: target.canonical.clone() }, "mp4", proto, "manifest")
+    }
+    if direct_media_ext_from_url(target.canonical) is .Some(ext) {
+        return direct_media_info(MediaItemMeta { id: stem.clone(), title: stem, url: target.canonical.clone() }, ext, url_scheme_label(target.canonical), "direct")
+    }
+    let config = app.http.ClientConfig {
+        timeout_ms: timeout_ms_clamped(opts.timeout_secs),
+        max_redirects: if opts.max_redirects > MAX_REDIRECTS { MAX_REDIRECTS } else { opts.max_redirects },
+        max_retries: opts.retries,
+        max_body_bytes: app.manifest.MAX_MANIFEST_BYTES,
+        backoff_base_ms: 0,
+        backoff_cap_ms: 0,
+        retry_after_cap_ms: 0,
+    }
+    let resp = try {
+        http_get_with_transport_mode(
+            config,
+            app.http.Request {
+                url: target.canonical.clone(),
+                method: "GET",
+                headers: [("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")],
+                range: Option<app.http.ByteRange>.None,
+                timeout_ms: config.timeout_ms,
+            },
+            net,
+            send,
+            true,
+        )?
+    } catch {
+        e => fail app.errors.make(.Extraction, "failed to fetch URL: ${app.errors.redact(e.message)}"),
+    }
+    let ct = extract_content_type_header(resp.headers)
+    let ct_lower = match ct {
+        .Some(v) => lower_ascii_simple(v),
+        .None => "",
+    }
+    let body_trim = resp.body.trim()
+    if ct_lower.contains("mpegurl") || ct_lower.contains("dash+xml") || body_trim.starts_with("#EXTM3U") || body_trim.starts_with("<MPD") {
+        let proto = if ct_lower.contains("dash+xml") || body_trim.starts_with("<MPD") { "http_dash_segments" } else { "m3u8" }
+        return direct_media_info(MediaItemMeta { id: stem.clone(), title: stem, url: resp.url }, "mp4", proto, "manifest")
+    }
+    if ct_lower.starts_with("video/") || ct_lower.starts_with("audio/") {
+        let ext = direct_media_ext_from_content_type(ct_lower)
+        let proto = url_scheme_label(resp.url)
+        return direct_media_info(MediaItemMeta { id: stem.clone(), title: stem, url: resp.url }, ext, proto, "direct")
+    }
+    let registry = app.extractors.builtin_registry()
+    let extractor = try {
+        app.extractors.route(registry, target)?
+    } catch {
+        e => fail app.errors.make(.Extraction, app.errors.redact(e.message)),
+    }
+    let extracted = try {
+        app.extractors.extract_page(
+            extractor,
+            app.extractors.ExtractionInput {
+                url: resp.url.clone(),
+                content_type: ct,
+                body: resp.body.clone(),
+                options: Option<app.extractors.ExtractionOptions>.None,
+            },
+        )?
+    } catch {
+        e => fail app.errors.make(.Extraction, app.errors.redact(e.message)),
+    }
+    media_info_from_extracted(extracted, stem)
+}
+
 priv fn download_non_youtube_url_with_tools(
     target: app.targets.Target,
     opts: app.options.Options,
@@ -11090,7 +11329,7 @@ priv fn download_non_youtube_url_with_tools(
         retry_after_cap_ms: 0,
     }
     let resp = try {
-        http_get_with_transport(
+        http_get_with_transport_mode(
             config,
             app.http.Request {
                 url: target.canonical.clone(),
@@ -11101,44 +11340,23 @@ priv fn download_non_youtube_url_with_tools(
             },
             net,
             send,
+            true,
         )?
     } catch {
         e => fail app.errors.make(.Extraction, "failed to fetch URL: ${app.errors.redact(e.message)}"),
     }
-    let ct = Option<str>.None
-    let hi: u64 = 0
-    while hi < resp.headers.len() {
-        if lower_ascii_simple(resp.headers[hi].0) == "content-type" {
-            ct = Option<str>.Some(resp.headers[hi].1.clone())
-            break
-        }
-        hi += 1
-    }
+    let ct = extract_content_type_header(resp.headers)
     let ct_lower = match ct {
-        .Some(v) => {
-            let out = std.bytes.Bytes.with_capacity(v.len())
-            let bi: u64 = 0
-            while bi < v.len() {
-                let b = v.byte(bi)
-                out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
-                bi += 1
-            }
-            out.to_str() ?? ""
-        },
+        .Some(v) => lower_ascii_simple(v),
         .None => "",
-    }
-    if ct_lower.starts_with("video/") || ct_lower.starts_with("audio/") {
-        let ext = if ct_lower.contains("webm") { "webm" }
-            else if ct_lower.contains("mpeg") && ct_lower.starts_with("audio/") { "mp3" }
-            else if ct_lower.contains("ogg") { "ogg" }
-            else if ct_lower.contains("matroska") { "mkv" }
-            else if ct_lower.starts_with("audio/") { "m4a" }
-            else { "mp4" }
-        return download_direct_media_with_tools(MediaItemMeta { id: stem.clone(), title: stem, url: resp.url }, ext, "direct", opts, net, hook_env, download, runner, hook_runner)?
     }
     let body_trim = resp.body.trim()
     if ct_lower.contains("mpegurl") || ct_lower.contains("dash+xml") || body_trim.starts_with("#EXTM3U") || body_trim.starts_with("<MPD") {
         return download_manifest_body_with_tools(MediaItemMeta { id: stem.clone(), title: stem, url: resp.url }, resp.body, opts, net, hook_env, send, runner, hook_runner, fetch_batch)?
+    }
+    if ct_lower.starts_with("video/") || ct_lower.starts_with("audio/") {
+        let ext = direct_media_ext_from_content_type(ct_lower)
+        return download_direct_media_with_tools(MediaItemMeta { id: stem.clone(), title: stem, url: resp.url }, ext, "direct", opts, net, hook_env, download, runner, hook_runner)?
     }
     let registry = app.extractors.builtin_registry()
     let extractor = try {

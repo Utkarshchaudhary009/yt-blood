@@ -4216,3 +4216,200 @@ test "no-continue cleans stale .part and .part.aria2 on success only" {
         assert !std.sys.Fs.exists(axel_aria)?
     }
 }
+
+priv fn fake_empty_html_transport(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    let _ = req
+    app.http.ExchangeResult.Response {
+        status: 200,
+        headers: [("content-type", "text/html; charset=utf-8")],
+        body: "<html><head><title>Nothing</title></head><body>no media here</body></html>",
+    }
+}
+
+test "dump-json and -O support non-YouTube extractor, direct media, and manifest URLs safely" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tiktok_html = std.sys.Fs.read_text("tests/fixtures/extractor_waves/tiktok_success.html")?
+        // 1. TikTok extractor URL via --dump-json redacts secrets and omits format URLs
+        let tiktok_url = "https://www.tiktok.com/@demo/video/7123456789012345678?token=SECRET_TK&sig=SECRET_SIG"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let tk_code = app.run_with_live(
+            ["--dump-json", tiktok_url.clone()],
+            |req: app.live.TransportRequest| {
+                assert req.capture_headers
+                app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [("content-type", "text/html; charset=utf-8")],
+                    body: tiktok_html.clone(),
+                }
+            },
+            fake_file_download_fail,
+        )
+        assert tk_code == app.EXIT_SUCCESS
+        let tk_out = std.sys.Stdio.Capture.stdout_text()?
+        assert !tk_out.contains("SECRET_TK")
+        assert !tk_out.contains("SECRET_SIG")
+        assert !tk_out.contains("https://cdn.example/tiktok/1080.mp4")
+        let tk_info = std.json.decode<app.info.InfoProjection>(tk_out)?
+        assert tk_info.extractor == "tiktok"
+        assert tk_info.id == "7123456789012345678"
+        assert tk_info.webpage_url == .Some("https://www.tiktok.com/@demo/video/7123456789012345678?token=[REDACTED]&sig=[REDACTED]")
+        assert tk_info.formats.len() == 3
+
+        // 2. TikTok URL via -O/--print renders template fields without downloading
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let pr_code = app.run_with_live(
+            ["-O", "%(extractor)s:%(id)s:%(ext)s", tiktok_url],
+            |req: app.live.TransportRequest| {
+                assert req.capture_headers
+                app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [("content-type", "text/html; charset=utf-8")],
+                    body: tiktok_html.clone(),
+                }
+            },
+            fake_file_download_fail,
+        )
+        assert pr_code == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == "tiktok:7123456789012345678:mp4\n"
+
+        // 3. Direct media URL needs no HTTP fetch and redacts signed query params
+        let direct_url = "https://cdn.example.invalid/sample_clip.mp4?X-Amz-Signature=SECRET_AMZ&token=SECRET_T"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let dm_code = app.run_with_live(
+            ["--dump-json", direct_url],
+            |req: app.live.TransportRequest| {
+                let _ = req
+                app.http.ExchangeResult.Network { message: "should not fetch direct media body" }
+            },
+            fake_file_download_fail,
+        )
+        assert dm_code == app.EXIT_SUCCESS
+        let dm_out = std.sys.Stdio.Capture.stdout_text()?
+        assert !dm_out.contains("SECRET_AMZ")
+        assert !dm_out.contains("SECRET_T")
+        let dm_info = std.json.decode<app.info.InfoProjection>(dm_out)?
+        assert dm_info.extractor == "generic"
+        assert dm_info.id == "sample_clip"
+        assert dm_info.ext == .Some("mp4")
+        assert dm_info.protocol == .Some("https")
+        assert dm_info.format_id == .Some("direct")
+
+        // 4. Manifest URL (.m3u8) inspects without fetching segments
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let hls_code = app.run_with_live(
+            ["--dump-json", "https://cdn.example.invalid/live/stream.m3u8"],
+            |req: app.live.TransportRequest| {
+                let _ = req
+                app.http.ExchangeResult.Network { message: "should not fetch manifest body" }
+            },
+            fake_file_download_fail,
+        )
+        assert hls_code == app.EXIT_SUCCESS
+        let hls_info = std.json.decode<app.info.InfoProjection>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert hls_info.extractor == "generic"
+        assert hls_info.protocol == .Some("m3u8")
+        assert hls_info.format_id == .Some("manifest")
+
+        // 5. Extensionless URL with Content-Type: video/mp4 requests headers and detects direct media
+        let extless_url = "https://cdn.example.invalid/stream_endpoint?token=SECRET_EXT"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let extless_code = app.run_with_live(
+            ["--dump-json", extless_url],
+            |req: app.live.TransportRequest| {
+                assert req.capture_headers
+                app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [("Content-Type", "video/mp4")],
+                    body: "",
+                }
+            },
+            fake_file_download_fail,
+        )
+        assert extless_code == app.EXIT_SUCCESS
+        let extless_out = std.sys.Stdio.Capture.stdout_text()?
+        assert !extless_out.contains("SECRET_EXT")
+        let extless_info = std.json.decode<app.info.InfoProjection>(extless_out)?
+        assert extless_info.extractor == "generic"
+        assert extless_info.ext == .Some("mp4")
+        assert extless_info.protocol == .Some("https")
+        assert extless_info.format_id == .Some("direct")
+
+        // 6. Extensionless audio/x-mpegurl classifies as HLS manifest, not direct mp3
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let xhls_code = app.run_with_live(
+            ["--dump-json", "https://cdn.example.invalid/playlist_endpoint"],
+            |req: app.live.TransportRequest| {
+                assert req.capture_headers
+                app.http.ExchangeResult.Response {
+                    status: 200,
+                    headers: [("Content-Type", "audio/x-mpegurl")],
+                    body: "#EXTM3U\n",
+                }
+            },
+            fake_file_download_fail,
+        )
+        assert xhls_code == app.EXIT_SUCCESS
+        let xhls_info = std.json.decode<app.info.InfoProjection>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert xhls_info.protocol == .Some("m3u8")
+        assert xhls_info.format_id == .Some("manifest")
+
+        // 7. HTML page with no media returns extraction error (exit 1)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let empty_code = app.run_with_live(
+            ["--dump-json", "https://example.invalid/no-media"],
+            fake_empty_html_transport,
+            fake_file_download_fail,
+        )
+        assert empty_code == app.EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no media formats found on page")
+    }
+}
+
+test "parse_curl_response_bytes captures redirect-chain headers on binary media bodies" {
+    let raw: Vec<u8> = []
+    let hdr = "HTTP/1.1 302 Found\r\nLocation: https://cdn.example.invalid/final\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n\r\n"
+    let hi: u64 = 0
+    while hi < hdr.len() {
+        raw.push(hdr.byte(hi))
+        hi += 1
+    }
+    raw.push(0x00)
+    raw.push(0xFF)
+    raw.push(0xFE)
+    raw.push('\n')
+    raw.push('2')
+    raw.push('0')
+    raw.push('0')
+    let parsed = app.live.parse_curl_response_bytes(raw, true)
+    assert parsed is .Some(_)
+    if parsed is .Some((status, headers, body)) {
+        assert status == 200
+        assert headers.len() == 1
+        assert headers[0].0 == "Content-Type"
+        assert headers[0].1 == "video/mp4"
+        assert body.is_empty()
+    }
+
+    let text_raw: Vec<u8> = []
+    let text_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello world\n200"
+    let ti: u64 = 0
+    while ti < text_resp.len() {
+        text_raw.push(text_resp.byte(ti))
+        ti += 1
+    }
+    let text_parsed = app.live.parse_curl_response_bytes(text_raw, true)
+    assert text_parsed is .Some(_)
+    if text_parsed is .Some((s2, h2, b2)) {
+        assert s2 == 200
+        assert h2.len() == 1
+        assert h2[0].1 == "text/plain"
+        assert b2 == "hello world"
+    }
+}

@@ -421,3 +421,20 @@ test "multistream flags parse and negate cleanly" {
     let attached = expect_error(["--audio-multistreams=true"])
     assert attached.kind == .UnexpectedValue
 }
+
+test "bare playlist IDs are recognized as targets instead of unknown commands" {
+    let opts = app.options.parse(["--flat-playlist", "PLBB231211A4F62143"])?
+    assert opts.command == .Download
+    assert opts.targets == ["PLBB231211A4F62143"]
+
+    let wl = app.options.parse(["WL"])?
+    assert wl.command == .Download
+    assert wl.targets == ["WL"]
+
+    let invalid_pl = app.options.parse(["--dump-json", "PL0123456789!"])?
+    assert invalid_pl.command == .Download
+    assert invalid_pl.targets == ["PL0123456789!"]
+
+    assert !app.options.looks_like_target("frobnicate")
+    assert !app.options.looks_like_target("PLshort")
+}

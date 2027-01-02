@@ -177,7 +177,11 @@ priv fn is_ytsearch_spec(text: str) -> bool {
 }
 
 pub fn looks_like_target(text: str) -> bool {
-    text.contains("://") || text.contains(".") || is_youtube_id(text) || is_ytsearch_spec(text)
+    text.contains("://")
+        || text.contains(".")
+        || is_youtube_id(text)
+        || app.targets.classify_bare_playlist_id(text).is_some()
+        || is_ytsearch_spec(text)
 }
 
 priv fn parse_error(kind: ParseErrorKind, message: str) -> ParseError {
