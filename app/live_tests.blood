@@ -3592,3 +3592,311 @@ test "channel tabs, search filter/print, max-pages, lazy dates, and media flags"
         assert saw_crf && saw_preset
     }
 }
+
+priv fn fake_vr_omits_tlangs_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        let body = req.body ?? ""
+        if body.contains("\"ANDROID_VR\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"VR No Tlangs"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en","languageCode":"en","name":{"simpleText":"English"},"isTranslatable":true}]}}}"#,
+            }
+        }
+        if body.contains("\"ANDROID\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Android Tlangs"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en","languageCode":"en","name":{"simpleText":"English"},"isTranslatable":true}],"translationLanguages":[{"languageCode":"es","languageName":{"simpleText":"Spanish"}},{"languageCode":"de","languageName":{"simpleText":"German"}}]}}}"#,
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"UNPLAYABLE","reason":"Reload"}}"#,
+        }
+    }
+    if req.url.contains("api/timedtext") {
+        if req.url.contains("tlang=es") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"<transcript><text start="0" dur="1">Hola</text></transcript>"#,
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"<transcript><text start="0" dur="1">Hello</text></transcript>"#,
+        }
+    }
+    if req.url.contains("translate.googleapis.com/translate_a/t") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"["Ola"]"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn fake_all_clients_omit_tlangs(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"No Tlangs"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en","languageCode":"en","name":{"simpleText":"English"},"isTranslatable":true}]}}}"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+test "translation_languages enrich from ANDROID fallback and list-subs stays truthful" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_list = app.run_with_transport(["transcript", "--list", "--json", "dQw4w9WgXcQ"], fake_vr_omits_tlangs_player)
+        assert rc_list == app.EXIT_SUCCESS
+        let list_out = std.sys.Stdio.Capture.stdout_text()?
+        let env = std.json.decode<app.output.ResultEnvelope<app.live.SubListData>>(list_out)?
+        assert env.data.tracks.len() == 1
+        assert env.data.tracks[0].translatable
+        assert env.data.translation_languages.len() == 2
+        assert env.data.translation_languages[0].code == "es"
+        assert env.data.translation_languages[1].code == "de"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_subs_h = app.run_with_transport(["--list-subs", "dQw4w9WgXcQ"], fake_vr_omits_tlangs_player)
+        assert rc_subs_h == app.EXIT_SUCCESS
+        let subs_h = std.sys.Stdio.Capture.stdout_text()?
+        assert subs_h.contains("en\tmanual\tsrv1\tyes\tEnglish")
+        assert subs_h.contains("translation languages: 2")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let saw_third_party = false
+        let saw_tlang_es = false
+        let rc_tr_ok = app.run_with_transport(
+            ["transcript", "--translate", "es", "--no-fallback", "dQw4w9WgXcQ"],
+            |req: app.live.TransportRequest| {
+                if req.url.contains("translate.googleapis.com") {
+                    saw_third_party = true
+                }
+                if req.url.contains("tlang=es") {
+                    saw_tlang_es = true
+                }
+                fake_vr_omits_tlangs_player(req)
+            },
+        )
+        assert rc_tr_ok == app.EXIT_SUCCESS
+        assert saw_tlang_es
+        assert !saw_third_party
+        assert std.sys.Stdio.Capture.stdout_text()? == "Hola\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let saw_third_party_off = false
+        let rc_tr_unavail_off = app.run_with_transport(
+            ["transcript", "--translate", "pt-BR", "--no-fallback", "dQw4w9WgXcQ"],
+            |req: app.live.TransportRequest| {
+                if req.url.contains("translate.googleapis.com") {
+                    saw_third_party_off = true
+                }
+                fake_vr_omits_tlangs_player(req)
+            },
+        )
+        assert rc_tr_unavail_off != app.EXIT_SUCCESS
+        assert !saw_third_party_off
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("translation language is not available")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let saw_base_tt = false
+        let saw_tlang_pt = false
+        let saw_google_tr = false
+        let rc_tr_fb = app.run_with_transport(
+            ["transcript", "--translate", "pt-BR", "--fallback", "google-gtx-t", "dQw4w9WgXcQ"],
+            |req: app.live.TransportRequest| {
+                if req.url.contains("api/timedtext") {
+                    if req.url.contains("tlang=") {
+                        saw_tlang_pt = true
+                    } else {
+                        saw_base_tt = true
+                    }
+                }
+                if req.url.contains("translate.googleapis.com/translate_a/t") {
+                    saw_google_tr = true
+                }
+                fake_vr_omits_tlangs_player(req)
+            },
+        )
+        assert rc_tr_fb == app.EXIT_SUCCESS
+        assert saw_base_tt
+        assert !saw_tlang_pt
+        assert saw_google_tr
+        assert std.sys.Stdio.Capture.stdout_text()? == "Ola\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_none_json = app.run_with_transport(["transcript", "--list", "--json", "dQw4w9WgXcQ"], fake_all_clients_omit_tlangs)
+        assert rc_none_json == app.EXIT_SUCCESS
+        let none_env = std.json.decode<app.output.ResultEnvelope<app.live.SubListData>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert none_env.data.translation_languages.is_empty()
+        assert !none_env.data.tracks[0].translatable
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_none_h = app.run_with_transport(["--list-subs", "dQw4w9WgXcQ"], fake_all_clients_omit_tlangs)
+        assert rc_none_h == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("en\tmanual\tsrv1\tno\tEnglish")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_none_tr = app.run_with_transport(
+            ["transcript", "--translate", "es", "--no-fallback", "dQw4w9WgXcQ"],
+            fake_all_clients_omit_tlangs,
+        )
+        assert rc_none_tr != app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("translation language is not available")
+    }
+}
+
+test "batch transcript --translate enriches translation_languages from ANDROID fallback" {
+    let opts = app.options.parse(["transcript", "--translate", "es", "--no-fallback", "dQw4w9WgXcQ"])?
+    let saw_tlang_batch = false
+    let res = app.live.fetch_transcript_documents_batch(
+        ["dQw4w9WgXcQ"],
+        opts,
+        fake_vr_omits_tlangs_player,
+        |batch: app.live.SendBatchRequest| {
+            let out: Vec<app.http.ExchangeResult> = []
+            let i: u64 = 0
+            while i < batch.requests.len() {
+                if batch.requests[i].url.contains("tlang=es") {
+                    saw_tlang_batch = true
+                }
+                out.push(fake_vr_omits_tlangs_player(batch.requests[i]))
+                i += 1
+            }
+            out
+        },
+    )
+    assert res.len() == 1
+    assert saw_tlang_batch
+    match res[0].clone() {
+        .Ok { value: doc } => {
+            assert doc.translation_language == .Some("es")
+            assert doc.segments.len() == 1
+            assert doc.segments[0].text == "Hola"
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+priv fn fake_vr_unplayable_android_no_tlangs_web_has(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        let body = req.body ?? ""
+        if body.contains("\"ANDROID_VR\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"playabilityStatus":{"status":"UNPLAYABLE","reason":"Reload"}}"#,
+            }
+        }
+        if body.contains("\"ANDROID\"") {
+            return app.http.ExchangeResult.Response {
+                status: 200,
+                headers: [],
+                body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Android No Tlangs"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en","languageCode":"en","name":{"simpleText":"English"},"isTranslatable":true}]}}}"#,
+            }
+        }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Web Tlangs"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en","languageCode":"en","name":{"simpleText":"English"},"isTranslatable":true}],"translationLanguages":[{"languageCode":"es","languageName":{"simpleText":"Spanish"}}]}}}"#,
+        }
+    }
+    if req.url.contains("api/timedtext") && req.url.contains("tlang=es") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: r#"<transcript><text start="0" dur="1">Hola Web</text></transcript>"#,
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+test "batch and cached enrichment track winning client_idx without duplicate ANDROID POST" {
+    let opts = app.options.parse(["transcript", "--translate", "es", "--no-fallback", "dQw4w9WgXcQ"])?
+    let android_posts_single: u64 = 0
+    let android_posts_batch: u64 = 0
+    let res = app.live.fetch_transcript_documents_batch(
+        ["dQw4w9WgXcQ"],
+        opts,
+        |req: app.live.TransportRequest| {
+            let body = req.body ?? ""
+            if req.url.contains("/youtubei/v1/player") && body.contains("\"ANDROID\"") && !body.contains("ANDROID_VR") {
+                android_posts_single += 1
+            }
+            fake_vr_unplayable_android_no_tlangs_web_has(req)
+        },
+        |batch: app.live.SendBatchRequest| {
+            let out: Vec<app.http.ExchangeResult> = []
+            let i: u64 = 0
+            while i < batch.requests.len() {
+                let req = batch.requests[i]
+                let body = req.body ?? ""
+                if req.url.contains("/youtubei/v1/player") && body.contains("\"ANDROID\"") && !body.contains("ANDROID_VR") {
+                    android_posts_batch += 1
+                }
+                out.push(fake_vr_unplayable_android_no_tlangs_web_has(req))
+                i += 1
+            }
+            out
+        },
+    )
+    assert android_posts_single + android_posts_batch == 1
+    assert res.len() == 1
+    match res[0].clone() {
+        .Ok { value: doc } => assert doc.segments[0].text == "Hola Web",
+        .Err { .. } => assert false,
+    }
+
+    let android_body = r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Cached Android"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en","languageCode":"en","name":{"simpleText":"English"},"isTranslatable":true}]}}}"#
+    let android_val = std.json.Value.parse(android_body)?
+    let sub_opts = app.options.parse(["--list-subs", "dQw4w9WgXcQ"])?
+    let cached_android_posts: u64 = 0
+    let idx1: u64 = 1
+    let data = app.live.list_subs_youtube_with_cache_indexed(
+        "dQw4w9WgXcQ",
+        sub_opts,
+        Option<(str, std.json.Value, u64)>.Some((android_body, android_val, idx1)),
+        |req: app.live.TransportRequest| {
+            let body = req.body ?? ""
+            if req.url.contains("/youtubei/v1/player") && body.contains("\"ANDROID\"") && !body.contains("ANDROID_VR") {
+                cached_android_posts += 1
+            }
+            fake_vr_unplayable_android_no_tlangs_web_has(req)
+        },
+    )?
+    assert cached_android_posts == 0
+    assert data.tracks[0].translatable
+    assert data.translation_languages.len() == 1
+    assert data.translation_languages[0].code == "es"
+}
+
+test "list_subs_youtube_with_cache enriches cached ANDROID_VR player lacking translation_languages" {
+    let vr_body = r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Cached VR"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en","languageCode":"en","name":{"simpleText":"English"},"isTranslatable":true}]}}}"#
+    let vr_val = std.json.Value.parse(vr_body)?
+    let opts = app.options.parse(["--list-subs", "dQw4w9WgXcQ"])?
+    let data = app.live.list_subs_youtube_with_cache(
+        "dQw4w9WgXcQ",
+        opts,
+        Option<(str, std.json.Value)>.Some((vr_body, vr_val)),
+        fake_vr_omits_tlangs_player,
+    )?
+    assert data.tracks.len() == 1
+    assert data.tracks[0].translatable
+    assert data.translation_languages.len() == 2
+}
