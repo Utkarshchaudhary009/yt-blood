@@ -858,12 +858,15 @@ test "quicktube-meta parses description chapters and rejects non-chapter timesta
     assert hms_info.chapters[1].title == "Hour mark"
 
     let out_of_order_json = "{\"title\":\"Mixed\",\"duration\":60,\"description\":\"00:00 Intro\\n00:30 Main\\n00:15 Earlier note\"}"
-    let ooo_info = app.fallback.parse_metadata_response(qt_meta, "abc12345678", out_of_order_json)?
-    assert ooo_info.chapters.len() == 2
-    assert ooo_info.chapters[0].title == "Intro"
-    assert ooo_info.chapters[1].title == "Main"
-    assert ooo_info.chapters[1].start_time == 30.0
-    assert ooo_info.chapters[1].end_time == 60.0
+    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", out_of_order_json)?.chapters.is_empty()
+
+    let leading_ts_prose = "{\"title\":\"Prose\",\"duration\":60,\"description\":\"01:02:03 was when I filmed this\\n00:00 Intro\\n00:30 Main\"}"
+    let prose_info = app.fallback.parse_metadata_response(qt_meta, "abc12345678", leading_ts_prose)?
+    assert prose_info.chapters.len() == 2
+    assert prose_info.chapters[0].start_time == 0.0
+    assert prose_info.chapters[0].title == "Intro"
+    assert prose_info.chapters[1].start_time == 30.0
+    assert prose_info.chapters[1].title == "Main"
 
     let non_zero_start = "{\"title\":\"No zero\",\"duration\":180,\"description\":\"01:00 Highlight\\n02:00 Bonus\"}"
     assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", non_zero_start)?.chapters.is_empty()

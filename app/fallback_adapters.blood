@@ -503,16 +503,17 @@ pub fn parse_chapters_from_description(
         let ts = line[..sp]
         if parse_chapter_timestamp_ms(ts) is .Some(ms) {
             if starts.is_empty() && ms != 0 {
-                return []
+                continue
             }
             let title = strip_control_bytes(strip_chapter_separator(line[sp + 1..]))
             if title.is_empty() || title.len() > app.info.MAX_TITLE_BYTES {
                 continue
             }
-            if starts.is_empty() || ms > starts[starts.len() - 1] {
-                starts.push(ms)
-                titles.push(title)
+            if !starts.is_empty() && ms <= starts[starts.len() - 1] {
+                return []
             }
+            starts.push(ms)
+            titles.push(title)
         }
     }
     if starts.len() < 2 {
