@@ -1,0 +1,412 @@
+name: stable-release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Semver bump strategy (ignored when version is set)
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      version:
+        description: Explicit version override (e.g. 0.2.0 or v0.2.0)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: compute next version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_release: ${{ steps.version.outputs.should_release }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compute next stable semver version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.sha }}
+          BUMP_MODE: ${{ inputs.bump || 'auto' }}
+          VERSION_OVERRIDE: ${{ inputs.version || '' }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          git fetch --tags --force origin
+          git fetch --force origin main
+
+          # On main pushes, skip superseded commits if a newer commit is already on origin/main.
+          if [ "$EVENT_NAME" = "push" ]; then
+            MAIN_HEAD="$(git rev-parse origin/main)"
+            if [ "$TARGET_SHA" != "$MAIN_HEAD" ] && git merge-base --is-ancestor "$TARGET_SHA" "$MAIN_HEAD"; then
+              echo "::notice::Skipping stable release for superseded commit ${TARGET_SHA} (origin/main is ${MAIN_HEAD})."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          # Idempotent re-run guard: skip if this commit already has a strict semver tag.
+          EXISTING_TAG="$(git tag --points-at "$TARGET_SHA" | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n 1 || true)"
+          if [ -n "$EXISTING_TAG" ]; then
+            echo "::notice::Commit ${TARGET_SHA} already has stable tag ${EXISTING_TAG}; skipping."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [ -n "$VERSION_OVERRIDE" ]; then
+            CLEAN_VER="${VERSION_OVERRIDE#v}"
+            if ! printf '%s' "$CLEAN_VER" | grep -Eq "$SEMVER_RE"; then
+              echo "::error::Invalid version override '${VERSION_OVERRIDE}'; expected X.Y.Z or vX.Y.Z."
+              exit 1
+            fi
+            NEXT_VERSION="$CLEAN_VER"
+            NEXT_TAG="v${NEXT_VERSION}"
+          else
+            LAST_TAG="$(git tag -l 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n 1 || true)"
+            if [ -z "$LAST_TAG" ]; then
+              BASE_VER="$(awk -F'"' '/^pub const PACKAGE_VERSION: str = "[^"]+"$/ { print $2; found += 1 } END { if (found != 1) exit 1 }' app/library.blood)"
+              if ! printf '%s' "$BASE_VER" | grep -Eq "$SEMVER_RE"; then
+                echo "::error::app/library.blood PACKAGE_VERSION '${BASE_VER}' is not strict X.Y.Z semver."
+                exit 1
+              fi
+              NEXT_VERSION="$BASE_VER"
+              NEXT_TAG="v${NEXT_VERSION}"
+            else
+              BASE_VER="${LAST_TAG#v}"
+              IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VER"
+              BUMP="$BUMP_MODE"
+              if [ "$BUMP" = "auto" ]; then
+                if git merge-base --is-ancestor "$LAST_TAG" "$TARGET_SHA"; then
+                  SUBJECTS="$(git log "${LAST_TAG}..${TARGET_SHA}" --pretty=format:%s)"
+                  BODIES="$(git log "${LAST_TAG}..${TARGET_SHA}" --pretty=format:%B)"
+                else
+                  SUBJECTS="$(git log -n 1 --pretty=format:%s "$TARGET_SHA")"
+                  BODIES="$(git log -n 1 --pretty=format:%B "$TARGET_SHA")"
+                fi
+                if printf '%s\n' "$SUBJECTS" | grep -Eq '^[a-z]+(\([^)]+\))?!:' \
+                  || printf '%s\n' "$BODIES" | grep -Eq '^(BREAKING CHANGE|BREAKING-CHANGE):'; then
+                  BUMP="major"
+                elif printf '%s\n' "$SUBJECTS" | grep -Eq '^feat(\([^)]+\))?:'; then
+                  BUMP="minor"
+                else
+                  BUMP="patch"
+                fi
+              fi
+
+              case "$BUMP" in
+                major)
+                  MAJOR=$((MAJOR + 1))
+                  MINOR=0
+                  PATCH=0
+                  ;;
+                minor)
+                  MINOR=$((MINOR + 1))
+                  PATCH=0
+                  ;;
+                patch)
+                  PATCH=$((PATCH + 1))
+                  ;;
+                *)
+                  echo "::error::Unexpected bump mode '${BUMP}'."
+                  exit 1
+                  ;;
+              esac
+              NEXT_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+              NEXT_TAG="v${NEXT_VERSION}"
+            fi
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${NEXT_TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${NEXT_TAG} already exists; refusing to overwrite a stable release."
+            exit 1
+          fi
+
+          echo "Computed stable release: ${NEXT_TAG} (${NEXT_VERSION}) for ${TARGET_SHA}"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+
+  gate:
+    name: verify checks
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Blood 0.0.22
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          echo "1ea6e84a721766502bac2cdcb22c96eb5157e161f321ef13d95f656d68ffc6cd  install.sh" | sha256sum -c -
+          sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, and test
+        run: |
+          blood check
+          blood lint
+          blood test
+
+  build:
+    name: build stable (${{ matrix.target }})
+    needs: [prepare, gate]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            ext: tar.gz
+          - os: macos-15
+            target: macos-arm64
+            ext: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            ext: zip
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Blood 0.0.22 (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "1ea6e84a721766502bac2cdcb22c96eb5157e161f321ef13d95f656d68ffc6cd  install.sh" | sha256sum -c -
+          else
+            echo "1ea6e84a721766502bac2cdcb22c96eb5157e161f321ef13d95f656d68ffc6cd  install.sh" | shasum -a 256 -c -
+          fi
+          sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood 0.0.22 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.ps1" -OutFile "install.ps1"
+          $expected = "da5754a5722f46c3a09663583363e41b76fb5e22ee559320ab98e50e41f2ea63"
+          $actual = (Get-FileHash .\install.ps1 -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "install.ps1 SHA-256 mismatch: expected $expected, got $actual" }
+          $root = Join-Path $env:RUNNER_TEMP "blood"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.0.22 -InstallRoot $root -NoPathUpdate -SkipDoctor
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $root "bin")
+
+      - name: Stamp stable version (Unix)
+        if: runner.os != 'Windows'
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if ! printf '%s' "$RELEASE_VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "::error::Unexpected release version format: $RELEASE_VERSION"
+            exit 1
+          fi
+          awk -v ver="$RELEASE_VERSION" '
+            /^pub const PACKAGE_VERSION: str = "[^"]+"$/ {
+              print "pub const PACKAGE_VERSION: str = \"" ver "\""
+              replaced += 1
+              next
+            }
+            { print }
+            END { if (replaced != 1) exit 1 }
+          ' app/library.blood > app/library.blood.tmp
+          mv app/library.blood.tmp app/library.blood
+          grep -Fxq "pub const PACKAGE_VERSION: str = \"${RELEASE_VERSION}\"" app/library.blood
+
+      - name: Stamp stable version (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:RELEASE_VERSION -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+            throw "Unexpected release version format: $env:RELEASE_VERSION"
+          }
+          $content = Get-Content -Raw -Path app/library.blood
+          $pattern = '(?m)^pub const PACKAGE_VERSION: str = "[^"]+"\r?$'
+          $matchesFound = [regex]::Matches($content, $pattern)
+          if ($matchesFound.Count -ne 1) { throw "Expected exactly 1 PACKAGE_VERSION line, found $($matchesFound.Count)" }
+          $newline = if ($matchesFound[0].Value.EndsWith("`r")) { "`r" } else { "" }
+          $updated = [regex]::Replace($content, $pattern, "pub const PACKAGE_VERSION: str = `"$env:RELEASE_VERSION`"$newline")
+          [System.IO.File]::WriteAllText((Resolve-Path app/library.blood).ProviderPath, $updated, (New-Object System.Text.UTF8Encoding($false)))
+          if ((Get-Content -Raw -Path app/library.blood) -notmatch "(?m)^pub const PACKAGE_VERSION: str = `"$([regex]::Escape($env:RELEASE_VERSION))`"\r?$") {
+            throw "Failed to stamp stable version in app/library.blood"
+          }
+
+      - name: Build standalone release binary (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          blood build --release app.main -o ./yt-blood
+          chmod +x ./yt-blood
+
+      - name: Build standalone release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood build --release app.main -o .\yt-blood.exe
+
+      - name: Smoke test standalone binary (Unix)
+        if: runner.os != 'Windows'
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          VER="$(./yt-blood --version)"
+          echo "$VER"
+          if [ "$VER" != "yt-blood ${RELEASE_VERSION}" ]; then
+            echo "::error::Expected 'yt-blood ${RELEASE_VERSION}', got '$VER'"
+            exit 1
+          fi
+          ./yt-blood --help >/dev/null
+          ./yt-blood transcript --help >/dev/null
+          ./yt-blood search --help >/dev/null
+          ./yt-blood capabilities --json | grep -q '"ok":true'
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            ldd ./yt-blood
+          else
+            otool -L ./yt-blood
+          fi
+
+      - name: Smoke test standalone binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (.\yt-blood.exe --version).Trim()
+          Write-Output $ver
+          if ($ver -ne "yt-blood $env:RELEASE_VERSION") {
+            throw "Expected 'yt-blood $env:RELEASE_VERSION', got '$ver'"
+          }
+          .\yt-blood.exe --help | Out-Null
+          .\yt-blood.exe transcript --help | Out-Null
+          .\yt-blood.exe search --help | Out-Null
+          $caps = .\yt-blood.exe capabilities --json
+          if ($caps -notmatch '"ok":true') { throw "capabilities --json failed: $caps" }
+
+      - name: Package standalone archive (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p "dist/yt-blood-${{ matrix.target }}"
+          cp ./yt-blood README.md LICENSE "dist/yt-blood-${{ matrix.target }}/"
+          tar -C dist -czf "yt-blood-${{ matrix.target }}.tar.gz" "yt-blood-${{ matrix.target }}"
+          rm -rf dist
+
+      - name: Package standalone archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = "dist/yt-blood-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item .\yt-blood.exe, README.md, LICENSE -Destination $dir
+          Compress-Archive -Path $dir -DestinationPath "yt-blood-${{ matrix.target }}.zip" -Force
+          Remove-Item -Recurse -Force dist
+
+      - name: Upload standalone artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: stable-yt-blood-${{ matrix.target }}
+          path: yt-blood-${{ matrix.target }}.${{ matrix.ext }}
+          if-no-files-found: error
+
+  publish:
+    name: publish stable release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download built archives
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify archives and generate checksums
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          for archive in \
+            yt-blood-linux-x86_64.tar.gz \
+            yt-blood-macos-arm64.tar.gz \
+            yt-blood-windows-x86_64.zip; do
+            if [ ! -f "$archive" ]; then
+              echo "::error::Missing required stable release archive: $archive"
+              exit 1
+            fi
+          done
+          sha256sum \
+            yt-blood-linux-x86_64.tar.gz \
+            yt-blood-macos-arm64.tar.gz \
+            yt-blood-windows-x86_64.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          if RELEASE_JSON="$(gh release view "$TAG" --json targetCommitish 2>"$err_file")"; then
+            EXISTING_SHA="$(jq -r '.targetCommitish // ""' <<< "$RELEASE_JSON")"
+            if [ "$EXISTING_SHA" = "$TARGET_SHA" ]; then
+              echo "::notice::Stable release ${TAG} already exists for ${TARGET_SHA}; skipping."
+              exit 0
+            fi
+            echo "::error::Stable release ${TAG} already exists for ${EXISTING_SHA} (expected ${TARGET_SHA})."
+            exit 1
+          elif ! grep -qi 'release not found' "$err_file"; then
+            cat "$err_file" >&2
+            exit 1
+          fi
+
+          gh release create "$TAG" \
+            release-assets/yt-blood-linux-x86_64.tar.gz \
+            release-assets/yt-blood-macos-arm64.tar.gz \
+            release-assets/yt-blood-windows-x86_64.zip \
+            release-assets/SHA256SUMS.txt \
+            --title "yt-blood ${TAG}" \
+            --target "$TARGET_SHA" \
+            --latest \
+            --generate-notes
