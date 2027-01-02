@@ -1,0 +1,1416 @@
+namespace app.browser_cookies_firefox
+
+pub const MAX_PROFILES_INI_BYTES: u64 = 1048576
+pub const MAX_CONTAINERS_JSON_BYTES: u64 = 1048576
+pub const MAX_COOKIE_DB_BYTES: u64 = app.sqlite.MAX_DB_BYTES
+/// Upper bound for cookie expiry in seconds since Unix epoch (9999-12-31T23:59:59Z).
+pub const MAX_EXPIRY_SECS: u64 = 253402300799
+priv const MAX_BASE_DIRS: u64 = 8
+priv const MAX_TEMP_ATTEMPTS: u64 = 8
+priv const PRIVATE_DIR_MODE: u32 = 0o700
+priv const PRIVATE_FILE_MODE: u32 = 0o600
+
+@derive(Copy, Eq, Show)
+pub enum ContainerAttr {
+    Default
+    Container { id: u64 }
+    Invalid
+}
+
+priv struct IniProfileEntry {
+    name: str
+    raw_path: str
+    is_relative: bool
+    is_default: bool
+}
+
+priv fn ascii_lower(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn strip_cr(line: str) -> str {
+    if !line.is_empty() && line.byte(line.len() - 1) == '\r' {
+        line[..line.len() - 1].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn strip_utf8_bom(text: str) -> str {
+    if text.len() >= 3 && text.byte(0) == 0xef && text.byte(1) == 0xbb && text.byte(2) == 0xbf {
+        text[3..].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn has_windows_drive_prefix(path: str) -> bool {
+    path.len() >= 2 && is_ascii_alpha(path.byte(0)) && path.byte(1) == ':'
+}
+
+priv fn contains_path_sep(path: str) -> bool {
+    path.contains("/") || path.contains("\\")
+}
+
+priv fn is_explicit_abs_path(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    if path.starts_with("/") || path.starts_with("\\") || has_windows_drive_prefix(path) {
+        return true
+    }
+    std.path.OsPath.from_str(path).is_absolute()
+}
+
+priv fn push_unique_dir(mut out: Vec<str>, candidate: str) {
+    if out.len() >= MAX_BASE_DIRS {
+        return
+    }
+    let trimmed = candidate.trim().clone()
+    if trimmed.is_empty() || has_control(trimmed) {
+        return
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i] == trimmed {
+            return
+        }
+        i += 1
+    }
+    out.push(trimmed)
+}
+
+/// Discovers candidate Firefox profile base directories for the host platform.
+/// Checks standard Linux (`$HOME/.mozilla/firefox`, `$XDG_CONFIG_HOME/mozilla/firefox`,
+/// Snap, Flatpak), macOS (`$HOME/Library/Application Support/Firefox`), and
+/// Windows (`%APPDATA%\Mozilla\Firefox`, `%USERPROFILE%\AppData\Roaming\Mozilla\Firefox`).
+pub fn firefox_base_dirs(env: std.sys.EnvMap) -> Vec<str> {
+    let flavor = std.path.host_flavor()
+    let out: Vec<str> = []
+    if flavor == .Windows {
+        if env.get("APPDATA") is .Some(appdata) {
+            if !appdata.trim().is_empty() {
+                push_unique_dir(mut out, std.path.join_in(flavor, appdata, "Mozilla\\Firefox"))
+            }
+        }
+        if env.get("USERPROFILE") is .Some(profile) {
+            if !profile.trim().is_empty() {
+                let roaming = std.path.join_in(flavor, profile, "AppData\\Roaming")
+                push_unique_dir(mut out, std.path.join_in(flavor, roaming, "Mozilla\\Firefox"))
+            }
+        }
+        return out
+    }
+    if env.get("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            push_unique_dir(mut out, std.path.join_in(flavor, home, ".mozilla/firefox"))
+        }
+    }
+    if env.get("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.trim().is_empty() {
+        push_unique_dir(mut out, std.path.join_in(flavor, xdg, "mozilla/firefox"))
+    } else if env.get("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            push_unique_dir(mut out, std.path.join_in(flavor, home, ".config/mozilla/firefox"))
+        }
+    }
+    if env.get("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            push_unique_dir(mut out, std.path.join_in(flavor, home, "snap/firefox/common/.mozilla/firefox"))
+            push_unique_dir(mut out, std.path.join_in(flavor, home, ".var/app/org.mozilla.firefox/.mozilla/firefox"))
+            push_unique_dir(mut out, std.path.join_in(flavor, home, "Library/Application Support/Firefox"))
+        }
+    }
+    out
+}
+
+priv fn ff_error(kind: app.browser_cookies.BrowserCookieErrorKind, message: str) -> app.browser_cookies.BrowserCookieError {
+    app.browser_cookies.BrowserCookieError { kind, message: app.errors.redact(message) }
+}
+
+priv fn split_path_segments(raw_path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw_path.len() {
+        let is_sep = i == raw_path.len() || raw_path.byte(i) == '/' || raw_path.byte(i) == '\\'
+        if is_sep {
+            if i > start {
+                out.push(raw_path[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn resolve_relative_profile_path(base_dir: str, raw_path: str) -> str fails { app.browser_cookies.BrowserCookieError } {
+    if raw_path.is_empty() || has_control(raw_path) {
+        fail ff_error(.InvalidProfile, "firefox profiles.ini contains an invalid relative profile path")
+    }
+    if is_explicit_abs_path(raw_path) {
+        fail ff_error(.InvalidProfile, "firefox profiles.ini relative profile path must not be absolute")
+    }
+    let segments = split_path_segments(raw_path)
+    if segments.is_empty() {
+        fail ff_error(.InvalidProfile, "firefox profiles.ini contains an empty relative profile path")
+    }
+    let flavor = std.path.host_flavor()
+    let current = base_dir.clone()
+    let added: u64 = 0
+    let i: u64 = 0
+    while i < segments.len() {
+        let seg = segments[i]
+        if seg == ".." {
+            fail ff_error(.InvalidProfile, "firefox profiles.ini relative profile path must not traverse parent directories")
+        }
+        if seg != "." {
+            current = std.path.join_in(flavor, current, seg)
+            added += 1
+        }
+        i += 1
+    }
+    if added == 0 {
+        fail ff_error(.InvalidProfile, "firefox profiles.ini relative profile path must name a subdirectory")
+    }
+    current
+}
+
+priv fn path_basename(raw_path: str) -> str {
+    let segments = split_path_segments(raw_path)
+    if segments.is_empty() {
+        return "profile"
+    }
+    segments[segments.len() - 1].clone()
+}
+
+priv fn finalize_ini_entry(
+    in_profile: bool,
+    name: str,
+    raw_path: str,
+    is_relative: bool,
+    is_default: bool,
+    mut entries: Vec<IniProfileEntry>,
+) fails { app.browser_cookies.BrowserCookieError } {
+    if !in_profile {
+        return
+    }
+    if raw_path.trim().is_empty() {
+        fail ff_error(.InvalidProfile, "firefox profiles.ini profile entry is missing Path")
+    }
+    if entries.len() >= app.browser_cookies.MAX_PROFILES {
+        fail ff_error(.TooManyProfiles, "firefox profiles.ini exceeds ${app.browser_cookies.MAX_PROFILES} profiles")
+    }
+    let final_name = if name.trim().is_empty() {
+        path_basename(raw_path)
+    } else {
+        name.trim().clone()
+    }
+    entries.push(IniProfileEntry {
+        name: final_name,
+        raw_path: raw_path.trim().clone(),
+        is_relative,
+        is_default,
+    })
+}
+
+/// Parses Firefox `profiles.ini` content into validated `BrowserProfile` entries.
+/// Rejects path traversal (`..`) and absolute paths when `IsRelative=1`.
+pub fn parse_profiles_ini(content: str, base_dir: str) -> Vec<app.browser_cookies.BrowserProfile> fails { app.browser_cookies.BrowserCookieError } {
+    let detailed = parse_profiles_ini_detailed(content, base_dir)?
+    let out: Vec<app.browser_cookies.BrowserProfile> = []
+    let i: u64 = 0
+    while i < detailed.len() {
+        out.push(detailed[i].profile.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn parse_profiles_ini_detailed(content: str, base_dir: str) -> Vec<DiscoveredProfile> fails { app.browser_cookies.BrowserCookieError } {
+    if content.len() > MAX_PROFILES_INI_BYTES {
+        fail ff_error(.ReaderFailed, "firefox profiles.ini exceeds ${MAX_PROFILES_INI_BYTES} bytes")
+    }
+    let clean = strip_utf8_bom(content)
+    let entries: Vec<IniProfileEntry> = []
+    let install_defaults: Vec<str> = []
+
+    let in_profile = false
+    let in_install = false
+    let cur_name = ""
+    let cur_path = ""
+    let cur_relative = true
+    let cur_default = false
+
+    for raw_line in clean.lines() {
+        let line = strip_cr(raw_line).trim().clone()
+        if line.is_empty() || line.starts_with(";") || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") {
+            if !line.ends_with("]") {
+                fail ff_error(.ReaderFailed, "firefox profiles.ini contains a malformed section header")
+            }
+            finalize_ini_entry(in_profile, cur_name, cur_path, cur_relative, cur_default, mut entries)?
+            cur_name = ""
+            cur_path = ""
+            cur_relative = true
+            cur_default = false
+
+            let section = line[1 .. line.len() - 1].trim().clone()
+            let lower_section = ascii_lower(section)
+            if lower_section.starts_with("profile") && is_ascii_digits(lower_section[7..]) {
+                in_profile = true
+                in_install = false
+            } else if lower_section.starts_with("install") && lower_section.len() > 7 {
+                in_profile = false
+                in_install = true
+            } else {
+                in_profile = false
+                in_install = false
+            }
+            continue
+        }
+        if !in_profile && !in_install {
+            continue
+        }
+        let eq: Option<u64> = try {
+            Option<u64>.Some(line.find("=")?)
+        } catch {
+            std.NotFound { .. } => Option<u64>.None,
+        }
+        let eq_pos = match eq {
+            .Some(pos) => pos,
+            .None => fail ff_error(.ReaderFailed, "firefox profiles.ini contains a malformed key-value line"),
+        }
+        let key = ascii_lower(line[..eq_pos].trim())
+        let val = line[eq_pos + 1 ..].trim().clone()
+        if has_control(val) {
+            fail ff_error(.ReaderFailed, "firefox profiles.ini contains control characters")
+        }
+        if in_profile {
+            if key == "name" {
+                cur_name = val
+            } else if key == "path" {
+                cur_path = val
+            } else if key == "isrelative" {
+                if val == "1" {
+                    cur_relative = true
+                } else if val == "0" {
+                    cur_relative = false
+                } else {
+                    fail ff_error(.InvalidProfile, "firefox profiles.ini has an invalid IsRelative value")
+                }
+            } else if key == "default" {
+                if val == "1" {
+                    cur_default = true
+                } else if val == "0" {
+                    cur_default = false
+                } else {
+                    fail ff_error(.InvalidProfile, "firefox profiles.ini has an invalid Default value")
+                }
+            }
+        } else if in_install && key == "default" && !val.is_empty() {
+            install_defaults.push(val)
+        }
+    }
+    finalize_ini_entry(in_profile, cur_name, cur_path, cur_relative, cur_default, mut entries)?
+
+    if entries.is_empty() {
+        fail ff_error(.ProfileNotFound, "no Firefox profiles were found in profiles.ini")
+    }
+
+    // Resolve [Install*] Default= precedence, falling back to first [ProfileN] Default=1.
+    let chosen_default: Option<u64> = .None
+    let di: u64 = 0
+    while di < install_defaults.len() && chosen_default.is_none() {
+        let wanted = install_defaults[di]
+        let ei: u64 = 0
+        while ei < entries.len() {
+            if entries[ei].raw_path == wanted {
+                chosen_default = .Some(ei)
+                break
+            }
+            ei += 1
+        }
+        di += 1
+    }
+    if chosen_default.is_none() {
+        let ei: u64 = 0
+        while ei < entries.len() {
+            if entries[ei].is_default {
+                chosen_default = .Some(ei)
+                break
+            }
+            ei += 1
+        }
+    }
+
+    let profiles: Vec<DiscoveredProfile> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        let resolved_path = if entry.is_relative {
+            resolve_relative_profile_path(base_dir, entry.raw_path)?
+        } else {
+            if has_control(entry.raw_path) || entry.raw_path.is_empty() || !is_explicit_abs_path(entry.raw_path) {
+                fail ff_error(.InvalidProfile, "firefox profiles.ini contains an invalid absolute profile path")
+            }
+            std.path.normalize(entry.raw_path)
+        }
+        if resolved_path.len() > app.browser_cookies.MAX_PROFILE_FIELD_BYTES
+            || entry.raw_path.len() > app.browser_cookies.MAX_PROFILE_FIELD_BYTES
+            || entry.name.len() > app.browser_cookies.MAX_PROFILE_FIELD_BYTES {
+            fail ff_error(.InvalidProfile, "firefox profile metadata exceeds maximum field length")
+        }
+        let j: u64 = 0
+        while j < profiles.len() {
+            if profiles[j].profile.id == entry.raw_path {
+                fail ff_error(.InvalidProfile, "firefox profiles.ini contains duplicate profile paths")
+            }
+            j += 1
+        }
+        let is_default = match chosen_default {
+            .Some(idx) => idx == i,
+            .None => false,
+        }
+        profiles.push(DiscoveredProfile {
+            profile: app.browser_cookies.BrowserProfile {
+                id: entry.raw_path.clone(),
+                name: entry.name.clone(),
+                path: resolved_path,
+                is_default,
+            },
+            is_relative: entry.is_relative,
+        })
+        i += 1
+    }
+    profiles
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(value.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None,
+    }
+}
+
+priv fn json_str(value: std.json.Value, key: str) -> Option<str> {
+    match json_field(value, key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn json_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match json_field(value, key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn json_u64_id(value: std.json.Value, key: str) -> Option<u64> {
+    match json_field(value, key) {
+        .Some(v) => match v.as_u64() {
+            .Some(id) => if id <= 4294967295 { .Some(id) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn builtin_container_label(l10n_id: str) -> Option<str> {
+    let lower = ascii_lower(l10n_id.trim())
+    if lower == "usercontextpersonal.label" || lower == "user-context-personal" {
+        .Some("personal")
+    } else if lower == "usercontextwork.label" || lower == "user-context-work" {
+        .Some("work")
+    } else if lower == "usercontextbanking.label" || lower == "user-context-banking" {
+        .Some("banking")
+    } else if lower == "usercontextshopping.label" || lower == "user-context-shopping" {
+        .Some("shopping")
+    } else {
+        .None
+    }
+}
+
+/// Resolves a Firefox container name to its `userContextId` from `containers.json`.
+/// Returns `.None` for the explicit `"none"` container (default non-container cookies).
+pub fn parse_containers_json(json_text: str, container_name: str) -> Option<u64> fails { app.browser_cookies.BrowserCookieError } {
+    let wanted = ascii_lower(container_name.trim())
+    if wanted.is_empty() {
+        fail ff_error(.InvalidContainer, "firefox container name must not be empty")
+    }
+    if wanted == "none" {
+        return .None
+    }
+    if json_text.len() > MAX_CONTAINERS_JSON_BYTES {
+        fail ff_error(.ReaderFailed, "firefox containers.json exceeds ${MAX_CONTAINERS_JSON_BYTES} bytes")
+    }
+    let root = try {
+        std.json.Value.parse(strip_utf8_bom(json_text))?
+    } catch {
+        std.json.Bad { .. } => fail ff_error(.ReaderFailed, "firefox containers.json is not valid JSON"),
+    }
+    let identities = match json_field(root, "identities") {
+        .Some(arr) => {
+            if !arr.is_array() {
+                fail ff_error(.ReaderFailed, "firefox containers.json is missing an identities array")
+            }
+            arr
+        },
+        .None => fail ff_error(.ReaderFailed, "firefox containers.json is missing an identities array"),
+    }
+    let count = identities.len()
+    let i: u64 = 0
+    while i < count {
+        let entry = try {
+            identities.at(i)?
+        } catch {
+            std.NotFound { .. } => {
+                i += 1
+                continue
+            },
+        }
+        let is_public = json_bool(entry, "public") ?? true
+        if !is_public {
+            i += 1
+            continue
+        }
+        let cid = json_u64_id(entry, "userContextId")
+        let matched = false
+        if json_str(entry, "name") is .Some(raw_name) {
+            if ascii_lower(raw_name.trim()) == wanted {
+                matched = true
+            }
+        }
+        if !matched {
+            let l10n: Option<str> = match json_str(entry, "l10nID") {
+                .Some(v) => .Some(v),
+                .None => json_str(entry, "l10nId"),
+            }
+            if l10n is .Some(raw_l10n) {
+                if builtin_container_label(raw_l10n) is .Some(label) {
+                    if label == wanted {
+                        matched = true
+                    }
+                }
+            }
+        }
+        if matched {
+            match cid {
+                .Some(id) => return .Some(id),
+                .None => fail ff_error(.ReaderFailed, "firefox container entry is missing a valid userContextId"),
+            }
+        }
+        i += 1
+    }
+    fail ff_error(.InvalidContainer, "requested firefox container was not found in containers.json")
+}
+
+/// Extracts `userContextId` from Firefox's `originAttributes` column string.
+/// Empty or non-container attributes return `.Default`; malformed `userContextId=`
+/// returns `.Invalid` so callers fail closed.
+pub fn extract_user_context_id(origin_attributes: str) -> ContainerAttr {
+    let trimmed = origin_attributes.trim()
+    if trimmed.is_empty() {
+        return .Default
+    }
+    let body = if trimmed.starts_with("^") {
+        trimmed[1..].clone()
+    } else {
+        trimmed.clone()
+    }
+    let found: ContainerAttr = .Default
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= body.len() {
+        if i == body.len() || body.byte(i) == '&' {
+            let part = body[start..i]
+            if part.starts_with("userContextId=") {
+                let raw_id = part[14..]
+                if raw_id.is_empty() {
+                    return .Invalid
+                }
+                let di: u64 = 0
+                while di < raw_id.len() {
+                    let db = raw_id.byte(di)
+                    if db < '0' || db > '9' {
+                        return .Invalid
+                    }
+                    di += 1
+                }
+                let parsed: Option<u64> = try {
+                    .Some(std.num.parse_u64(raw_id)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                match parsed {
+                    .Some(id) => {
+                        if found is .Container { .. } {
+                            return .Invalid
+                        }
+                        if id == 0 {
+                            found = .Default
+                        } else {
+                            found = .Container { id }
+                        }
+                    },
+                    .None => return .Invalid,
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    found
+}
+
+/// Clamps Firefox `moz_cookies.expiry` into a valid `u64` epoch-second timestamp.
+/// When `millis` is true (Firefox schema `user_version >= 16`), positive values
+/// are converted from milliseconds to seconds. Null, negative, zero, and NaN
+/// values map to `0` (session cookie).
+pub fn clamp_expiry_with_unit(val: app.sqlite.Value, millis: bool) -> u64 {
+    match val {
+        .Null => 0,
+        .Int { value } => {
+            if value <= 0 {
+                return 0
+            }
+            let u = value.to_u64()
+            let secs = if millis { u / 1000 } else { u }
+            if secs > MAX_EXPIRY_SECS { MAX_EXPIRY_SECS } else { secs }
+        },
+        .Float { value } => {
+            if !(value > 0.0) {
+                return 0
+            }
+            let scaled = if millis { value / 1000.0 } else { value }
+            if scaled >= MAX_EXPIRY_SECS.to_f64() {
+                return MAX_EXPIRY_SECS
+            }
+            scaled.to_u64()
+        },
+        _ => 0,
+    }
+}
+
+/// Clamps Firefox `moz_cookies.expiry` (epoch seconds) into a valid `u64` timestamp.
+/// Null, negative, zero, and NaN values map to `0` (session cookie).
+pub fn clamp_expiry(val: app.sqlite.Value) -> u64 {
+    clamp_expiry_with_unit(val, false)
+}
+
+priv fn is_strict_cookie_text(s: str, allow_empty: bool, forbid_semicolon: bool) -> bool {
+    if !allow_empty && s.is_empty() {
+        return false
+    }
+    if s.len() > app.browser_cookies.MAX_COOKIE_FIELD_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 0x20 || b == 0x7f || (forbid_semicolon && b == ';') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn find_column_index(columns: [str], target_lower: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < columns.len() {
+        if ascii_lower(columns[i]) == target_lower {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn cell_as_text(row: app.sqlite.Row, idx: u64) -> Option<str> {
+    if idx >= row.values.len() {
+        return .None
+    }
+    match row.values[idx] {
+        .Text { value } => .Some(value.clone()),
+        .Null => .Some(""),
+        _ => .None,
+    }
+}
+
+priv fn cell_as_bool(row: app.sqlite.Row, idx_opt: Option<u64>) -> bool {
+    match idx_opt {
+        .Some(idx) => {
+            if idx >= row.values.len() {
+                return false
+            }
+            match row.values[idx] {
+                .Int { value } => value != 0,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Parses `moz_cookies` records from raw SQLite v3 bytes without modifying data.
+/// Columns are looked up by name (`host`, `name`, `value`, `path`, `expiry`, and
+/// optional `isSecure`, `isHttpOnly`, `originAttributes`). Never echoes cookie values,
+/// names, hosts, or raw SQL in errors.
+pub fn read_moz_cookies_bytes(
+    db_bytes: [u8],
+    container_id: Option<u64>,
+) -> Vec<app.browser_cookies.BrowserCookieRecord> fails { app.browser_cookies.BrowserCookieError } {
+    let db = try {
+        app.sqlite.parse_database(db_bytes)?
+    } catch {
+        e => fail ff_error(.ReaderFailed, "firefox cookies.sqlite could not be parsed (${std.text.show(e.kind)})"),
+    }
+    let tables = try {
+        app.sqlite.list_tables(db)?
+    } catch {
+        e => fail ff_error(.ReaderFailed, "firefox cookies.sqlite schema could not be read (${std.text.show(e.kind)})"),
+    }
+    let target_entry: Option<app.sqlite.SchemaEntry> = .None
+    let ti: u64 = 0
+    while ti < tables.len() {
+        if ascii_lower(tables[ti].name) == "moz_cookies" {
+            target_entry = .Some(tables[ti].clone())
+            break
+        }
+        ti += 1
+    }
+    let entry = match target_entry {
+        .Some(found) => found,
+        .None => fail ff_error(.ReaderFailed, "firefox cookies.sqlite is missing the moz_cookies table"),
+    }
+    if entry.rootpage == 0 {
+        fail ff_error(.ReaderFailed, "firefox moz_cookies table is not backed by a B-tree page")
+    }
+    let columns = try {
+        app.sqlite.table_columns_from_sql(entry.sql)?
+    } catch {
+        e => fail ff_error(.ReaderFailed, "firefox moz_cookies schema could not be parsed (${std.text.show(e.kind)})"),
+    }
+    let host_idx = match find_column_index(columns, "host") {
+        .Some(idx) => idx,
+        .None => fail ff_error(.ReaderFailed, "firefox moz_cookies schema is missing required column 'host'"),
+    }
+    let name_idx = match find_column_index(columns, "name") {
+        .Some(idx) => idx,
+        .None => fail ff_error(.ReaderFailed, "firefox moz_cookies schema is missing required column 'name'"),
+    }
+    let value_idx = match find_column_index(columns, "value") {
+        .Some(idx) => idx,
+        .None => fail ff_error(.ReaderFailed, "firefox moz_cookies schema is missing required column 'value'"),
+    }
+    let path_idx = match find_column_index(columns, "path") {
+        .Some(idx) => idx,
+        .None => fail ff_error(.ReaderFailed, "firefox moz_cookies schema is missing required column 'path'"),
+    }
+    let expiry_idx = match find_column_index(columns, "expiry") {
+        .Some(idx) => idx,
+        .None => fail ff_error(.ReaderFailed, "firefox moz_cookies schema is missing required column 'expiry'"),
+    }
+    let secure_idx = find_column_index(columns, "issecure")
+    let http_only_idx = find_column_index(columns, "ishttponly")
+    let origin_attr_idx = find_column_index(columns, "originattributes")
+
+    let rows = try {
+        app.sqlite.scan_table_by_rootpage(db, entry.rootpage, app.sqlite.MAX_ROWS)?
+    } catch {
+        e => fail ff_error(.ReaderFailed, "firefox moz_cookies rows could not be read (${std.text.show(e.kind)})"),
+    }
+    let expiry_millis = db.user_version >= 16
+    let records: Vec<app.browser_cookies.BrowserCookieRecord> = []
+    let ri: u64 = 0
+    while ri < rows.len() {
+        let row = rows[ri]
+        // Filter container BEFORE parsing cookie fields so unrelated containers do not fail.
+        let origin_attr = match origin_attr_idx {
+            .Some(idx) => match cell_as_text(row, idx) {
+                .Some(s) => s,
+                .None => {
+                    ri += 1
+                    continue
+                },
+            },
+            .None => "",
+        }
+        let attr = extract_user_context_id(origin_attr)
+        let keep = match container_id {
+            .None => attr == .Default,
+            .Some(wanted_id) => attr == .Container { id: wanted_id },
+        }
+        if !keep {
+            ri += 1
+            continue
+        }
+        let host = match cell_as_text(row, host_idx) {
+            .Some(s) => s,
+            .None => {
+                ri += 1
+                continue
+            },
+        }
+        let name = match cell_as_text(row, name_idx) {
+            .Some(s) => s,
+            .None => {
+                ri += 1
+                continue
+            },
+        }
+        let value = match cell_as_text(row, value_idx) {
+            .Some(s) => s,
+            .None => {
+                ri += 1
+                continue
+            },
+        }
+        let raw_path = match cell_as_text(row, path_idx) {
+            .Some(s) => s,
+            .None => {
+                ri += 1
+                continue
+            },
+        }
+        let trimmed_host = host.trim().clone()
+        let host_body = if trimmed_host.starts_with(".") { trimmed_host[1..].clone() } else { trimmed_host.clone() }
+        let path = if raw_path.trim().is_empty() { "/" } else { raw_path.trim().clone() }
+        if !is_strict_cookie_text(host_body, false, false)
+            || !is_strict_cookie_text(path, false, false)
+            || !is_strict_cookie_text(name, false, true)
+            || !is_strict_cookie_text(value, true, true) {
+            ri += 1
+            continue
+        }
+        if records.len() >= app.browser_cookies.MAX_COOKIE_RECORDS {
+            fail ff_error(.TooManyCookies, "firefox cookie store exceeds ${app.browser_cookies.MAX_COOKIE_RECORDS} matching cookies")
+        }
+        let expires = if expiry_idx < row.values.len() {
+            clamp_expiry_with_unit(row.values[expiry_idx], expiry_millis)
+        } else {
+            0
+        }
+        let include_subdomains = host.trim().starts_with(".")
+        records.push(app.browser_cookies.BrowserCookieRecord {
+            host,
+            name,
+            value,
+            path,
+            secure: cell_as_bool(row, secure_idx),
+            expires,
+            http_only: cell_as_bool(row, http_only_idx),
+            include_subdomains,
+        })
+        ri += 1
+    }
+    records
+}
+
+priv fn is_within_base(resolved_base: str, resolved_child: str) -> bool {
+    if resolved_child == resolved_base {
+        return false
+    }
+    let prefix = if resolved_base.ends_with("/") || resolved_base.ends_with("\\") {
+        resolved_base.clone()
+    } else if std.path.host_flavor() == .Windows {
+        "${resolved_base}\\"
+    } else {
+        "${resolved_base}/"
+    }
+    resolved_child.starts_with(prefix)
+}
+
+priv fn resolve_existing_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let st = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if st.kind == .Dir {
+        .Some(resolved)
+    } else {
+        .None
+    }
+}
+
+priv fn read_profile_cookies_reply(
+    profile: app.browser_cookies.BrowserProfile,
+    expected_base_dir: Option<str>,
+    keyring: Option<app.browser_cookies.BrowserKeyring>,
+    container: Option<str>,
+) -> app.browser_cookies.BrowserReaderReply needs { std.sys.Fs } {
+    if keyring.is_some() {
+        return .Failed {
+            message: "firefox cookie store is unencrypted and does not use a keyring; omit '+keyring' from --cookies-from-browser",
+        }
+    }
+    let resolved_profile = try {
+        std.sys.Fs.resolve(profile.path)?
+    } catch {
+        std.sys.IoError { .. } => return .MissingProfile { browser: .Firefox, profile: profile.id.clone() },
+    }
+    let profile_stat = try {
+        std.sys.Fs.stat(resolved_profile)?
+    } catch {
+        std.sys.IoError { .. } => return .MissingProfile { browser: .Firefox, profile: profile.id.clone() },
+    }
+    if profile_stat.kind != .Dir {
+        return .MissingProfile { browser: .Firefox, profile: profile.id.clone() }
+    }
+    if expected_base_dir is .Some(base_dir) {
+        let resolved_base = try {
+            std.sys.Fs.resolve(base_dir)?
+        } catch {
+            std.sys.IoError { .. } => return .MissingBrowser { browser: .Firefox },
+        }
+        if !is_within_base(resolved_base, resolved_profile) {
+            return .Failed {
+                message: "firefox profile path escapes the Firefox base directory",
+            }
+        }
+    }
+
+    let flavor = std.path.host_flavor()
+    let container_id: Option<u64> = match container {
+        .None => .None,
+        .Some(raw_container) => {
+            if ascii_lower(raw_container.trim()) == "none" {
+                .None
+            } else {
+                let containers_path = std.path.join_in(flavor, resolved_profile, "containers.json")
+                let c_bytes = try {
+                    std.sys.Fs.read_regular_bounded_nofollow(containers_path, MAX_CONTAINERS_JSON_BYTES)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind == .NotFound {
+                            return .Failed {
+                                message: "firefox container metadata (containers.json) was not found in the selected profile",
+                            }
+                        }
+                        return .Failed {
+                            message: "firefox containers.json could not be read (${std.text.show(kind)})",
+                        }
+                    },
+                }
+                let c_text = try {
+                    c_bytes.to_str()?
+                } catch {
+                    std.Malformed { .. } => {
+                        return .Failed { message: "firefox containers.json is not valid UTF-8" }
+                    },
+                }
+                try {
+                    parse_containers_json(c_text, raw_container)?
+                } catch {
+                    e => return .Failed { message: e.message },
+                }
+            }
+        },
+    }
+
+    let db_path = std.path.join_in(flavor, resolved_profile, "cookies.sqlite")
+    let wal_path = std.path.join_in(flavor, resolved_profile, "cookies.sqlite-wal")
+
+    if check_wal_empty(wal_path) is .Some(wal_err) {
+        return wal_err
+    }
+
+    let db_stat = try {
+        std.sys.Fs.stat(db_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                return .MissingProfile { browser: .Firefox, profile: profile.id.clone() }
+            }
+            return .LockedStore { browser: .Firefox }
+        },
+    }
+    if db_stat.kind != .File {
+        return .Failed { message: "firefox cookies.sqlite path is not a regular file" }
+    }
+    if db_stat.len > MAX_COOKIE_DB_BYTES {
+        return .Failed { message: "firefox cookies.sqlite exceeds maximum supported size" }
+    }
+
+    let db_bytes = try {
+        app.sqlite.read_file(db_path, MAX_COOKIE_DB_BYTES)?
+    } catch {
+        e => match e.kind {
+            .IoError => return .LockedStore { browser: .Firefox },
+            .FileTooLarge => return .Failed { message: "firefox cookies.sqlite exceeds maximum supported size" },
+            _ => return .Failed { message: "firefox cookies.sqlite could not be read (${std.text.show(e.kind)})" },
+        },
+    }
+
+    // Re-check WAL after reading the main DB to catch concurrent writes/checkpoints.
+    if check_wal_empty(wal_path) is .Some(wal_err) {
+        return wal_err
+    }
+
+    let records = try {
+        read_moz_cookies_bytes(db_bytes, container_id)?
+    } catch {
+        e => return .Failed { message: e.message },
+    }
+    .Records { records }
+}
+
+priv fn check_wal_empty(wal_path: str) -> Option<app.browser_cookies.BrowserReaderReply> needs { std.sys.Fs } {
+    let wal_size: u64 = try {
+        let wst = std.sys.Fs.stat(wal_path)?
+        if wst.kind != .File {
+            return .Some(.Failed {
+                message: "firefox cookies.sqlite-wal path is not a regular file",
+            })
+        }
+        wst.len
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                0
+            } else {
+                return .Some(.Failed {
+                    message: "firefox cookies.sqlite-wal could not be inspected (${std.text.show(kind)})",
+                })
+            }
+        },
+    }
+    if wal_size > 0 {
+        return .Some(.Failed {
+            message: "firefox cookies.sqlite has a non-empty cookies.sqlite-wal (WAL replay is not yet supported); close Firefox to checkpoint or use --cookies FILE",
+        })
+    }
+    .None
+}
+
+priv struct DiscoveredProfile {
+    profile: app.browser_cookies.BrowserProfile
+    is_relative: bool
+}
+
+priv struct DiscoveredLocation {
+    profiles: Vec<app.browser_cookies.BrowserProfile>
+    base_dir: str
+    rel_flags: Vec<bool>
+}
+
+priv fn read_profiles_ini_location(
+    resolved_base: str,
+    ini_path: str,
+) -> std.Result<DiscoveredLocation, str> needs { std.sys.Fs } {
+    let ini_bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(ini_path, MAX_PROFILES_INI_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err { error: "firefox profiles.ini could not be read (${std.text.show(kind)})" }
+        },
+    }
+    let ini_text = try {
+        ini_bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            return .Err { error: "firefox profiles.ini is not valid UTF-8" }
+        },
+    }
+    let discovered = try {
+        parse_profiles_ini_detailed(ini_text, resolved_base)?
+    } catch {
+        e => return .Err { error: e.message },
+    }
+    let parsed: Vec<app.browser_cookies.BrowserProfile> = []
+    let rel_flags: Vec<bool> = []
+    let di: u64 = 0
+    while di < discovered.len() {
+        parsed.push(discovered[di].profile.clone())
+        rel_flags.push(discovered[di].is_relative)
+        di += 1
+    }
+    .Ok {
+        value: DiscoveredLocation {
+            profiles: parsed,
+            base_dir: resolved_base.clone(),
+            rel_flags,
+        },
+    }
+}
+
+priv fn list_profiles_from_env(
+    env: std.sys.EnvMap,
+) -> (Vec<DiscoveredLocation>, app.browser_cookies.BrowserReaderReply) needs { std.sys.Fs } {
+    let base_dirs = firefox_base_dirs(env)
+    let flavor = std.path.host_flavor()
+    let saw_base = false
+    let locations: Vec<DiscoveredLocation> = []
+    let first_err: Option<app.browser_cookies.BrowserReaderReply> = .None
+    let i: u64 = 0
+    while i < base_dirs.len() {
+        let base_dir = base_dirs[i]
+        if resolve_existing_dir(base_dir) is .Some(resolved_base) {
+            saw_base = true
+            let ini_path = std.path.join_in(flavor, resolved_base, "profiles.ini")
+            let ini_stat_ok = try {
+                let st = std.sys.Fs.stat(ini_path)?
+                st.kind == .File
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ini_stat_ok {
+                match read_profiles_ini_location(resolved_base, ini_path) {
+                    .Ok { value: loc } => locations.push(loc),
+                    .Err { error: msg } => {
+                        if first_err.is_none() {
+                            first_err = .Some(.Failed { message: msg })
+                        }
+                    },
+                }
+            }
+        }
+        i += 1
+    }
+    let fallback_reply: app.browser_cookies.BrowserReaderReply = if first_err is .Some(err) {
+        err
+    } else if !saw_base {
+        .MissingBrowser { browser: .Firefox }
+    } else {
+        .MissingProfile { browser: .Firefox, profile: "profiles.ini" }
+    }
+    (locations, fallback_reply)
+}
+
+priv fn make_direct_profile(raw_dir: str) -> Option<app.browser_cookies.BrowserProfile> needs { std.sys.Fs } {
+    if resolve_existing_dir(raw_dir) is .Some(resolved) {
+        let base = path_basename(resolved)
+        let name = if base.is_empty() || base.len() > app.browser_cookies.MAX_PROFILE_FIELD_BYTES {
+            "custom"
+        } else {
+            base
+        }
+        if resolved.len() > app.browser_cookies.MAX_PROFILE_FIELD_BYTES {
+            return .None
+        }
+        return .Some(app.browser_cookies.BrowserProfile {
+            id: "direct",
+            name,
+            path: resolved,
+            is_default: true,
+        })
+    }
+    .None
+}
+
+/// Imports live cookies from a Firefox profile (`firefox[:PROFILE][::CONTAINER]`).
+/// Supports `profiles.ini` discovery across standard OS locations as well as direct
+/// existing directory paths. Read-only: never modifies the profile or database.
+pub fn import_firefox_cookies(
+    source: app.browser_cookies.BrowserCookieSource,
+    env: std.sys.EnvMap,
+) -> app.browser_cookies.BrowserCookieImport needs { std.sys.Fs } fails { app.browser_cookies.BrowserCookieError } {
+    if source.browser != .Firefox {
+        fail ff_error(.InvalidBrowser, "firefox cookie reader only supports browser 'firefox'")
+    }
+    if source.keyring.is_some() {
+        fail ff_error(
+            .InvalidKeyring,
+            "firefox cookie store is unencrypted and does not use a keyring; omit '+keyring' from --cookies-from-browser",
+        )
+    }
+
+    // 1. Direct absolute path selector bypasses profiles.ini (matching yt-dlp).
+    if source.profile is .Some(raw_sel) {
+        let sel = raw_sel.trim().clone()
+        if is_explicit_abs_path(sel) {
+            let direct = match make_direct_profile(sel) {
+                .Some(p) => p,
+                .None => fail ff_error(.ProfileNotFound, "requested firefox profile directory was not found"),
+            }
+            let reply = read_profile_cookies_reply(direct, .None, source.keyring, source.container)
+            return import_from_single_reply(source, direct, reply)?
+        }
+    }
+
+    // 2. Discover via profiles.ini across all standard base dirs.
+    let (locations, fallback_reply) = list_profiles_from_env(env)
+    if !locations.is_empty() {
+        let first_err: Option<app.browser_cookies.BrowserCookieError> = .None
+        let li: u64 = 0
+        while li < locations.len() {
+            let loc = locations[li]
+            let selected_res: std.Result<app.browser_cookies.BrowserProfile, app.browser_cookies.BrowserCookieError> = try {
+                .Ok { value: app.browser_cookies.select_profile(loc.profiles, source.profile)? }
+            } catch {
+                e => .Err { error: e },
+            }
+            match selected_res {
+                .Ok { value: selected } => {
+                    let selected_is_rel = true
+                    let pi: u64 = 0
+                    while pi < loc.profiles.len() && pi < loc.rel_flags.len() {
+                        if loc.profiles[pi].id == selected.id {
+                            selected_is_rel = loc.rel_flags[pi]
+                            break
+                        }
+                        pi += 1
+                    }
+                    let confine_base: Option<str> = if selected_is_rel {
+                        .Some(loc.base_dir.clone())
+                    } else {
+                        .None
+                    }
+                    let reply = read_profile_cookies_reply(selected, confine_base, source.keyring, source.container)
+                    match reply {
+                        .MissingProfile { .. } => {
+                            if first_err.is_none() {
+                                first_err = .Some(ff_error(.ProfileNotFound, "firefox profile directory or cookies.sqlite was not found"))
+                            }
+                        },
+                        _ => return import_from_single_reply(source, selected, reply)?,
+                    }
+                },
+                .Err { error: err } => {
+                    if err.kind != .ProfileNotFound {
+                        fail err
+                    }
+                    if first_err.is_none() {
+                        first_err = .Some(err)
+                    }
+                },
+            }
+            li += 1
+        }
+        // Fallback: if selector is a relative existing directory path, allow it directly.
+        if source.profile is .Some(raw_sel) {
+            let sel = raw_sel.trim().clone()
+            let not_found = match first_err {
+                .Some(e) => e.kind == .ProfileNotFound,
+                .None => true,
+            }
+            if not_found && (contains_path_sep(sel) || has_cookies_sqlite(sel)) {
+                if make_direct_profile(sel) is .Some(direct) {
+                    let reply = read_profile_cookies_reply(direct, .None, source.keyring, source.container)
+                    return import_from_single_reply(source, direct, reply)?
+                }
+            }
+        }
+        if first_err is .Some(err) {
+            fail err
+        }
+        fail ff_error(.ProfileNotFound, "no usable Firefox profile was found")
+    }
+    // If no Firefox install was found, still allow a direct relative directory containing cookies.sqlite.
+    if source.profile is .Some(raw_sel) {
+        let sel = raw_sel.trim().clone()
+        if contains_path_sep(sel) || has_cookies_sqlite(sel) {
+            if make_direct_profile(sel) is .Some(direct) {
+                let reply = read_profile_cookies_reply(direct, .None, source.keyring, source.container)
+                return import_from_single_reply(source, direct, reply)?
+            }
+        }
+    }
+    match fallback_reply {
+        .MissingBrowser { .. } => fail ff_error(
+            .BrowserNotFound,
+            "browser 'firefox' is not installed or has no readable profile store",
+        ),
+        .MissingProfile { .. } => fail ff_error(
+            .ProfileNotFound,
+            "no readable Firefox profile store (profiles.ini) was found",
+        ),
+        .LockedStore { .. } => fail ff_error(
+            .LockedStore,
+            "browser store for 'firefox' is locked; close the browser and retry",
+        ),
+        .Failed { message } => fail ff_error(.ReaderFailed, message),
+        _ => fail ff_error(.ReaderFailed, "failed to list Firefox profiles"),
+    }
+}
+
+priv fn has_cookies_sqlite(dir: str) -> bool needs { std.sys.Fs } {
+    if resolve_existing_dir(dir) is .Some(resolved) {
+        let candidate = std.path.join_in(std.path.host_flavor(), resolved, "cookies.sqlite")
+        return try {
+            std.sys.Fs.stat(candidate)?.kind == .File
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    false
+}
+
+priv fn import_from_single_reply(
+    source: app.browser_cookies.BrowserCookieSource,
+    profile: app.browser_cookies.BrowserProfile,
+    reply: app.browser_cookies.BrowserReaderReply,
+) -> app.browser_cookies.BrowserCookieImport fails { app.browser_cookies.BrowserCookieError } {
+    let single: Vec<app.browser_cookies.BrowserProfile> = [profile.clone()]
+    app.browser_cookies.import_browser_cookies(
+        app.browser_cookies.BrowserCookieSource {
+            browser: source.browser,
+            keyring: source.keyring,
+            profile: .Some(profile.id.clone()),
+            container: source.container.clone(),
+        },
+        |op| match op {
+            .Profiles { .. } => .Profiles { profiles: single.clone() },
+            .Cookies { .. } => reply.clone(),
+        },
+    )?
+}
+
+priv fn temp_base_dir(env: std.sys.EnvMap) -> str {
+    if std.path.host_flavor() == .Windows {
+        if env.get("TEMP") is .Some(v) {
+            if !v.trim().is_empty() {
+                return v.trim().clone()
+            }
+        }
+        if env.get("TMP") is .Some(v) {
+            if !v.trim().is_empty() {
+                return v.trim().clone()
+            }
+        }
+        return "."
+    }
+    if env.get("TMPDIR") is .Some(v) {
+        if !v.trim().is_empty() {
+            return v.trim().clone()
+        }
+    }
+    "/tmp"
+}
+
+priv fn valid_temp_cookie_path(path: str) -> bool {
+    !path.is_empty() && !path.starts_with("-") && !has_control(path) && !path.contains("=")
+}
+
+/// Writes `jar` as a Netscape cookie file inside a new private (`0700`) temp directory
+/// with file mode `0600`. Returns `(dir_path, cookie_file_path)`.
+pub fn write_private_cookie_jar(
+    jar: app.request.CookieJar,
+    env: std.sys.EnvMap,
+) -> (str, str) needs { std.sys.Fs } fails { app.errors.AppError } {
+    let base = temp_base_dir(env)
+    let flavor = std.path.host_flavor()
+    let is_windows = flavor == .Windows
+    let content = app.browser_cookies.format_netscape_cookies(jar)
+    let attempt: u64 = 0
+    while attempt < MAX_TEMP_ATTEMPTS {
+        let (pid, seq) = std.sys.Fs.temp_seed("${base}/yt-blood-cookies-${attempt}")
+        let dir_path = std.path.join_in(flavor, base, "yt-blood-cookies-${pid}-${seq}")
+        let file_path = std.path.join_in(flavor, dir_path, "cookies.txt")
+        if !valid_temp_cookie_path(file_path) {
+            fail app.errors.usage("temporary directory path cannot be used safely for browser cookies")
+        }
+        let created = try {
+            if is_windows {
+                std.sys.Fs.create_dir(dir_path)?
+            } else {
+                std.sys.Fs.create_dir_mode(dir_path, PRIVATE_DIR_MODE)?
+            }
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .Exists {
+                    false
+                } else {
+                    fail app.errors.make(.Network, "failed to create private temporary directory for browser cookies")
+                }
+            },
+        }
+        if !created {
+            attempt += 1
+            continue
+        }
+        let fd = try {
+            std.sys.Fs.open(file_path, std.sys.OpenHow.ReadWriteCreateNew)?
+        } catch {
+            std.sys.IoError { .. } => {
+                cleanup_private_cookie_dir(dir_path)
+                fail app.errors.make(.Network, "failed to create private temporary cookie jar")
+            },
+        }
+        let write_ok = try {
+            if !is_windows {
+                std.sys.set_file_mode(fd, PRIVATE_FILE_MODE)?
+            }
+            std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if !write_ok {
+            cleanup_private_cookie_dir(dir_path)
+            fail app.errors.make(.Network, "failed to write private temporary cookie jar")
+        }
+        return (dir_path, file_path)
+    }
+    fail app.errors.make(.Network, "failed to allocate private temporary directory for browser cookies")
+}
+
+/// Removes a private temporary cookie directory created by `write_private_cookie_jar`.
+/// Returns `true` if absent or removed cleanly, `false` if removal failed.
+pub fn cleanup_private_cookie_dir(dir_path: str) -> bool needs { std.sys.Fs } {
+    if dir_path.is_empty() {
+        return true
+    }
+    try {
+        std.sys.Fs.remove_tree(dir_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

@@ -1,0 +1,748 @@
+namespace app.browser_cookies_firefox_tests
+
+priv fn encode_varint(value: u64, mut out: std.bytes.Bytes) {
+    if value <= 0x7f {
+        out.push_byte(value.to_u8())
+        return
+    }
+    let tmp: Vec<u8> = []
+    let v = value
+    tmp.push((v & 0x7f).to_u8())
+    v = v >> 7
+    while v > 0 {
+        tmp.push(((v & 0x7f) | 0x80).to_u8())
+        v = v >> 7
+    }
+    let k = tmp.len()
+    while k > 0 {
+        k -= 1
+        out.push_byte(tmp[k])
+    }
+}
+
+priv enum FixtureCell {
+    Null
+    I8 { v: u8 }
+    I32 { v: u32 }
+    I64 { v: u64 }
+    Zero
+    One
+    Text { s: str }
+}
+
+priv fn encode_record(cells: [FixtureCell]) -> Vec<u8> {
+    let st_buf = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < cells.len() {
+        match cells[i] {
+            .Null => encode_varint(0, mut st_buf),
+            .I8 { v } => {
+                encode_varint(1, mut st_buf)
+                body.push_byte(v)
+            },
+            .I32 { v } => {
+                encode_varint(4, mut st_buf)
+                body.push_u32_be(v)
+            },
+            .I64 { v } => {
+                encode_varint(6, mut st_buf)
+                body.push_u64_be(v)
+            },
+            .Zero => encode_varint(8, mut st_buf),
+            .One => encode_varint(9, mut st_buf),
+            .Text { s } => {
+                encode_varint(13 + s.len() * 2, mut st_buf)
+                body.push_str(s)
+            },
+        }
+        i += 1
+    }
+    let header_len = st_buf.len() + 1
+    if header_len > 127 {
+        header_len += 1
+    }
+    let full = std.bytes.Bytes.new()
+    encode_varint(header_len, mut full)
+    full.push_bytes(st_buf.view_of())
+    full.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(full)
+}
+
+priv fn make_leaf_cell(rowid: u64, payload: [u8]) -> Vec<u8> {
+    let cell = std.bytes.Bytes.new()
+    encode_varint(payload.len(), mut cell)
+    encode_varint(rowid, mut cell)
+    cell.push_bytes(payload)
+    std.bytes.Bytes.into_vec(cell)
+}
+
+priv fn init_sqlite_db(page_size: u64, page_count: u32) -> std.bytes.Bytes {
+    let total = page_size * page_count.to_u64()
+    let db = std.bytes.Bytes.zeroed(total)
+    let hdr = std.bytes.Bytes.zeroed(100)
+    let magic = "SQLite format 3"
+    let i: u64 = 0
+    while i < magic.len() {
+        hdr.set(i, magic.byte(i))
+        i += 1
+    }
+    hdr.set(15, 0)
+    hdr.put_u16_be(16, page_size.to_u16())
+    hdr.set(18, 1)
+    hdr.set(19, 1)
+    hdr.set(20, 0)
+    hdr.set(21, 64)
+    hdr.set(22, 32)
+    hdr.set(23, 32)
+    hdr.put_u32_be(28, page_count)
+    hdr.put_u32_be(56, 1)
+    db.copy_from_slice(0, hdr.view_of(), 0, 100)
+    db
+}
+
+priv fn write_leaf_page(mut db: std.bytes.Bytes, page_no: u64, page_size: u64, cells: [Vec<u8>]) {
+    let page_start = (page_no - 1) * page_size
+    let hdr_offset: u64 = if page_no == 1 { 100 } else { 0 }
+    let hdr = page_start + hdr_offset
+    db.set(hdr, 0x0d)
+    db.put_u16_be(hdr + 1, 0)
+    db.put_u16_be(hdr + 3, cells.len().to_u16())
+    let content_end = page_size
+    let i: u64 = 0
+    while i < cells.len() {
+        content_end -= cells[i].len()
+        db.copy_from_slice(page_start + content_end, cells[i], 0, cells[i].len())
+        db.put_u16_be(hdr + 8 + i * 2, content_end.to_u16())
+        i += 1
+    }
+    db.put_u16_be(hdr + 5, content_end.to_u16())
+    db.set(hdr + 7, 0)
+}
+
+priv fn make_schema_cell(rowid: u64, table_name: str, rootpage: u32, sql: str) -> Vec<u8> {
+    let rec = encode_record([
+        .Text { s: "table" },
+        .Text { s: table_name.clone() },
+        .Text { s: table_name.clone() },
+        .I32 { v: rootpage },
+        .Text { s: sql.clone() },
+    ])
+    make_leaf_cell(rowid, rec)
+}
+
+priv fn make_moz_cookie_cell(
+    rowid: u64,
+    origin_attrs: str,
+    name: str,
+    value: str,
+    host: str,
+    path: str,
+    expiry: u64,
+    is_secure: bool,
+    is_http_only: bool,
+) -> Vec<u8> {
+    let rec = encode_record([
+        .I32 { v: rowid.to_u32() },
+        .Text { s: origin_attrs.clone() },
+        .Text { s: name.clone() },
+        .Text { s: value.clone() },
+        .Text { s: host.clone() },
+        .Text { s: path.clone() },
+        .I64 { v: expiry },
+        .Zero,
+        .Zero,
+        if is_secure { .One } else { .Zero },
+        if is_http_only { .One } else { .Zero },
+    ])
+    make_leaf_cell(rowid, rec)
+}
+
+priv fn standard_moz_cookies_sql() -> str {
+    "CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER, creationTime INTEGER, isSecure INTEGER, isHttpOnly INTEGER)"
+}
+
+priv fn build_fixture_db() -> Vec<u8> {
+    let page_size: u64 = 4096
+    let db = init_sqlite_db(page_size, 2)
+    let schema = make_schema_cell(1, "moz_cookies", 2, standard_moz_cookies_sql())
+    write_leaf_page(mut db, 1, page_size, [schema])
+
+    let c1 = make_moz_cookie_cell(1, "", "sid", "def-sid-value", ".example.com", "/", 2000000000, true, true)
+    let c2 = make_moz_cookie_cell(2, "^partitionKey=(https,example.com)", "pref", "dark", "api.example.com", "/v1", 0, false, false)
+    let c3 = make_moz_cookie_cell(3, "^userContextId=2", "work_tok", "work-secret-tok", "work.example.com", "/", 2000000001, true, true)
+    let c4 = make_moz_cookie_cell(4, "^firstPartyDomain=example.com&userContextId=1", "pers_tok", "pers-val", "example.com", "/", 2000000002, false, false)
+    let c5 = make_moz_cookie_cell(5, "^userContextId=invalid", "bad_attr", "ignored-val", "example.com", "/", 2000000003, false, false)
+    write_leaf_page(mut db, 2, page_size, [c1, c2, c3, c4, c5])
+    std.bytes.Bytes.into_vec(db)
+}
+
+priv fn build_loopback_fixture_db(host: str) -> Vec<u8> {
+    let page_size: u64 = 4096
+    let db = init_sqlite_db(page_size, 2)
+    let schema = make_schema_cell(1, "moz_cookies", 2, standard_moz_cookies_sql())
+    write_leaf_page(mut db, 1, page_size, [schema])
+
+    let c1 = make_moz_cookie_cell(1, "", "ff_default", "def123", host, "/", 2000000000, false, true)
+    let c2 = make_moz_cookie_cell(2, "^userContextId=2", "ff_work", "wrk456", host, "/", 2000000000, false, false)
+    write_leaf_page(mut db, 2, page_size, [c1, c2])
+    std.bytes.Bytes.into_vec(db)
+}
+
+priv fn ini_error(content: str, base_dir: str) -> app.browser_cookies.BrowserCookieError {
+    try {
+        let _ = app.browser_cookies_firefox.parse_profiles_ini(content, base_dir)?
+        assert false
+        app.browser_cookies.BrowserCookieError { kind: .ReaderFailed, message: "unreachable" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn container_error(json: str, name: str) -> app.browser_cookies.BrowserCookieError {
+    try {
+        let _ = app.browser_cookies_firefox.parse_containers_json(json, name)?
+        assert false
+        app.browser_cookies.BrowserCookieError { kind: .ReaderFailed, message: "unreachable" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn db_error(bytes: [u8], cid: Option<u64>) -> app.browser_cookies.BrowserCookieError {
+    try {
+        let _ = app.browser_cookies_firefox.read_moz_cookies_bytes(bytes, cid)?
+        assert false
+        app.browser_cookies.BrowserCookieError { kind: .ReaderFailed, message: "unreachable" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn import_ff_error(spec: str, env: std.sys.EnvMap) -> app.browser_cookies.BrowserCookieError needs { std.sys.Fs } {
+    try {
+        let src = app.browser_cookies.parse_browser_cookie_source(spec)?
+        let _ = app.browser_cookies_firefox.import_firefox_cookies(src, env)?
+        assert false
+        app.browser_cookies.BrowserCookieError { kind: .ReaderFailed, message: "unreachable" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn sample_containers_json() -> str {
+    r#"{"version":5,"lastUserContextId":5,"identities":[
+        {"userContextId":1,"public":true,"l10nID":"userContextPersonal.label"},
+        {"userContextId":2,"public":true,"l10nId":"userContextWork.label"},
+        {"userContextId":3,"public":true,"l10nID":"userContextBanking.label"},
+        {"userContextId":4,"public":true,"l10nID":"userContextShopping.label"},
+        {"userContextId":5,"public":true,"name":"Research"},
+        {"userContextId":4294967295,"public":false,"name":"Hidden"}
+    ]}"#
+}
+
+priv fn seed_firefox_home(home: str, profile_name: str, db_bytes: [u8], containers: Option<str>) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let ff_dir = if flavor == .Windows {
+        let roaming = std.path.join_in(flavor, home, "AppData\\Roaming")
+        std.path.join_in(flavor, roaming, "Mozilla\\Firefox")
+    } else {
+        std.path.join_in(flavor, home, ".mozilla/firefox")
+    }
+    let prof_dir = std.path.join_in(flavor, ff_dir, profile_name)
+    try {
+        std.sys.Fs.make_dir_all(prof_dir)?
+        let ini = "[Profile0]\nName=default-release\nIsRelative=1\nPath=${profile_name}\nDefault=1\n"
+        std.sys.Fs.write(std.path.join_in(flavor, ff_dir, "profiles.ini"), std.bytes.of_str(ini))?
+        std.sys.Fs.write(std.path.join_in(flavor, prof_dir, "cookies.sqlite"), db_bytes.to_vec())?
+        if containers is .Some(cjson) {
+            std.sys.Fs.write(std.path.join_in(flavor, prof_dir, "containers.json"), std.bytes.of_str(cjson))?
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+    prof_dir
+}
+
+test "parse_profiles_ini handles installs, CRLF, BOM, and relative/absolute paths" {
+    let base = if std.path.host_flavor() == .Windows { "C:\\Users\\me\\AppData\\Roaming\\Mozilla\\Firefox" } else { "/home/me/.mozilla/firefox" }
+    let ini = "\u{feff}# comment\r\n[General]\r\nStartWithLastProfile=1\r\n\r\n[Profile0]\r\nName=old\r\nIsRelative=1\r\nPath=old123.default\r\nDefault=1\r\n\r\n[Profile1]\r\nName=Work\r\nIsRelative=1\r\nPath=work456.default-release\r\nDefault=1\r\n\r\n[Install4F96D1932A9F858E]\r\nDefault=work456.default-release\r\nLocked=1\r\n"
+    let profiles = app.browser_cookies_firefox.parse_profiles_ini(ini, base)?
+    assert profiles.len() == 2
+    assert profiles[0].id == "old123.default"
+    assert profiles[0].name == "old"
+    assert !profiles[0].is_default
+    assert profiles[1].id == "work456.default-release"
+    assert profiles[1].name == "Work"
+    assert profiles[1].is_default
+
+    let selected = app.browser_cookies.select_profile(profiles, .None)?
+    assert selected.id == "work456.default-release"
+    assert app.browser_cookies.select_profile(profiles, .Some("old"))?.id == "old123.default"
+    assert app.browser_cookies.select_profile(profiles, .Some("work456.default-release"))?.name == "Work"
+
+    // Multiple legacy Default=1 without [Install*] selects the first cleanly.
+    let legacy = "[Profile0]\nName=First\nIsRelative=1\nPath=first.default\nDefault=1\n[Profile1]\nName=Second\nIsRelative=1\nPath=second.default\nDefault=1\n"
+    let legacy_profiles = app.browser_cookies_firefox.parse_profiles_ini(legacy, base)?
+    assert legacy_profiles[0].is_default
+    assert !legacy_profiles[1].is_default
+
+    // Explicit IsRelative=0 absolute path is preserved.
+    let abs_path = if std.path.host_flavor() == .Windows { "D:\\ff\\custom" } else { "/opt/ff/custom" }
+    let abs_ini = "[Profile0]\nName=Custom\nIsRelative=0\nPath=${abs_path}\nDefault=1\n"
+    let abs_profiles = app.browser_cookies_firefox.parse_profiles_ini(abs_ini, base)?
+    assert abs_profiles.len() == 1
+    assert abs_profiles[0].path == abs_path
+}
+
+test "parse_profiles_ini rejects traversal, absolute relative paths, and malformed INI" {
+    let base = "/home/me/.mozilla/firefox"
+    assert ini_error("[Profile0]\nName=Evil\nIsRelative=1\nPath=../escape\n", base).kind == .InvalidProfile
+    assert ini_error("[Profile0]\nName=Evil\nIsRelative=1\nPath=sub/../../escape\n", base).kind == .InvalidProfile
+    assert ini_error("[Profile0]\nName=Evil\nIsRelative=1\nPath=..\n", base).kind == .InvalidProfile
+    assert ini_error("[Profile0]\nName=Evil\nIsRelative=1\nPath=/etc/passwd\n", base).kind == .InvalidProfile
+    assert ini_error("[Profile0]\nName=Evil\nIsRelative=1\nPath=C:\\Windows\n", base).kind == .InvalidProfile
+    assert ini_error("[Profile0]\nName=Dup\nPath=dup.default\n[Profile1]\nName=Dup2\nPath=dup.default\n", base).kind == .InvalidProfile
+    assert ini_error("[Profile0]\nName=Bad\nIsRelative=maybe\nPath=a.default\n", base).kind == .InvalidProfile
+    assert ini_error("[Profile0]\nName=Bad\nDefault=yes\nPath=a.default\n", base).kind == .InvalidProfile
+    assert ini_error("[Profile0\nName=Unclosed\nPath=a.default\n", base).kind == .ReaderFailed
+    assert ini_error("[Profile0]\nnot-a-kv-line\n", base).kind == .ReaderFailed
+    assert ini_error("[General]\nStartWithLastProfile=1\n", base).kind == .ProfileNotFound
+}
+
+test "parse_containers_json and originAttributes handle built-in, custom, and invalid entries" {
+    let cjson = sample_containers_json()
+    assert app.browser_cookies_firefox.parse_containers_json(cjson, "personal")? == .Some(1)
+    assert app.browser_cookies_firefox.parse_containers_json(cjson, "WORK")? == .Some(2)
+    assert app.browser_cookies_firefox.parse_containers_json(cjson, "Banking")? == .Some(3)
+    assert app.browser_cookies_firefox.parse_containers_json(cjson, "shopping")? == .Some(4)
+    assert app.browser_cookies_firefox.parse_containers_json(cjson, "research")? == .Some(5)
+    assert app.browser_cookies_firefox.parse_containers_json(cjson, "none")? == .None
+    assert container_error(cjson, "Hidden").kind == .InvalidContainer
+    assert container_error(cjson, "Unknown").kind == .InvalidContainer
+    assert container_error("{bad json", "Work").kind == .ReaderFailed
+    assert container_error("{}", "Work").kind == .ReaderFailed
+
+    assert app.browser_cookies_firefox.extract_user_context_id("") == .Default
+    assert app.browser_cookies_firefox.extract_user_context_id("^userContextId=0") == .Default
+    assert app.browser_cookies_firefox.extract_user_context_id("^partitionKey=(https,example.com)") == .Default
+    assert app.browser_cookies_firefox.extract_user_context_id("^userContextId=2") == .Container { id: 2 }
+    assert app.browser_cookies_firefox.extract_user_context_id("^userContextId=2&partitionKey=(https,a.com)") == .Container { id: 2 }
+    assert app.browser_cookies_firefox.extract_user_context_id("^firstPartyDomain=a.com&userContextId=3") == .Container { id: 3 }
+    assert app.browser_cookies_firefox.extract_user_context_id("^userContextId=") == .Invalid
+    assert app.browser_cookies_firefox.extract_user_context_id("^userContextId=+2") == .Invalid
+    assert app.browser_cookies_firefox.extract_user_context_id("^userContextId=abc") == .Invalid
+    assert app.browser_cookies_firefox.extract_user_context_id("^userContextId=1&userContextId=2") == .Invalid
+}
+
+test "clamp_expiry handles null, negative, normal, huge, and NaN values" {
+    assert app.browser_cookies_firefox.clamp_expiry(.Null) == 0
+    assert app.browser_cookies_firefox.clamp_expiry(.Int { value: -100 }) == 0
+    assert app.browser_cookies_firefox.clamp_expiry(.Int { value: 0 }) == 0
+    assert app.browser_cookies_firefox.clamp_expiry(.Int { value: 1700000000 }) == 1700000000
+    assert app.browser_cookies_firefox.clamp_expiry(.Int { value: 99999999999999 }) == app.browser_cookies_firefox.MAX_EXPIRY_SECS
+    assert app.browser_cookies_firefox.clamp_expiry(.Float { value: -5.0 }) == 0
+    assert app.browser_cookies_firefox.clamp_expiry(.Float { value: 1234.9 }) == 1234
+    assert app.browser_cookies_firefox.clamp_expiry(.Float { value: 1.0e20 }) == app.browser_cookies_firefox.MAX_EXPIRY_SECS
+    assert app.browser_cookies_firefox.clamp_expiry(.Float { value: 0.0 / 0.0 }) == 0
+    assert app.browser_cookies_firefox.clamp_expiry_with_unit(.Int { value: 1700000000500 }, true) == 1700000000
+    assert app.browser_cookies_firefox.clamp_expiry_with_unit(.Float { value: 1700000000900.0 }, true) == 1700000000
+    assert app.browser_cookies_firefox.clamp_expiry_with_unit(.Int { value: 0 }, true) == 0
+}
+
+test "read_moz_cookies_bytes converts millisecond expiry for user_version >= 16" {
+    let db_bytes = build_fixture_db()
+    db_bytes[60] = 0
+    db_bytes[61] = 0
+    db_bytes[62] = 0
+    db_bytes[63] = 16
+    let records = app.browser_cookies_firefox.read_moz_cookies_bytes(db_bytes, .None)?
+    assert records.len() == 2
+    assert records[0].expires == 2000000
+    assert records[1].expires == 0
+}
+
+test "read_moz_cookies_bytes scans by column name, filters containers, and redacts errors" {
+    let db_bytes = build_fixture_db()
+    let default_records = app.browser_cookies_firefox.read_moz_cookies_bytes(db_bytes, .None)?
+    assert default_records.len() == 2
+    assert default_records[0].name == "sid"
+    assert default_records[0].host == ".example.com"
+    assert default_records[0].include_subdomains
+    assert default_records[0].secure
+    assert default_records[0].http_only
+    assert default_records[0].expires == 2000000000
+    assert default_records[1].name == "pref"
+    assert !default_records[1].include_subdomains
+    assert default_records[1].expires == 0
+
+    let work_records = app.browser_cookies_firefox.read_moz_cookies_bytes(db_bytes, .Some(2))?
+    assert work_records.len() == 1
+    assert work_records[0].name == "work_tok"
+    assert work_records[0].value == "work-secret-tok"
+
+    let personal_records = app.browser_cookies_firefox.read_moz_cookies_bytes(db_bytes, .Some(1))?
+    assert personal_records.len() == 1
+    assert personal_records[0].name == "pers_tok"
+
+    // Netscape serialization round-trips cleanly through app.request.resolve_options.
+    let jar = app.browser_cookies.records_to_cookie_jar(default_records)?
+    let netscape = app.browser_cookies.format_netscape_cookies(jar)
+    assert netscape.contains("# Netscape HTTP Cookie File")
+    assert netscape.contains("#HttpOnly_.example.com\tTRUE\t/\tTRUE\t2000000000\tsid\tdef-sid-value")
+    let resolved = app.request.resolve_options(app.options.parse([])?, .Some(netscape), .None)?
+    assert resolved.cookies.cookies.len() == 2
+
+    // Reordered schema with optional columns omitted still parses by name.
+    let page_size: u64 = 4096
+    let min_db = init_sqlite_db(page_size, 2)
+    let min_sql = "CREATE TABLE moz_cookies (value TEXT, expiry INTEGER, path TEXT, host TEXT, name TEXT)"
+    write_leaf_page(mut min_db, 1, page_size, [make_schema_cell(1, "moz_cookies", 2, min_sql)])
+    let min_rec = encode_record([
+        .Text { s: "v1" },
+        .I64 { v: 1800000000 },
+        .Text { s: "" },
+        .Text { s: "example.org" },
+        .Text { s: "k1" },
+    ])
+    write_leaf_page(mut min_db, 2, page_size, [make_leaf_cell(1, min_rec)])
+    let min_rows = app.browser_cookies_firefox.read_moz_cookies_bytes(min_db.view_of(), .None)?
+    assert min_rows.len() == 1
+    assert min_rows[0].name == "k1"
+    assert min_rows[0].value == "v1"
+    assert min_rows[0].path == "/"
+    assert !min_rows[0].secure
+    assert !min_rows[0].http_only
+
+    // Corrupt DB / missing table / missing column errors never leak secret bytes.
+    let corrupt_err = db_error(std.bytes.of_str("SECRET_COOKIE_BYTES_NOT_SQLITE"), .None)
+    assert corrupt_err.kind == .ReaderFailed
+    assert !corrupt_err.message.contains("SECRET_COOKIE_BYTES")
+
+    let no_table_db = init_sqlite_db(page_size, 2)
+    write_leaf_page(mut no_table_db, 1, page_size, [make_schema_cell(1, "other_table", 2, "CREATE TABLE other_table (a TEXT)")])
+    let no_table_err = db_error(no_table_db.view_of(), .None)
+    assert no_table_err.kind == .ReaderFailed
+    assert no_table_err.message.contains("moz_cookies")
+
+    let bad_col_db = init_sqlite_db(page_size, 2)
+    write_leaf_page(mut bad_col_db, 1, page_size, [make_schema_cell(1, "moz_cookies", 2, "CREATE TABLE moz_cookies (host TEXT, name TEXT)")])
+    let bad_col_err = db_error(bad_col_db.view_of(), .None)
+    assert bad_col_err.kind == .ReaderFailed
+    assert bad_col_err.message.contains("missing required column")
+}
+
+test "import_firefox_cookies handles discovery, containers, direct paths, WAL, locks, and symlinks" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-ff-cookies")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let db_bytes = build_fixture_db()
+        let prof_dir = seed_firefox_home(ws.path(), "abc123.default-release", db_bytes, .Some(sample_containers_json()))
+        let flavor = std.path.host_flavor()
+        std.sys.Env.Test.set("HOME", ws.path())
+        std.sys.Env.Test.set("APPDATA", std.path.join_in(flavor, ws.path(), "AppData\\Roaming"))
+        std.sys.Env.Test.set("USERPROFILE", ws.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", std.path.join_in(flavor, ws.path(), "empty-xdg"))
+        let env = std.sys.Env.snapshot()
+
+        // Default profile + default container.
+        let src_def = app.browser_cookies.parse_browser_cookie_source("firefox")?
+        let imp_def = app.browser_cookies_firefox.import_firefox_cookies(src_def, env)?
+        assert imp_def.browser == .Firefox
+        assert imp_def.profile.id == "abc123.default-release"
+        assert imp_def.cookies.cookies.len() == 2
+
+        // Named profile + container filter.
+        let src_work = app.browser_cookies.parse_browser_cookie_source("firefox:default-release::Work")?
+        let imp_work = app.browser_cookies_firefox.import_firefox_cookies(src_work, env)?
+        assert imp_work.cookies.cookies.len() == 1
+        assert imp_work.cookies.cookies[0].name == "work_tok"
+
+        // Explicit ::none selects default non-container cookies.
+        let src_none = app.browser_cookies.parse_browser_cookie_source("firefox::none")?
+        let imp_none = app.browser_cookies_firefox.import_firefox_cookies(src_none, env)?
+        assert imp_none.cookies.cookies.len() == 2
+
+        // Keyring rejected for Firefox.
+        let key_err = import_ff_error("firefox+basic", env)
+        assert key_err.kind == .InvalidKeyring
+        assert key_err.message.contains("unencrypted")
+
+        // Direct absolute path works even when HOME has no Firefox dir.
+        let empty_home = std.path.join_in(flavor, ws.path(), "no-firefox-here")
+        std.sys.Env.Test.set("HOME", empty_home)
+        std.sys.Env.Test.set("APPDATA", empty_home)
+        std.sys.Env.Test.set("USERPROFILE", empty_home)
+        let empty_env = std.sys.Env.snapshot()
+        assert import_ff_error("firefox", empty_env).kind == .BrowserNotFound
+
+        let direct_src = app.browser_cookies.parse_browser_cookie_source("firefox:${prof_dir}::Personal")?
+        let direct_imp = app.browser_cookies_firefox.import_firefox_cookies(direct_src, empty_env)?
+        assert direct_imp.cookies.cookies.len() == 1
+        assert direct_imp.cookies.cookies[0].name == "pers_tok"
+
+        // Missing containers.json fails cleanly when container requested.
+        let no_c_home = std.path.join_in(flavor, ws.path(), "no-containers")
+        let _ = seed_firefox_home(no_c_home, "noc.default", db_bytes, .None)
+        std.sys.Env.Test.set("HOME", no_c_home)
+        std.sys.Env.Test.set("APPDATA", std.path.join_in(flavor, no_c_home, "AppData\\Roaming"))
+        std.sys.Env.Test.set("USERPROFILE", no_c_home)
+        let no_c_env = std.sys.Env.snapshot()
+        let no_c_err = import_ff_error("firefox::Work", no_c_env)
+        assert no_c_err.kind == .ReaderFailed
+        assert no_c_err.message.contains("containers.json")
+
+        // Non-empty cookies.sqlite-wal fails cleanly instead of returning stale cookies.
+        let wal_home = std.path.join_in(flavor, ws.path(), "wal-home")
+        let wal_prof = seed_firefox_home(wal_home, "wal.default", db_bytes, .None)
+        std.sys.Fs.write(std.path.join_in(flavor, wal_prof, "cookies.sqlite-wal"), [1, 2, 3, 4])?
+        std.sys.Env.Test.set("HOME", wal_home)
+        std.sys.Env.Test.set("APPDATA", std.path.join_in(flavor, wal_home, "AppData\\Roaming"))
+        std.sys.Env.Test.set("USERPROFILE", wal_home)
+        let wal_env = std.sys.Env.snapshot()
+        let wal_err = import_ff_error("firefox", wal_env)
+        assert wal_err.kind == .ReaderFailed
+        assert wal_err.message.contains("WAL")
+
+        // Unreadable cookies.sqlite returns LockedStore on POSIX.
+        if flavor != .Windows {
+            let lock_home = std.path.join_in(flavor, ws.path(), "lock-home")
+            let lock_prof = seed_firefox_home(lock_home, "lock.default", db_bytes, .None)
+            let lock_db = std.path.join_in(flavor, lock_prof, "cookies.sqlite")
+            let fd = std.sys.Fs.open(lock_db, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 0o000)?
+            std.sys.Env.Test.set("HOME", lock_home)
+            let lock_env = std.sys.Env.snapshot()
+            let lock_err = import_ff_error("firefox", lock_env)
+            std.sys.set_file_mode(fd, 0o644)?
+            assert lock_err.kind == .LockedStore
+
+            // Symlink escaping Firefox base directory is rejected for IsRelative=1.
+            let esc_home = std.path.join_in(flavor, ws.path(), "esc-home")
+            let esc_ff = std.path.join_in(flavor, esc_home, ".mozilla/firefox")
+            std.sys.Fs.make_dir_all(esc_ff)?
+            let esc_link = std.path.join_in(flavor, esc_ff, "link.default")
+            std.test.make_dir_link(esc_link, prof_dir)?
+            std.sys.Fs.write(
+                std.path.join_in(flavor, esc_ff, "profiles.ini"),
+                std.bytes.of_str("[Profile0]\nName=Esc\nIsRelative=1\nPath=link.default\nDefault=1\n"),
+            )?
+            std.sys.Env.Test.set("HOME", esc_home)
+            let esc_env = std.sys.Env.snapshot()
+            let esc_err = import_ff_error("firefox", esc_env)
+            assert esc_err.kind == .ReaderFailed
+            assert esc_err.message.contains("escapes")
+        }
+    }
+}
+
+test "CLI wires Firefox cookies into transport, isolates fallbacks, cleans temp jar, and rejects non-Firefox" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-ff-cli")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let flavor = std.path.host_flavor()
+        let tmp_dir = std.path.join_in(flavor, ws.path(), "tmp")
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        let db_bytes = build_loopback_fixture_db("127.0.0.1")
+        let _ = seed_firefox_home(ws.path(), "cli.default-release", db_bytes, .Some(sample_containers_json()))
+        std.sys.Env.Test.set("HOME", ws.path())
+        std.sys.Env.Test.set("APPDATA", std.path.join_in(flavor, ws.path(), "AppData\\Roaming"))
+        std.sys.Env.Test.set("USERPROFILE", ws.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", std.path.join_in(flavor, ws.path(), "empty-xdg"))
+        std.sys.Env.Test.set("TMPDIR", tmp_dir)
+        std.sys.Env.Test.set("TEMP", tmp_dir)
+        std.sys.Env.Test.set("TMP", tmp_dir)
+
+        // 1. Download path receives private temp jar with default cookie only, then cleans up.
+        let saw_cookie_content = ""
+        let saw_cookie_path = ""
+        let saw_mode: u32 = 0
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = app.run_with_live(
+            ["--cookies-from-browser", "firefox", "http://127.0.0.1:9999/page"],
+            |req| {
+                if req.cookies_file is .Some(path) {
+                    saw_cookie_path = path.clone()
+                    saw_cookie_content = try {
+                        std.sys.Fs.read_text(path)?
+                    } catch {
+                        std.sys.IoError { .. } => "<io-error>",
+                        std.Malformed { .. } => "<utf8-error>",
+                    }
+                    if flavor != .Windows {
+                        saw_mode = try {
+                            (std.sys.Fs.stat(path)?.mode & 0o777).to_u32()
+                        } catch {
+                            std.sys.IoError { .. } => 0u32,
+                        }
+                    }
+                }
+                app.http.ExchangeResult.Network { message: "stop" }
+            },
+            app.live.offline_download_file,
+        )
+        assert saw_cookie_content.contains("ff_default\tdef123")
+        assert !saw_cookie_content.contains("ff_work")
+        assert !saw_cookie_path.is_empty()
+        assert !std.sys.Fs.exists(saw_cookie_path)?
+        assert std.sys.Fs.list(tmp_dir)?.is_empty()
+        if flavor != .Windows {
+            assert saw_mode == 0o600
+        }
+
+        // 2. Container selector forwards only Work container cookie.
+        let work_content = ""
+        let _ = app.run_with_live(
+            ["--cookies-from-browser", "firefox::Work", "http://127.0.0.1:9999/page"],
+            |req| {
+                if req.cookies_file is .Some(path) {
+                    work_content = try {
+                        std.sys.Fs.read_text(path)?
+                    } catch {
+                        std.sys.IoError { .. } => "<io-error>",
+                        std.Malformed { .. } => "<utf8-error>",
+                    }
+                }
+                app.http.ExchangeResult.Network { message: "stop" }
+            },
+            app.live.offline_download_file,
+        )
+        assert work_content.contains("ff_work\twrk456")
+        assert !work_content.contains("ff_default")
+        assert std.sys.Fs.list(tmp_dir)?.is_empty()
+
+        // 3. Third-party fallback hosts NEVER receive browser cookies.
+        let primary_had_cookie = false
+        let fallback_had_cookie = false
+        let _ = app.run_with_live(
+            ["--cookies-from-browser", "firefox", "--fallback", "youtube-rss", "transcript", "dQw4w9WgXcQ"],
+            |req| {
+                if req.url.contains("youtube.com/youtubei") {
+                    if req.cookies_file.is_some() {
+                        primary_had_cookie = true
+                    }
+                    return app.http.ExchangeResult.Response {
+                        status: 200,
+                        headers: [],
+                        body: r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in"}}"#,
+                    }
+                }
+                if req.cookies_file.is_some() {
+                    fallback_had_cookie = true
+                }
+                app.http.ExchangeResult.Network { message: "fallback stop" }
+            },
+            app.live.offline_download_file,
+        )
+        assert primary_had_cookie
+        assert !fallback_had_cookie
+        assert std.sys.Fs.list(tmp_dir)?.is_empty()
+
+        // 4. Combining --cookies and --cookies-from-browser fails with exit 2.
+        let dummy_jar = std.path.join_in(flavor, ws.path(), "dummy.txt")
+        std.sys.Fs.write(dummy_jar, std.bytes.of_str("# Netscape HTTP Cookie File\n"))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let conflict_rc = app.run([
+            "--cookies", dummy_jar,
+            "--cookies-from-browser", "firefox",
+            "https://example.com/v",
+        ])
+        assert conflict_rc == app.EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot be combined")
+
+        // 5. All non-Firefox browsers return exit 2 stating only firefox is supported.
+        let others: Vec<str> = ["chrome", "chromium", "edge", "brave", "opera", "safari", "vivaldi", "whale"]
+        let oi: u64 = 0
+        while oi < others.len() {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc = app.run(["--cookies-from-browser", others[oi].clone(), "https://example.com/v"])
+            assert rc == app.EXIT_USAGE
+            let err_msg = std.sys.Stdio.Capture.stderr_text()?
+            assert err_msg.contains("only 'firefox' is supported")
+            assert err_msg.contains("--cookies FILE")
+            oi += 1
+        }
+
+        // 6. Direct network_context_from_options refuses unresolved firefox spec (no silent no-op).
+        let opts = app.options.parse(["--cookies-from-browser", "firefox", "https://example.com/v"])?
+        let direct_ctx_failed = try {
+            let _ = app.live.network_context_from_options(opts)?
+            false
+        } catch {
+            e => e.category == .Usage,
+        }
+        assert direct_ctx_failed
+
+        // 7. Non-empty cookies.sqlite-wal fails with runtime exit 1 (not usage exit 2).
+        let wal_home = std.path.join_in(flavor, ws.path(), "wal-home")
+        let wal_prof = seed_firefox_home(wal_home, "wal.default-release", db_bytes, .None)
+        std.sys.Fs.write(std.path.join_in(flavor, wal_prof, "cookies.sqlite-wal"), std.bytes.of_str("wal"))?
+        std.sys.Env.Test.set("HOME", wal_home)
+        std.sys.Env.Test.set("APPDATA", std.path.join_in(flavor, wal_home, "AppData\\Roaming"))
+        std.sys.Env.Test.set("USERPROFILE", wal_home)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let wal_rc = app.run(["--cookies-from-browser", "firefox", "https://example.com/v"])
+        assert wal_rc == app.EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cookies.sqlite-wal")
+    }
+}
+
+test "read_moz_cookies_bytes skips non-strict cookie rows without failing the jar" {
+    let page_size: u64 = 4096
+    let db = init_sqlite_db(page_size, 2)
+    let schema = make_schema_cell(1, "moz_cookies", 2, standard_moz_cookies_sql())
+    write_leaf_page(mut db, 1, page_size, [schema])
+    let ok_row = make_moz_cookie_cell(1, "", "good", "val123", "example.com", "/", 2000000000, false, false)
+    let bad_space = make_moz_cookie_cell(2, "", "bad_sp", "has space", "other.example", "/", 2000000000, false, false)
+    let bad_semi = make_moz_cookie_cell(3, "", "bad_sc", "a;b", "other.example", "/", 2000000000, false, false)
+    write_leaf_page(mut db, 2, page_size, [ok_row, bad_space, bad_semi])
+    let records = app.browser_cookies_firefox.read_moz_cookies_bytes(db.view_of(), .None)?
+    assert records.len() == 1
+    assert records[0].name == "good"
+}
+
+test "import_firefox_cookies searches later profiles.ini locations" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let flavor = std.path.host_flavor()
+        if flavor == .Windows {
+            return
+        }
+        let ws = std.test.TempDir.with_prefix("yt-blood-ff-multi")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let home = std.path.join_in(flavor, ws.path(), "home")
+        let primary_base = std.path.join_in(flavor, home, ".mozilla/firefox")
+        let xdg = std.path.join_in(flavor, ws.path(), "xdg")
+        let secondary_base = std.path.join_in(flavor, xdg, "mozilla/firefox")
+        std.sys.Fs.make_dir_all(primary_base)?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, secondary_base, "alt.work"))?
+        std.sys.Fs.write(
+            std.path.join_in(flavor, primary_base, "profiles.ini"),
+            std.bytes.of_str("[Profile0]\nName=default\nIsRelative=1\nPath=missing.default\nDefault=1\n"),
+        )?
+        let db_bytes = build_fixture_db()
+        std.sys.Fs.write(
+            std.path.join_in(flavor, secondary_base, "profiles.ini"),
+            std.bytes.of_str("[Profile0]\nName=work\nIsRelative=1\nPath=alt.work\nDefault=1\n"),
+        )?
+        std.sys.Fs.write(std.path.join_in(flavor, secondary_base, "alt.work/cookies.sqlite"), db_bytes)?
+
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("APPDATA", std.path.join_in(flavor, home, "AppData\\Roaming"))
+        std.sys.Env.Test.set("USERPROFILE", home)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+        let src_default = app.browser_cookies.parse_browser_cookie_source("firefox")?
+        let env = std.sys.Env.snapshot()
+        let imported = app.browser_cookies_firefox.import_firefox_cookies(src_default, env)?
+        assert imported.cookies.cookies.len() == 2
+        assert imported.profile.name == "work"
+
+        let src_named = app.browser_cookies.parse_browser_cookie_source("firefox:work")?
+        let imported_named = app.browser_cookies_firefox.import_firefox_cookies(src_named, env)?
+        assert imported_named.cookies.cookies.len() == 2
+    }
+}

@@ -70,6 +70,7 @@ pub struct Database {
     pub usable_size: u64
     pub page_count: u64
     pub text_encoding: u32
+    pub user_version: u32
     pub file_format_write: u8
     pub file_format_read: u8
 }
@@ -189,7 +190,7 @@ pub fn read_file(path: str, max_bytes: u64 = MAX_DB_BYTES) -> Vec<u8> needs { st
         fail err(.FileTooLarge, "SQLite database file exceeds size limit")
     }
     let buf = try {
-        std.sys.Fs.read_regular_bounded(path, max_bytes)?
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
     } catch {
         std.sys.IoError { .. } => fail err(.IoError, "SQLite database file could not be read"),
     }
@@ -243,6 +244,7 @@ pub fn parse_database(bytes: [u8]) -> Database fails { SqliteError } {
     if text_encoding != TEXT_ENCODING_UTF8 {
         fail err(.UnsupportedEncoding, "only UTF-8 SQLite text encoding is supported")
     }
+    let user_version = read_u32_be(bytes, 60)?
 
     if bytes.len() < page_size {
         fail err(.Truncated, "SQLite database is truncated before end of page 1")
@@ -272,6 +274,7 @@ pub fn parse_database(bytes: [u8]) -> Database fails { SqliteError } {
         usable_size,
         page_count,
         text_encoding,
+        user_version,
         file_format_write: write_version,
         file_format_read: read_version,
     }
