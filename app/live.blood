@@ -2395,7 +2395,8 @@ priv fn append_curl_transfer_args(
         args.push("--silent")
         args.push("--show-error")
     }
-    // --globoff, --http2, and --location are per-operation in curl and reset by --next.
+    // --fail, --globoff, --http2, and --location are per-operation in curl and reset by --next.
+    args.push("--fail")
     args.push("--globoff")
     args.push("--http2")
     args.push("--location")
@@ -2772,6 +2773,12 @@ priv fn curl_download_chunked(
                     remove_part_quiet(hdr_path)
                     return FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" }
                 }
+                if code == 22 {
+                    let hdr_bytes = read_header_file_bytes(hdr_path)
+                    remove_part_quiet(chunk_path)
+                    remove_part_quiet(hdr_path)
+                    return curl_chunk_http_error_outcome(hdr_bytes, offset)
+                }
                 if code != 0 {
                     remove_part_quiet(chunk_path)
                     remove_part_quiet(hdr_path)
@@ -2809,6 +2816,181 @@ priv fn curl_download_chunked(
     FileDownloadOutcome.Network { message: "chunked download exceeded maximum chunk limit" }
 }
 
+priv fn curl_http_failure_outcome(
+    status: Option<u16>,
+    resume_offset: u64,
+    fallback_msg: str,
+) -> FileDownloadOutcome {
+    match status {
+        .Some(s) => {
+            if s == 416 && resume_offset > 0 {
+                FileDownloadOutcome.Network { message: "resume offset rejected by server (HTTP 416)" }
+            } else {
+                FileDownloadOutcome.Network { message: "media download returned HTTP ${s}" }
+            }
+        },
+        .None => FileDownloadOutcome.Network { message: fallback_msg.clone() },
+    }
+}
+
+priv fn curl_chunk_http_error_outcome(hdr_bytes: Vec<u8>, offset: u64) -> FileDownloadOutcome {
+    let status = parse_http_status_from_headers(hdr_bytes)
+    if status == .Some(416) && offset > 0 {
+        if parse_content_range_total(hdr_bytes) is .Some(total) {
+            if total == offset {
+                return FileDownloadOutcome.Ok { status: 206, bytes: offset }
+            }
+        }
+    }
+    curl_http_failure_outcome(status, offset, "media download failed with HTTP error (exit code 22)")
+}
+
+priv fn is_http_2xx(status: Option<u16>) -> bool {
+    match status {
+        .Some(s) => s >= 200 && s < 300,
+        .None => false,
+    }
+}
+
+priv fn preserve_staged_2xx_partial(stage_path: str, part_path: str, status: Option<u16>, max_bytes: u64) needs { std.sys.Fs } {
+    if is_http_2xx(status) {
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(stage_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if st_opt is .Some(st) {
+            if st.len > 0 && st.len <= max_bytes {
+                let renamed = try {
+                    std.sys.Fs.rename(stage_path, part_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if renamed {
+                    return
+                }
+            }
+        }
+    }
+    let _ = remove_part_quiet(stage_path)
+}
+
+priv fn finalize_curl_download_result(
+    req: FileDownloadRequest,
+    target_path: str,
+    staged: bool,
+    status: Option<u16>,
+    exit_code: u32,
+    max_bytes: u64,
+) -> FileDownloadOutcome needs { std.sys.Fs } {
+    if exit_code == 28 {
+        if staged {
+            preserve_staged_2xx_partial(target_path, req.part_path, status, max_bytes)
+        }
+        return FileDownloadOutcome.Timeout
+    }
+    if exit_code == 47 {
+        if staged {
+            remove_part_quiet(target_path)
+        }
+        return FileDownloadOutcome.Network { message: "redirect limit exceeded" }
+    }
+    if exit_code == 63 {
+        if staged {
+            remove_part_quiet(target_path)
+        }
+        return FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" }
+    }
+    if exit_code == 22 {
+        if staged {
+            remove_part_quiet(target_path)
+        }
+        return curl_http_failure_outcome(status, req.resume_offset, "media download failed with HTTP error (exit code 22)")
+    }
+    if exit_code == 33 {
+        if staged {
+            remove_part_quiet(target_path)
+        }
+        if req.resume_offset > 0 && status == .Some(200) {
+            return FileDownloadOutcome.Network { message: "server ignored Range resume request (HTTP 200)" }
+        }
+        if req.resume_offset > 0 && status == .Some(416) {
+            return FileDownloadOutcome.Network { message: "resume offset rejected by server (HTTP 416)" }
+        }
+        return FileDownloadOutcome.Network { message: "curl download failed with exit code 33" }
+    }
+    if exit_code != 0 {
+        if staged {
+            if is_retryable_curl_exit_code(exit_code.to_u64()) {
+                preserve_staged_2xx_partial(target_path, req.part_path, status, max_bytes)
+            } else {
+                remove_part_quiet(target_path)
+            }
+        }
+        return FileDownloadOutcome.Network {
+            message: "curl download failed with exit code ${exit_code}",
+        }
+    }
+    let http_status = match status {
+        .Some(s) => s,
+        .None => {
+            if staged {
+                remove_part_quiet(target_path)
+            }
+            return FileDownloadOutcome.Network { message: "malformed download status from curl" }
+        },
+    }
+    if http_status == 416 && req.resume_offset > 0 {
+        if staged {
+            remove_part_quiet(target_path)
+        }
+        return FileDownloadOutcome.Network { message: "resume offset rejected by server (HTTP 416)" }
+    }
+    if http_status < 200 || http_status >= 300 {
+        if staged {
+            remove_part_quiet(target_path)
+        }
+        return FileDownloadOutcome.Network { message: "media download returned HTTP ${http_status}" }
+    }
+    if req.resume_offset > 0 && http_status == 200 {
+        return FileDownloadOutcome.Network { message: "server ignored Range resume request (HTTP 200)" }
+    }
+    let st = try {
+        std.sys.Fs.stat(target_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            if staged {
+                remove_part_quiet(target_path)
+            }
+            return FileDownloadOutcome.Network { message: "downloaded file could not be inspected" }
+        },
+    }
+    if st.len == 0 {
+        if staged {
+            remove_part_quiet(target_path)
+        }
+        return FileDownloadOutcome.Network { message: "downloaded media file is empty" }
+    }
+    if st.len > max_bytes {
+        if staged {
+            remove_part_quiet(target_path)
+        }
+        return FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" }
+    }
+    if staged {
+        try {
+            std.sys.Fs.rename(target_path, req.part_path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                remove_part_quiet(target_path)
+                return FileDownloadOutcome.Network { message: "failed to finalize downloaded media file" }
+            },
+        }
+    }
+    FileDownloadOutcome.Ok { status: http_status, bytes: st.len }
+}
+
 pub fn curl_download_file(req: FileDownloadRequest) -> FileDownloadOutcome needs { std.sys.Process, std.sys.Fs } {
     if validate_download_request_paths(req, req.part_path) is .Some(err_msg) {
         return FileDownloadOutcome.Network { message: err_msg }
@@ -2821,10 +3003,24 @@ pub fn curl_download_file(req: FileDownloadRequest) -> FileDownloadOutcome needs
     }
     let max_bytes = effective_download_max_bytes(req.max_bytes)
     let timeout_secs = download_timeout_secs(req.timeout_ms)
+    let staged = req.resume_offset == 0
+    let target_path = if staged {
+        let (pid, seq) = std.sys.Fs.temp_seed(req.part_path)
+        let sp = "${req.part_path}.yt-blood-${pid}-${seq}.dl"
+        remove_part_quiet(sp)
+        sp
+    } else {
+        req.part_path.clone()
+    }
     let args = try {
-        build_curl_download_args(req, Option<(u64, u64)>.None, req.part_path, Option<str>.None)?
+        build_curl_download_args(req, Option<(u64, u64)>.None, target_path, Option<str>.None)?
     } catch {
-        e => return FileDownloadOutcome.Network { message: e.message },
+        e => {
+            if staged {
+                remove_part_quiet(target_path)
+            }
+            return FileDownloadOutcome.Network { message: e.message }
+        },
     }
     let cmd = std.sys.Command {
         program: "curl",
@@ -2840,6 +3036,9 @@ pub fn curl_download_file(req: FileDownloadRequest) -> FileDownloadOutcome needs
         std.sys.run_bytes(cmd, 4096)?
     } catch {
         err => {
+            if staged {
+                remove_part_quiet(target_path)
+            }
             if err.kind == std.sys.IoKind.NotFound {
                 return FileDownloadOutcome.Network {
                     message: "curl executable not found on PATH; install curl for live downloads",
@@ -2852,52 +3051,28 @@ pub fn curl_download_file(req: FileDownloadRequest) -> FileDownloadOutcome needs
         },
     }
     if out.timed_out {
+        if staged {
+            remove_part_quiet(target_path)
+        }
         return FileDownloadOutcome.Timeout
     }
     match out.status {
         .Code { code } => {
-            if code == 28 {
-                return FileDownloadOutcome.Timeout
-            }
-            if code == 47 {
-                return FileDownloadOutcome.Network { message: "redirect limit exceeded" }
-            }
-            if code == 63 {
-                return FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" }
-            }
-            if code != 0 {
-                return FileDownloadOutcome.Network {
-                    message: "curl download failed with exit code ${code}",
-                }
-            }
-            let status = match parse_curl_download_status(out.stdout) {
-                .Some(s) => s,
-                .None => return FileDownloadOutcome.Network { message: "malformed download status from curl" },
-            }
-            if status == 416 && req.resume_offset > 0 {
-                return FileDownloadOutcome.Network { message: "resume offset rejected by server (HTTP 416)" }
-            }
-            if status < 200 || status >= 300 {
-                return FileDownloadOutcome.Network { message: "media download returned HTTP ${status}" }
-            }
-            if req.resume_offset > 0 && status == 200 {
-                return FileDownloadOutcome.Network { message: "server ignored Range resume request (HTTP 200)" }
-            }
-            let st = try {
-                std.sys.Fs.stat(req.part_path)?
-            } catch {
-                std.sys.IoError { .. } => return FileDownloadOutcome.Network { message: "downloaded file could not be inspected" },
-            }
-            if st.len == 0 {
-                return FileDownloadOutcome.Network { message: "downloaded media file is empty" }
-            }
-            if st.len > max_bytes {
-                return FileDownloadOutcome.Network { message: "downloaded media exceeds configured max-filesize" }
-            }
-            FileDownloadOutcome.Ok { status, bytes: st.len }
+            let status = parse_curl_download_status(out.stdout)
+            finalize_curl_download_result(req, target_path, staged, status, code.to_u32(), max_bytes)
         },
-        .Signal { number } => FileDownloadOutcome.Network { message: "curl download terminated by signal ${number}" },
-        .Unknown => FileDownloadOutcome.Network { message: "curl download exited with unknown status" },
+        .Signal { number } => {
+            if staged {
+                remove_part_quiet(target_path)
+            }
+            FileDownloadOutcome.Network { message: "curl download terminated by signal ${number}" }
+        },
+        .Unknown => {
+            if staged {
+                remove_part_quiet(target_path)
+            }
+            FileDownloadOutcome.Network { message: "curl download exited with unknown status" }
+        },
     }
 }
 
@@ -2920,6 +3095,9 @@ priv fn finalize_non_chunked_parallel(
         return FileDownloadOutcome.Network { message: "resume offset rejected by server (HTTP 416)" }
     }
     if status < 200 || status >= 300 {
+        if req.resume_offset == 0 {
+            remove_part_quiet(req.part_path)
+        }
         return FileDownloadOutcome.Network { message: "media download returned HTTP ${status}" }
     }
     if req.resume_offset > 0 && status == 200 {
@@ -2952,7 +3130,9 @@ priv fn finalize_non_chunked_parallel(
                 if code == 28 {
                     return FileDownloadOutcome.Timeout
                 }
-                if code != 0 {
+                // curl --parallel returns a shared exit 22 when either sibling gets HTTP >= 400;
+                // this transfer's own header already proved 200 <= status < 300.
+                if code != 0 && code != 22 {
                     return FileDownloadOutcome.Network { message: "curl download failed with exit code ${code}" }
                 }
             }
@@ -3457,22 +3637,6 @@ priv fn format_info_from_youtube(fmt: app.youtube.YoutubeFormat) -> app.info.For
     }
 }
 
-priv fn chapters_info_from_video(video: app.youtube.YoutubeVideo) -> Vec<app.info.ChapterInfo> {
-    let parsed = parse_description_chapters(video.description, video.duration)
-    let out: Vec<app.info.ChapterInfo> = []
-    let i: u64 = 0
-    while i < parsed.len() && out.len() < app.info.MAX_CHAPTERS {
-        let ch = parsed[i].clone()
-        out.push(app.info.ChapterInfo {
-            start_time: ch.start_ms.to_f64() / 1000.0,
-            end_time: ch.end_ms.to_f64() / 1000.0,
-            title: ch.title.clone(),
-        })
-        i += 1
-    }
-    out
-}
-
 pub fn media_info_from_video(
     video: app.youtube.YoutubeVideo,
     fmt: Option<app.youtube.YoutubeFormat>,
@@ -3532,7 +3696,7 @@ pub fn media_info_from_video(
         formats.push(format_info_from_youtube(video.formats[fi]))
         fi += 1
     }
-    let chapters = chapters_info_from_video(video)
+    let chapters = app.info.parse_chapters_from_description(video.description, video.duration)
     let filename: Option<str> = match ext {
         .Some(e) => Option<str>.Some("${sanitize_filename_component(video.title)} [${video.id}].${e}"),
         .None => Option<str>.None,
@@ -4085,83 +4249,19 @@ priv fn fold_lang_code(raw: str) -> str {
     lower_ascii_simple(raw.trim()).replace("_", "-")
 }
 
-priv fn parse_timestamp_prefix_ms(token: str) -> Option<u64> {
-    let parts = token.split(":")
-    if parts.len() != 2 && parts.len() != 3 {
-        return Option<u64>.None
-    }
-    let vals: Vec<u64> = []
-    for p in parts {
-        if p.is_empty() {
-            return Option<u64>.None
-        }
-        let v = try {
-            std.num.parse_u64(p)?
-        } catch {
-            std.Malformed { .. } => return Option<u64>.None,
-            std.Overflow { .. } => return Option<u64>.None,
-        }
-        vals.push(v)
-    }
-    if vals.len() == 2 {
-        if vals[1] >= 60 {
-            return Option<u64>.None
-        }
-        Option<u64>.Some((vals[0] * 60 + vals[1]) * 1000)
-    } else {
-        if vals[1] >= 60 || vals[2] >= 60 {
-            return Option<u64>.None
-        }
-        Option<u64>.Some((vals[0] * 3600 + vals[1] * 60 + vals[2]) * 1000)
-    }
-}
-
-priv fn parse_description_chapters(description: Option<str>, duration_secs: Option<u64>) -> Vec<app.sidecars.Chapter> {
-    let text = match description {
-        .Some(d) => d,
-        .None => return [],
-    }
-    let starts: Vec<u64> = []
-    let titles: Vec<str> = []
-    let lines = text.split("\n")
-    for raw in lines {
-        let line = raw.trim().clone()
-        let sp = line.find(" ") ?? line.len()
-        if sp >= line.len() {
-            continue
-        }
-        let ts = line[..sp].clone()
-        if parse_timestamp_prefix_ms(ts) is .Some(ms) {
-            let title = line[sp + 1..].trim().clone()
-            let clean_title = sanitize_terminal_text(title)
-            if !clean_title.is_empty() {
-                if starts.is_empty() || ms > starts[starts.len() - 1] {
-                    starts.push(ms)
-                    titles.push(clean_title)
-                }
-            }
-        }
-    }
-    if starts.len() < 2 {
-        return []
-    }
-    let chapters: Vec<app.sidecars.Chapter> = []
+priv fn sidecar_chapters_from_description(description: Option<str>, duration_secs: Option<u64>) -> Vec<app.sidecars.Chapter> {
+    let parsed = app.info.parse_description_chapter_ranges(description, duration_secs)
+    let out: Vec<app.sidecars.Chapter> = []
     let i: u64 = 0
-    while i < starts.len() {
-        let end_ms: u64 = if i + 1 < starts.len() {
-            starts[i + 1]
-        } else {
-            let dur_ms = (duration_secs ?? 0) * 1000
-            if dur_ms > starts[i] { dur_ms } else { starts[i] + 1000 }
-        }
-        chapters.push(app.sidecars.Chapter {
-            start_ms: starts[i],
-            end_ms,
-            title: titles[i].clone(),
+    while i < parsed.len() {
+        out.push(app.sidecars.Chapter {
+            start_ms: parsed[i].start_ms,
+            end_ms: parsed[i].end_ms,
+            title: parsed[i].title.clone(),
         })
         i += 1
     }
-    chapters
+    out
 }
 
 priv fn has_supported_thumb_ext(url: str) -> bool {
@@ -4732,7 +4832,7 @@ priv fn run_phase4_post(
     }
 
     let embed_fields = if opts.embed_metadata { build_embed_metadata_fields(video) } else { [] }
-    let embed_chapters = if opts.embed_chapters { parse_description_chapters(video.description, video.duration) } else { [] }
+    let embed_chapters = if opts.embed_chapters { sidecar_chapters_from_description(video.description, video.duration) } else { [] }
     let do_meta = (opts.embed_metadata || opts.embed_chapters) && (!embed_fields.is_empty() || !embed_chapters.is_empty())
     let embed_sub_list: Vec<str> = if opts.embed_subs && !written_sub_paths.is_empty() && (input_ext == "mp4" || input_ext == "mkv" || input_ext == "webm") {
         [written_sub_paths[0].clone()]

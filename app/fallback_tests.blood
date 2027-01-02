@@ -831,68 +831,17 @@ test "batch transcript falls back on empty timedtext and preserves empty with --
     }
 }
 
-test "quicktube-meta parses description chapters and rejects non-chapter timestamps" {
+test "quicktube-meta delegates description chapter parsing to shared helper" {
     let qt_meta = app.fallback.find_provider("quicktube-meta") ?? app.fallback.all_providers()[0].clone()
 
     let valid_json = "{\"title\":\"Me at the zoo\",\"author\":\"jawed\",\"duration\":19,\"description\":\"00:00 Intro\\n00:05 The cool thing\\n00:17 - End\"}"
     let info = app.fallback.parse_metadata_response(qt_meta, "jNQXAC9IVRw", valid_json)?
     assert info.extractor == "fallback-quicktube-meta"
     assert info.chapters.len() == 3
-    assert info.chapters[0].start_time == 0.0
-    assert info.chapters[0].end_time == 5.0
-    assert info.chapters[0].title == "Intro"
-    assert info.chapters[1].start_time == 5.0
-    assert info.chapters[1].end_time == 17.0
-    assert info.chapters[1].title == "The cool thing"
-    assert info.chapters[2].start_time == 17.0
     assert info.chapters[2].end_time == 19.0
-    assert info.chapters[2].title == "End"
-
-    let hms_json = "{\"title\":\"Long video\",\"duration\":4000,\"description\":\"0:00 Start\\n01:02:03 Hour mark\"}"
-    let hms_info = app.fallback.parse_metadata_response(qt_meta, "abc12345678", hms_json)?
-    assert hms_info.chapters.len() == 2
-    assert hms_info.chapters[0].start_time == 0.0
-    assert hms_info.chapters[0].end_time == 3723.0
-    assert hms_info.chapters[1].start_time == 3723.0
-    assert hms_info.chapters[1].end_time == 4000.0
-    assert hms_info.chapters[1].title == "Hour mark"
-
-    let out_of_order_json = "{\"title\":\"Mixed\",\"duration\":60,\"description\":\"00:00 Intro\\n00:30 Main\\n00:15 Earlier note\"}"
-    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", out_of_order_json)?.chapters.is_empty()
-
-    let leading_ts_prose = "{\"title\":\"Prose\",\"duration\":60,\"description\":\"01:02:03 was when I filmed this\\n00:00 Intro\\n00:30 Main\"}"
-    let prose_info = app.fallback.parse_metadata_response(qt_meta, "abc12345678", leading_ts_prose)?
-    assert prose_info.chapters.len() == 2
-    assert prose_info.chapters[0].start_time == 0.0
-    assert prose_info.chapters[0].title == "Intro"
-    assert prose_info.chapters[1].start_time == 30.0
-    assert prose_info.chapters[1].title == "Main"
 
     let non_zero_start = "{\"title\":\"No zero\",\"duration\":180,\"description\":\"01:00 Highlight\\n02:00 Bonus\"}"
     assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", non_zero_start)?.chapters.is_empty()
-
-    let single_ts = "{\"title\":\"Single\",\"duration\":60,\"description\":\"00:00 Only one\"}"
-    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", single_ts)?.chapters.is_empty()
-
-    let mid_line = "{\"title\":\"Inline\",\"duration\":60,\"description\":\"Check out 00:00 and 00:30 for highlights\"}"
-    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", mid_line)?.chapters.is_empty()
-
-    let invalid_secs = "{\"title\":\"Bad secs\",\"duration\":120,\"description\":\"00:00 Intro\\n00:75 Not valid\"}"
-    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", invalid_secs)?.chapters.is_empty()
-
-    let dup_ts = "{\"title\":\"Dup\",\"duration\":60,\"description\":\"00:00 First\\n00:00 Duplicate\"}"
-    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", dup_ts)?.chapters.is_empty()
-
-    let empty_desc = "{\"title\":\"Empty\",\"duration\":19,\"description\":\"\"}"
-    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", empty_desc)?.chapters.is_empty()
-
-    let missing_desc = "{\"title\":\"Missing\",\"duration\":19}"
-    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", missing_desc)?.chapters.is_empty()
-
-    let no_dur = app.fallback.parse_chapters_from_description(.Some("00:00 A\n00:10 B"), .None)
-    assert no_dur.len() == 2
-    assert no_dur[1].start_time == 10.0
-    assert no_dur[1].end_time == 11.0
 }
 
 priv fn expect_cobalt_err(body: str, expected_substr: str, forbidden_substr: str) {

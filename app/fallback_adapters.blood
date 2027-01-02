@@ -221,21 +221,6 @@ pub fn validate_two_letter_lang(raw: str) -> Option<str> {
     .None
 }
 
-priv fn is_ascii_digits(text: str) -> bool {
-    if text.is_empty() {
-        return false
-    }
-    let i: u64 = 0
-    while i < text.len() {
-        let b = text.byte(i)
-        if b < '0' || b > '9' {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
 priv fn truncate_utf8(text: str, max_bytes: u64) -> str {
     if text.len() <= max_bytes {
         return text.clone()
@@ -418,129 +403,11 @@ pub fn check_json_error_body(body: str, label: str) -> () fails { app.errors.App
     let _ = parse_json_no_error(body, label)?
 }
 
-priv fn parse_chapter_timestamp_ms(token: str) -> Option<u64> {
-    let parts = token.split(":")
-    if parts.len() != 2 && parts.len() != 3 {
-        return .None
-    }
-    if parts.len() == 2 {
-        let p0 = parts[0]
-        let p1 = parts[1]
-        if p0.is_empty() || p0.len() > 3 || p1.len() != 2 {
-            return .None
-        }
-        if !is_ascii_digits(p0) || !is_ascii_digits(p1) {
-            return .None
-        }
-        let mins = parse_u64_loose(p0) ?? return .None
-        let secs = parse_u64_loose(p1) ?? return .None
-        if secs >= 60 {
-            return .None
-        }
-        return .Some((mins * 60 + secs) * 1000)
-    }
-    let p0 = parts[0]
-    let p1 = parts[1]
-    let p2 = parts[2]
-    if p0.is_empty() || p0.len() > 3 || p1.len() != 2 || p2.len() != 2 {
-        return .None
-    }
-    if !is_ascii_digits(p0) || !is_ascii_digits(p1) || !is_ascii_digits(p2) {
-        return .None
-    }
-    let hours = parse_u64_loose(p0) ?? return .None
-    let mins = parse_u64_loose(p1) ?? return .None
-    let secs = parse_u64_loose(p2) ?? return .None
-    if mins >= 60 || secs >= 60 {
-        return .None
-    }
-    .Some((hours * 3600 + mins * 60 + secs) * 1000)
-}
-
-priv fn find_first_ws(text: str) -> Option<u64> {
-    let i: u64 = 0
-    while i < text.len() {
-        let b = text.byte(i)
-        if b == ' ' || b == '\t' {
-            return .Some(i)
-        }
-        i += 1
-    }
-    .None
-}
-
-priv fn strip_chapter_separator(raw: str) -> str {
-    let trimmed = raw.trim()
-    if trimmed.starts_with("- ") || trimmed.starts_with(": ") || trimmed.starts_with("| ") {
-        return trimmed[2..].trim().clone()
-    }
-    trimmed.clone()
-}
-
 pub fn parse_chapters_from_description(
     description: Option<str>,
     duration_secs: Option<u64>,
 ) -> Vec<app.info.ChapterInfo> {
-    let text = match description {
-        .Some(d) => d,
-        .None => return [],
-    }
-    if text.trim().is_empty() {
-        return []
-    }
-    let starts: Vec<u64> = []
-    let titles: Vec<str> = []
-    let lines = text.split("\n")
-    for raw in lines {
-        if starts.len() >= app.info.MAX_CHAPTERS {
-            break
-        }
-        let line = raw.trim()
-        if line.is_empty() {
-            continue
-        }
-        let sp = find_first_ws(line) ?? continue
-        let ts = line[..sp]
-        if parse_chapter_timestamp_ms(ts) is .Some(ms) {
-            if starts.is_empty() && ms != 0 {
-                continue
-            }
-            let title = strip_control_bytes(strip_chapter_separator(line[sp + 1..]))
-            if title.is_empty() || title.len() > app.info.MAX_TITLE_BYTES {
-                continue
-            }
-            if !starts.is_empty() && ms <= starts[starts.len() - 1] {
-                return []
-            }
-            starts.push(ms)
-            titles.push(title)
-        }
-    }
-    if starts.len() < 2 {
-        return []
-    }
-    let dur_ms: u64 = match duration_secs {
-        .Some(d) => if d < 10_000_000_000_000 { d * 1000 } else { 0 },
-        .None => 0,
-    }
-    let chapters: Vec<app.info.ChapterInfo> = []
-    let i: u64 = 0
-    while i < starts.len() {
-        let end_ms: u64 = if i + 1 < starts.len() {
-            starts[i + 1]
-        } else if dur_ms > starts[i] {
-            dur_ms
-        } else {
-            starts[i] + 1000
-        }
-        chapters.push(app.info.ChapterInfo {
-            start_time: starts[i].to_f64() / 1000.0,
-            end_time: end_ms.to_f64() / 1000.0,
-            title: titles[i].clone(),
-        })
-        i += 1
-    }
-    chapters
+    app.info.parse_chapters_from_description(description, duration_secs)
 }
 
 priv fn j_field(v: std.json.Value, key: str) -> Option<std.json.Value> {

@@ -704,3 +704,64 @@ test "metadata validation uses true finiteness and rejects invalid chapter range
         chapters: [ChapterInfo { start_time: 10.0, end_time: 5.0, title: "Reversed" }],
     }) == .Some(.InvalidMetadata)
 }
+
+test "parse_chapters_from_description enforces YouTube chapter rules" {
+    let valid = parse_chapters_from_description(
+        .Some("Welcome!\n00:00\t- Intro\n00:05 : The cool\x07 thing\n00:17 | End\n01:02:03\tHour\tmark"),
+        .Some(4000),
+    )
+    assert valid.len() == 4
+    assert valid[0] == ChapterInfo { start_time: 0.0, end_time: 5.0, title: "Intro" }
+    assert valid[1] == ChapterInfo { start_time: 5.0, end_time: 17.0, title: "The cool thing" }
+    assert valid[2] == ChapterInfo { start_time: 17.0, end_time: 3723.0, title: "End" }
+    assert valid[3] == ChapterInfo { start_time: 3723.0, end_time: 4000.0, title: "Hour mark" }
+
+    let single_zero = parse_description_chapter_ranges(.Some("0:00 Start\n00:10 Next"), .None)
+    assert single_zero.len() == 2
+    assert single_zero[0] == ParsedChapter { start_ms: 0, end_ms: 10000, title: "Start" }
+    assert single_zero[1] == ParsedChapter { start_ms: 10000, end_ms: 11000, title: "Next" }
+
+    let huge_dur = parse_description_chapter_ranges(.Some("0:00 A\n0:05 B"), .Some(99_999_999_999_999))
+    assert huge_dur.len() == 2
+    assert huge_dur[1].end_ms == 6000
+
+    let leading_prose = parse_chapters_from_description(
+        .Some("01:02:03 was when I filmed this\n00:00 Intro\n00:30 Main"),
+        .Some(60),
+    )
+    assert leading_prose.len() == 2
+    assert leading_prose[0] == ChapterInfo { start_time: 0.0, end_time: 30.0, title: "Intro" }
+    assert leading_prose[1] == ChapterInfo { start_time: 30.0, end_time: 60.0, title: "Main" }
+
+    let bad_inputs: [Option<str>; 11] = [
+        .None,
+        .Some(""),
+        .Some("   \n\t "),
+        .Some("01:00 Highlight\n02:00 Bonus"),
+        .Some("00:00 Only one"),
+        .Some("Check out 00:00 and 00:30 for highlights"),
+        .Some("00:00 Intro\n00:75 Bad secs"),
+        .Some("00:00 Intro\n0:5 Single digit secs"),
+        .Some("00:00 First\n00:00 Duplicate"),
+        .Some("00:00 Intro\n00:30 Main\n00:15 Out of order"),
+        .Some("00:00 Intro\n00:30 Main\n00:30 Duplicate"),
+    ]
+    for desc in bad_inputs {
+        assert parse_chapters_from_description(desc, .Some(180)).is_empty()
+    }
+
+    let huge_title = "x".repeat(MAX_TITLE_BYTES + 1)
+    assert parse_chapters_from_description(.Some("00:00 Ok\n00:10 ${huge_title}\n00:20 End"), .Some(30)).len() == 2
+    assert parse_chapters_from_description(.Some("00:00 ${huge_title}\n00:10 End"), .Some(30)).is_empty()
+
+    let many = std.bytes.Bytes.new()
+    let ci: u64 = 0
+    while ci < MAX_CHAPTERS + 10 {
+        let mins = ci / 60
+        let secs = ci % 60
+        let sec_pad = if secs < 10 { "0${secs}" } else { "${secs}" }
+        many.push_str("${mins}:${sec_pad} Chapter ${ci}\n")
+        ci += 1
+    }
+    assert parse_description_chapter_ranges(.Some(many.to_str() ?? ""), .Some(600)).len() == MAX_CHAPTERS
+}
