@@ -331,8 +331,8 @@ Global options:
       --dump-json            Emit selected metadata as JSON without downloading
       --no-dump-json         Disable JSON metadata output (default)
   -O, --print TEMPLATE       Print metadata with a template; repeatable
-      --simulate             Simulate without writing files
-      --no-simulate          Disable simulation (default)
+      --simulate             Fetch live info and select formats without downloading
+      --no-simulate          Disable --simulate (default)
   -F, --list-formats         List available formats without downloading
       --list-subs            List available subtitle/caption tracks without downloading
       --list                 List available caption tracks in transcript mode
