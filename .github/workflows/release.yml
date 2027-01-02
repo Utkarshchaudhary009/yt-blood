@@ -130,7 +130,14 @@ jobs:
   publish:
     name: publish release
     needs: build
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    # Allow nightly (main push or workflow_dispatch on main) to publish partial
+    # results when e.g. macos-15 fails runner acquisition; keep tagged v*
+    # releases strictly gated on every target succeeding.
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success') ||
+        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -141,13 +148,85 @@ jobs:
       - name: Download built archives
         uses: actions/download-artifact@v8
         with:
+          pattern: yt-blood-*
           path: release-assets
           merge-multiple: true
 
+      - name: Verify downloaded archives
+        id: verify
+        run: |
+          targets=(
+            "yt-blood-linux-x86_64.tar.gz:Linux (x86_64)"
+            "yt-blood-macos-arm64.tar.gz:macOS (arm64)"
+            "yt-blood-windows-x86_64.zip:Windows (x86_64)"
+          )
+          present_files=()
+          present_labels=()
+          missing_files=()
+          missing_labels=()
+          known_files=""
+          for entry in "${targets[@]}"; do
+            file="${entry%%:*}"
+            label="${entry#*:}"
+            known_files+="${file}"$'\n'
+            if [ -f "release-assets/${file}" ]; then
+              present_files+=("$file")
+              present_labels+=("$label")
+            else
+              missing_files+=("$file")
+              missing_labels+=("$label")
+            fi
+          done
+
+          shopt -s nullglob
+          for path in release-assets/yt-blood-*; do
+            name="${path##*/}"
+            if ! printf '%s' "$known_files" | grep -Fxq "$name"; then
+              echo "::error::Unexpected archive not listed in verify targets: ${name}"
+              exit 1
+            fi
+          done
+
+          present_labels_str=""
+          if [ "${#present_labels[@]}" -gt 0 ]; then
+            printf -v present_labels_str '%s, ' "${present_labels[@]}"
+            present_labels_str="${present_labels_str%, }"
+          fi
+          missing_labels_str=""
+          if [ "${#missing_labels[@]}" -gt 0 ]; then
+            printf -v missing_labels_str '%s, ' "${missing_labels[@]}"
+            missing_labels_str="${missing_labels_str%, }"
+          fi
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [ "${#missing_files[@]}" -gt 0 ]; then
+              echo "::error::Tagged release ${GITHUB_REF_NAME} requires all targets; missing: ${missing_labels_str}"
+              exit 1
+            fi
+          else
+            if [ ! -f "release-assets/yt-blood-linux-x86_64.tar.gz" ] && [ ! -f "release-assets/yt-blood-windows-x86_64.zip" ]; then
+              echo "::error::Nightly release requires at least linux-x86_64 or windows-x86_64."
+              exit 1
+            fi
+            if [ -n "$missing_labels_str" ]; then
+              echo "::warning::Publishing partial nightly release; missing target(s): ${missing_labels_str}"
+            fi
+          fi
+
+          {
+            echo "present_files=${present_files[*]}"
+            echo "present_labels=${present_labels_str}"
+            echo "missing_files=${missing_files[*]}"
+            echo "missing_labels=${missing_labels_str}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Generate checksums
         working-directory: release-assets
+        env:
+          PRESENT_FILES: ${{ steps.verify.outputs.present_files }}
         run: |
-          sha256sum yt-blood-*.tar.gz yt-blood-*.zip > SHA256SUMS.txt
+          read -r -a archives <<< "$PRESENT_FILES"
+          LC_ALL=C sha256sum "${archives[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload checksums artifact
@@ -156,39 +235,80 @@ jobs:
           name: SHA256SUMS
           path: release-assets/SHA256SUMS.txt
           if-no-files-found: error
+          overwrite: true
 
-      - name: Publish rolling nightly release (main push)
+      - name: Publish rolling nightly release (main push or dispatch)
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
+          PRESENT_FILES: ${{ steps.verify.outputs.present_files }}
+          PRESENT_LABELS: ${{ steps.verify.outputs.present_labels }}
+          MISSING_FILES: ${{ steps.verify.outputs.missing_files }}
+          MISSING_LABELS: ${{ steps.verify.outputs.missing_labels }}
         run: |
           SHORT_SHA="$(git rev-parse --short HEAD)"
-          NOTES="Rolling standalone builds from \`main\` (\`${SHORT_SHA}\`) for **macOS (arm64)**, **Windows (x86_64)**, and **Linux (x86_64)**."
-          if gh release view nightly >/dev/null 2>&1; then
-            gh release upload nightly release-assets/* --clobber
+          read -r -a present_files <<< "$PRESENT_FILES"
+          assets=()
+          for file in "${present_files[@]}"; do
+            assets+=("release-assets/${file}")
+          done
+          assets+=("release-assets/SHA256SUMS.txt")
+
+          NOTES="Rolling standalone builds from \`main\` (\`${SHORT_SHA}\`) for **${PRESENT_LABELS}**."
+          if [ -n "$MISSING_LABELS" ]; then
+            NOTES+=$'\n\n'"Warning: Missing target(s) in this nightly build: **${MISSING_LABELS}** (build failed or runner unavailable; any stale archive for those targets was removed)."
+          fi
+
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          if EXISTING_ASSETS="$(gh release view nightly --json assets --jq '.assets[].name' 2>"$err_file")"; then
+            gh release upload nightly "${assets[@]}" --clobber
+            if [ -n "$MISSING_FILES" ]; then
+              read -r -a missing_files <<< "$MISSING_FILES"
+              for asset in "${missing_files[@]}"; do
+                if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "$asset"; then
+                  gh release delete-asset nightly "$asset" --yes
+                fi
+              done
+            fi
             gh release edit nightly \
               --title "yt-blood nightly (${SHORT_SHA})" \
               --notes "$NOTES" \
               --prerelease \
               --target "$GITHUB_SHA"
-          else
-            gh release create nightly release-assets/* \
+          elif grep -qi 'release not found' "$err_file"; then
+            gh release create nightly "${assets[@]}" \
               --title "yt-blood nightly (${SHORT_SHA})" \
               --notes "$NOTES" \
               --prerelease \
               --target "$GITHUB_SHA"
+          else
+            cat "$err_file" >&2
+            exit 1
           fi
 
       - name: Publish tagged release (v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          PRESENT_FILES: ${{ steps.verify.outputs.present_files }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-          else
-            gh release create "$TAG" release-assets/* \
+          read -r -a present_files <<< "$PRESENT_FILES"
+          assets=()
+          for file in "${present_files[@]}"; do
+            assets+=("release-assets/${file}")
+          done
+          assets+=("release-assets/SHA256SUMS.txt")
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          if gh release view "$TAG" >/dev/null 2>"$err_file"; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          elif grep -qi 'release not found' "$err_file"; then
+            gh release create "$TAG" "${assets[@]}" \
               --title "yt-blood ${TAG}" \
               --generate-notes
+          else
+            cat "$err_file" >&2
+            exit 1
           fi
