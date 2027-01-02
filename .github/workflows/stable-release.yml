@@ -93,8 +93,17 @@ jobs:
 
           release_is_complete() {
             local tag="$1"
-            local json assets
-            if ! json="$(gh release view "$tag" --json assets 2>/dev/null)"; then
+            local json target_sha is_draft is_prerelease assets
+            if ! json="$(gh release view "$tag" --json targetCommitish,isDraft,isPrerelease,assets 2>/dev/null)"; then
+              return 1
+            fi
+            target_sha="$(jq -r '.targetCommitish // ""' <<< "$json")"
+            if [ "$target_sha" != "$TARGET_SHA" ]; then
+              return 1
+            fi
+            is_draft="$(jq -r '.isDraft' <<< "$json")"
+            is_prerelease="$(jq -r '.isPrerelease' <<< "$json")"
+            if [ "$is_draft" != "false" ] || [ "$is_prerelease" != "false" ]; then
               return 1
             fi
             assets="$(jq -r '.assets[].name' <<< "$json")"
@@ -484,14 +493,19 @@ jobs:
 
           err_file="$(mktemp)"
           trap 'rm -f "$err_file"' EXIT
-          if RELEASE_JSON="$(gh release view "$TAG" --json targetCommitish,assets 2>"$err_file")"; then
+          if RELEASE_JSON="$(gh release view "$TAG" --json targetCommitish,isDraft,isPrerelease,assets 2>"$err_file")"; then
             EXISTING_SHA="$(jq -r '.targetCommitish // ""' <<< "$RELEASE_JSON")"
             if [ "$EXISTING_SHA" != "$TARGET_SHA" ]; then
               echo "::error::Stable release ${TAG} already exists for ${EXISTING_SHA} (expected ${TARGET_SHA})."
               exit 1
             fi
+            IS_DRAFT="$(jq -r '.isDraft' <<< "$RELEASE_JSON")"
+            IS_PRERELEASE="$(jq -r '.isPrerelease' <<< "$RELEASE_JSON")"
             ASSETS="$(jq -r '.assets[].name' <<< "$RELEASE_JSON")"
             COMPLETE=true
+            if [ "$IS_DRAFT" != "false" ] || [ "$IS_PRERELEASE" != "false" ]; then
+              COMPLETE=false
+            fi
             for req in \
               yt-blood-linux-x86_64.tar.gz \
               yt-blood-macos-arm64.tar.gz \
@@ -513,7 +527,7 @@ jobs:
               release-assets/yt-blood-windows-x86_64.zip \
               release-assets/SHA256SUMS.txt \
               --clobber
-            gh release edit "$TAG" "$LATEST_FLAG"
+            gh release edit "$TAG" --draft=false --prerelease=false "$LATEST_FLAG"
             exit 0
           elif ! grep -qi 'release not found' "$err_file"; then
             cat "$err_file" >&2
