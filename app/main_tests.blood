@@ -1245,3 +1245,110 @@ test "batch file flags drive CLI targets and report line errors" {
         assert std.sys.Stdio.Capture.stderr_text()?.contains("batch input from stdin is not supported")
     }
 }
+
+test "geo-bypass flags warn on stderr across live commands without breaking json or leaking values" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        // Help text accurately documents unimplemented geo-bypass and --lang=-en syntax
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--help"]) == EXIT_SUCCESS
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("--geo-bypass           Not yet implemented (warns on live commands)")
+        assert help.contains("--geo-bypass-country CODE  Two-letter country code (not yet implemented)")
+        assert help.contains("--geo-bypass-ip-block CIDR IPv4/IPv6 CIDR block (not yet implemented)")
+        assert help.contains("--lang=-en")
+        assert help.contains("--sub-langs=-en")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["transcript", "--help"]) == EXIT_SUCCESS
+        let th = std.sys.Stdio.Capture.stdout_text()?
+        assert th.contains("--lang=-en")
+
+        // Download command warns with --json without corrupting JSON stdout
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let dl_code = run(["--geo-bypass", "--json", "dQw4w9WgXcQ"])
+        assert dl_code == EXIT_RUNTIME
+        let dl_out = std.sys.Stdio.Capture.stdout_text()?
+        let dl_err = std.sys.Stdio.Capture.stderr_text()?
+        assert dl_out.starts_with("{\"schema_version\":1,\"ok\":false")
+        assert dl_err.contains("warning: --geo-bypass accepted for compatibility, but geo-bypass headers are not yet implemented")
+
+        // Transcript command warns and does not echo country/IP values on the warning line
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let tr_code = run([
+            "transcript",
+            "--geo-bypass-country", "gb",
+            "--geo-bypass-ip-block", "198.51.100.0/24",
+            "--lang=-en",
+            "dQw4w9WgXcQ",
+        ])
+        assert tr_code == EXIT_RUNTIME
+        let tr_err = std.sys.Stdio.Capture.stderr_text()?
+        let tr_warn_line = ""
+        for line in tr_err.split("\n") {
+            if line.starts_with("warning: ") {
+                tr_warn_line = line.clone()
+            }
+        }
+        assert tr_warn_line == "warning: --geo-bypass-country, --geo-bypass-ip-block accepted for compatibility, but geo-bypass headers are not yet implemented"
+        assert !tr_warn_line.contains("gb")
+        assert !tr_warn_line.contains("198.51.100.0/24")
+
+        // Search command warns
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let s_code = run(["search", "--geo-bypass", "me at the zoo"])
+        assert s_code == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("warning: --geo-bypass accepted for compatibility, but geo-bypass headers are not yet implemented")
+
+        // --quiet suppresses non-error geo-bypass warning
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let q_code = run(["-q", "--geo-bypass", "dQw4w9WgXcQ"])
+        assert q_code == EXIT_RUNTIME
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("geo-bypass headers are not yet implemented")
+
+        // --no-geo-bypass clears earlier geo-bypass flags/values and suppresses warning
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let off_code = run([
+            "--geo-bypass",
+            "--geo-bypass-country=gb",
+            "--geo-bypass-ip-block=198.51.100.0/24",
+            "--no-geo-bypass",
+            "dQw4w9WgXcQ",
+        ])
+        assert off_code == EXIT_RUNTIME
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("geo-bypass headers are not yet implemented")
+
+        // --no-geo-bypass also clears config-file and env geo-bypass values
+        let ws = config_workspace("yt-blood-geo-bypass-clear")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let root = ws.path().clone()
+        write_config(root, "geo.conf", "geo-bypass-country = gb\ngeo-bypass-ip-block = 198.51.100.0/24\n")?
+        let cfg = std.path.join(root, "geo.conf")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cfg_on = run(["--config-location", cfg.clone(), "dQw4w9WgXcQ"])
+        assert cfg_on == EXIT_RUNTIME
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("warning: --geo-bypass-country, --geo-bypass-ip-block accepted for compatibility, but geo-bypass headers are not yet implemented")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cfg_off = run(["--config-location", cfg, "--no-geo-bypass", "dQw4w9WgXcQ"])
+        assert cfg_off == EXIT_RUNTIME
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("geo-bypass headers are not yet implemented")
+
+        std.sys.Env.Test.set("YT_BLOOD_GEO_BYPASS_COUNTRY", "gb")
+        std.sys.Env.Test.set("YT_BLOOD_GEO_BYPASS_IP_BLOCK", "198.51.100.0/24")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let env_off = run(["--ignore-config", "--no-geo-bypass", "dQw4w9WgXcQ"])
+        assert env_off == EXIT_RUNTIME
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("geo-bypass headers are not yet implemented")
+    }
+}

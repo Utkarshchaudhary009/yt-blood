@@ -5555,6 +5555,11 @@ priv fn finalize_stream_download(
             fail app.errors.make(.Download, "failed to move downloaded media to final path")
         },
     }
+    let stale_part = "${output_path}.part"
+    if !opts.resume && part_path != stale_part {
+        remove_part_quiet(stale_part)
+        remove_part_quiet("${stale_part}.aria2")
+    }
     emit_dl_progress(opts, "[download] Finished ${sanitize_terminal_text(output_path)} (${bytes} bytes)")
     bytes
 }

@@ -412,6 +412,8 @@ pub fn parse(args: [str]) -> Options fails { ParseError } {
                     fail parse_error(.UnexpectedValue, "option --no-geo-bypass does not take a value")
                 }
                 geo_bypass = false
+                geo_bypass_country = .None
+                geo_bypass_ip_block = .None
                 continue
             }
             if name == "--force-ipv4" || name == "-4" {

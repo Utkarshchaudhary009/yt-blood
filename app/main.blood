@@ -302,10 +302,10 @@ Global options:
       --no-progress          Disable progress output
       --check-certificates   Verify TLS certificates (default)
       --no-check-certificates  Unsupported: TLS verification cannot be disabled
-      --geo-bypass           Attempt geo-restriction bypass (planned)
+      --geo-bypass           Not yet implemented (warns on live commands)
       --no-geo-bypass        Disable geo-bypass (default)
-      --geo-bypass-country CODE  Two-letter geo-bypass country code
-      --geo-bypass-ip-block CIDR Geo-bypass IPv4/IPv6 block
+      --geo-bypass-country CODE  Two-letter country code (not yet implemented)
+      --geo-bypass-ip-block CIDR IPv4/IPv6 CIDR block (not yet implemented)
   -4, --force-ipv4           Resolve and connect using IPv4 only
   -6, --force-ipv6           Resolve and connect using IPv6 only
       --config-location FILE Read options from FILE
@@ -357,14 +357,14 @@ Global options:
       --downloader-args NAME:ARGS  Shell-tokenized extra arguments for a downloader; repeatable
       --http-chunk-size SIZE HTTP chunk size in bytes with optional K/M/G/T suffix
   -N, --concurrent-fragments N  Fragment concurrency 1-64 (default 4)
-      --lang LIST            Preferred transcript languages (codes, prefix, wildcard, regex, -exclude)
+      --lang LIST            Preferred transcript languages (codes, prefix, wildcard, regex, -exclude; use --lang=-en for leading -)
       --prefer-auto          Prefer auto-generated transcript tracks
       --no-prefer-auto       Prefer manual transcript tracks (default)
       --translate LANG       Request transcript translation into LANG
       --transcript-format FMT  Transcript output: text, timestamps, json, srt, vtt
       --write-subs             Write manual subtitle sidecars
       --write-auto-subs        Write auto-generated subtitle sidecars
-      --sub-langs LIST         Subtitle languages (codes, prefix, wildcard, regex, -exclude)
+      --sub-langs LIST         Subtitle languages (codes, prefix, wildcard, regex, -exclude; use --sub-langs=-en for leading -)
       --sub-format FMT         Subtitle sidecar format: vtt (default), srt, json, text
       --embed-subs             Embed subtitle track into mp4/mkv/webm
       --write-thumbnail        Write thumbnail sidecar image
@@ -467,7 +467,7 @@ Pipeline:
 Options:
   -h, --help                 Show transcript help
       --version              Show version
-      --lang LIST            Preferred comma-separated languages (codes, prefix, wildcard, regex, -exclude)
+      --lang LIST            Preferred comma-separated languages (codes, prefix, wildcard, regex, -exclude; use --lang=-en for leading -)
       --list                 List available manual/auto/translatable caption tracks
       --prefer-auto          Prefer auto-generated tracks before manual tracks
       --no-prefer-auto       Prefer manual tracks before auto-generated (default)
@@ -756,6 +756,27 @@ priv fn validate_cookie_options(opts: app.options.Options) -> Option<str> needs 
     } catch {
         e => .Some(e.message),
     }
+}
+
+priv fn warn_geo_bypass_unimplemented(opts: app.options.Options) needs { std.sys.Stdio } {
+    if opts.quiet {
+        return ()
+    }
+    let flags: Vec<str> = []
+    if opts.geo_bypass {
+        flags.push("--geo-bypass")
+    }
+    if opts.geo_bypass_country.is_some() {
+        flags.push("--geo-bypass-country")
+    }
+    if opts.geo_bypass_ip_block.is_some() {
+        flags.push("--geo-bypass-ip-block")
+    }
+    if flags.is_empty() {
+        return ()
+    }
+    let list = std.text.join(flags, ", ")
+    std.sys.Stdio.eprintln("warning: ${list} accepted for compatibility, but geo-bypass headers are not yet implemented")
 }
 
 pub fn run_with_live(
@@ -1095,6 +1116,7 @@ pub fn run_with_live_batch_updater(
             } catch {
                 e => return usage_error(app.targets.error_message(e), opts.json),
             }
+            warn_geo_bypass_unimplemented(opts)
             if targets.len() == 1 {
                 if opts.list_tracks || opts.list_subs {
                     let subs = try {
@@ -1290,6 +1312,7 @@ pub fn run_with_live_batch_updater(
             if targets.is_empty() {
                 return usage_error("search requires a query", opts.json)
             }
+            warn_geo_bypass_unimplemented(opts)
             let query = std.text.join(targets, " ")
             let data = try {
                 app.live.search_youtube(query, opts, send)?
@@ -1356,6 +1379,7 @@ pub fn run_with_live_batch_updater(
             } catch {
                 e => return emit_error(e, opts.json),
             }
+            warn_geo_bypass_unimplemented(opts)
             if targets.len() == 1 {
                 let parsed_search = try {
                     app.live.parse_ytsearch_spec(targets[0])?
