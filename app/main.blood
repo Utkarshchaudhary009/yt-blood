@@ -1793,7 +1793,10 @@ priv fn run_flat_playlist_targets(
                             }
                         } else if target.kind == .Video {
                             try {
-                                let maybe_info = app.live.inspect_youtube_metadata(tgt, opts, send)?
+                                let flat_opts = opts.clone()
+                                flat_opts.format = Option<str>.None
+                                flat_opts.extract_audio = false
+                                let maybe_info = app.live.inspect_youtube_metadata(tgt, flat_opts, send)?
                                 match maybe_info {
                                     .Some(info) => {
                                         let title = info.title ?? info.id.clone()
@@ -1960,14 +1963,14 @@ priv fn run_inspect_targets_with_playlist(
     let epoch_secs = app.live.wall_epoch_secs()
     while ti < targets.len() {
         let tgt = targets[ti].clone()
-        let cached_opt: Option<std.Result<(str, std.json.Value), app.errors.AppError>> = if use_send_batch && targets.len() > 1 {
+        let cached_opt: Option<std.Result<(u64, str, std.json.Value), app.errors.AppError>> = if use_send_batch && targets.len() > 1 {
             if normalize_video_id_opt(tgt) is .Some(vid) {
-                app.live.player_prefetch_lookup(player_cache, vid)
+                app.live.player_prefetch_lookup_with_client(player_cache, vid)
             } else {
-                Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
+                Option<std.Result<(u64, str, std.json.Value), app.errors.AppError>>.None
             }
         } else {
-            Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None
+            Option<std.Result<(u64, str, std.json.Value), app.errors.AppError>>.None
         }
         let res: std.Result<Option<app.info.MediaInfo>, app.errors.AppError> = match cached_opt {
             .Some(.Err { error: err }) => {
@@ -1981,8 +1984,16 @@ priv fn run_inspect_targets_with_playlist(
                     .Err { error: err }
                 }
             },
-            .Some(.Ok { value: pair }) => try {
-                .Ok { value: app.live.inspect_youtube_metadata_with_cache(tgt, opts, Option<(str, std.json.Value)>.Some(pair), send)? }
+            .Some(.Ok { value: (used_idx, raw, parsed) }) => try {
+                .Ok {
+                    value: app.live.inspect_youtube_metadata_with_cache_from_client(
+                        tgt,
+                        opts,
+                        Option<(str, std.json.Value)>.Some((raw, parsed)),
+                        used_idx + 1,
+                        send,
+                    )?,
+                }
             } catch {
                 e => .Err { error: e },
             },

@@ -891,8 +891,8 @@ pub fn fetch_youtube_player_with_raw_net(
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> (str, std.json.Value) fails { app.errors.AppError } {
-    let (raw, parsed, _idx) = fetch_youtube_player_with_raw_net_index(video_id, config, net, send)?
-    (raw, parsed)
+    let (_idx, body, parsed) = fetch_youtube_player_from_client(video_id, 0, config, net, send)?
+    (body, parsed)
 }
 
 priv fn fetch_youtube_player_with_raw_net_index(
@@ -901,13 +901,24 @@ priv fn fetch_youtube_player_with_raw_net_index(
     net: NetworkContext,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> (str, std.json.Value, u64) fails { app.errors.AppError } {
+    let (idx, body, parsed) = fetch_youtube_player_from_client(video_id, 0, config, net, send)?
+    (body, parsed, idx)
+}
+
+priv fn fetch_youtube_player_from_client(
+    video_id: str,
+    start_idx: u64,
+    config: app.http.ClientConfig,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> (u64, str, std.json.Value) fails { app.errors.AppError } {
     if !is_video_id(video_id) {
         fail app.errors.usage("invalid YouTube video ID")
     }
     let clients = player_clients()
     let last_reason = ""
     let has_playability_reason = false
-    let i: u64 = 0
+    let i = start_idx
     while i < clients.len() {
         let res: std.Result<(str, std.json.Value), app.errors.AppError> = try {
             .Ok { value: fetch_youtube_player_for_client(video_id, i, config, net, send)? }
@@ -915,7 +926,7 @@ priv fn fetch_youtube_player_with_raw_net_index(
             e => .Err { error: e },
         }
         match res {
-            .Ok { value: (raw, parsed) } => return (raw, parsed, i),
+            .Ok { value: (body, parsed) } => return (i, body, parsed),
             .Err { error: err } => {
                 if err.message.contains("request cancelled") {
                     fail err
@@ -3569,6 +3580,16 @@ pub fn inspect_youtube_metadata_with_cache(
     prefetched_player: Option<(str, std.json.Value)>,
     send: TransportRequest -> app.http.ExchangeResult,
 ) -> Option<app.info.MediaInfo> needs { std.sys.Fs } fails { app.errors.AppError } {
+    inspect_youtube_metadata_with_cache_from_client(raw_target, opts, prefetched_player, 0, send)?
+}
+
+pub fn inspect_youtube_metadata_with_cache_from_client(
+    raw_target: str,
+    opts: app.options.Options,
+    prefetched_player: Option<(str, std.json.Value)>,
+    prefetched_next_client_idx: u64,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> Option<app.info.MediaInfo> needs { std.sys.Fs } fails { app.errors.AppError } {
     if !opts.check_certificates {
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
@@ -3593,17 +3614,37 @@ pub fn inspect_youtube_metadata_with_cache(
         backoff_cap_ms: 0,
         retry_after_cap_ms: 0,
     }
-    let (raw_player, root) = match prefetched_player {
-        .Some(pair) => pair.clone(),
-        .None => {
-            let meta_res: std.Result<(str, std.json.Value), app.errors.AppError> = try {
-                .Ok { value: fetch_youtube_player_with_raw_net(target.id, config, net, send)? }
+    let selector = format_selector_from_opts(opts)
+    let sel_opts = selection_options_from_opts(opts)
+    let clients = player_clients()
+    let next_client_idx: u64 = if prefetched_player.is_some() { prefetched_next_client_idx } else { 0 }
+    let last_sel_err: Option<app.errors.AppError> = Option<app.errors.AppError>.None
+    let use_prefetch = prefetched_player.is_some()
+    while use_prefetch || next_client_idx < clients.len() {
+        let (raw_player, root) = if use_prefetch {
+            use_prefetch = false
+            match prefetched_player {
+                .Some(pair) => pair.clone(),
+                .None => fail app.errors.make(.Internal, "missing prefetched player response"),
+            }
+        } else {
+            let meta_res: std.Result<(u64, str, std.json.Value), app.errors.AppError> = try {
+                .Ok { value: fetch_youtube_player_from_client(target.id, next_client_idx, config, net, send)? }
             } catch {
                 e => .Err { error: e },
             }
             match meta_res {
-                .Ok { value } => value,
+                .Ok { value: (used_idx, raw, parsed) } => {
+                    next_client_idx = used_idx + 1
+                    (raw, parsed)
+                },
                 .Err { error: primary_err } => {
+                    if primary_err.message.contains("request cancelled") {
+                        fail primary_err
+                    }
+                    if last_sel_err is .Some(sel_err) {
+                        fail sel_err
+                    }
                     let policy = try {
                         app.fallback.resolve_policy(opts)?
                     } catch {
@@ -3623,19 +3664,63 @@ pub fn inspect_youtube_metadata_with_cache(
                     fail primary_err
                 },
             }
-        },
+        }
+        let video_res: std.Result<app.youtube.YoutubeVideo, app.errors.AppError> = try {
+            .Ok { value: app.youtube.parse_player_response_value(root, raw_player.len())? }
+        } catch {
+            e => .Err { error: app.errors.make(.Extraction, e.message) },
+        }
+        let video = match video_res {
+            .Ok { value } => value,
+            .Err { error: parse_err } => {
+                if last_sel_err.is_some() {
+                    if next_client_idx < clients.len() {
+                        continue
+                    }
+                    if last_sel_err is .Some(sel_err) {
+                        fail sel_err
+                    }
+                }
+                fail parse_err
+            },
+        }
+        if !is_video_id(video.id) || video.id != target.id {
+            if last_sel_err.is_some() {
+                if next_client_idx < clients.len() {
+                    continue
+                }
+                if last_sel_err is .Some(sel_err) {
+                    fail sel_err
+                }
+            }
+            fail app.errors.make(.Extraction, "player response video ID did not match target")
+        }
+        match resolve_direct_format_selection(video, selector, sel_opts, config, net, send) {
+            .Selected { ranked, chosen, deciphered: _ } => {
+                let chosen_yt = resolve_chosen_youtube_formats(ranked, chosen)?
+                let info = media_info_for_selected_format(video, chosen_yt, chosen, opts)?
+                return Option<app.info.MediaInfo>.Some(info)
+            },
+            .NoDirectFormats => {
+                if opts.format.is_none() {
+                    let fmt = select_info_format(video)
+                    let info = media_info_from_video(video, fmt)
+                    return Option<app.info.MediaInfo>.Some(info)
+                }
+                let no_fmt_err = app.errors.make(.Selection, "no direct downloadable format available matching selector '${selector}'")
+                if last_sel_err.is_none() {
+                    last_sel_err = Option<app.errors.AppError>.Some(no_fmt_err.clone())
+                }
+            },
+            .Failed { error: sel_err, retryable } => {
+                if !retryable {
+                    fail sel_err
+                }
+                last_sel_err = Option<app.errors.AppError>.Some(sel_err)
+            },
+        }
     }
-    let video = try {
-        app.youtube.parse_player_response_value(root, raw_player.len())?
-    } catch {
-        e => fail app.errors.make(.Extraction, e.message),
-    }
-    if !is_video_id(video.id) || video.id != target.id {
-        fail app.errors.make(.Extraction, "player response video ID did not match target")
-    }
-    let fmt = select_info_format(video)
-    let info = media_info_from_video(video, fmt)
-    Option<app.info.MediaInfo>.Some(info)
+    fail last_sel_err ?? app.errors.make(.Selection, "no direct downloadable format available matching selector '${selector}'")
 }
 
 priv fn is_valid_mn_label(label: str) -> bool {
@@ -5824,6 +5909,198 @@ priv fn has_undeciphered_cipher_format(formats: Vec<app.youtube.YoutubeFormat>) 
     false
 }
 
+priv fn format_selector_from_opts(opts: app.options.Options) -> str {
+    match opts.format {
+        .Some(sel) => sel.clone(),
+        .None => if opts.extract_audio { "bestaudio/best" } else { "best" },
+    }
+}
+
+priv fn has_codec(codec: str) -> bool {
+    !codec.is_empty() && codec != "none"
+}
+
+priv enum DirectFormatSelection {
+    Selected {
+        ranked: Vec<app.youtube.YoutubeFormat>
+        chosen: app.formats.SelectedFormat
+        deciphered: bool
+    }
+    NoDirectFormats
+    Failed {
+        error: app.errors.AppError
+        retryable: bool
+    }
+}
+
+priv fn resolve_direct_format_selection(
+    video: app.youtube.YoutubeVideo,
+    selector: str,
+    sel_opts: app.formats.SelectionOptions,
+    config: app.http.ClientConfig,
+    net: NetworkContext,
+    send: TransportRequest -> app.http.ExchangeResult,
+) -> DirectFormatSelection {
+    let deciphered_this_client = false
+    let ranked = rank_direct_formats(video.formats)
+    if ranked.is_empty() && has_undeciphered_cipher_format(video.formats) {
+        deciphered_this_client = true
+        let dec_res: std.Result<Vec<app.youtube.YoutubeFormat>, app.errors.AppError> = try {
+            .Ok { value: try_decipher_video_formats(video, config, net, send)? }
+        } catch {
+            e => .Err { error: e },
+        }
+        if dec_res is .Ok { value: deciphered } {
+            ranked = rank_direct_formats(deciphered)
+        }
+    }
+    if ranked.is_empty() {
+        return DirectFormatSelection.NoDirectFormats
+    }
+    let generic_formats: Vec<app.formats.Format> = []
+    let gi: u64 = 0
+    while gi < ranked.len() {
+        generic_formats.push(youtube_format_to_generic(ranked[gi]))
+        gi += 1
+    }
+    let sel_res: std.Result<Vec<app.formats.SelectedFormat>, app.formats.FormatError> = try {
+        .Ok { value: app.formats.select_formats_with_options(selector, generic_formats, sel_opts)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    match sel_res {
+        .Ok { value: selections } => {
+            DirectFormatSelection.Selected {
+                ranked,
+                chosen: selections[0].clone(),
+                deciphered: deciphered_this_client,
+            }
+        },
+        .Err { error: fmt_err } => {
+            let retryable = fmt_err.kind == app.formats.FormatErrorKind.NoMatch
+            let sel_err = app.errors.make(.Selection, fmt_err.message)
+            if retryable && !deciphered_this_client && has_undeciphered_cipher_format(video.formats) {
+                let dec_res: std.Result<Vec<app.youtube.YoutubeFormat>, app.errors.AppError> = try {
+                    .Ok { value: try_decipher_video_formats(video, config, net, send)? }
+                } catch {
+                    e => .Err { error: e },
+                }
+                if dec_res is .Ok { value: deciphered } {
+                    let retry_ranked = rank_direct_formats(deciphered)
+                    if select_format_excluding(selector, retry_ranked, std.Set.new(), sel_opts) is .Some(retry_sel) {
+                        return DirectFormatSelection.Selected {
+                            ranked: retry_ranked,
+                            chosen: retry_sel,
+                            deciphered: true,
+                        }
+                    }
+                }
+            }
+            DirectFormatSelection.Failed {
+                error: sel_err,
+                retryable,
+            }
+        },
+    }
+}
+
+priv fn resolve_chosen_youtube_formats(
+    ranked: Vec<app.youtube.YoutubeFormat>,
+    chosen: app.formats.SelectedFormat,
+) -> Vec<app.youtube.YoutubeFormat> fails { app.errors.AppError } {
+    let out: Vec<app.youtube.YoutubeFormat> = []
+    let ci: u64 = 0
+    while ci < chosen.formats.len() {
+        let f_yt = match find_youtube_format(ranked, chosen.formats[ci].format_id) {
+            .Some(f) => f,
+            .None => fail app.errors.make(.Selection, "selected format unavailable"),
+        }
+        out.push(f_yt)
+        ci += 1
+    }
+    out
+}
+
+priv fn media_info_for_selected_format(
+    video: app.youtube.YoutubeVideo,
+    chosen_yt: Vec<app.youtube.YoutubeFormat>,
+    chosen: app.formats.SelectedFormat,
+    opts: app.options.Options,
+) -> app.info.MediaInfo fails { app.errors.AppError } {
+    let base_ext = match opts.merge_output_format {
+        .Some(ext_override) => {
+            if chosen.merged {
+                validate_container_ext(ext_override, "--merge-output-format")?
+            } else {
+                safe_ext(chosen.ext)
+            }
+        },
+        .None => safe_ext(chosen.ext),
+    }
+    if chosen_yt.is_empty() {
+        fail app.errors.make(.Selection, "selected format unavailable")
+    }
+    let first_yt = chosen_yt[0].clone()
+    let info = media_info_from_video(video, Option<app.youtube.YoutubeFormat>.Some(first_yt.clone()))
+    info.ext = Option<str>.Some(base_ext.clone())
+    info.format_id = Option<str>.Some(chosen.format_id.clone())
+    info.protocol = Option<str>.Some(chosen.protocol.clone())
+    info.filename = Option<str>.Some("${sanitize_filename_component(video.title)} [${video.id}].${base_ext}")
+    if chosen.merged && chosen_yt.len() >= 2 {
+        let labels: Vec<str> = []
+        let total_bytes: u64 = 0
+        let all_have_size = true
+        let total_tbr: f64 = 0.0
+        let all_have_tbr = true
+        let has_v = has_codec(first_yt.vcodec)
+        let has_a = has_codec(first_yt.acodec)
+        let ci: u64 = 0
+        while ci < chosen_yt.len() {
+            let f_yt = chosen_yt[ci].clone()
+            labels.push(format_label_for(f_yt, format_resolution(f_yt)))
+            let sz_opt = match f_yt.filesize {
+                .Some(s) => Option<u64>.Some(s),
+                .None => f_yt.filesize_approx,
+            }
+            match sz_opt {
+                .Some(sz) => {
+                    total_bytes += sz
+                },
+                .None => {
+                    all_have_size = false
+                },
+            }
+            match f_yt.tbr {
+                .Some(t) => {
+                    total_tbr += t
+                },
+                .None => {
+                    all_have_tbr = false
+                },
+            }
+            if !has_v && has_codec(f_yt.vcodec) {
+                has_v = true
+                info.vcodec = Option<str>.Some(f_yt.vcodec.clone())
+                info.width = f_yt.width
+                info.height = f_yt.height
+                info.fps = f_yt.fps
+                info.resolution = Option<str>.Some(format_resolution(f_yt))
+                info.vbr = f_yt.vbr
+            }
+            if !has_a && has_codec(f_yt.acodec) {
+                has_a = true
+                info.acodec = Option<str>.Some(f_yt.acodec.clone())
+                info.abr = f_yt.abr
+            }
+            ci += 1
+        }
+        info.format = Option<str>.Some(std.text.join(labels, "+"))
+        info.filesize = if all_have_size { Option<u64>.Some(total_bytes) } else { Option<u64>.None }
+        info.tbr = if all_have_tbr { Option<f64>.Some(total_tbr) } else { Option<f64>.None }
+    }
+    info
+}
+
 priv fn selection_options_from_opts(opts: app.options.Options) -> app.formats.SelectionOptions {
     app.formats.SelectionOptions {
         allow_multiple_video_streams: opts.allow_multiple_video_streams,
@@ -6055,10 +6332,7 @@ priv fn download_youtube_video_inner(
         backoff_cap_ms: 0,
         retry_after_cap_ms: 0,
     }
-    let selector = match opts.format {
-        .Some(sel) => sel.clone(),
-        .None => if opts.extract_audio { "bestaudio/best" } else { "best" },
-    }
+    let selector = format_selector_from_opts(opts)
     let clients = player_clients()
     let last_err = Option<app.errors.AppError>.None
     let client_idx: u64 = 0
@@ -6107,93 +6381,45 @@ priv fn download_youtube_video_inner(
         if !is_video_id(video.id) || video.id != target.id {
             fail app.errors.make(.Extraction, "player response video ID did not match target")
         }
-        let deciphered_this_client = false
-        let ranked = rank_direct_formats(video.formats)
-        if ranked.is_empty() && has_undeciphered_cipher_format(video.formats) {
-            deciphered_this_client = true
-            let dec_res: std.Result<Vec<app.youtube.YoutubeFormat>, app.errors.AppError> = try {
-                .Ok { value: try_decipher_video_formats(video, config, net, send)? }
-            } catch {
-                e => .Err { error: e },
-            }
-            if dec_res is .Ok { value: deciphered } {
-                ranked = rank_direct_formats(deciphered)
-            }
-        }
-        if ranked.is_empty() {
-            if video.hls_manifest_url is .Some(hls_url) {
-                return download_manifest_url_with_tools(
-                    MediaItemMeta { id: video.id.clone(), title: video.title.clone(), url: hls_url },
-                    opts,
-                    net,
-                    hook_env,
-                    send,
-                    runner,
-                    hook_runner,
-                    fetch_batch,
-                )?
-            }
-            if video.dash_manifest_url is .Some(dash_url) {
-                return download_manifest_url_with_tools(
-                    MediaItemMeta { id: video.id.clone(), title: video.title.clone(), url: dash_url },
-                    opts,
-                    net,
-                    hook_env,
-                    send,
-                    runner,
-                    hook_runner,
-                    fetch_batch,
-                )?
-            }
-            last_err = Option<app.errors.AppError>.Some(app.errors.make(.Download, "no direct downloadable format available"))
-            client_idx += 1
-            continue
-        }
-        let generic_formats: Vec<app.formats.Format> = []
-        let gi: u64 = 0
-        while gi < ranked.len() {
-            generic_formats.push(youtube_format_to_generic(ranked[gi]))
-            gi += 1
-        }
         let sel_opts = selection_options_from_opts(opts)
-        let sel_res: std.Result<Vec<app.formats.SelectedFormat>, app.errors.AppError> = try {
-            .Ok { value: app.formats.select_formats_with_options(selector, generic_formats, sel_opts)? }
-        } catch {
-            e => .Err { error: app.errors.make(.Selection, e.message) },
-        }
-        let chosen_opt: Option<app.formats.SelectedFormat> = match sel_res {
-            .Ok { value: selections } => {
-                if selections.is_empty() { Option<app.formats.SelectedFormat>.None } else { Option<app.formats.SelectedFormat>.Some(selections[0].clone()) }
-            },
-            .Err { error: sel_err } => {
-                // If this client also has undeciphered cipher formats, decipher before giving up.
-                if !deciphered_this_client && has_undeciphered_cipher_format(video.formats) {
-                    deciphered_this_client = true
-                    let dec_res: std.Result<Vec<app.youtube.YoutubeFormat>, app.errors.AppError> = try {
-                        .Ok { value: try_decipher_video_formats(video, config, net, send)? }
-                    } catch {
-                        e => .Err { error: e },
-                    }
-                    if dec_res is .Ok { value: deciphered } {
-                        ranked = rank_direct_formats(deciphered)
-                        let retry_sel = select_format_excluding(selector, ranked, std.Set.new(), sel_opts)
-                        if retry_sel.is_some() {
-                            retry_sel
-                        } else {
-                            last_err = Option<app.errors.AppError>.Some(sel_err)
-                            client_idx += 1
-                            continue
-                        }
-                    } else {
-                        last_err = Option<app.errors.AppError>.Some(sel_err)
-                        client_idx += 1
-                        continue
-                    }
-                } else {
-                    last_err = Option<app.errors.AppError>.Some(sel_err)
-                    client_idx += 1
-                    continue
+        let (ranked, chosen_opt, deciphered_this_client) = match resolve_direct_format_selection(video, selector, sel_opts, config, net, send) {
+            .Selected { ranked: sel_ranked, chosen, deciphered } => (sel_ranked, Option<app.formats.SelectedFormat>.Some(chosen), deciphered),
+            .NoDirectFormats => {
+                if video.hls_manifest_url is .Some(hls_url) {
+                    return download_manifest_url_with_tools(
+                        MediaItemMeta { id: video.id.clone(), title: video.title.clone(), url: hls_url },
+                        opts,
+                        net,
+                        hook_env,
+                        send,
+                        runner,
+                        hook_runner,
+                        fetch_batch,
+                    )?
                 }
+                if video.dash_manifest_url is .Some(dash_url) {
+                    return download_manifest_url_with_tools(
+                        MediaItemMeta { id: video.id.clone(), title: video.title.clone(), url: dash_url },
+                        opts,
+                        net,
+                        hook_env,
+                        send,
+                        runner,
+                        hook_runner,
+                        fetch_batch,
+                    )?
+                }
+                last_err = Option<app.errors.AppError>.Some(app.errors.make(.Download, "no direct downloadable format available"))
+                client_idx += 1
+                continue
+            },
+            .Failed { error: sel_err, retryable } => {
+                if !retryable {
+                    fail sel_err
+                }
+                last_err = Option<app.errors.AppError>.Some(sel_err)
+                client_idx += 1
+                continue
             },
         }
         let excluded_ids: std.Set<str> = std.Set.new()
@@ -6201,22 +6427,13 @@ priv fn download_youtube_video_inner(
         let fallback_count: u64 = 0
         let chosen_loop = chosen_opt
         while chosen_loop is .Some(chosen) {
-            let base_ext = match opts.merge_output_format {
-                .Some(ext_override) => {
-                    if chosen.merged {
-                        validate_container_ext(ext_override, "--merge-output-format")?
-                    } else {
-                        safe_ext(chosen.ext)
-                    }
-                },
-                .None => safe_ext(chosen.ext),
+            let chosen_yt = resolve_chosen_youtube_formats(ranked, chosen)?
+            if chosen_yt.is_empty() {
+                fail app.errors.make(.Selection, "selected format unavailable")
             }
-            let first_yt = match find_youtube_format(ranked, chosen.formats[0].format_id) {
-                .Some(f) => f,
-                .None => fail app.errors.make(.Selection, "selected format unavailable"),
-            }
-            let mut_info = media_info_from_video(video, Option<app.youtube.YoutubeFormat>.Some(first_yt.clone()))
-            mut_info.ext = Option<str>.Some(base_ext.clone())
+            let first_yt = chosen_yt[0].clone()
+            let mut_info = media_info_for_selected_format(video, chosen_yt, chosen, opts)?
+            let base_ext = mut_info.ext ?? safe_ext(chosen.ext)
             let base_output_path = match opts.output {
                 .Some(raw_out) => resolve_output_path_for_video(raw_out, mut_info)?,
                 .None => safe_output_path("${sanitize_filename_component(video.title)} [${video.id}].${base_ext}")?,
@@ -6283,15 +6500,11 @@ priv fn download_youtube_video_inner(
                 if chosen.formats.len() > app.media.MAX_MERGE_INPUTS {
                     fail app.errors.make(.Selection, "selected merge exceeds ${app.media.MAX_MERGE_INPUTS} inputs")
                 }
-                let chosen_yt: Vec<app.youtube.YoutubeFormat> = []
                 let stream_paths: Vec<str> = []
                 let seen_paths: std.Set<str> = std.Set.new()
                 let ci: u64 = 0
-                while ci < chosen.formats.len() {
-                    let f_yt = match find_youtube_format(ranked, chosen.formats[ci].format_id) {
-                        .Some(f) => f,
-                        .None => fail app.errors.make(.Selection, "selected format unavailable"),
-                    }
+                while ci < chosen_yt.len() {
+                    let f_yt = chosen_yt[ci].clone()
                     let f_ext = safe_ext(f_yt.ext)
                     let safe_id = sanitize_filename_component(f_yt.format_id)
                     let final_stream_path = replace_path_ext(base_output_path, "f${safe_id}.${f_ext}")
@@ -6301,7 +6514,6 @@ priv fn download_youtube_video_inner(
                         suffix += 1
                     }
                     seen_paths.insert(final_stream_path.clone())
-                    chosen_yt.push(f_yt)
                     stream_paths.push(final_stream_path)
                     ci += 1
                 }
@@ -10928,21 +11140,32 @@ pub fn prefetch_youtube_players_batch(
     out
 }
 
-pub fn player_prefetch_lookup_indexed(
+pub fn player_prefetch_lookup_with_client(
     cache: std.Map<str, PlayerPrefetchEntry>,
     video_id: str,
-) -> Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>> {
+) -> Option<std.Result<(u64, str, std.json.Value), app.errors.AppError>> {
     match cache.lookup(video_id) {
         .Some(entry) => {
             if entry.ok {
                 if entry.parsed is .Some(p) {
-                    return Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>>.Some(.Ok { value: (entry.raw_body.clone(), p, entry.client_idx) })
+                    return Option<std.Result<(u64, str, std.json.Value), app.errors.AppError>>.Some(.Ok { value: (entry.client_idx, entry.raw_body.clone(), p) })
                 }
             }
-            Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>>.Some(.Err {
+            Option<std.Result<(u64, str, std.json.Value), app.errors.AppError>>.Some(.Err {
                 error: app.errors.make(entry.error_category, entry.error_message),
             })
         },
+        .None => Option<std.Result<(u64, str, std.json.Value), app.errors.AppError>>.None,
+    }
+}
+
+pub fn player_prefetch_lookup_indexed(
+    cache: std.Map<str, PlayerPrefetchEntry>,
+    video_id: str,
+) -> Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>> {
+    match player_prefetch_lookup_with_client(cache, video_id) {
+        .Some(.Ok { value: (ci, raw, parsed) }) => Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>>.Some(.Ok { value: (raw, parsed, ci) }),
+        .Some(.Err { error }) => Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>>.Some(.Err { error }),
         .None => Option<std.Result<(str, std.json.Value, u64), app.errors.AppError>>.None,
     }
 }
@@ -10951,9 +11174,9 @@ pub fn player_prefetch_lookup(
     cache: std.Map<str, PlayerPrefetchEntry>,
     video_id: str,
 ) -> Option<std.Result<(str, std.json.Value), app.errors.AppError>> {
-    match player_prefetch_lookup_indexed(cache, video_id) {
-        .Some(.Ok { value: (raw, p, _idx) }) => Option<std.Result<(str, std.json.Value), app.errors.AppError>>.Some(.Ok { value: (raw, p) }),
-        .Some(.Err { error: err }) => Option<std.Result<(str, std.json.Value), app.errors.AppError>>.Some(.Err { error: err }),
+    match player_prefetch_lookup_with_client(cache, video_id) {
+        .Some(.Ok { value: (_ci, raw, parsed) }) => Option<std.Result<(str, std.json.Value), app.errors.AppError>>.Some(.Ok { value: (raw, parsed) }),
+        .Some(.Err { error }) => Option<std.Result<(str, std.json.Value), app.errors.AppError>>.Some(.Err { error }),
         .None => Option<std.Result<(str, std.json.Value), app.errors.AppError>>.None,
     }
 }
