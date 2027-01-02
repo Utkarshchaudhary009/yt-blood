@@ -184,6 +184,7 @@ test "capabilities --json is deterministic typed JSON" {
         assert report.features.download
         assert report.features.transcript
         assert report.features.networking
+        assert report.features.cookies
 
         std.sys.Stdio.Capture.clear_stdout()
         let again = run(["--json", "capabilities"])
@@ -836,12 +837,141 @@ test "browser cookie flags validate before gaps and never echo values" {
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        let accepted = run([
+        let rejected = run([
             "--cookies-from-browser", "chrome+gnomekeyring:Default::Work",
             "https://example.com/v",
         ])
-        assert accepted == EXIT_RUNTIME
+        assert rejected == EXIT_USAGE
+        let rejected_err = std.sys.Stdio.Capture.stderr_text()?
+        assert rejected_err.contains("--cookies-from-browser")
+        assert rejected_err.contains("not implemented")
+        assert rejected_err.contains("--cookies FILE")
+        assert !rejected_err.contains("gnomekeyring")
+        assert !rejected_err.contains("Default")
+        assert !rejected_err.contains("Work")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rejected_json = run([
+            "--json",
+            "--cookies-from-browser", "chrome",
+            "https://example.com/v",
+        ])
+        assert rejected_json == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let rejected_out = std.sys.Stdio.Capture.stdout_text()?
+        assert rejected_out.contains("\"ok\":false")
+        assert rejected_out.contains("\"exit_code\":2")
+        assert rejected_out.contains("--cookies FILE")
+    }
+}
+
+test "cookies file validation rejects missing, directory, and unreadable paths" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-cookies")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let missing = std.path.join(ws.path(), "SECRET_PATH/missing.txt")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--cookies", missing.clone(), "https://example.com/v"]) == EXIT_USAGE
+        let miss_err = std.sys.Stdio.Capture.stderr_text()?
+        assert miss_err.contains("does not exist")
+        assert !miss_err.contains("SECRET_PATH")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--cookies", missing.clone(), "transcript", "https://example.com/v"]) == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not exist")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--cookies", missing.clone(), "search", "cats"]) == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not exist")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--json", "--cookies", missing.clone(), "https://example.com/v"]) == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let miss_json = std.sys.Stdio.Capture.stdout_text()?
+        assert miss_json.contains("\"ok\":false")
+        assert miss_json.contains("\"exit_code\":2")
+        assert miss_json.contains("does not exist")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--cookies", ws.path(), "https://example.com/v"]) == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("is a directory")
+
+        let cookie_file = std.path.join(ws.path(), "cookies.txt")
+        std.sys.Fs.write(cookie_file, std.bytes.of_str("# Netscape HTTP Cookie File\n"))?
+
+        if std.path.host_flavor() != .Windows {
+            let fd = std.sys.Fs.open(cookie_file, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 0o000)?
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let unreadable_rc = run(["--cookies", cookie_file.clone(), "https://example.com/v"])
+            let unreadable_err = std.sys.Stdio.Capture.stderr_text()?
+            std.sys.set_file_mode(fd, 0o644)?
+            assert unreadable_rc == EXIT_USAGE
+            assert unreadable_err.contains("cannot be read")
+        }
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ok_rc = run(["--cookies", cookie_file.clone(), "https://example.com/v"])
+        assert ok_rc == EXIT_RUNTIME
         assert std.sys.Stdio.Capture.stderr_text()?.contains("failed to fetch URL")
+
+        // Symlink to directory fails with directory error
+        let dir_link = std.path.join(ws.path(), "dir-link")
+        let dir_target = std.path.join(ws.path(), "dir-target")
+        std.sys.Fs.create_dir(dir_target)?
+        std.test.make_dir_link(dir_link, dir_target)?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--cookies", dir_link.clone(), "https://example.com/v"]) == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("is a directory")
+
+        // File symlinks (valid target and dangling target) resolve before stat
+        let file_link = std.path.join(ws.path(), "file-link.txt")
+        if std.test.try_make_file_link(file_link, cookie_file)? {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let link_ok = run(["--cookies", file_link.clone(), "https://example.com/v"])
+            assert link_ok == EXIT_RUNTIME
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("failed to fetch URL")
+        }
+        let broken_link = std.path.join(ws.path(), "broken-link.txt")
+        if std.test.try_make_file_link(broken_link, missing)? {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run(["--cookies", broken_link.clone(), "https://example.com/v"]) == EXIT_USAGE
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("does not exist")
+        }
+    }
+}
+
+test "cookie-free introspection commands ignore stale cookie env and flags" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("YT_BLOOD_COOKIES", "/nonexistent/stale-cookies.txt")
+        std.sys.Env.Test.set("YT_BLOOD_COOKIES_FROM_BROWSER", "chrome")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["capabilities", "--json"]) == EXIT_SUCCESS
+        let cap_out = std.sys.Stdio.Capture.stdout_text()?
+        assert cap_out.contains("\"cookies\":true")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["fallbacks"]) == EXIT_SUCCESS
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--list-fallbacks"]) == EXIT_SUCCESS
     }
 }
 

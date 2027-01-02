@@ -487,7 +487,7 @@ priv fn fake_net_check_player(req: app.live.TransportRequest) -> app.http.Exchan
             .None => false,
         }
         let saw_cookie = match req.cookies_file {
-            .Some(c) => c == "/tmp/cookies.txt",
+            .Some(c) => c.contains("yt-blood-phase2") && c.ends_with("cookies.txt"),
             .None => false,
         }
         let saw_v4 = req.force_ip == app.options.ForceIp.V4
@@ -517,7 +517,7 @@ priv fn fake_net_check_download(req: app.live.FileDownloadRequest) -> app.live.F
         .None => false,
     }
     let saw_cookie = match req.cookies_file {
-        .Some(c) => c == "/tmp/cookies.txt",
+        .Some(c) => c.contains("yt-blood-phase2") && c.ends_with("cookies.txt"),
         .None => false,
     }
     if !saw_header || !saw_proxy || !saw_cookie || req.force_ip != app.options.ForceIp.V4 || req.max_bytes != 1024 {
@@ -628,6 +628,8 @@ test "dump-json, print, template output, download-archive, batch-file, and netwo
 
         // Network flags forwarded cleanly into both player and download requests
         let net_out = std.path.join(ws.path(), "net.mp4")
+        let net_cookies = std.path.join(ws.path(), "cookies.txt")
+        std.sys.Fs.write(net_cookies, std.bytes.of_str("# Netscape HTTP Cookie File\n"))?
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let net_ok = app.run_with_live(
@@ -635,7 +637,7 @@ test "dump-json, print, template output, download-archive, batch-file, and netwo
                 "-H", "X-Test: ok",
                 "-H", "User-Agent: custom-agent/1",
                 "--proxy", "http://127.0.0.1:8888",
-                "--cookies", "/tmp/cookies.txt",
+                "--cookies", net_cookies.clone(),
                 "-4",
                 "--max-filesize", "1024",
                 "-o", net_out.clone(),
@@ -2658,6 +2660,8 @@ test "external downloader live wiring: exact argv, v+a merge, and shell-free arg
         let out_path = std.path.join(dir, "direct.mp4")
 
         // 1. Direct HTTP with aria2c forwards headers, proxy, cookies, -4, --downloader-args, and .part resume
+        let aria_cookies = std.path.join(dir, "cookies.txt")
+        std.sys.Fs.write(aria_cookies, std.bytes.of_str("# Netscape HTTP Cookie File\n"))?
         let seen_program = ""
         let seen_args: Vec<str> = []
         std.sys.Stdio.Capture.clear_stdout()
@@ -2668,7 +2672,7 @@ test "external downloader live wiring: exact argv, v+a merge, and shell-free arg
                 "--downloader-args", "aria2c:--max-connection-per-server=4 --user-agent \"a; b\"",
                 "-H", "X-Custom: val; echo nope",
                 "--proxy", "http://127.0.0.1:8888",
-                "--cookies", "/tmp/cookies.txt",
+                "--cookies", aria_cookies.clone(),
                 "-4",
                 "--retries", "2",
                 "--max-filesize", "1024",
@@ -2707,7 +2711,7 @@ test "external downloader live wiring: exact argv, v+a merge, and shell-free arg
             "--max-tries=3",
             "--disable-ipv6=true",
             "--all-proxy=http://127.0.0.1:8888",
-            "--load-cookies=/tmp/cookies.txt",
+            "--load-cookies=${aria_cookies}",
             "--header=X-Custom: val; echo nope",
             "--dir=${dir}",
             "--out=direct.mp4.part",
@@ -2719,6 +2723,8 @@ test "external downloader live wiring: exact argv, v+a merge, and shell-free arg
 
         // 2. Direct HTTP with wget forwards IPv6, proxy, cookies, header, and --no-continue omits --continue
         let wget_out = std.path.join(dir, "w.mp4")
+        let wget_cookies = std.path.join(dir, "c.txt")
+        std.sys.Fs.write(wget_cookies, std.bytes.of_str("# Netscape HTTP Cookie File\n"))?
         let wget_program = ""
         let wget_args: Vec<str> = []
         std.sys.Stdio.Capture.clear_stdout()
@@ -2729,7 +2735,7 @@ test "external downloader live wiring: exact argv, v+a merge, and shell-free arg
                 "--no-continue",
                 "-H", "X-Test: one",
                 "--proxy", "http://127.0.0.1:8080",
-                "--cookies", "/tmp/c.txt",
+                "--cookies", wget_cookies.clone(),
                 "-6",
                 "--retries", "0",
                 "-o", wget_out.clone(),
@@ -2760,7 +2766,7 @@ test "external downloader live wiring: exact argv, v+a merge, and shell-free arg
         assert wget_args[7] == "--execute=http_proxy=http://127.0.0.1:8080"
         assert wget_args[8] == "--execute=https_proxy=http://127.0.0.1:8080"
         assert wget_args[9] == "--execute=ftp_proxy=http://127.0.0.1:8080"
-        assert wget_args[10] == "--load-cookies=/tmp/c.txt"
+        assert wget_args[10] == "--load-cookies=${wget_cookies}"
         assert wget_args[11] == "--header=X-Test: one"
         assert wget_args[12] == "--output-document"
         assert wget_args[13].starts_with("${wget_out}.yt-blood-") && wget_args[13].ends_with(".part")
@@ -4091,5 +4097,51 @@ test "dump-json and -O apply format selector matching simulate, config, env, and
         assert rc_batch == app.EXIT_SUCCESS
         assert std.sys.Stdio.Capture.stdout_text()? == "dQw4w9WgXcQ|139\njNQXAC9IVRw|139\n"
         assert batch_vr_hits == 2 && fallback_vr_hits == 0 && fallback_android_hits == 2
+    }
+}
+
+test "curl_download_file and curl_download_pair reject missing or directory cookies before spawning curl" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-curl-cookies")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let missing = std.path.join(ws.path(), "missing.txt")
+        let part = std.path.join(ws.path(), "out.part")
+        let bad_req = app.live.FileDownloadRequest {
+            url: "https://media.example.invalid/v.mp4",
+            part_path: part.clone(),
+            cookies_file: .Some(missing.clone()),
+        }
+        match app.live.curl_download_file(bad_req) {
+            .Network { message } => assert message.contains("does not exist"),
+            _ => assert false,
+        }
+        let dir_req = app.live.FileDownloadRequest {
+            url: "https://media.example.invalid/v.mp4",
+            part_path: part.clone(),
+            cookies_file: .Some(ws.path()),
+        }
+        match app.live.curl_download_file(dir_req) {
+            .Network { message } => assert message.contains("is a directory"),
+            _ => assert false,
+        }
+        let v_req = app.live.FileDownloadRequest {
+            url: "https://media.example.invalid/v.mp4",
+            part_path: "${part}.v",
+            cookies_file: .Some(missing.clone()),
+        }
+        let a_req = app.live.FileDownloadRequest {
+            url: "https://media.example.invalid/a.m4a",
+            part_path: "${part}.a",
+            cookies_file: .None,
+        }
+        let (v_out, a_out) = app.live.curl_download_pair(v_req, a_req)
+        match v_out {
+            .Network { message } => assert message.contains("does not exist"),
+            _ => assert false,
+        }
+        match a_out {
+            .Network { message } => assert message.contains("does not exist"),
+            _ => assert false,
+        }
     }
 }

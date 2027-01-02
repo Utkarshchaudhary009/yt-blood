@@ -69,6 +69,67 @@ pub fn validate_cookie_file_path(raw: str) -> str fails { app.errors.AppError } 
     trimmed
 }
 
+priv fn cookie_inspect_error(err: std.sys.IoError) -> app.errors.AppError {
+    if err.kind == std.sys.IoKind.NotFound {
+        return app.errors.usage("cookies file does not exist; pass a readable Netscape cookie file via --cookies FILE")
+    }
+    app.errors.usage("cookies file could not be inspected (${std.text.show(err.kind)}); pass a readable Netscape cookie file via --cookies FILE")
+}
+
+pub fn validate_cookie_file_readable(raw: str) -> str needs { std.sys.Fs } fails { app.errors.AppError } {
+    let valid = validate_cookie_file_path(raw)?
+    let resolved = try {
+        std.sys.Fs.resolve(valid)?
+    } catch {
+        err => fail cookie_inspect_error(err),
+    }
+    let st = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        err => fail cookie_inspect_error(err),
+    }
+    if st.kind == .Dir {
+        fail app.errors.usage("cookies file path is a directory; pass a readable Netscape cookie file via --cookies FILE")
+    }
+    if st.kind != .File {
+        fail app.errors.usage("cookies file path must be a regular file; pass a readable Netscape cookie file via --cookies FILE")
+    }
+    let fd = try {
+        std.sys.Fs.open(resolved, std.sys.OpenHow.Read)?
+    } catch {
+        err => fail app.errors.usage("cookies file cannot be read (${std.text.show(err.kind)}); check file permissions"),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    valid
+}
+
+priv fn check_request_cookie_file(cookies_file: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if cookies_file is .Some(raw_cookie) {
+        try {
+            let _ = validate_cookie_file_readable(raw_cookie)?
+        } catch {
+            e => return .Some(e.message),
+        }
+    }
+    .None
+}
+
+pub fn validate_cookie_options(opts: app.options.Options) -> () needs { std.sys.Fs } fails { app.errors.AppError } {
+    if opts.cookies_from_browser is .Some(raw_source) {
+        let _ = try {
+            app.browser_cookies.parse_browser_cookie_source(raw_source)?
+        } catch {
+            e => fail app.errors.usage(e.message),
+        }
+        fail app.errors.usage(
+            "live browser cookie reading for --cookies-from-browser is not implemented yet; export Netscape cookies and pass --cookies FILE instead",
+        )
+    }
+    if opts.cookies is .Some(raw_cookies) {
+        let _ = validate_cookie_file_readable(raw_cookies)?
+    }
+}
+
 pub fn network_context_from_options(opts: app.options.Options) -> NetworkContext fails { app.errors.AppError } {
     let headers = try {
         app.request.parse_headers(opts.headers)?
@@ -2681,6 +2742,9 @@ pub fn curl_download_file(req: FileDownloadRequest) -> FileDownloadOutcome needs
     if validate_download_request_paths(req, req.part_path) is .Some(err_msg) {
         return FileDownloadOutcome.Network { message: err_msg }
     }
+    if check_request_cookie_file(req.cookies_file) is .Some(err_msg) {
+        return FileDownloadOutcome.Network { message: err_msg }
+    }
     if effective_http_chunk_size(req.url, req.http_chunk_size) is .Some(chunk_size) {
         return curl_download_chunked(req, chunk_size)
     }
@@ -2830,6 +2894,18 @@ pub fn curl_download_pair(
     v_req: FileDownloadRequest,
     a_req: FileDownloadRequest,
 ) -> (FileDownloadOutcome, FileDownloadOutcome) needs { std.sys.Process, std.sys.Fs } {
+    if check_request_cookie_file(v_req.cookies_file) is .Some(err_msg) {
+        return (
+            FileDownloadOutcome.Network { message: err_msg.clone() },
+            FileDownloadOutcome.Network { message: err_msg },
+        )
+    }
+    if check_request_cookie_file(a_req.cookies_file) is .Some(err_msg) {
+        return (
+            FileDownloadOutcome.Network { message: err_msg.clone() },
+            FileDownloadOutcome.Network { message: err_msg },
+        )
+    }
     let v_chunk = effective_http_chunk_size(v_req.url, v_req.http_chunk_size)
     let a_chunk = effective_http_chunk_size(a_req.url, a_req.http_chunk_size)
     let v_max = effective_download_max_bytes(v_req.max_bytes)
@@ -6301,6 +6377,7 @@ priv fn download_youtube_video_inner(
         fail app.errors.usage("TLS certificate verification cannot be disabled")
     }
     validate_media_options(opts)?
+    validate_cookie_options(opts)?
     let net = network_context_from_options(opts)?
     let target = try {
         app.targets.normalize(raw_target)?
