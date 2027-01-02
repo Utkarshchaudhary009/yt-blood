@@ -643,19 +643,43 @@ test "profile discovery, OS/keyring/container rejection, fallback isolation, and
         assert abs_imp.cookies.cookies.len() == 1
         assert abs_imp.cookies.cookies[0].name == "cr_prof1"
 
-        // 3b. Ambiguous matching profile across two installations (e.g. XDG and Snap) fails closed.
+        // 3b. Ambiguous matching profile across two installations (e.g. XDG and Snap) fails closed
+        // and names both conflicting directories.
         let snap_def = std.path.join_in(flavor, home_dir, "snap/chromium/common/chromium/Default")
         std.sys.Fs.make_dir_all(snap_def)?
         std.sys.Fs.write(std.path.join_in(flavor, snap_def, "Cookies"), def_db)?
         let amb_err = expect_import_err(cr_src, env, .Linux)
         assert amb_err.kind == .InvalidProfile
         assert amb_err.message.contains("multiple")
+        assert amb_err.message.contains(std.sys.Fs.resolve(def_dir)?)
+        assert amb_err.message.contains(std.sys.Fs.resolve(snap_def)?)
         // Non-ambiguous profile present only in XDG still succeeds.
         let p1_src = app.browser_cookies.parse_browser_cookie_source("chromium:Profile 1")?
         let p1_imp = app.browser_cookies_chromium.import_chromium_cookies_for_os(p1_src, env, .Linux)?
         assert p1_imp.cookies.cookies.len() == 1
         assert p1_imp.cookies.cookies[0].name == "cr_prof1"
         std.sys.Fs.remove(std.path.join_in(flavor, snap_def, "Cookies"))?
+
+        // 3c. An unreadable extra installation directory does not break a unique readable match.
+        if flavor != .Windows {
+            let flatpak_cr = std.path.join_in(flavor, home_dir, ".var/app/org.chromium.Chromium/config/chromium")
+            std.sys.Fs.make_dir_all(flatpak_cr)?
+            let fp_fd = std.sys.Fs.open(flatpak_cr, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fp_fd)
+            std.sys.set_file_mode(fp_fd, 0o000)?
+            let iso_res: std.Result<app.browser_cookies.BrowserCookieImport, app.browser_cookies.BrowserCookieError> = try {
+                .Ok { value: app.browser_cookies_chromium.import_chromium_cookies_for_os(cr_src, env, .Linux)? }
+            } catch {
+                e => .Err { error: e },
+            }
+            std.sys.set_file_mode(fp_fd, 0o755)?
+            let isolated_imp = match iso_res {
+                .Ok { value: imp } => imp,
+                .Err { error: e } => fail e,
+            }
+            assert isolated_imp.cookies.cookies.len() == 1
+            assert isolated_imp.cookies.cookies[0].name == "cr_default"
+        }
 
         // 4-9. Linux-only CLI execution paths (gated so macOS/Windows dev hosts pass).
         if std.os.target() == .Linux {

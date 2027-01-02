@@ -1053,6 +1053,7 @@ pub fn import_chromium_cookies_for_os(
     // stale installation cannot silently shadow an active Snap/Flatpak/XDG installation.
     let base_dirs = chromium_base_dirs(browser, env)
     let saw_base = false
+    let first_discovery_err: Option<app.browser_cookies.BrowserCookieError> = .None
     let matched_bases: Vec<str> = []
     let matched_profiles: Vec<app.browser_cookies.BrowserProfile> = []
     let i: u64 = 0
@@ -1060,7 +1061,24 @@ pub fn import_chromium_cookies_for_os(
         if resolve_existing_dir(base_dirs[i]) is .Some(resolved_base) {
             saw_base = true
             let candidate_profile: Option<app.browser_cookies.BrowserProfile> = .None
-            let profiles = discover_chromium_profiles(resolved_base)?
+            let profiles_res: std.Result<Vec<app.browser_cookies.BrowserProfile>, app.browser_cookies.BrowserCookieError> = try {
+                .Ok { value: discover_chromium_profiles(resolved_base)? }
+            } catch {
+                e => .Err { error: e },
+            }
+            let profiles: Vec<app.browser_cookies.BrowserProfile> = match profiles_res {
+                .Ok { value: found } => found,
+                .Err { error: err } => {
+                    if first_discovery_err.is_none() {
+                        first_discovery_err = .Some(app.browser_cookies.BrowserCookieError {
+                            kind: err.kind,
+                            message: "${err.message} (${resolved_base})",
+                        })
+                    }
+                    i += 1
+                    continue
+                },
+            }
             if !profiles.is_empty() {
                 let selected_res: std.Result<app.browser_cookies.BrowserProfile, app.browser_cookies.BrowserCookieError> = try {
                     .Ok { value: app.browser_cookies.select_profile(profiles, source.profile)? }
@@ -1116,9 +1134,16 @@ pub fn import_chromium_cookies_for_os(
         i += 1
     }
     if matched_profiles.len() > 1 {
+        let conflict_paths: Vec<str> = []
+        let ci: u64 = 0
+        while ci < matched_profiles.len() {
+            conflict_paths.push(matched_profiles[ci].path.clone())
+            ci += 1
+        }
+        let joined = std.text.join(conflict_paths, ", ")
         fail cr_error(
             .InvalidProfile,
-            "multiple '${label}' installations contain a matching profile; pass an explicit profile directory path (e.g. '${label}:/path/to/profile')",
+            "multiple '${label}' installations contain a matching profile (${joined}); pass an explicit profile directory path (e.g. '${label}:/path/to/profile')",
         )
     }
     if matched_profiles.len() == 1 {
@@ -1137,6 +1162,9 @@ pub fn import_chromium_cookies_for_os(
         }
     }
 
+    if first_discovery_err is .Some(err) {
+        fail err
+    }
     if !saw_base {
         fail cr_error(.BrowserNotFound, "browser '${label}' is not installed or has no readable profile store")
     }
