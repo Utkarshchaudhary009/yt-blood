@@ -114,23 +114,93 @@ priv fn check_request_cookie_file(cookies_file: Option<str>) -> Option<str> need
     .None
 }
 
+pub struct ResolvedCookieSession {
+    pub opts: app.options.Options
+    pub temp_dir: Option<str>
+}
+
+pub fn cleanup_cookie_session(temp_dir: Option<str>) needs { std.sys.Fs } {
+    if temp_dir is .Some(dir) {
+        app.browser_cookies_firefox.cleanup_private_cookie_dir(dir)
+    }
+}
+
+priv fn validate_browser_cookie_spec(
+    raw_source: str,
+    has_cookies_file: bool,
+) -> app.browser_cookies.BrowserCookieSource fails { app.errors.AppError } {
+    let source = try {
+        app.browser_cookies.parse_browser_cookie_source(raw_source)?
+    } catch {
+        e => fail app.errors.usage(e.message),
+    }
+    if has_cookies_file {
+        fail app.errors.usage("options --cookies and --cookies-from-browser cannot be combined; pass only one")
+    }
+    if source.browser != .Firefox {
+        fail app.errors.usage(
+            "live browser cookie reading for --cookies-from-browser is not implemented yet for this browser; only 'firefox' is supported — export Netscape cookies and pass --cookies FILE instead",
+        )
+    }
+    if source.keyring.is_some() {
+        fail app.errors.usage(
+            "firefox cookie store is unencrypted and does not use a keyring; omit '+keyring' from --cookies-from-browser",
+        )
+    }
+    source
+}
+
 pub fn validate_cookie_options(opts: app.options.Options) -> () needs { std.sys.Fs } fails { app.errors.AppError } {
     if opts.cookies_from_browser is .Some(raw_source) {
-        let _ = try {
-            app.browser_cookies.parse_browser_cookie_source(raw_source)?
-        } catch {
-            e => fail app.errors.usage(e.message),
-        }
-        fail app.errors.usage(
-            "live browser cookie reading for --cookies-from-browser is not implemented yet; export Netscape cookies and pass --cookies FILE instead",
-        )
+        let _ = validate_browser_cookie_spec(raw_source, opts.cookies.is_some())?
+        return
     }
     if opts.cookies is .Some(raw_cookies) {
         let _ = validate_cookie_file_readable(raw_cookies)?
     }
 }
 
+pub fn prepare_cookie_session(
+    opts: app.options.Options,
+    env: std.sys.EnvMap,
+) -> ResolvedCookieSession needs { std.sys.Fs } fails { app.errors.AppError } {
+    if opts.cookies_from_browser is .Some(raw_source) {
+        let source = validate_browser_cookie_spec(raw_source, opts.cookies.is_some())?
+        let imported = try {
+            app.browser_cookies_firefox.import_firefox_cookies(source, env)?
+        } catch {
+            e => match e.kind {
+                .LockedStore => fail app.errors.make(.Network, e.message),
+                .ReaderFailed => fail app.errors.make(.Network, e.message),
+                .InvalidRecord => fail app.errors.make(.Network, e.message),
+                .TooManyCookies => fail app.errors.make(.Network, e.message),
+                .TooManyProfiles => fail app.errors.make(.Network, e.message),
+                _ => fail app.errors.usage(e.message),
+            },
+        }
+        let (dir_path, file_path) = app.browser_cookies_firefox.write_private_cookie_jar(imported.cookies, env)?
+        let resolved_opts = opts.clone()
+        resolved_opts.cookies = Option<str>.Some(file_path)
+        resolved_opts.cookies_from_browser = Option<str>.None
+        return ResolvedCookieSession {
+            opts: resolved_opts,
+            temp_dir: Option<str>.Some(dir_path),
+        }
+    }
+    if opts.cookies is .Some(raw_cookies) {
+        let _ = validate_cookie_file_readable(raw_cookies)?
+    }
+    ResolvedCookieSession {
+        opts: opts.clone(),
+        temp_dir: Option<str>.None,
+    }
+}
+
 pub fn network_context_from_options(opts: app.options.Options) -> NetworkContext fails { app.errors.AppError } {
+    if opts.cookies_from_browser is .Some(raw_source) {
+        let _ = validate_browser_cookie_spec(raw_source, opts.cookies.is_some())?
+        fail app.errors.usage("firefox --cookies-from-browser must be loaded via prepare_cookie_session before building network context")
+    }
     let headers = try {
         app.request.parse_headers(opts.headers)?
     } catch {

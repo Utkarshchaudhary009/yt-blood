@@ -342,7 +342,7 @@ Global options:
       --add-header LINE      Alias for --header
       --cookies FILE         Netscape cookie file
       --cookie FILE          Alias for --cookies
-      --cookies-from-browser SPEC  Not yet implemented live; use --cookies FILE
+      --cookies-from-browser SPEC  Read cookies from firefox[:PROFILE][::CONTAINER] (others: use --cookies FILE)
       --proxy URL            HTTP/SOCKS proxy URL
       --retries N            Retry attempts for transient failures (default 3)
       --timeout SECONDS      Connect/read timeout in seconds (default 30)
@@ -749,15 +749,6 @@ priv fn load_config_text(cli: app.options.Options, env: std.sys.EnvMap) -> Optio
     .None
 }
 
-priv fn validate_cookie_options(opts: app.options.Options) -> Option<str> needs { std.sys.Fs } {
-    try {
-        app.live.validate_cookie_options(opts)?
-        .None
-    } catch {
-        e => .Some(e.message),
-    }
-}
-
 priv fn warn_geo_bypass_unimplemented(opts: app.options.Options) needs { std.sys.Stdio } {
     if opts.quiet {
         return ()
@@ -1076,9 +1067,6 @@ pub fn run_with_live_batch_updater(
             write_stdout(capabilities_human())
         },
         .Transcript => {
-            if validate_cookie_options(opts) is .Some(msg) {
-                return usage_error(msg, opts.json)
-            }
             if targets.is_empty() {
                 return usage_error("transcript requires at least one URL or ID", opts.json)
             }
@@ -1101,6 +1089,13 @@ pub fn run_with_live_batch_updater(
                     e => return usage_error(e.message, opts.json),
                 }
             }
+            let cookie_session = try {
+                app.live.prepare_cookie_session(opts, env)?
+            } catch {
+                e => return emit_error(e, opts.json),
+            }
+            defer app.live.cleanup_cookie_session(cookie_session.temp_dir)
+            opts = cookie_session.opts
             try {
                 let _ = app.extractors.parse_extractor_args(opts.extractor_args)?
             } catch {
@@ -1306,12 +1301,16 @@ pub fn run_with_live_batch_updater(
             if failed > 0 { EXIT_RUNTIME } else { EXIT_SUCCESS }
         },
         .Search => {
-            if validate_cookie_options(opts) is .Some(msg) {
-                return usage_error(msg, opts.json)
-            }
             if targets.is_empty() {
                 return usage_error("search requires a query", opts.json)
             }
+            let cookie_session = try {
+                app.live.prepare_cookie_session(opts, env)?
+            } catch {
+                e => return emit_error(e, opts.json),
+            }
+            defer app.live.cleanup_cookie_session(cookie_session.temp_dir)
+            opts = cookie_session.opts
             warn_geo_bypass_unimplemented(opts)
             let query = std.text.join(targets, " ")
             let data = try {
@@ -1325,9 +1324,6 @@ pub fn run_with_live_batch_updater(
             write_stdout(app.live.format_search_human(data))
         },
         .Download => {
-            if validate_cookie_options(opts) is .Some(msg) {
-                return usage_error(msg, opts.json)
-            }
             if targets.is_empty() {
                 return usage_error("no URL provided", opts.json)
             }
@@ -1341,6 +1337,13 @@ pub fn run_with_live_batch_updater(
             } catch {
                 e => return usage_error(e.message, opts.json),
             }
+            let cookie_session = try {
+                app.live.prepare_cookie_session(opts, env)?
+            } catch {
+                e => return emit_error(e, opts.json),
+            }
+            defer app.live.cleanup_cookie_session(cookie_session.temp_dir)
+            opts = cookie_session.opts
             for raw_hook in opts.exec_hooks {
                 try {
                     let _ = app.postproc.parse_hook_command(raw_hook, [])?
