@@ -86,7 +86,7 @@ pub fn redact_provider_text(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(base.len())
     let i: u64 = 0
     while i < base.len() {
-        if base[i..].starts_with("https://") || base[i..].starts_with("http://") {
+        if base.is_char_boundary(i) && (base[i..].starts_with("https://") || base[i..].starts_with("http://")) {
             let j = i
             while j < base.len() {
                 let b = base.byte(j)
@@ -221,12 +221,326 @@ pub fn validate_two_letter_lang(raw: str) -> Option<str> {
     .None
 }
 
+priv fn is_ascii_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let end = max_bytes
+    while end > 0 && (text.byte(end) & 0xC0) == 0x80 {
+        end -= 1
+    }
+    text[..end].clone()
+}
+
+priv fn strip_control_bytes(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\t' || b == '\r' || b == '\n' {
+            out.push_byte(' ')
+        } else if b >= 0x20 && b != 0x7f {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    (out.to_str() ?? "").trim().clone()
+}
+
+priv fn starts_with_ascii_ci(text: str, lower_prefix: str) -> bool {
+    if text.len() < lower_prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lower_prefix.len() {
+        let b = text.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lb != lower_prefix.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn looks_like_html(body: str) -> bool {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let probe_len: u64 = if trimmed.len() < 32 { trimmed.len() } else { 32 }
+    let head = lower_ascii(truncate_utf8(trimmed, probe_len))
+    head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || head.starts_with("<head")
+        || head.starts_with("<body")
+        || head.starts_with("<!--")
+}
+
+priv fn sanitize_error_token(raw: str, max_len: u64) -> str {
+    let redacted = redact_provider_text(raw)
+    let cleaned = strip_control_bytes(redacted)
+    let bounded = truncate_utf8(cleaned, max_len).trim().clone()
+    if bounded.is_empty() {
+        "error"
+    } else {
+        bounded
+    }
+}
+
+priv fn has_whitespace_or_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn is_valid_http_media_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || has_whitespace_or_control(trimmed) || trimmed.contains("\\") {
+        return false
+    }
+    let scheme_end: u64 = if starts_with_ascii_ci(trimmed, "https://") {
+        8
+    } else if starts_with_ascii_ci(trimmed, "http://") {
+        7
+    } else {
+        return false
+    }
+    if scheme_end >= trimmed.len() {
+        return false
+    }
+    let host_end = scheme_end
+    let host_len: u64 = 0
+    let saw_port = false
+    while host_end < trimmed.len() {
+        let b = trimmed.byte(host_end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        if b == '@' {
+            return false
+        }
+        if b == ':' {
+            if host_len == 0 {
+                return false
+            }
+            saw_port = true
+        } else if !saw_port {
+            host_len += 1
+        }
+        host_end += 1
+    }
+    host_len > 0
+}
+
+priv fn is_valid_media_candidate_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || has_whitespace_or_control(trimmed) || trimmed.contains("\\") {
+        return false
+    }
+    if is_valid_http_media_url(trimmed) {
+        return true
+    }
+    trimmed.starts_with("/") && !trimmed.starts_with("//")
+}
+
 priv fn j_parse(body: str, label: str) -> std.json.Value fails { app.errors.AppError } {
+    if body.trim().is_empty() {
+        fail app.errors.make(.Extraction, "${label} returned empty response")
+    }
+    if looks_like_html(body) {
+        fail app.errors.make(.Extraction, "${label} returned HTML response instead of JSON")
+    }
     try {
         std.json.Value.parse(body)?
     } catch {
         std.json.Bad { .. } => fail app.errors.make(.Extraction, "${label} returned invalid JSON"),
     }
+}
+
+priv fn has_json_error_field(root: std.json.Value) -> Option<str> {
+    match j_field(root, "error") {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Bool { value }) => if value { .Some("error") } else { .None },
+        .Some(.Str { value }) => {
+            if value.trim().is_empty() {
+                .None
+            } else {
+                .Some("error")
+            }
+        },
+        .Some(.Object { keys, values }) => {
+            let obj = std.json.Value.Object { keys, values }
+            if j_str(obj, "code") is .Some(c) {
+                return .Some(sanitize_error_token(c, 80))
+            }
+            .Some("error")
+        },
+        .Some(_) => .Some("error"),
+    }
+}
+
+pub fn parse_json_no_error(body: str, label: str) -> std.json.Value fails { app.errors.AppError } {
+    let root = j_parse(body, label)?
+    if has_json_error_field(root) is .Some(code) {
+        fail app.errors.make(.Extraction, "${label} returned error: ${code}")
+    }
+    let status = lower_ascii(j_str(root, "status") ?? "")
+    if status == "error" {
+        fail app.errors.make(.Extraction, "${label} returned error status")
+    }
+    root
+}
+
+pub fn check_json_error_body(body: str, label: str) -> () fails { app.errors.AppError } {
+    let _ = parse_json_no_error(body, label)?
+}
+
+priv fn parse_chapter_timestamp_ms(token: str) -> Option<u64> {
+    let parts = token.split(":")
+    if parts.len() != 2 && parts.len() != 3 {
+        return .None
+    }
+    if parts.len() == 2 {
+        let p0 = parts[0]
+        let p1 = parts[1]
+        if p0.is_empty() || p0.len() > 3 || p1.len() != 2 {
+            return .None
+        }
+        if !is_ascii_digits(p0) || !is_ascii_digits(p1) {
+            return .None
+        }
+        let mins = parse_u64_loose(p0) ?? return .None
+        let secs = parse_u64_loose(p1) ?? return .None
+        if secs >= 60 {
+            return .None
+        }
+        return .Some((mins * 60 + secs) * 1000)
+    }
+    let p0 = parts[0]
+    let p1 = parts[1]
+    let p2 = parts[2]
+    if p0.is_empty() || p0.len() > 3 || p1.len() != 2 || p2.len() != 2 {
+        return .None
+    }
+    if !is_ascii_digits(p0) || !is_ascii_digits(p1) || !is_ascii_digits(p2) {
+        return .None
+    }
+    let hours = parse_u64_loose(p0) ?? return .None
+    let mins = parse_u64_loose(p1) ?? return .None
+    let secs = parse_u64_loose(p2) ?? return .None
+    if mins >= 60 || secs >= 60 {
+        return .None
+    }
+    .Some((hours * 3600 + mins * 60 + secs) * 1000)
+}
+
+priv fn find_first_ws(text: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_chapter_separator(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("- ") || trimmed.starts_with(": ") || trimmed.starts_with("| ") {
+        return trimmed[2..].trim().clone()
+    }
+    trimmed.clone()
+}
+
+pub fn parse_chapters_from_description(
+    description: Option<str>,
+    duration_secs: Option<u64>,
+) -> Vec<app.info.ChapterInfo> {
+    let text = match description {
+        .Some(d) => d,
+        .None => return [],
+    }
+    if text.trim().is_empty() {
+        return []
+    }
+    let starts: Vec<u64> = []
+    let titles: Vec<str> = []
+    let lines = text.split("\n")
+    for raw in lines {
+        if starts.len() >= app.info.MAX_CHAPTERS {
+            break
+        }
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        let sp = find_first_ws(line) ?? continue
+        let ts = line[..sp]
+        if parse_chapter_timestamp_ms(ts) is .Some(ms) {
+            if starts.is_empty() && ms != 0 {
+                continue
+            }
+            let title = strip_control_bytes(strip_chapter_separator(line[sp + 1..]))
+            if title.is_empty() || title.len() > app.info.MAX_TITLE_BYTES {
+                continue
+            }
+            if !starts.is_empty() && ms <= starts[starts.len() - 1] {
+                return []
+            }
+            starts.push(ms)
+            titles.push(title)
+        }
+    }
+    if starts.len() < 2 {
+        return []
+    }
+    let dur_ms: u64 = match duration_secs {
+        .Some(d) => if d < 10_000_000_000_000 { d * 1000 } else { 0 },
+        .None => 0,
+    }
+    let chapters: Vec<app.info.ChapterInfo> = []
+    let i: u64 = 0
+    while i < starts.len() {
+        let end_ms: u64 = if i + 1 < starts.len() {
+            starts[i + 1]
+        } else if dur_ms > starts[i] {
+            dur_ms
+        } else {
+            starts[i] + 1000
+        }
+        chapters.push(app.info.ChapterInfo {
+            start_time: starts[i].to_f64() / 1000.0,
+            end_time: end_ms.to_f64() / 1000.0,
+            title: titles[i].clone(),
+        })
+        i += 1
+    }
+    chapters
 }
 
 priv fn j_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -803,11 +1117,9 @@ pub fn parse_piped_subtitle_choice(body: str, preferred_lang: Option<str>) -> Op
     }
 }
 
-pub fn parse_piped_media_choice(body: str) -> Option<(str, str, str)> {
-    let root = try {
-        std.json.Value.parse(body)?
-    } catch {
-        std.json.Bad { .. } => return .None,
+pub fn parse_piped_media_choice_value(root: std.json.Value) -> Option<(str, str, str)> {
+    if lower_ascii(j_str(root, "status") ?? "") == "error" || has_json_error_field(root).is_some() {
+        return .None
     }
     if j_list(root, "videoStreams") is .Some(items) {
         let i: u64 = 0
@@ -815,7 +1127,7 @@ pub fn parse_piped_media_choice(body: str) -> Option<(str, str, str)> {
             let item = items[i].clone()
             let video_only = j_bool(item, "videoOnly") ?? false
             let url = j_str(item, "url") ?? ""
-            if !video_only && !url.is_empty() {
+            if !video_only && is_valid_media_candidate_url(url) {
                 let ext = j_str(item, "format") ?? "mp4"
                 let q = j_str(item, "quality") ?? "piped"
                 return .Some((url, lower_ascii(ext), q))
@@ -828,7 +1140,7 @@ pub fn parse_piped_media_choice(body: str) -> Option<(str, str, str)> {
         while i < items.len() {
             let item = items[i].clone()
             let url = j_str(item, "url") ?? ""
-            if !url.is_empty() {
+            if is_valid_media_candidate_url(url) {
                 let ext = j_str(item, "format") ?? "m4a"
                 let q = j_str(item, "quality") ?? "piped-audio"
                 return .Some((url, lower_ascii(ext), q))
@@ -837,6 +1149,18 @@ pub fn parse_piped_media_choice(body: str) -> Option<(str, str, str)> {
         }
     }
     .None
+}
+
+pub fn parse_piped_media_choice(body: str) -> Option<(str, str, str)> {
+    if body.trim().is_empty() {
+        return .None
+    }
+    let root = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    parse_piped_media_choice_value(root)
 }
 
 pub fn build_translation_request(
@@ -1223,6 +1547,12 @@ priv fn parse_metadata_from_json_bundle(
     video_id: str,
     root: std.json.Value,
 ) -> app.info.MediaInfo fails { app.errors.AppError } {
+    if has_json_error_field(root) is .Some(code) {
+        fail app.errors.make(.Extraction, "${provider.id} returned error: ${code}")
+    }
+    if lower_ascii(j_str(root, "status") ?? "") == "error" {
+        fail app.errors.make(.Extraction, "${provider.id} returned error status")
+    }
     let meta = j_field(root, "video_metadata") ?? j_field(root, "metadata") ?? root.clone()
     let info = base_media_info(video_id, "fallback-${provider.id}")
     info.title = first_non_empty_field(meta, ["title", "name"])
@@ -1242,6 +1572,7 @@ priv fn parse_metadata_from_json_bundle(
     if info.duration is .Some(d) {
         info.duration_string = app.info.format_duration_string(.Some(d))
     }
+    info.chapters = parse_chapters_from_description(info.description, info.duration)
     info.view_count = match j_u64(meta, "viewCount") {
         .Some(v) => .Some(v),
         .None => match j_u64(meta, "view_count") {
@@ -1468,17 +1799,29 @@ pub fn build_cobalt_request(
 
 pub fn parse_cobalt_response(body: str) -> str fails { app.errors.AppError } {
     let root = j_parse(body, "cobalt_v1")?
-    let status = j_str(root, "status") ?? ""
+    let status = lower_ascii(j_str(root, "status") ?? "")
     if status == "error" {
-        let code = if j_field(root, "error") is .Some(e) {
-            j_str(e, "code") ?? "error"
+        let code = has_json_error_field(root) ?? "error"
+        fail app.errors.make(.Extraction, "cobalt error: ${code}")
+    }
+    if has_json_error_field(root) is .Some(code) {
+        fail app.errors.make(.Extraction, "cobalt error: ${code}")
+    }
+    if status != "tunnel" && status != "redirect" {
+        let label = if status.is_empty() {
+            "missing"
         } else {
-            "error"
+            sanitize_error_token(status, 40)
         }
-        fail app.errors.make(.Extraction, "cobalt error: ${redact_provider_text(code)}")
+        fail app.errors.make(.Extraction, "cobalt response unsupported status (${label})")
     }
-    if j_str(root, "url") is .Some(u) {
-        return u
+    match j_str(root, "url") {
+        .Some(u) => {
+            if !is_valid_http_media_url(u) {
+                fail app.errors.make(.Extraction, "cobalt response returned invalid download url")
+            }
+            u
+        },
+        .None => fail app.errors.make(.Extraction, "cobalt response missing download url (status: ${status})"),
     }
-    fail app.errors.make(.Extraction, "cobalt response missing download url (status: ${status})")
 }

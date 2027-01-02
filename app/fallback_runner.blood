@@ -67,7 +67,7 @@ priv fn execute_http(
 }
 
 priv fn resolve_url_against(base_url: str, maybe_rel: str) -> str {
-    if maybe_rel.starts_with("https://") || maybe_rel.starts_with("http://") {
+    if is_valid_http_media_url(maybe_rel) {
         return maybe_rel.clone()
     }
     if maybe_rel.starts_with("/") {
@@ -907,10 +907,18 @@ priv fn resolve_media_via_provider(
             let (_h, body) = execute_http(info_req, send, provider.id)?
             let info = parse_metadata_response(provider, video_id, body)?
             let title = info.title ?? video_id.clone()
+            let media_url = if audio_only {
+                invidious_local_media_url(provider.base_url, video_id, 140)
+            } else {
+                invidious_local_dash_url(provider.base_url, video_id)
+            }
+            if !is_valid_http_media_url(media_url) {
+                fail app.errors.make(.Extraction, "${provider.id} returned invalid media url")
+            }
             if audio_only {
                 return MediaFallbackPlan {
                     provider_id: provider.id.clone(),
-                    url: invidious_local_media_url(provider.base_url, video_id, 140),
+                    url: media_url,
                     ext: "m4a",
                     format_id: "140",
                     title,
@@ -920,7 +928,7 @@ priv fn resolve_media_via_provider(
             }
             MediaFallbackPlan {
                 provider_id: provider.id.clone(),
-                url: invidious_local_dash_url(provider.base_url, video_id),
+                url: media_url,
                 ext: "mp4",
                 format_id: "dash-local",
                 title,
@@ -953,11 +961,15 @@ priv fn resolve_media_via_provider(
                 false,
             )
             let (_h, body) = execute_http(req, send, provider.id)?
-            let (raw_url, ext, fmt_id) = match parse_piped_media_choice(body) {
+            let root = parse_json_no_error(body, provider.id)?
+            let (raw_url, ext, fmt_id) = match parse_piped_media_choice_value(root) {
                 .Some(tuple) => tuple,
                 .None => fail app.errors.make(.Extraction, "${provider.id} returned no usable stream"),
             }
             let full_url = resolve_url_against(provider.base_url, raw_url)
+            if !is_valid_http_media_url(full_url) {
+                fail app.errors.make(.Extraction, "${provider.id} returned invalid stream url")
+            }
             MediaFallbackPlan {
                 provider_id: provider.id.clone(),
                 url: full_url,

@@ -830,3 +830,238 @@ test "batch transcript falls back on empty timedtext and preserves empty with --
         .Err { .. } => assert false,
     }
 }
+
+test "quicktube-meta parses description chapters and rejects non-chapter timestamps" {
+    let qt_meta = app.fallback.find_provider("quicktube-meta") ?? app.fallback.all_providers()[0].clone()
+
+    let valid_json = "{\"title\":\"Me at the zoo\",\"author\":\"jawed\",\"duration\":19,\"description\":\"00:00 Intro\\n00:05 The cool thing\\n00:17 - End\"}"
+    let info = app.fallback.parse_metadata_response(qt_meta, "jNQXAC9IVRw", valid_json)?
+    assert info.extractor == "fallback-quicktube-meta"
+    assert info.chapters.len() == 3
+    assert info.chapters[0].start_time == 0.0
+    assert info.chapters[0].end_time == 5.0
+    assert info.chapters[0].title == "Intro"
+    assert info.chapters[1].start_time == 5.0
+    assert info.chapters[1].end_time == 17.0
+    assert info.chapters[1].title == "The cool thing"
+    assert info.chapters[2].start_time == 17.0
+    assert info.chapters[2].end_time == 19.0
+    assert info.chapters[2].title == "End"
+
+    let hms_json = "{\"title\":\"Long video\",\"duration\":4000,\"description\":\"0:00 Start\\n01:02:03 Hour mark\"}"
+    let hms_info = app.fallback.parse_metadata_response(qt_meta, "abc12345678", hms_json)?
+    assert hms_info.chapters.len() == 2
+    assert hms_info.chapters[0].start_time == 0.0
+    assert hms_info.chapters[0].end_time == 3723.0
+    assert hms_info.chapters[1].start_time == 3723.0
+    assert hms_info.chapters[1].end_time == 4000.0
+    assert hms_info.chapters[1].title == "Hour mark"
+
+    let out_of_order_json = "{\"title\":\"Mixed\",\"duration\":60,\"description\":\"00:00 Intro\\n00:30 Main\\n00:15 Earlier note\"}"
+    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", out_of_order_json)?.chapters.is_empty()
+
+    let leading_ts_prose = "{\"title\":\"Prose\",\"duration\":60,\"description\":\"01:02:03 was when I filmed this\\n00:00 Intro\\n00:30 Main\"}"
+    let prose_info = app.fallback.parse_metadata_response(qt_meta, "abc12345678", leading_ts_prose)?
+    assert prose_info.chapters.len() == 2
+    assert prose_info.chapters[0].start_time == 0.0
+    assert prose_info.chapters[0].title == "Intro"
+    assert prose_info.chapters[1].start_time == 30.0
+    assert prose_info.chapters[1].title == "Main"
+
+    let non_zero_start = "{\"title\":\"No zero\",\"duration\":180,\"description\":\"01:00 Highlight\\n02:00 Bonus\"}"
+    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", non_zero_start)?.chapters.is_empty()
+
+    let single_ts = "{\"title\":\"Single\",\"duration\":60,\"description\":\"00:00 Only one\"}"
+    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", single_ts)?.chapters.is_empty()
+
+    let mid_line = "{\"title\":\"Inline\",\"duration\":60,\"description\":\"Check out 00:00 and 00:30 for highlights\"}"
+    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", mid_line)?.chapters.is_empty()
+
+    let invalid_secs = "{\"title\":\"Bad secs\",\"duration\":120,\"description\":\"00:00 Intro\\n00:75 Not valid\"}"
+    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", invalid_secs)?.chapters.is_empty()
+
+    let dup_ts = "{\"title\":\"Dup\",\"duration\":60,\"description\":\"00:00 First\\n00:00 Duplicate\"}"
+    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", dup_ts)?.chapters.is_empty()
+
+    let empty_desc = "{\"title\":\"Empty\",\"duration\":19,\"description\":\"\"}"
+    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", empty_desc)?.chapters.is_empty()
+
+    let missing_desc = "{\"title\":\"Missing\",\"duration\":19}"
+    assert app.fallback.parse_metadata_response(qt_meta, "abc12345678", missing_desc)?.chapters.is_empty()
+
+    let no_dur = app.fallback.parse_chapters_from_description(.Some("00:00 A\n00:10 B"), .None)
+    assert no_dur.len() == 2
+    assert no_dur[1].start_time == 10.0
+    assert no_dur[1].end_time == 11.0
+}
+
+priv fn expect_cobalt_err(body: str, expected_substr: str, forbidden_substr: str) {
+    let res: std.Result<str, app.errors.AppError> = try {
+        .Ok { value: app.fallback.parse_cobalt_response(body)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    match res {
+        .Err { error: err } => {
+            assert err.message.contains(expected_substr)
+            if !forbidden_substr.is_empty() {
+                assert !err.message.contains(forbidden_substr)
+            }
+        },
+        .Ok { .. } => assert false,
+    }
+}
+
+priv fn expect_media_fallback_err(
+    provider_id: str,
+    status: u16,
+    body: str,
+    expected_substr: str,
+    forbidden_substr: str,
+) {
+    let pol = app.fallback.FallbackPolicy {
+        mode: .Explicit { ids: [provider_id.clone()] },
+        default_ids: .None,
+    }
+    let res: std.Result<app.fallback.FallbackOutcome<app.fallback.MediaFallbackPlan>, app.errors.AppError> = try {
+        .Ok {
+            value: app.fallback.run_media_fallbacks(
+                "9bZkp7q19f0",
+                false,
+                pol,
+                .None,
+                5000,
+                test_net_with_secrets(),
+                |_req: app.live.TransportRequest| {
+                    app.http.ExchangeResult.Response {
+                        status,
+                        headers: [],
+                        body: body.clone(),
+                    }
+                },
+            )?,
+        }
+    } catch {
+        e => .Err { error: e },
+    }
+    match res {
+        .Err { error: err } => {
+            assert err.message.contains(expected_substr)
+            if !forbidden_substr.is_empty() {
+                assert !err.message.contains(forbidden_substr)
+            }
+        },
+        .Ok { .. } => assert false,
+    }
+}
+
+test "cobalt and media fallbacks reject HTTP 429, status error, empty, HTML, and invalid URLs" {
+    let raw_429 = "{\"status\":\"error\",\"error\":{\"code\":\"error.too_many_requests\",\"context\":{\"secret\":\"SECRET_RAW_429\"}}}"
+
+    expect_media_fallback_err(
+        "cobalt-liubquanti",
+        429,
+        raw_429,
+        "HTTP 429",
+        "SECRET_RAW_429",
+    )
+    expect_media_fallback_err(
+        "cobalt-liubquanti",
+        200,
+        raw_429,
+        "error.too_many_requests",
+        "SECRET_RAW_429",
+    )
+    expect_media_fallback_err(
+        "cobalt-liubquanti",
+        200,
+        "",
+        "empty response",
+        "",
+    )
+    expect_media_fallback_err(
+        "cobalt-liubquanti",
+        200,
+        "   \n\t  ",
+        "empty response",
+        "",
+    )
+    expect_media_fallback_err(
+        "cobalt-liubquanti",
+        200,
+        "<!DOCTYPE html><html><body>502 Bad Gateway SECRET_HTML</body></html>",
+        "HTML response",
+        "SECRET_HTML",
+    )
+
+    expect_cobalt_err(raw_429, "error.too_many_requests", "SECRET_RAW_429")
+    expect_cobalt_err("{\"status\":\"ERROR\",\"error\":{\"code\":\"error.api.rate_limit\"}}", "error.api.rate_limit", "")
+    expect_cobalt_err("{\"error\":{\"code\":\"error.api.youtube.login\"}}", "error.api.youtube.login", "")
+    expect_cobalt_err("{\"status\":\"picker\",\"url\":\"https://example.com/page\"}", "unsupported status", "example.com")
+    expect_cobalt_err("{\"status\":\"tunnel\",\"url\":\"\"}", "missing download url", "")
+    expect_cobalt_err("{\"status\":\"tunnel\",\"url\":\"javascript:alert(1)\"}", "invalid download url", "javascript")
+    expect_cobalt_err("{\"status\":\"tunnel\",\"url\":\"/relative/error\"}", "invalid download url", "/relative")
+    expect_cobalt_err("{\"status\":\"tunnel\",\"url\":\"https://\"}", "invalid download url", "")
+    expect_cobalt_err("", "empty response", "")
+
+    assert app.fallback.parse_cobalt_response("{\"status\":\"redirect\",\"url\":\"https://cdn.example/video.mp4\"}")?
+        == "https://cdn.example/video.mp4"
+
+    expect_media_fallback_err(
+        "piped-private",
+        200,
+        "{\"error\":\"Video unavailable Authorization: Bearer SECRET_PIPED\"}",
+        "returned error",
+        "SECRET_PIPED",
+    )
+    expect_media_fallback_err(
+        "piped-private",
+        200,
+        "",
+        "empty response",
+        "",
+    )
+    expect_media_fallback_err(
+        "invidious-chocolatemoo",
+        200,
+        "{\"error\":\"This video is unavailable\"}",
+        "returned error",
+        "",
+    )
+    expect_media_fallback_err(
+        "invidious-chocolatemoo",
+        200,
+        "",
+        "empty response",
+        "",
+    )
+    assert app.fallback.parse_piped_media_choice("{\"videoStreams\":[{\"videoOnly\":false,\"url\":\"javascript:alert(1)\",\"format\":\"MP4\",\"quality\":\"360p\"}]}").is_none()
+    assert app.fallback.parse_piped_media_choice("{\"status\":\"error\",\"videoStreams\":[{\"videoOnly\":false,\"url\":\"https://cdn.example/err.mp4\",\"format\":\"MP4\",\"quality\":\"360p\"}]}").is_none()
+    assert app.fallback.parse_piped_media_choice("{\"videoStreams\":[{\"videoOnly\":false,\"url\":\"/\\\\evil.example/v.mp4\",\"format\":\"MP4\",\"quality\":\"360p\"}]}").is_none()
+    assert !app.fallback.is_valid_http_media_url("aaaaaaaé")
+    assert !app.fallback.is_valid_http_media_url("aaaaaaé")
+    assert !app.fallback.is_valid_http_media_url("https://:8080/x")
+    assert !app.fallback.is_valid_http_media_url("https://user@/x")
+    assert !app.fallback.is_valid_http_media_url("https://\\evil.example/v.mp4")
+    expect_cobalt_err("{\"status\":\"error\",\"error\":{\"code\":\"fail\\nCookie: SECRET_NL\"}}", "error", "SECRET_NL")
+    let upper_pol = app.fallback.FallbackPolicy {
+        mode: .Explicit { ids: ["piped-private"] },
+        default_ids: .None,
+    }
+    let piped_upper = app.fallback.run_media_fallbacks(
+        "dQw4w9WgXcQ",
+        false,
+        upper_pol,
+        .None,
+        5000,
+        test_net_with_secrets(),
+        |_req: app.live.TransportRequest| app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "{\"videoStreams\":[{\"videoOnly\":false,\"url\":\"HTTPS://cdn.example/video.mp4\",\"format\":\"MP4\",\"quality\":\"360p\"}]}",
+        },
+    )?
+    assert piped_upper.value.url == "HTTPS://cdn.example/video.mp4"
+    let redacted_utf8 = app.fallback.redact_provider_text("é https://rr1.googlevideo.com/videoplayback?sig=TOPSECRET")
+    assert !redacted_utf8.contains("TOPSECRET")
+}
