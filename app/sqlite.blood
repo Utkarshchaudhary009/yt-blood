@@ -1,0 +1,955 @@
+namespace app.sqlite
+
+pub const SQLITE_HEADER_BYTES: u64 = 100
+pub const MIN_PAGE_SIZE: u64 = 512
+pub const MAX_PAGE_SIZE: u64 = 65536
+pub const MIN_USABLE_PAGE_SIZE: u64 = 480
+pub const MAX_DB_BYTES: u64 = 67108864
+pub const MAX_BTREE_DEPTH: u64 = 64
+pub const MAX_ROWS: u64 = 100000
+pub const MAX_PAYLOAD_BYTES: u64 = 16777216
+pub const MAX_SCAN_BYTES: u64 = MAX_DB_BYTES
+pub const MAX_COLUMNS: u64 = 2048
+
+priv const PAGE_TYPE_INTERIOR_TABLE: u8 = 0x05
+priv const PAGE_TYPE_LEAF_TABLE: u8 = 0x0d
+priv const TEXT_ENCODING_UTF8: u32 = 1
+
+@derive(Copy, Eq, Show)
+pub enum SqliteErrorKind {
+    InvalidHeader
+    UnsupportedPageSize
+    UnsupportedEncoding
+    Truncated
+    CorruptPage
+    CorruptVarint
+    CorruptRecord
+    InvalidPageNumber
+    CycleDetected
+    DepthExceeded
+    RowLimitExceeded
+    PayloadTooLarge
+    TableNotFound
+    InvalidSql
+    FileTooLarge
+    IoError
+}
+
+@derive(Eq, Show)
+pub struct SqliteError {
+    pub kind: SqliteErrorKind
+    pub message: str
+}
+
+pub enum Value {
+    Null
+    Int { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+    Blob { value: Vec<u8> }
+}
+
+pub struct Row {
+    pub rowid: i64
+    pub values: Vec<Value>
+}
+
+@derive(Eq, Show)
+pub struct SchemaEntry {
+    pub kind: str
+    pub name: str
+    pub tbl_name: str
+    pub rootpage: u32
+    pub sql: str
+}
+
+pub struct Database {
+    bytes: Vec<u8>
+    pub page_size: u64
+    pub reserved_bytes: u64
+    pub usable_size: u64
+    pub page_count: u64
+    pub text_encoding: u32
+    pub file_format_write: u8
+    pub file_format_read: u8
+}
+
+priv fn err(kind: SqliteErrorKind, message: str) -> SqliteError {
+    SqliteError { kind, message: message.clone() }
+}
+
+priv fn check_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 16 {
+        return false
+    }
+    let magic: [u8; 16] = [
+        0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66,
+        0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
+    ]
+    let i: u64 = 0
+    while i < 16 {
+        if bytes[i] != magic[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_power_of_two(n: u64) -> bool {
+    n != 0 && (n & (n - 1)) == 0
+}
+
+priv fn read_u16_be(bytes: [u8], offset: u64) -> u64 fails { SqliteError } {
+    if offset > bytes.len() || bytes.len() - offset < 2 {
+        fail err(.Truncated, "unexpected end of SQLite data reading u16")
+    }
+    (bytes[offset].to_u64() << 8) | bytes[offset + 1].to_u64()
+}
+
+priv fn read_u32_be(bytes: [u8], offset: u64) -> u32 fails { SqliteError } {
+    if offset > bytes.len() || bytes.len() - offset < 4 {
+        fail err(.Truncated, "unexpected end of SQLite data reading u32")
+    }
+    (bytes[offset].to_u32() << 24)
+        | (bytes[offset + 1].to_u32() << 16)
+        | (bytes[offset + 2].to_u32() << 8)
+        | bytes[offset + 3].to_u32()
+}
+
+priv fn read_u64_be(bytes: [u8], offset: u64) -> u64 fails { SqliteError } {
+    if offset > bytes.len() || bytes.len() - offset < 8 {
+        fail err(.Truncated, "unexpected end of SQLite data reading u64")
+    }
+    let hi = read_u32_be(bytes, offset)?.to_u64()
+    let lo = read_u32_be(bytes, offset + 4)?.to_u64()
+    (hi << 32) | lo
+}
+
+priv fn read_be_signed(bytes: [u8], offset: u64, width: u64) -> i64 fails { SqliteError } {
+    if offset > bytes.len() || bytes.len() - offset < width {
+        fail err(.CorruptRecord, "record integer exceeds payload length")
+    }
+    let raw: u64 = 0
+    let i: u64 = 0
+    while i < width {
+        raw = (raw << 8) | bytes[offset + i].to_u64()
+        i += 1
+    }
+    if width < 8 {
+        let sign_bit: u64 = 1 << (width * 8 - 1)
+        if (raw & sign_bit) != 0 {
+            let mask: u64 = 0xffffffffffffffff << (width * 8)
+            raw = raw | mask
+        }
+    }
+    std.u64.cast_signed(raw)
+}
+
+/// Decodes a SQLite big-endian varint (1 to 9 bytes; the 9th byte uses all 8 bits).
+/// Returns `(value, next_offset)`.
+pub fn decode_varint(bytes: [u8], offset: u64) -> (u64, u64) fails { SqliteError } {
+    if offset >= bytes.len() {
+        fail err(.CorruptVarint, "truncated varint")
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        let pos = offset + i
+        if pos >= bytes.len() {
+            fail err(.CorruptVarint, "truncated varint")
+        }
+        let b = bytes[pos].to_u64()
+        value = (value << 7) | (b & 0x7f)
+        if (b & 0x80) == 0 {
+            return (value, pos + 1)
+        }
+        i += 1
+    }
+    let last_pos = offset + 8
+    if last_pos >= bytes.len() {
+        fail err(.CorruptVarint, "truncated 9-byte varint")
+    }
+    let last = bytes[last_pos].to_u64()
+    value = (value << 8) | last
+    (value, last_pos + 1)
+}
+
+/// Reads a regular file into memory up to `max_bytes`.
+pub fn read_file(path: str, max_bytes: u64 = MAX_DB_BYTES) -> Vec<u8> needs { std.sys.Fs } fails { SqliteError } {
+    if max_bytes == 0 || max_bytes > MAX_DB_BYTES {
+        fail err(.FileTooLarge, "requested SQLite max_bytes is out of bounds")
+    }
+    let size = try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        std.sys.IoError { .. } => fail err(.IoError, "SQLite database file could not be inspected"),
+    }
+    if size > max_bytes {
+        fail err(.FileTooLarge, "SQLite database file exceeds size limit")
+    }
+    let buf = try {
+        std.sys.Fs.read_regular_bounded(path, max_bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail err(.IoError, "SQLite database file could not be read"),
+    }
+    std.bytes.Bytes.into_vec(buf)
+}
+
+/// Opens and validates a SQLite v3 database from a file path.
+pub fn open_file(path: str, max_bytes: u64 = MAX_DB_BYTES) -> Database needs { std.sys.Fs } fails { SqliteError } {
+    let bytes = read_file(path, max_bytes)?
+    parse_database(bytes)?
+}
+
+/// Parses and validates a SQLite v3 database header from in-memory bytes.
+pub fn parse_database(bytes: [u8]) -> Database fails { SqliteError } {
+    if bytes.len() > MAX_DB_BYTES {
+        fail err(.FileTooLarge, "SQLite database exceeds maximum supported size")
+    }
+    if bytes.len() < SQLITE_HEADER_BYTES {
+        fail err(.Truncated, "SQLite database is shorter than 100-byte header")
+    }
+    if !check_magic(bytes) {
+        fail err(.InvalidHeader, "missing SQLite format 3 header magic")
+    }
+
+    let raw_page_size = read_u16_be(bytes, 16)?
+    let page_size: u64 = if raw_page_size == 1 {
+        MAX_PAGE_SIZE
+    } else if raw_page_size >= MIN_PAGE_SIZE && raw_page_size <= 32768 && is_power_of_two(raw_page_size) {
+        raw_page_size
+    } else {
+        fail err(.UnsupportedPageSize, "invalid SQLite page size in header")
+    }
+
+    let write_version = bytes[18]
+    let read_version = bytes[19]
+    if (write_version != 1 && write_version != 2) || (read_version != 1 && read_version != 2) {
+        fail err(.InvalidHeader, "unsupported SQLite file format version in header")
+    }
+
+    let reserved_bytes = bytes[20].to_u64()
+    if reserved_bytes >= page_size || page_size - reserved_bytes < MIN_USABLE_PAGE_SIZE {
+        fail err(.InvalidHeader, "invalid SQLite reserved page space in header")
+    }
+    let usable_size = page_size - reserved_bytes
+
+    if bytes[21] != 64 || bytes[22] != 32 || bytes[23] != 32 {
+        fail err(.InvalidHeader, "invalid SQLite payload fraction constants in header")
+    }
+
+    let text_encoding = read_u32_be(bytes, 56)?
+    if text_encoding != TEXT_ENCODING_UTF8 {
+        fail err(.UnsupportedEncoding, "only UTF-8 SQLite text encoding is supported")
+    }
+
+    if bytes.len() < page_size {
+        fail err(.Truncated, "SQLite database is truncated before end of page 1")
+    }
+
+    let actual_pages = bytes.len() / page_size
+    let change_counter = read_u32_be(bytes, 24)?
+    let header_page_count = read_u32_be(bytes, 28)?.to_u64()
+    let version_valid_for = read_u32_be(bytes, 92)?
+    let page_count: u64 = if header_page_count == 0 || change_counter != version_valid_for {
+        actual_pages
+    } else {
+        if header_page_count > actual_pages {
+            fail err(.Truncated, "SQLite database buffer is shorter than header page count")
+        }
+        header_page_count
+    }
+
+    if page_count == 0 {
+        fail err(.Truncated, "SQLite database contains zero pages")
+    }
+
+    Database {
+        bytes: bytes.to_vec(),
+        page_size,
+        reserved_bytes,
+        usable_size,
+        page_count,
+        text_encoding,
+        file_format_write: write_version,
+        file_format_read: read_version,
+    }
+}
+
+priv fn page_bounds(db: Database, page_no: u64) -> (u64, u64) fails { SqliteError } {
+    if page_no == 0 || page_no > db.page_count {
+        fail err(.InvalidPageNumber, "SQLite page number is out of bounds")
+    }
+    let page_start = (page_no - 1) * db.page_size
+    let usable_end = page_start + db.usable_size
+    if usable_end > db.bytes.len() {
+        fail err(.Truncated, "SQLite page extends past end of database buffer")
+    }
+    (page_start, usable_end)
+}
+
+priv fn assemble_leaf_payload(
+    db: Database,
+    local_start: u64,
+    usable_end: u64,
+    payload_len: u64,
+    mut visited: Set<u64>,
+) -> Vec<u8> fails { SqliteError } {
+    if payload_len > MAX_PAYLOAD_BYTES || payload_len > db.bytes.len() {
+        fail err(.PayloadTooLarge, "SQLite record payload exceeds size limit")
+    }
+    let u = db.usable_size
+    let max_local = u - 35
+    if payload_len <= max_local {
+        if local_start > usable_end || usable_end - local_start < payload_len {
+            fail err(.CorruptPage, "SQLite leaf cell payload extends past usable page area")
+        }
+        return db.bytes[local_start .. local_start + payload_len].to_vec()
+    }
+
+    let min_local = ((u - 12) * 32 / 255) - 23
+    let k = min_local + ((payload_len - min_local) % (u - 4))
+    let local_len = if k <= max_local { k } else { min_local }
+
+    if local_start > usable_end || usable_end - local_start < local_len + 4 {
+        fail err(.CorruptPage, "SQLite spilling leaf cell extends past usable page area")
+    }
+
+    let overflow_page = read_u32_be(db.bytes, local_start + local_len)?.to_u64()
+    if overflow_page == 0 || overflow_page > db.page_count {
+        fail err(.InvalidPageNumber, "SQLite overflow page number is invalid")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(payload_len)
+    out.push_bytes(db.bytes[local_start .. local_start + local_len])
+
+    let remaining = payload_len - local_len
+    let chunk_cap = u - 4
+
+    while remaining > 0 {
+        if overflow_page == 0 || overflow_page > db.page_count {
+            fail err(.InvalidPageNumber, "SQLite overflow page number is invalid")
+        }
+        if visited.contains(overflow_page) {
+            fail err(.CycleDetected, "SQLite overflow page chain contains a cycle")
+        }
+        visited.insert(overflow_page)
+
+        let (ov_start, _) = page_bounds(db, overflow_page)?
+        let next_page = read_u32_be(db.bytes, ov_start)?.to_u64()
+        let take = if remaining < chunk_cap { remaining } else { chunk_cap }
+        out.push_bytes(db.bytes[ov_start + 4 .. ov_start + 4 + take])
+        remaining -= take
+        overflow_page = next_page
+    }
+
+    if overflow_page != 0 {
+        fail err(.CorruptPage, "SQLite overflow page chain has unexpected trailing link")
+    }
+
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Decodes a SQLite record payload into typed `Value` cells.
+pub fn decode_record(payload: [u8]) -> Vec<Value> fails { SqliteError } {
+    let (header_size, first_hdr_pos) = decode_varint(payload, 0)?
+    let hdr_pos = first_hdr_pos
+    if header_size < hdr_pos || header_size > payload.len() {
+        fail err(.CorruptRecord, "SQLite record header size is out of bounds")
+    }
+
+    let serial_types: Vec<u64> = []
+    while hdr_pos < header_size {
+        if serial_types.len() >= MAX_COLUMNS {
+            fail err(.CorruptRecord, "SQLite record exceeds maximum column count")
+        }
+        let (st, next_pos) = decode_varint(payload, hdr_pos)?
+        if next_pos > header_size {
+            fail err(.CorruptRecord, "SQLite record serial type varint overruns header")
+        }
+        serial_types.push(st)
+        hdr_pos = next_pos
+    }
+
+    let values: Vec<Value> = []
+    let body_pos = header_size
+    let i: u64 = 0
+    while i < serial_types.len() {
+        let st = serial_types[i]
+        if st == 0 {
+            values.push(.Null)
+        } else if st == 1 {
+            let v = read_be_signed(payload, body_pos, 1)?
+            values.push(.Int { value: v })
+            body_pos += 1
+        } else if st == 2 {
+            let v = read_be_signed(payload, body_pos, 2)?
+            values.push(.Int { value: v })
+            body_pos += 2
+        } else if st == 3 {
+            let v = read_be_signed(payload, body_pos, 3)?
+            values.push(.Int { value: v })
+            body_pos += 3
+        } else if st == 4 {
+            let v = read_be_signed(payload, body_pos, 4)?
+            values.push(.Int { value: v })
+            body_pos += 4
+        } else if st == 5 {
+            let v = read_be_signed(payload, body_pos, 6)?
+            values.push(.Int { value: v })
+            body_pos += 6
+        } else if st == 6 {
+            let v = read_be_signed(payload, body_pos, 8)?
+            values.push(.Int { value: v })
+            body_pos += 8
+        } else if st == 7 {
+            if body_pos > payload.len() || payload.len() - body_pos < 8 {
+                fail err(.CorruptRecord, "SQLite record float exceeds payload length")
+            }
+            let bits = read_u64_be(payload, body_pos)?
+            values.push(.Float { value: std.f64.from_bits(bits) })
+            body_pos += 8
+        } else if st == 8 {
+            values.push(.Int { value: 0 })
+        } else if st == 9 {
+            values.push(.Int { value: 1 })
+        } else if st == 10 || st == 11 {
+            fail err(.CorruptRecord, "SQLite record uses reserved serial type")
+        } else if (st & 1) == 0 {
+            let len = (st - 12) / 2
+            if body_pos > payload.len() || payload.len() - body_pos < len {
+                fail err(.CorruptRecord, "SQLite record blob exceeds payload length")
+            }
+            let blob = payload[body_pos .. body_pos + len].to_vec()
+            values.push(.Blob { value: blob })
+            body_pos += len
+        } else {
+            let len = (st - 13) / 2
+            if body_pos > payload.len() || payload.len() - body_pos < len {
+                fail err(.CorruptRecord, "SQLite record text exceeds payload length")
+            }
+            let text = try {
+                std.text.from_utf8_slice(payload[body_pos .. body_pos + len])?
+            } catch {
+                std.Malformed { .. } => fail err(.CorruptRecord, "SQLite record text is not valid UTF-8"),
+            }
+            values.push(.Text { value: text })
+            body_pos += len
+        }
+        i += 1
+    }
+
+    values
+}
+
+priv fn traverse_table_btree(
+    db: Database,
+    page_no: u64,
+    depth: u64,
+    max_rows: u64,
+    mut visited: Set<u64>,
+    mut bytes_read: u64,
+    mut out_rows: Vec<Row>,
+) fails { SqliteError } {
+    if depth > MAX_BTREE_DEPTH {
+        fail err(.DepthExceeded, "SQLite B-tree depth exceeds limit")
+    }
+    if page_no == 0 || page_no > db.page_count {
+        fail err(.InvalidPageNumber, "SQLite B-tree page number is out of bounds")
+    }
+    if visited.contains(page_no) {
+        fail err(.CycleDetected, "SQLite B-tree contains a page cycle")
+    }
+    visited.insert(page_no)
+
+    let (page_start, usable_end) = page_bounds(db, page_no)?
+    let page_slice = db.bytes[..usable_end]
+    let header_offset: u64 = if page_no == 1 { SQLITE_HEADER_BYTES } else { 0 }
+    let hdr = page_start + header_offset
+    if hdr > usable_end || usable_end - hdr < 8 {
+        fail err(.CorruptPage, "SQLite B-tree page header is truncated")
+    }
+
+    let page_type = page_slice[hdr]
+    if page_type == PAGE_TYPE_LEAF_TABLE {
+        let btree_hdr_len: u64 = 8
+        let cell_count = read_u16_be(page_slice, hdr + 3)?
+        let ptr_array_start = hdr + btree_hdr_len
+        if cell_count > (usable_end - ptr_array_start) / 2 {
+            fail err(.CorruptPage, "SQLite leaf cell pointer array exceeds usable page area")
+        }
+        let min_cell_rel = header_offset + btree_hdr_len + cell_count * 2
+        let seen_cells: Set<u64> = Set.new()
+        let i: u64 = 0
+        while i < cell_count {
+            if out_rows.len() >= max_rows {
+                fail err(.RowLimitExceeded, "SQLite table scan exceeded row limit")
+            }
+            let cell_rel = read_u16_be(page_slice, ptr_array_start + i * 2)?
+            if cell_rel < min_cell_rel || cell_rel >= db.usable_size {
+                fail err(.CorruptPage, "SQLite leaf cell pointer is out of bounds")
+            }
+            if seen_cells.contains(cell_rel) {
+                fail err(.CorruptPage, "SQLite leaf page contains duplicate cell pointer")
+            }
+            seen_cells.insert(cell_rel)
+            let cell_abs = page_start + cell_rel
+            let (payload_len, after_len) = decode_varint(page_slice, cell_abs)?
+            let (raw_rowid, payload_start) = decode_varint(page_slice, after_len)?
+            if payload_len > MAX_SCAN_BYTES || bytes_read > MAX_SCAN_BYTES - payload_len {
+                fail err(.PayloadTooLarge, "SQLite table scan exceeded total payload byte limit")
+            }
+            let payload = assemble_leaf_payload(db, payload_start, usable_end, payload_len, mut visited)?
+            bytes_read += payload_len
+            let values = decode_record(payload)?
+            out_rows.push(Row { rowid: std.u64.cast_signed(raw_rowid), values })
+            i += 1
+        }
+    } else if page_type == PAGE_TYPE_INTERIOR_TABLE {
+        let btree_hdr_len: u64 = 12
+        if usable_end - hdr < btree_hdr_len {
+            fail err(.CorruptPage, "SQLite interior page header is truncated")
+        }
+        let cell_count = read_u16_be(page_slice, hdr + 3)?
+        let right_child = read_u32_be(page_slice, hdr + 8)?.to_u64()
+        let ptr_array_start = hdr + btree_hdr_len
+        if cell_count > (usable_end - ptr_array_start) / 2 {
+            fail err(.CorruptPage, "SQLite interior cell pointer array exceeds usable page area")
+        }
+        let min_cell_rel = header_offset + btree_hdr_len + cell_count * 2
+        let seen_cells: Set<u64> = Set.new()
+        let i: u64 = 0
+        while i < cell_count {
+            let cell_rel = read_u16_be(page_slice, ptr_array_start + i * 2)?
+            if cell_rel < min_cell_rel || cell_rel >= db.usable_size {
+                fail err(.CorruptPage, "SQLite interior cell pointer is out of bounds")
+            }
+            if seen_cells.contains(cell_rel) {
+                fail err(.CorruptPage, "SQLite interior page contains duplicate cell pointer")
+            }
+            seen_cells.insert(cell_rel)
+            let cell_abs = page_start + cell_rel
+            if cell_abs > usable_end || usable_end - cell_abs < 5 {
+                fail err(.CorruptPage, "SQLite interior cell is truncated")
+            }
+            let left_child = read_u32_be(page_slice, cell_abs)?.to_u64()
+            let (_, _) = decode_varint(page_slice, cell_abs + 4)?
+            traverse_table_btree(db, left_child, depth + 1, max_rows, mut visited, mut bytes_read, mut out_rows)?
+            i += 1
+        }
+        traverse_table_btree(db, right_child, depth + 1, max_rows, mut visited, mut bytes_read, mut out_rows)?
+    } else {
+        fail err(.CorruptPage, "unsupported SQLite B-tree page type")
+    }
+}
+
+/// Scans all rows from a table B-tree given its 1-based root page number.
+pub fn scan_table_by_rootpage(
+    db: Database,
+    rootpage: u32,
+    max_rows: u64 = MAX_ROWS,
+) -> Vec<Row> fails { SqliteError } {
+    if rootpage == 0 || rootpage.to_u64() > db.page_count {
+        fail err(.InvalidPageNumber, "SQLite table rootpage is out of bounds")
+    }
+    let visited: Set<u64> = Set.new()
+    let bytes_read: u64 = 0
+    let rows: Vec<Row> = []
+    traverse_table_btree(db, rootpage.to_u64(), 0, max_rows, mut visited, mut bytes_read, mut rows)?
+    rows
+}
+
+priv fn value_as_text(val: Value) -> str fails { SqliteError } {
+    match val {
+        .Text { value } => value.clone(),
+        .Null => "",
+        _ => fail err(.CorruptRecord, "unexpected column type in sqlite_master"),
+    }
+}
+
+priv fn value_as_rootpage(val: Value) -> u32 fails { SqliteError } {
+    match val {
+        .Null => 0,
+        .Int { value } => {
+            if value < 0 || value > 0xffffffff {
+                fail err(.CorruptRecord, "invalid rootpage integer in sqlite_master")
+            }
+            value.to_u32()
+        }
+        _ => fail err(.CorruptRecord, "unexpected rootpage type in sqlite_master"),
+    }
+}
+
+/// Reads all schema rows from `sqlite_master` (page 1).
+pub fn read_schema(db: Database) -> Vec<SchemaEntry> fails { SqliteError } {
+    let rows = scan_table_by_rootpage(db, 1, MAX_ROWS)?
+    let entries: Vec<SchemaEntry> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i]
+        if row.values.len() < 5 {
+            fail err(.CorruptRecord, "sqlite_master row has fewer than 5 columns")
+        }
+        let kind = value_as_text(row.values[0])?
+        let name = value_as_text(row.values[1])?
+        let tbl_name = value_as_text(row.values[2])?
+        let rootpage = value_as_rootpage(row.values[3])?
+        let sql = value_as_text(row.values[4])?
+        entries.push(SchemaEntry { kind, name, tbl_name, rootpage, sql })
+        i += 1
+    }
+    entries
+}
+
+/// Lists table entries from `sqlite_master`.
+pub fn list_tables(db: Database) -> Vec<SchemaEntry> fails { SqliteError } {
+    let schema = read_schema(db)?
+    let tables: Vec<SchemaEntry> = []
+    let i: u64 = 0
+    while i < schema.len() {
+        if schema[i].kind == "table" {
+            tables.push(SchemaEntry {
+                kind: schema[i].kind.clone(),
+                name: schema[i].name.clone(),
+                tbl_name: schema[i].tbl_name.clone(),
+                rootpage: schema[i].rootpage,
+                sql: schema[i].sql.clone(),
+            })
+        }
+        i += 1
+    }
+    tables
+}
+
+priv fn ascii_lower(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Scans all rows from the named table using `sqlite_master` lookup.
+pub fn scan_table(db: Database, table_name: str) -> Vec<Row> fails { SqliteError } {
+    let target_lower = ascii_lower(table_name)
+    if target_lower == "sqlite_master" || target_lower == "sqlite_schema" {
+        return scan_table_by_rootpage(db, 1, MAX_ROWS)?
+    }
+    let tables = list_tables(db)?
+    let matched: Option<u32> = .None
+    let i: u64 = 0
+    while i < tables.len() {
+        if tables[i].name == table_name {
+            matched = .Some(tables[i].rootpage)
+            break
+        }
+        i += 1
+    }
+    if matched.is_none() {
+        i = 0
+        while i < tables.len() {
+            if ascii_lower(tables[i].name) == target_lower {
+                matched = .Some(tables[i].rootpage)
+                break
+            }
+            i += 1
+        }
+    }
+    match matched {
+        .Some(rootpage) => {
+            if rootpage == 0 {
+                fail err(.InvalidSql, "SQLite virtual or non-backed table has no B-tree rootpage")
+            }
+            scan_table_by_rootpage(db, rootpage, MAX_ROWS)?
+        }
+        .None => fail err(.TableNotFound, "SQLite table was not found"),
+    }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '$'
+        || b >= 0x80
+}
+
+priv fn skip_ws_and_comments(sql: str, start: u64) -> u64 {
+    let pos = start
+    let len = sql.len()
+    while pos < len {
+        let b = sql.byte(pos)
+        if is_ws(b) {
+            pos += 1
+        } else if b == '-' && pos + 1 < len && sql.byte(pos + 1) == '-' {
+            pos += 2
+            while pos < len && sql.byte(pos) != '\n' {
+                pos += 1
+            }
+        } else if b == '/' && pos + 1 < len && sql.byte(pos + 1) == '*' {
+            pos += 2
+            while pos + 1 < len && !(sql.byte(pos) == '*' && sql.byte(pos + 1) == '/') {
+                pos += 1
+            }
+            if pos + 1 < len {
+                pos += 2
+            } else {
+                return len
+            }
+        } else {
+            return pos
+        }
+    }
+    pos
+}
+
+priv fn read_quoted_ident(sql: str, start: u64, close: u8) -> (str, u64) fails { SqliteError } {
+    let pos = start + 1
+    let len = sql.len()
+    let out = std.bytes.Bytes.new()
+    while pos < len {
+        let b = sql.byte(pos)
+        if b == close {
+            if close != ']' && pos + 1 < len && sql.byte(pos + 1) == close {
+                out.push_byte(close)
+                pos += 2
+            } else {
+                let text = try {
+                    out.into_str()?
+                } catch {
+                    std.Malformed { .. } => fail err(.InvalidSql, "column identifier is not valid UTF-8"),
+                }
+                return (text, pos + 1)
+            }
+        } else {
+            out.push_byte(b)
+            pos += 1
+        }
+    }
+    fail err(.InvalidSql, "unterminated quoted identifier in CREATE TABLE SQL")
+}
+
+priv fn read_unquoted_word(sql: str, start: u64) -> (str, u64) {
+    let pos = start
+    let len = sql.len()
+    while pos < len && is_ident_char(sql.byte(pos)) {
+        pos += 1
+    }
+    (sql[start..pos].clone(), pos)
+}
+
+priv fn read_ddl_ident(sql: str, start: u64) -> (str, bool, u64, u64) fails { SqliteError } {
+    let pos = skip_ws_and_comments(sql, start)
+    let len = sql.len()
+    if pos >= len {
+        return ("", false, pos, pos)
+    }
+    let b = sql.byte(pos)
+    if b == '"' || b == '`' || b == '\'' {
+        let (name, next) = read_quoted_ident(sql, pos, b)?
+        (name, true, pos, next)
+    } else if b == '[' {
+        let (name, next) = read_quoted_ident(sql, pos, ']')?
+        (name, true, pos, next)
+    } else if is_ident_char(b) {
+        let (word, next) = read_unquoted_word(sql, pos)
+        (word, false, pos, next)
+    } else {
+        (sql[pos .. pos + 1].clone(), false, pos, pos + 1)
+    }
+}
+
+priv fn is_table_constraint_start(sql: str, word_lower: str, after_word: u64) -> bool fails { SqliteError } {
+    let pos = skip_ws_and_comments(sql, after_word)
+    let len = sql.len()
+    if pos >= len {
+        return false
+    }
+    if word_lower == "unique" || word_lower == "check" {
+        return sql.byte(pos) == '('
+    }
+    if word_lower == "primary" || word_lower == "foreign" {
+        if !is_ident_char(sql.byte(pos)) {
+            return false
+        }
+        let (next_word, after_next) = read_unquoted_word(sql, pos)
+        if ascii_lower(next_word) != "key" {
+            return false
+        }
+        let paren_pos = skip_ws_and_comments(sql, after_next)
+        return paren_pos < len && sql.byte(paren_pos) == '('
+    }
+    if word_lower == "constraint" {
+        let (name, quoted, _, after_name) = read_ddl_ident(sql, pos)?
+        if !is_ident_token(name, quoted) {
+            return false
+        }
+        let kw_pos = skip_ws_and_comments(sql, after_name)
+        if kw_pos >= len || !is_ident_char(sql.byte(kw_pos)) {
+            return false
+        }
+        let (kw, after_kw) = read_unquoted_word(sql, kw_pos)
+        let kw_lower = ascii_lower(kw)
+        if kw_lower == "constraint" {
+            return false
+        }
+        return is_table_constraint_start(sql, kw_lower, after_kw)?
+    }
+    false
+}
+
+priv fn is_ident_token(tok: str, quoted: bool) -> bool {
+    if tok.is_empty() {
+        return false
+    }
+    quoted || is_ident_char(tok.byte(0))
+}
+
+priv fn find_column_list_open(sql: str) -> u64 fails { SqliteError } {
+    let (tok, quoted, _, next) = read_ddl_ident(sql, 0)?
+    if quoted || ascii_lower(tok) != "create" {
+        fail err(.InvalidSql, "SQL statement is not a CREATE TABLE definition")
+    }
+    let (t2, q2, _, n2) = read_ddl_ident(sql, next)?
+    let mut_tok = t2
+    let mut_quoted = q2
+    let mut_next = n2
+    if !mut_quoted && (ascii_lower(mut_tok) == "temp" || ascii_lower(mut_tok) == "temporary") {
+        let (t3, q3, _, n3) = read_ddl_ident(sql, mut_next)?
+        mut_tok = t3
+        mut_quoted = q3
+        mut_next = n3
+    }
+    if mut_quoted || ascii_lower(mut_tok) != "table" {
+        fail err(.InvalidSql, "SQL statement is not a CREATE TABLE definition")
+    }
+    let (t4, q4, _, n4) = read_ddl_ident(sql, mut_next)?
+    mut_tok = t4
+    mut_quoted = q4
+    mut_next = n4
+    if !mut_quoted && ascii_lower(mut_tok) == "if" {
+        let (tn, qn, _, nn) = read_ddl_ident(sql, mut_next)?
+        if qn || ascii_lower(tn) != "not" {
+            fail err(.InvalidSql, "malformed CREATE TABLE IF NOT EXISTS clause")
+        }
+        let (te, qe, _, ne) = read_ddl_ident(sql, nn)?
+        if qe || ascii_lower(te) != "exists" {
+            fail err(.InvalidSql, "malformed CREATE TABLE IF NOT EXISTS clause")
+        }
+        let (t5, q5, _, n5) = read_ddl_ident(sql, ne)?
+        mut_tok = t5
+        mut_quoted = q5
+        mut_next = n5
+    }
+    if !is_ident_token(mut_tok, mut_quoted) {
+        fail err(.InvalidSql, "missing table name in CREATE TABLE SQL")
+    }
+    let (t6, q6, start6, n6) = read_ddl_ident(sql, mut_next)?
+    if !q6 && t6 == "." {
+        let (t7, q7, _, n7) = read_ddl_ident(sql, n6)?
+        if !is_ident_token(t7, q7) {
+            fail err(.InvalidSql, "missing qualified table name in CREATE TABLE SQL")
+        }
+        let (t8, q8, start8, _) = read_ddl_ident(sql, n7)?
+        if q8 || t8 != "(" {
+            fail err(.InvalidSql, "missing column list opening parenthesis in CREATE TABLE SQL")
+        }
+        return start8
+    }
+    if q6 || t6 != "(" {
+        fail err(.InvalidSql, "missing column list opening parenthesis in CREATE TABLE SQL")
+    }
+    start6
+}
+
+/// Extracts ordered column names from a SQLite `CREATE TABLE` DDL statement.
+/// Handles `IF NOT EXISTS`, quoted/bracketed/backticked identifiers, nested
+/// parentheses, SQL comments, and trailing table constraints.
+pub fn table_columns_from_sql(create_sql: str) -> Vec<str> fails { SqliteError } {
+    let open_pos = find_column_list_open(create_sql)?
+    let len = create_sql.len()
+    let pos = open_pos + 1
+    let columns: Vec<str> = []
+    let at_entry_start = true
+    let depth: u64 = 0
+
+    while pos < len {
+        pos = skip_ws_and_comments(create_sql, pos)
+        if pos >= len {
+            fail err(.InvalidSql, "unterminated CREATE TABLE column list")
+        }
+        let b = create_sql.byte(pos)
+        if depth == 0 && b == ')' {
+            return columns
+        }
+        if depth == 0 && b == ',' {
+            at_entry_start = true
+            pos += 1
+            continue
+        }
+
+        if depth == 0 && at_entry_start {
+            at_entry_start = false
+            if columns.len() >= MAX_COLUMNS {
+                fail err(.InvalidSql, "CREATE TABLE exceeds maximum column count")
+            }
+            if b == '"' || b == '`' || b == '\'' {
+                let (name, next) = read_quoted_ident(create_sql, pos, b)?
+                if name.is_empty() {
+                    fail err(.InvalidSql, "empty quoted column name in CREATE TABLE SQL")
+                }
+                columns.push(name)
+                pos = next
+                continue
+            } else if b == '[' {
+                let (name, next) = read_quoted_ident(create_sql, pos, ']')?
+                if name.is_empty() {
+                    fail err(.InvalidSql, "empty bracketed column name in CREATE TABLE SQL")
+                }
+                columns.push(name)
+                pos = next
+                continue
+            } else if is_ident_char(b) {
+                let (word, after_word) = read_unquoted_word(create_sql, pos)
+                pos = after_word
+                if !is_table_constraint_start(create_sql, ascii_lower(word), after_word)? {
+                    columns.push(word)
+                }
+                continue
+            }
+        }
+
+        if b == '(' {
+            depth += 1
+            pos += 1
+        } else if b == ')' {
+            if depth > 0 {
+                depth -= 1
+            }
+            pos += 1
+        } else if b == '\'' || b == '"' || b == '`' {
+            let (_, next) = read_quoted_ident(create_sql, pos, b)?
+            pos = next
+        } else if b == '[' {
+            let (_, next) = read_quoted_ident(create_sql, pos, ']')?
+            pos = next
+        } else {
+            pos += 1
+        }
+    }
+
+    fail err(.InvalidSql, "unterminated CREATE TABLE column list")
+}
