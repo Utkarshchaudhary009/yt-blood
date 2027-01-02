@@ -737,3 +737,85 @@ test "youtube-rss metadata guard rejects video IDs cleanly" {
         .Ok { .. } => assert false,
     }
 }
+
+priv fn fake_batch_empty_tt_send(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("youtubei/v1/player") {
+        let body = req.body ?? ""
+        let vid = if body.contains("EMPTYVID001") { "EMPTYVID001" } else { "VALIDVID002" }
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"${vid}\",\"title\":\"T ${vid}\"},\"captions\":{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://www.youtube.com/api/timedtext?v=${vid}&lang=en\",\"languageCode\":\"en\",\"name\":{\"simpleText\":\"English\"}}]}}}",
+        }
+    }
+    if req.url.contains("api/timedtext?v=EMPTYVID001") {
+        return app.http.ExchangeResult.Response { status: 200, headers: [], body: "<transcript></transcript>" }
+    }
+    if req.url.contains("api/timedtext?v=VALIDVID002") {
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: "<transcript><text start=\"0\" dur=\"1\">Direct text</text></transcript>",
+        }
+    }
+    app.http.ExchangeResult.Response {
+        status: 200,
+        headers: [],
+        body: "{\"language\":\"en\",\"segments\":[{\"start\":0,\"duration\":1,\"text\":\"Batch fallback\"}]}",
+    }
+}
+
+priv fn fake_batch_empty_tt_send_batch(batch: app.live.SendBatchRequest) -> Vec<app.http.ExchangeResult> {
+    let out: Vec<app.http.ExchangeResult> = []
+    let i: u64 = 0
+    while i < batch.requests.len() {
+        out.push(fake_batch_empty_tt_send(batch.requests[i]))
+        i += 1
+    }
+    out
+}
+
+test "batch transcript falls back on empty timedtext and preserves empty with --no-fallback" {
+    let opts_fb = app.options.parse(["transcript", "--fallback", "transcriptnote", "EMPTYVID001", "VALIDVID002"])?
+    let res_fb = app.live.fetch_transcript_documents_batch(
+        ["EMPTYVID001", "VALIDVID002"],
+        opts_fb,
+        fake_batch_empty_tt_send,
+        fake_batch_empty_tt_send_batch,
+    )
+    assert res_fb.len() == 2
+    match res_fb[0].clone() {
+        .Ok { value: doc } => {
+            assert doc.segments.len() == 1
+            assert doc.segments[0].text == "Batch fallback"
+        },
+        .Err { .. } => assert false,
+    }
+    match res_fb[1].clone() {
+        .Ok { value: doc } => {
+            assert doc.segments.len() == 1
+            assert doc.segments[0].text == "Direct text"
+        },
+        .Err { .. } => assert false,
+    }
+
+    let opts_off = app.options.parse(["transcript", "--no-fallback", "EMPTYVID001", "VALIDVID002"])?
+    let res_off = app.live.fetch_transcript_documents_batch(
+        ["EMPTYVID001", "VALIDVID002"],
+        opts_off,
+        fake_batch_empty_tt_send,
+        fake_batch_empty_tt_send_batch,
+    )
+    assert res_off.len() == 2
+    match res_off[0].clone() {
+        .Ok { value: doc } => assert doc.segments.is_empty(),
+        .Err { .. } => assert false,
+    }
+    match res_off[1].clone() {
+        .Ok { value: doc } => {
+            assert doc.segments.len() == 1
+            assert doc.segments[0].text == "Direct text"
+        },
+        .Err { .. } => assert false,
+    }
+}
