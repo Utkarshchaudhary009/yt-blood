@@ -4145,3 +4145,74 @@ test "curl_download_file and curl_download_pair reject missing or directory cook
         }
     }
 }
+
+test "no-continue cleans stale .part and .part.aria2 on success only" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-no-continue-stale")?
+        defer std.test.TempDir.close_quiet(move ws)
+
+        // 1. Successful native --no-continue download removes stale .part and .part.aria2
+        let ok_out = std.path.join(ws.path(), "ok.mp4")
+        let ok_part = "${ok_out}.part"
+        let ok_aria = "${ok_part}.aria2"
+        std.sys.Fs.write(ok_part, [9, 9, 9])?
+        std.sys.Fs.write(ok_aria, [7, 7])?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ok_code = app.run_with_live_tools(
+            ["--no-continue", "-f", "18", "-o", ok_out.clone(), "--json", "dQw4w9WgXcQ"],
+            fake_adaptive_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert ok_code == app.EXIT_SUCCESS
+        assert std.sys.Fs.stat(ok_out)?.len == 8
+        assert !std.sys.Fs.exists(ok_part)?
+        assert !std.sys.Fs.exists(ok_aria)?
+
+        // 2. Failed native --no-continue download preserves pre-existing .part and .part.aria2
+        let fail_out = std.path.join(ws.path(), "fail.mp4")
+        let fail_part = "${fail_out}.part"
+        let fail_aria = "${fail_part}.aria2"
+        std.sys.Fs.write(fail_part, [5, 5, 5])?
+        std.sys.Fs.write(fail_aria, [6, 6])?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let fail_code = app.run_with_live_tools(
+            ["--no-continue", "-f", "18", "-o", fail_out.clone(), "dQw4w9WgXcQ"],
+            fake_fail_partial_player,
+            fake_resume_download,
+            fake_ffmpeg_writer,
+        )
+        assert fail_code == app.EXIT_RUNTIME
+        assert std.sys.Fs.exists(fail_part)?
+        assert std.sys.Fs.stat(fail_part)?.len == 3
+        assert std.sys.Fs.exists(fail_aria)?
+        assert std.sys.Fs.stat(fail_aria)?.len == 2
+
+        // 3. External downloader (axel) --no-continue also cleans stale .part and .part.aria2 on success
+        let axel_out = std.path.join(ws.path(), "axel.mp4")
+        let axel_part = "${axel_out}.part"
+        let axel_aria = "${axel_part}.aria2"
+        std.sys.Fs.write(axel_part, [4, 4, 4])?
+        std.sys.Fs.write(axel_aria, [3, 3])?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let axel_code = app.run_with_live_tools(
+            ["--downloader", "axel", "--no-continue", "-o", axel_out.clone(), "https://media.example.invalid/a.mp4"],
+            fake_p12_manifest_transport,
+            fake_file_download_fail,
+            { op => match op {
+                .Cancelled => app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" },
+                .Run { req } => {
+                    let _ = write_ext_part_from_args(req.args, [1, 2, 3, 4, 5])
+                    app.ffmpeg.ProcessOutcome.Exited { status: 0, stdout: "", stderr: "" }
+                },
+            } },
+        )
+        assert axel_code == app.EXIT_SUCCESS
+        assert std.sys.Fs.stat(axel_out)?.len == 5
+        assert !std.sys.Fs.exists(axel_part)?
+        assert !std.sys.Fs.exists(axel_aria)?
+    }
+}
