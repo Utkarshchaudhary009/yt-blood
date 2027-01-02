@@ -261,21 +261,43 @@ jobs:
 
           err_file="$(mktemp)"
           trap 'rm -f "$err_file"' EXIT
-          if EXISTING_ASSETS="$(gh release view nightly --json assets --jq '.assets[].name' 2>"$err_file")"; then
+          if RELEASE_JSON="$(gh release view nightly --json targetCommitish,assets 2>"$err_file")"; then
+            CURRENT_TARGET="$(jq -r '.targetCommitish // ""' <<< "$RELEASE_JSON")"
+            EXISTING_ASSETS="$(jq -r '.assets[].name' <<< "$RELEASE_JSON")"
+            if [ -n "$CURRENT_TARGET" ] && [ "$CURRENT_TARGET" != "$GITHUB_SHA" ]; then
+              COMPARE_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${CURRENT_TARGET}...${GITHUB_SHA}" --jq '.status')"
+              if [ "$COMPARE_STATUS" = "behind" ]; then
+                echo "::notice::Skipping stale nightly publish (${GITHUB_SHA} is behind current nightly ${CURRENT_TARGET})."
+                exit 0
+              fi
+            fi
+
             gh release upload nightly "${assets[@]}" --clobber
+            failed_deletes=()
             if [ -n "$MISSING_FILES" ]; then
               read -r -a missing_files <<< "$MISSING_FILES"
               for asset in "${missing_files[@]}"; do
                 if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "$asset"; then
-                  gh release delete-asset nightly "$asset" --yes
+                  if ! gh release delete-asset nightly "$asset" --yes; then
+                    failed_deletes+=("$asset")
+                  fi
                 fi
               done
+            fi
+            if [ "${#failed_deletes[@]}" -gt 0 ]; then
+              printf -v failed_text '%s, ' "${failed_deletes[@]}"
+              failed_text="${failed_text%, }"
+              echo "::warning::Failed to delete stale nightly asset(s): ${failed_text}"
+              NOTES+=$'\n\n'"Warning: Failed to remove stale asset(s) (**${failed_text}**); retry the publish job to clean them up."
             fi
             gh release edit nightly \
               --title "yt-blood nightly (${SHORT_SHA})" \
               --notes "$NOTES" \
               --prerelease \
               --target "$GITHUB_SHA"
+            if [ "${#failed_deletes[@]}" -gt 0 ]; then
+              exit 1
+            fi
           elif grep -qi 'release not found' "$err_file"; then
             gh release create nightly "${assets[@]}" \
               --title "yt-blood nightly (${SHORT_SHA})" \
