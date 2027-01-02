@@ -19,8 +19,13 @@ playlists, and channels — built for both humans and AI agents.
 Every push to `main` builds and publishes checksummed standalone binaries for
 all three OS targets to the rolling
 [`nightly` release](https://github.com/Utkarshchaudhary009/yt-blood/releases/tag/nightly)
-([`SHA256SUMS.txt`](https://github.com/Utkarshchaudhary009/yt-blood/releases/download/nightly/SHA256SUMS.txt)).
-Every `v*` tag publishes a versioned release.
+([`SHA256SUMS.txt`](https://github.com/Utkarshchaudhary009/yt-blood/releases/download/nightly/SHA256SUMS.txt)),
+and automatically cuts a versioned stable `vX.Y.Z` release (marked `latest`) via
+[`.github/workflows/stable-release.yml`](.github/workflows/stable-release.yml)
+once checks and all three platform builds pass. Semver bumps follow Conventional
+Commits (`feat!:`/`BREAKING CHANGE:` → major, `feat:` → minor, everything else →
+patch), starting from `PACKAGE_VERSION` when no `v*` tag exists yet.
+Manual `v*` tags also publish versioned releases via `release.yml`.
 
 ## Install
 
