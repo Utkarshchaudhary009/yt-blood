@@ -3900,3 +3900,196 @@ test "list_subs_youtube_with_cache enriches cached ANDROID_VR player lacking tra
     assert data.tracks[0].translatable
     assert data.translation_languages.len() == 2
 }
+
+priv fn format_sel_player_body(video_id: str, include_139: bool, include_251_size: bool) -> str {
+    let f139 = if include_139 {
+        "{\"itag\":139,\"url\":\"https://rr1---sn-test.googlevideo.com/videoplayback?id=139&sig=SECRET_GV_139\",\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.5\\\"\",\"bitrate\":48000,\"contentLength\":\"120000\"},"
+    } else {
+        ""
+    }
+    let f251_len = if include_251_size { ",\"contentLength\":\"300000\"" } else { "" }
+    "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"${video_id}\",\"title\":\"Format Test\",\"lengthSeconds\":\"10\"},\"streamingData\":{\"formats\":[{\"itag\":18,\"url\":\"https://rr1---sn-test.googlevideo.com/videoplayback?id=18&sig=SECRET_GV_18\",\"mimeType\":\"video/mp4; codecs=\\\"avc1.42001E, mp4a.40.2\\\"\",\"width\":640,\"height\":360,\"fps\":30,\"bitrate\":500000,\"contentLength\":\"1000000\"}],\"adaptiveFormats\":[${f139}{\"itag\":137,\"url\":\"https://rr1---sn-test.googlevideo.com/videoplayback?id=137&sig=SECRET_GV_137\",\"mimeType\":\"video/mp4; codecs=\\\"avc1.640028\\\"\",\"width\":1920,\"height\":1080,\"fps\":30,\"bitrate\":2000000,\"contentLength\":\"2000000\"},{\"itag\":251,\"url\":\"https://rr1---sn-test.googlevideo.com/videoplayback?id=251&sig=SECRET_GV_251\",\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"bitrate\":128000${f251_len}}]}}"
+}
+
+priv fn fake_format_selection_player(req: app.live.TransportRequest) -> app.http.ExchangeResult {
+    if req.url.contains("/youtubei/v1/player") {
+        let req_body = req.body ?? ""
+        let vid = if req_body.contains("jNQXAC9IVRw") { "jNQXAC9IVRw" } else { "dQw4w9WgXcQ" }
+        let include_139 = !req_body.contains("\"ANDROID_VR\"")
+        return app.http.ExchangeResult.Response {
+            status: 200,
+            headers: [],
+            body: format_sel_player_body(vid, include_139, true),
+        }
+    }
+    app.http.ExchangeResult.Response { status: 404, headers: [], body: "" }
+}
+
+priv fn run_live_capture(
+    args: Vec<str>,
+    send: app.live.TransportRequest -> app.http.ExchangeResult,
+) -> (u8, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = app.run_with_live(args, send, fake_file_download_fail)
+    let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+    (rc, out, err)
+}
+
+test "dump-json and -O apply format selector matching simulate, config, env, and redact signed URLs" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let ws = std.test.TempDir.with_prefix("yt-blood-inspect-fmt")?
+        defer std.test.TempDir.close_quiet(move ws)
+        let cfg_path = std.path.join(ws.path(), "yt.conf")
+        let cfg_bytes = std.bytes.of_str("format = 139\n")
+        std.sys.Fs.write_atomic(cfg_path, cfg_bytes.view_of())?
+
+        // 1. Single-stream -f 139 (falls back from ANDROID_VR to ANDROID) matches --simulate --json
+        let (rc_sim_139, sim_139_out, _) = run_live_capture(["-f", "139", "--simulate", "--json", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_sim_139 == app.EXIT_SUCCESS
+        let sim_139 = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(sim_139_out)?
+        assert sim_139.data.format_id == "139" && sim_139.data.ext == "m4a"
+
+        let (rc_dj_139, dj_139_out, dj_139_err) = run_live_capture(["-f", "139", "--dump-json", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_dj_139 == app.EXIT_SUCCESS
+        assert !dj_139_out.contains("googlevideo") && !dj_139_out.contains("SECRET_GV_") && !dj_139_err.contains("SECRET_GV_")
+        let dj_139 = std.json.decode<app.info.InfoProjection>(dj_139_out)?
+        assert dj_139.format_id == .Some(sim_139.data.format_id.clone())
+        assert dj_139.ext == .Some(sim_139.data.ext.clone())
+        assert dj_139.vcodec == .Some("none") && dj_139.acodec == .Some("mp4a.40.5")
+        assert dj_139.resolution == .Some("audio only") && dj_139.width.is_none() && dj_139.height.is_none()
+        assert dj_139.filesize == .Some(120000)
+
+        let (rc_pr_139, pr_139_out, _) = run_live_capture(["-f", "139", "-O", "%(format_id)s|%(ext)s|%(vcodec)s|%(acodec)s", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_pr_139 == app.EXIT_SUCCESS
+        assert pr_139_out == "139|m4a|none|mp4a.40.5\n" && !pr_139_out.contains("googlevideo")
+
+        // 2. Default selection (no -f) matches --simulate --json and selects concrete progressive 18
+        let (rc_sim_def, sim_def_out, _) = run_live_capture(["--simulate", "--json", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_sim_def == app.EXIT_SUCCESS
+        let sim_def = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(sim_def_out)?
+        assert sim_def.data.format_id == "18" && sim_def.data.ext == "mp4"
+
+        let (rc_dj_def, dj_def_out, _) = run_live_capture(["--dump-json", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_dj_def == app.EXIT_SUCCESS
+        let dj_def = std.json.decode<app.info.InfoProjection>(dj_def_out)?
+        assert dj_def.format_id == .Some("18") && dj_def.ext == .Some("mp4")
+
+        let (rc_pr_def, pr_def_out, _) = run_live_capture(["-O", "%(format_id)s", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_pr_def == app.EXIT_SUCCESS && pr_def_out == "18\n"
+
+        // 3. Merged selector -f 137+251 (and --merge-output-format) matches --simulate --json & redacts
+        let (rc_sim_merge, sim_merge_out, _) = run_live_capture(["-f", "137+251", "--simulate", "--json", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_sim_merge == app.EXIT_SUCCESS
+        let sim_merge = std.json.decode<app.output.ResultEnvelope<app.live.DownloadResultData>>(sim_merge_out)?
+        assert sim_merge.data.format_id == "137+251" && sim_merge.data.ext == "mkv"
+
+        let (rc_dj_merge, dj_merge_out, dj_merge_err) = run_live_capture(["-f", "137+251", "--dump-json", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_dj_merge == app.EXIT_SUCCESS
+        assert !dj_merge_out.contains("googlevideo") && !dj_merge_out.contains("SECRET_GV_") && !dj_merge_err.contains("SECRET_GV_")
+        let dj_merge = std.json.decode<app.info.InfoProjection>(dj_merge_out)?
+        assert dj_merge.format_id == .Some("137+251") && dj_merge.ext == .Some("mkv")
+        assert dj_merge.width == .Some(1920) && dj_merge.height == .Some(1080)
+        assert dj_merge.vcodec == .Some("avc1.640028") && dj_merge.acodec == .Some("opus")
+        assert dj_merge.filesize == .Some(2300000)
+
+        let (rc_pr_merge, pr_merge_out, _) = run_live_capture(["-f", "137+251", "--merge-output-format", "mp4", "-O", "%(format_id)s|%(ext)s", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_pr_merge == app.EXIT_SUCCESS && pr_merge_out == "137+251|mp4\n"
+
+        // Partial missing filesize on merged format yields null instead of single-stream total
+        let (rc_dj_partial, dj_partial_out, _) = run_live_capture(
+            ["-f", "137+251", "--dump-json", "dQw4w9WgXcQ"],
+            { _req => app.http.ExchangeResult.Response { status: 200, headers: [], body: format_sel_player_body("dQw4w9WgXcQ", true, false) } },
+        )
+        assert rc_dj_partial == app.EXIT_SUCCESS
+        let dj_partial = std.json.decode<app.info.InfoProjection>(dj_partial_out)?
+        assert dj_partial.filesize.is_none()
+
+        // 4. Invalid / non-matching selector returns EXIT_RUNTIME matching --simulate without leaking secrets
+        let (rc_sim_bad, _, _) = run_live_capture(["-f", "999999", "--simulate", "--json", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_sim_bad == app.EXIT_RUNTIME
+
+        let (rc_dj_bad, _, dj_bad_err) = run_live_capture(["-f", "999999", "--dump-json", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_dj_bad == app.EXIT_RUNTIME && dj_bad_err.contains("999999") && !dj_bad_err.contains("SECRET_GV_") && !dj_bad_err.contains("googlevideo")
+
+        let (rc_pr_bad, _, _) = run_live_capture(["-f", "999999", "-O", "%(format_id)s", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_pr_bad == app.EXIT_RUNTIME
+
+        let bad_syntax_calls: u64 = 0
+        let (rc_dj_syntax, _, _) = run_live_capture(
+            ["-f", "best[", "--dump-json", "dQw4w9WgXcQ"],
+            { req =>
+                bad_syntax_calls += 1
+                fake_format_selection_player(req)
+            },
+        )
+        assert rc_dj_syntax == app.EXIT_RUNTIME && bad_syntax_calls == 1
+
+        // 5. Cancellation during client fallback is propagated instead of swallowed by last_sel_err
+        let (rc_cancel, _, cancel_err) = run_live_capture(
+            ["-f", "139", "--dump-json", "dQw4w9WgXcQ"],
+            { req =>
+                if (req.body ?? "").contains("\"ANDROID_VR\"") {
+                    fake_format_selection_player(req)
+                } else {
+                    app.http.ExchangeResult.Cancelled
+                }
+            },
+        )
+        assert rc_cancel == app.EXIT_RUNTIME && cancel_err.contains("request cancelled")
+
+        // 6. --flat-playlist on video targets (multi-target branch) ignores -f
+        let (rc_flat, flat_out, _) = run_live_capture(["--flat-playlist", "-f", "999999", "-O", "%(id)s", "dQw4w9WgXcQ", "jNQXAC9IVRw"], fake_format_selection_player)
+        assert rc_flat == app.EXIT_SUCCESS && flat_out == "dQw4w9WgXcQ\njNQXAC9IVRw\n"
+
+        // 7. Config file and YT_BLOOD_FORMAT env var reach --dump-json and -O
+        let (rc_cfg, cfg_out, _) = run_live_capture(["--config-location", cfg_path.clone(), "-O", "%(format_id)s", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_cfg == app.EXIT_SUCCESS && cfg_out == "139\n"
+
+        std.sys.Env.Test.set("YT_BLOOD_FORMAT", "251")
+        let (rc_env, env_out, _) = run_live_capture(["--config-location", cfg_path, "--dump-json", "dQw4w9WgXcQ"], fake_format_selection_player)
+        assert rc_env == app.EXIT_SUCCESS
+        let dj_env = std.json.decode<app.info.InfoProjection>(env_out)?
+        assert dj_env.format_id == .Some("251") && dj_env.ext == .Some("webm")
+
+        // 8. Multi-target batch inspect (use_send_batch: true) falls back ANDROID_VR -> ANDROID without re-fetching ANDROID_VR
+        let batch_vr_hits: u64 = 0
+        let fallback_vr_hits: u64 = 0
+        let fallback_android_hits: u64 = 0
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_batch = app.run_with_live_batch(
+            ["-f", "139", "-O", "%(id)s|%(format_id)s", "dQw4w9WgXcQ", "jNQXAC9IVRw"],
+            { req =>
+                if (req.body ?? "").contains("\"ANDROID_VR\"") {
+                    fallback_vr_hits += 1
+                } else {
+                    fallback_android_hits += 1
+                }
+                fake_format_selection_player(req)
+            },
+            { batch =>
+                let outs: Vec<app.http.ExchangeResult> = []
+                let bi: u64 = 0
+                while bi < batch.requests.len() {
+                    if (batch.requests[bi].body ?? "").contains("\"ANDROID_VR\"") {
+                        batch_vr_hits += 1
+                    }
+                    outs.push(fake_format_selection_player(batch.requests[bi]))
+                    bi += 1
+                }
+                outs
+            },
+            fake_file_download_fail,
+            app.live.offline_download_pair,
+            app.LiveBatchFlags { use_send_batch: true, use_parallel_pair: false },
+            fake_ffmpeg_writer,
+            fake_phase6_hook_ok,
+            app.live.offline_fragment_batch,
+        )
+        assert rc_batch == app.EXIT_SUCCESS
+        assert std.sys.Stdio.Capture.stdout_text()? == "dQw4w9WgXcQ|139\njNQXAC9IVRw|139\n"
+        assert batch_vr_hits == 2 && fallback_vr_hits == 0 && fallback_android_hits == 2
+    }
+}
