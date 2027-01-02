@@ -1,0 +1,655 @@
+namespace app.sqlite_tests
+
+priv fn encode_varint(value: u64, mut out: std.bytes.Bytes) {
+    if value <= 0x7f {
+        out.push_byte(value.to_u8())
+        return
+    }
+    let tmp: Vec<u8> = []
+    if value > 0x00ffffffffffffff {
+        tmp.push((value & 0xff).to_u8())
+        let rem = value >> 8
+        let i: u64 = 0
+        while i < 8 {
+            let b = (rem & 0x7f).to_u8()
+            tmp.push(b | 0x80)
+            rem = rem >> 7
+            i += 1
+        }
+        let j = tmp.len()
+        while j > 0 {
+            j -= 1
+            out.push_byte(tmp[j])
+        }
+        return
+    }
+    let v = value
+    tmp.push((v & 0x7f).to_u8())
+    v = v >> 7
+    while v > 0 {
+        tmp.push(((v & 0x7f) | 0x80).to_u8())
+        v = v >> 7
+    }
+    let k = tmp.len()
+    while k > 0 {
+        k -= 1
+        out.push_byte(tmp[k])
+    }
+}
+
+priv fn make_header(page_size: u64, page_count: u32, reserved: u8, encoding: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(100)
+    let magic = "SQLite format 3"
+    let i: u64 = 0
+    while i < magic.len() {
+        b.set(i, magic.byte(i))
+        i += 1
+    }
+    b.set(15, 0)
+    let raw_ps: u16 = if page_size == 65536 { 1 } else { page_size.to_u16() }
+    b.put_u16_be(16, raw_ps)
+    b.set(18, 1)
+    b.set(19, 1)
+    b.set(20, reserved)
+    b.set(21, 64)
+    b.set(22, 32)
+    b.set(23, 32)
+    b.put_u32_be(28, page_count)
+    b.put_u32_be(56, encoding)
+    b
+}
+
+priv fn init_db_bytes(page_size: u64, page_count: u32, reserved: u8, encoding: u32) -> std.bytes.Bytes {
+    let total = page_size * page_count.to_u64()
+    let db = std.bytes.Bytes.zeroed(total)
+    let hdr = make_header(page_size, page_count, reserved, encoding)
+    db.copy_from_slice(0, hdr.view_of(), 0, 100)
+    db
+}
+
+priv fn write_bytes(mut db: std.bytes.Bytes, at: u64, src: [u8]) {
+    db.copy_from_slice(at, src, 0, src.len())
+}
+
+priv enum TestCell {
+    Null
+    I8 { v: u8 }
+    I16 { v: u16 }
+    I24 { v: u32 }
+    I32 { v: u32 }
+    I48 { v: u64 }
+    I64 { v: u64 }
+    F64 { bits: u64 }
+    Zero
+    One
+    Text { s: str }
+    Blob { data: Vec<u8> }
+}
+
+priv fn encode_record(cells: [TestCell]) -> Vec<u8> {
+    let st_buf = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < cells.len() {
+        match cells[i] {
+            .Null => encode_varint(0, mut st_buf),
+            .I8 { v } => {
+                encode_varint(1, mut st_buf)
+                body.push_byte(v)
+            }
+            .I16 { v } => {
+                encode_varint(2, mut st_buf)
+                body.push_u16_be(v)
+            }
+            .I24 { v } => {
+                encode_varint(3, mut st_buf)
+                body.push_u24_be(v)
+            }
+            .I32 { v } => {
+                encode_varint(4, mut st_buf)
+                body.push_u32_be(v)
+            }
+            .I48 { v } => {
+                encode_varint(5, mut st_buf)
+                body.push_byte(((v >> 40) & 0xff).to_u8())
+                body.push_byte(((v >> 32) & 0xff).to_u8())
+                body.push_byte(((v >> 24) & 0xff).to_u8())
+                body.push_byte(((v >> 16) & 0xff).to_u8())
+                body.push_byte(((v >> 8) & 0xff).to_u8())
+                body.push_byte((v & 0xff).to_u8())
+            }
+            .I64 { v } => {
+                encode_varint(6, mut st_buf)
+                body.push_u64_be(v)
+            }
+            .F64 { bits } => {
+                encode_varint(7, mut st_buf)
+                body.push_u64_be(bits)
+            }
+            .Zero => encode_varint(8, mut st_buf),
+            .One => encode_varint(9, mut st_buf),
+            .Text { s } => {
+                encode_varint(13 + s.len() * 2, mut st_buf)
+                body.push_str(s)
+            }
+            .Blob { data } => {
+                encode_varint(12 + data.len() * 2, mut st_buf)
+                body.push_bytes(data)
+            }
+        }
+        i += 1
+    }
+    let header_len = st_buf.len() + 1
+    if header_len > 127 {
+        header_len += 1
+    }
+    let full = std.bytes.Bytes.new()
+    encode_varint(header_len, mut full)
+    full.push_bytes(st_buf.view_of())
+    full.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(full)
+}
+
+priv fn make_leaf_cell(rowid: u64, payload: [u8]) -> Vec<u8> {
+    let cell = std.bytes.Bytes.new()
+    encode_varint(payload.len(), mut cell)
+    encode_varint(rowid, mut cell)
+    cell.push_bytes(payload)
+    std.bytes.Bytes.into_vec(cell)
+}
+
+priv fn write_leaf_page(
+    mut db: std.bytes.Bytes,
+    page_no: u64,
+    page_size: u64,
+    reserved: u64,
+    cells: [Vec<u8>],
+) {
+    let page_start = (page_no - 1) * page_size
+    let hdr_offset: u64 = if page_no == 1 { 100 } else { 0 }
+    let hdr = page_start + hdr_offset
+    let usable_size = page_size - reserved
+    db.set(hdr, 0x0d)
+    db.put_u16_be(hdr + 1, 0)
+    db.put_u16_be(hdr + 3, cells.len().to_u16())
+    let content_end = usable_size
+    let i: u64 = 0
+    while i < cells.len() {
+        content_end -= cells[i].len()
+        write_bytes(mut db, page_start + content_end, cells[i])
+        db.put_u16_be(hdr + 8 + i * 2, content_end.to_u16())
+        i += 1
+    }
+    db.put_u16_be(hdr + 5, content_end.to_u16())
+    db.set(hdr + 7, 0)
+}
+
+priv fn write_interior_page(
+    mut db: std.bytes.Bytes,
+    page_no: u64,
+    page_size: u64,
+    reserved: u64,
+    entries: [(u32, u64)],
+    right_child: u32,
+) {
+    let page_start = (page_no - 1) * page_size
+    let hdr_offset: u64 = if page_no == 1 { 100 } else { 0 }
+    let hdr = page_start + hdr_offset
+    let usable_size = page_size - reserved
+    db.set(hdr, 0x05)
+    db.put_u16_be(hdr + 1, 0)
+    db.put_u16_be(hdr + 3, entries.len().to_u16())
+    db.set(hdr + 7, 0)
+    db.put_u32_be(hdr + 8, right_child)
+    let content_end = usable_size
+    let i: u64 = 0
+    while i < entries.len() {
+        let (left_page, key) = entries[i]
+        let cell = std.bytes.Bytes.new()
+        cell.push_u32_be(left_page)
+        encode_varint(key, mut cell)
+        content_end -= cell.len()
+        write_bytes(mut db, page_start + content_end, cell.view_of())
+        db.put_u16_be(hdr + 12 + i * 2, content_end.to_u16())
+        i += 1
+    }
+    db.put_u16_be(hdr + 5, content_end.to_u16())
+}
+
+priv fn make_schema_cell(rowid: u64, kind: str, name: str, tbl_name: str, rootpage: u64, sql: str) -> Vec<u8> {
+    let rec = encode_record([
+        .Text { s: kind.clone() },
+        .Text { s: name.clone() },
+        .Text { s: tbl_name.clone() },
+        .I32 { v: rootpage.to_u32() },
+        .Text { s: sql.clone() },
+    ])
+    make_leaf_cell(rowid, rec)
+}
+
+priv fn parse_error(bytes: [u8]) -> app.sqlite.SqliteError {
+    try {
+        let _ = app.sqlite.parse_database(bytes)?
+        assert false
+        app.sqlite.SqliteError { kind: .IoError, message: "unreachable" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn scan_error(db: app.sqlite.Database, rootpage: u32, max_rows: u64) -> app.sqlite.SqliteError {
+    try {
+        let _ = app.sqlite.scan_table_by_rootpage(db, rootpage, max_rows)?
+        assert false
+        app.sqlite.SqliteError { kind: .IoError, message: "unreachable" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn varint_error(bytes: [u8]) -> app.sqlite.SqliteError {
+    try {
+        let _ = app.sqlite.decode_varint(bytes, 0)?
+        assert false
+        app.sqlite.SqliteError { kind: .IoError, message: "unreachable" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn record_error(bytes: [u8]) -> app.sqlite.SqliteError {
+    try {
+        let _ = app.sqlite.decode_record(bytes)?
+        assert false
+        app.sqlite.SqliteError { kind: .IoError, message: "unreachable" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn sql_error(sql: str) -> app.sqlite.SqliteError {
+    try {
+        let _ = app.sqlite.table_columns_from_sql(sql)?
+        assert false
+        app.sqlite.SqliteError { kind: .IoError, message: "unreachable" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn repeated_byte(b: u8, count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(b)
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+test "header validation rejects bad magic, truncation, page sizes, reserved bytes, and encoding" {
+    let short = std.bytes.Bytes.zeroed(50)
+    assert parse_error(short.view_of()).kind == .Truncated
+
+    let bad_magic = init_db_bytes(512, 1, 0, 1)
+    bad_magic.set(0, 'X')
+    assert parse_error(bad_magic.view_of()).kind == .InvalidHeader
+
+    let bad_ps = init_db_bytes(512, 1, 0, 1)
+    bad_ps.put_u16_be(16, 700)
+    assert parse_error(bad_ps.view_of()).kind == .UnsupportedPageSize
+
+    let bad_reserved = init_db_bytes(512, 1, 40, 1)
+    assert parse_error(bad_reserved.view_of()).kind == .InvalidHeader
+
+    let bad_enc = init_db_bytes(512, 1, 0, 2)
+    assert parse_error(bad_enc.view_of()).kind == .UnsupportedEncoding
+
+    let bad_frac = init_db_bytes(512, 1, 0, 1)
+    bad_frac.set(21, 63)
+    assert parse_error(bad_frac.view_of()).kind == .InvalidHeader
+
+    let bad_ver = init_db_bytes(512, 1, 0, 1)
+    bad_ver.set(18, 3)
+    assert parse_error(bad_ver.view_of()).kind == .InvalidHeader
+
+    let truncated_pages = init_db_bytes(512, 1, 0, 1)
+    truncated_pages.put_u32_be(28, 3)
+    assert parse_error(truncated_pages.view_of()).kind == .Truncated
+
+    let ps_65536 = init_db_bytes(65536, 1, 0, 1)
+    let db64k = app.sqlite.parse_database(ps_65536.view_of())?
+    assert db64k.page_size == 65536
+    assert db64k.usable_size == 65536
+    assert db64k.page_count == 1
+    assert db64k.text_encoding == 1
+
+    // When file_change_counter (24) != version_valid_for (92), header page_count is stale.
+    let stale = init_db_bytes(512, 2, 0, 1)
+    stale.put_u32_be(24, 5)
+    stale.put_u32_be(28, 99)
+    stale.put_u32_be(92, 4)
+    let stale_db = app.sqlite.parse_database(stale.view_of())?
+    assert stale_db.page_count == 2
+}
+
+test "varint decoding covers 1-byte, multi-byte, 9-byte boundaries, and truncation" {
+    let (v1, n1) = app.sqlite.decode_varint([0x00], 0)?
+    assert v1 == 0
+    assert n1 == 1
+
+    let (v2, n2) = app.sqlite.decode_varint([0x7f], 0)?
+    assert v2 == 127
+    assert n2 == 1
+
+    let (v3, n3) = app.sqlite.decode_varint([0x81, 0x00], 0)?
+    assert v3 == 128
+    assert n3 == 2
+
+    let (v4, n4) = app.sqlite.decode_varint([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 0)?
+    assert v4 == 0xffffffffffffffff
+    assert n4 == 9
+
+    let (v5, n5) = app.sqlite.decode_varint([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00], 0)?
+    assert v5 == 0
+    assert n5 == 9
+
+    let (v6, n6) = app.sqlite.decode_varint([0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x09], 0)?
+    assert n6 == 9
+    assert v6 == 0x02081840a1838809
+
+    assert varint_error([]).kind == .CorruptVarint
+    assert varint_error([0x81]).kind == .CorruptVarint
+    assert varint_error([0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88]).kind == .CorruptVarint
+}
+
+test "record decoding covers every serial type including negative sign extension" {
+    let pi_bits = std.f64.to_bits(3.25)
+    let blob_data: Vec<u8> = [0xde, 0xad, 0xbe, 0xef]
+    let rec = encode_record([
+        .Null,
+        .I8 { v: 0xfe },
+        .I16 { v: 0xff00 },
+        .I24 { v: 0x800001 },
+        .I32 { v: 0xfffffffc },
+        .I48 { v: 0xfffffffffff0 },
+        .I64 { v: 0x8000000000000000 },
+        .F64 { bits: pi_bits },
+        .Zero,
+        .One,
+        .Text { s: "hello" },
+        .Blob { data: blob_data },
+    ])
+    let vals = app.sqlite.decode_record(rec)?
+    assert vals.len() == 12
+
+    match vals[0] { .Null => {}, _ => assert false }
+    match vals[1] { .Int { value } => assert value == -2, _ => assert false }
+    match vals[2] { .Int { value } => assert value == -256, _ => assert false }
+    match vals[3] { .Int { value } => assert value == -8388607, _ => assert false }
+    match vals[4] { .Int { value } => assert value == -4, _ => assert false }
+    match vals[5] { .Int { value } => assert value == -16, _ => assert false }
+    match vals[6] { .Int { value } => assert value == std.i64.MIN, _ => assert false }
+    match vals[7] { .Float { value } => assert std.f64.to_bits(value) == pi_bits, _ => assert false }
+    match vals[8] { .Int { value } => assert value == 0, _ => assert false }
+    match vals[9] { .Int { value } => assert value == 1, _ => assert false }
+    match vals[10] { .Text { value } => assert value == "hello", _ => assert false }
+    match vals[11] {
+        .Blob { value } => {
+            assert value.len() == 4
+            assert value[0] == 0xde && value[3] == 0xef
+        }
+        _ => assert false,
+    }
+
+    assert record_error([0x02, 10]).kind == .CorruptRecord
+    assert record_error([0x02, 11]).kind == .CorruptRecord
+    assert record_error([0x02, 17, 0xff, 0xfe]).kind == .CorruptRecord
+}
+
+test "multi-page table btree traverses interior and leaf pages including right-most child" {
+    let ps: u64 = 512
+    let db_bytes = init_db_bytes(ps, 5, 0, 1)
+
+    let schema_cell = make_schema_cell(
+        1,
+        "table",
+        "items",
+        "items",
+        2,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+    )
+    write_leaf_page(mut db_bytes, 1, ps, 0, [schema_cell])
+
+    // Page 2: interior root pointing to leaf pages 3, 4, and right-most 5.
+    write_interior_page(mut db_bytes, 2, ps, 0, [(3, 2), (4, 4)], 5)
+
+    let c1 = make_leaf_cell(1, encode_record([.Null, .Text { s: "alpha" }]))
+    let c2 = make_leaf_cell(2, encode_record([.Null, .Text { s: "beta" }]))
+    write_leaf_page(mut db_bytes, 3, ps, 0, [c1, c2])
+
+    let c3 = make_leaf_cell(3, encode_record([.Null, .Text { s: "gamma" }]))
+    let c4 = make_leaf_cell(4, encode_record([.Null, .Text { s: "delta" }]))
+    write_leaf_page(mut db_bytes, 4, ps, 0, [c3, c4])
+
+    let c5 = make_leaf_cell(5, encode_record([.Null, .Text { s: "epsilon" }]))
+    write_leaf_page(mut db_bytes, 5, ps, 0, [c5])
+
+    let db = app.sqlite.parse_database(db_bytes.view_of())?
+    let tables = app.sqlite.list_tables(db)?
+    assert tables.len() == 1
+    assert tables[0].name == "items"
+    assert tables[0].rootpage == 2
+
+    let rows = app.sqlite.scan_table(db, "ITEMS")?
+    assert rows.len() == 5
+    assert rows[0].rowid == 1
+    assert rows[4].rowid == 5
+    match rows[0].values[1] { .Text { value } => assert value == "alpha", _ => assert false }
+    match rows[4].values[1] { .Text { value } => assert value == "epsilon", _ => assert false }
+
+    let master_rows = app.sqlite.scan_table(db, "sqlite_master")?
+    assert master_rows.len() == 1
+
+    let missing_err = try {
+        let _ = app.sqlite.scan_table(db, "nonexistent")?
+        app.sqlite.SqliteError { kind: .IoError, message: "expected failure" }
+    } catch {
+        e => e,
+    }
+    assert missing_err.kind == .TableNotFound
+}
+
+test "overflow page chain assembles large payload across multiple pages" {
+    let ps: u64 = 512
+    let reserved: u64 = 16
+    let u = ps - reserved
+    let max_local = u - 35
+    let min_local = ((u - 12) * 32 / 255) - 23
+
+    let full_text_bytes = repeated_byte('Q', 1297)
+    let text_str = std.text.from_utf8(full_text_bytes)?
+    let payload = encode_record([.Text { s: text_str.clone() }])
+    let payload_len = payload.len()
+    assert payload_len == 1300
+    let k = min_local + ((payload_len - min_local) % (u - 4))
+    let local_len = if k <= max_local { k } else { min_local }
+
+    let db_bytes = init_db_bytes(ps, 4, reserved.to_u8(), 1)
+    let schema_cell = make_schema_cell(
+        1,
+        "table",
+        "notes",
+        "notes",
+        2,
+        "CREATE TABLE notes (body TEXT)",
+    )
+    write_leaf_page(mut db_bytes, 1, ps, reserved, [schema_cell])
+
+    // Build spilling leaf cell on page 2 -> overflow page 3 -> overflow page 4.
+    let cell = std.bytes.Bytes.new()
+    encode_varint(payload.len(), mut cell)
+    encode_varint(7, mut cell)
+    cell.push_bytes(payload[..local_len])
+    cell.push_u32_be(3)
+    write_leaf_page(mut db_bytes, 2, ps, reserved, [std.bytes.Bytes.into_vec(cell)])
+
+    let chunk_cap = u - 4
+    let rem_start = local_len
+    let chunk1_end = rem_start + chunk_cap
+    let p3 = 2 * ps
+    db_bytes.put_u32_be(p3, 4)
+    write_bytes(mut db_bytes, p3 + 4, payload[rem_start..chunk1_end])
+
+    let p4 = 3 * ps
+    db_bytes.put_u32_be(p4, 0)
+    write_bytes(mut db_bytes, p4 + 4, payload[chunk1_end..])
+
+    let db = app.sqlite.parse_database(db_bytes.view_of())?
+    let rows = app.sqlite.scan_table(db, "notes")?
+    assert rows.len() == 1
+    assert rows[0].rowid == 7
+    match rows[0].values[0] {
+        .Text { value } => assert value == text_str,
+        _ => assert false,
+    }
+}
+
+test "cycle detection, out-of-bounds pages, row limits, and depth limits are enforced" {
+    let ps: u64 = 512
+
+    // Self-loop interior page.
+    let loop_bytes = init_db_bytes(ps, 2, 0, 1)
+    write_interior_page(mut loop_bytes, 2, ps, 0, [(2, 1)], 2)
+    let loop_db = app.sqlite.parse_database(loop_bytes.view_of())?
+    assert scan_error(loop_db, 2, 100).kind == .CycleDetected
+
+    // Out-of-bounds right child pointer.
+    let oob_bytes = init_db_bytes(ps, 2, 0, 1)
+    write_interior_page(mut oob_bytes, 2, ps, 0, [], 99)
+    let oob_db = app.sqlite.parse_database(oob_bytes.view_of())?
+    assert scan_error(oob_db, 2, 100).kind == .InvalidPageNumber
+
+    // Unsupported B-tree page type.
+    let bad_type_bytes = init_db_bytes(ps, 2, 0, 1)
+    bad_type_bytes.set(ps, 0x0a)
+    let bad_type_db = app.sqlite.parse_database(bad_type_bytes.view_of())?
+    assert scan_error(bad_type_db, 2, 100).kind == .CorruptPage
+
+    // Row limit exceeded.
+    let many_bytes = init_db_bytes(ps, 2, 0, 1)
+    let c1 = make_leaf_cell(1, encode_record([.One]))
+    let c2 = make_leaf_cell(2, encode_record([.Zero]))
+    write_leaf_page(mut many_bytes, 2, ps, 0, [c1, c2])
+    let many_db = app.sqlite.parse_database(many_bytes.view_of())?
+    assert scan_error(many_db, 2, 1).kind == .RowLimitExceeded
+
+    // Depth limit exceeded: chain of 66 interior pages.
+    let chain_pages = app.sqlite.MAX_BTREE_DEPTH + 3
+    let deep_bytes = init_db_bytes(ps, chain_pages.to_u32(), 0, 1)
+    let p: u64 = 2
+    while p < chain_pages {
+        write_interior_page(mut deep_bytes, p, ps, 0, [], (p + 1).to_u32())
+        p += 1
+    }
+    write_leaf_page(mut deep_bytes, chain_pages, ps, 0, [])
+    let deep_db = app.sqlite.parse_database(deep_bytes.view_of())?
+    assert scan_error(deep_db, 2, 100).kind == .DepthExceeded
+
+    // Overflow cycle: payload_len = 1001 with U = 512 spills across multiple overflow pages.
+    let ov_payload_len: u64 = 1001
+    let ov_loop = init_db_bytes(ps, 3, 0, 1)
+    let ov_min: u64 = ((ps - 12) * 32 / 255) - 23
+    let ov_k = ov_min + ((ov_payload_len - ov_min) % (ps - 4))
+    let ov_local = if ov_k <= ps - 35 { ov_k } else { ov_min }
+    let cell = std.bytes.Bytes.new()
+    encode_varint(ov_payload_len, mut cell)
+    encode_varint(1, mut cell)
+    let dummy = repeated_byte('A', ov_local)
+    cell.push_bytes(dummy)
+    cell.push_u32_be(3)
+    write_leaf_page(mut ov_loop, 2, ps, 0, [std.bytes.Bytes.into_vec(cell)])
+    ov_loop.put_u32_be(2 * ps, 3)
+    let ov_db = app.sqlite.parse_database(ov_loop.view_of())?
+    assert scan_error(ov_db, 2, 100).kind == .CycleDetected
+
+    // Bogus huge payload_len larger than DB file fails before allocating.
+    let huge_pl = init_db_bytes(ps, 2, 0, 1)
+    let huge_cell = std.bytes.Bytes.new()
+    encode_varint(1000000, mut huge_cell)
+    encode_varint(1, mut huge_cell)
+    write_leaf_page(mut huge_pl, 2, ps, 0, [std.bytes.Bytes.into_vec(huge_cell)])
+    let huge_db = app.sqlite.parse_database(huge_pl.view_of())?
+    assert scan_error(huge_db, 2, 100).kind == .PayloadTooLarge
+
+    // Duplicate cell pointer on leaf page is rejected.
+    let dup_bytes = init_db_bytes(ps, 2, 0, 1)
+    write_leaf_page(mut dup_bytes, 2, ps, 0, [make_leaf_cell(1, encode_record([.One]))])
+    let dup_ptr = dup_bytes.byte(ps + 8).to_u16() << 8 | dup_bytes.byte(ps + 9).to_u16()
+    dup_bytes.put_u16_be(ps + 3, 2)
+    dup_bytes.put_u16_be(ps + 10, dup_ptr)
+    let dup_db = app.sqlite.parse_database(dup_bytes.view_of())?
+    assert scan_error(dup_db, 2, 100).kind == .CorruptPage
+
+    // sqlite_master view row with NULL rootpage does not break list_tables.
+    let null_rp_bytes = init_db_bytes(ps, 2, 0, 1)
+    let view_rec = encode_record([
+        .Text { s: "view" },
+        .Text { s: "v_items" },
+        .Text { s: "v_items" },
+        .Null,
+        .Text { s: "CREATE VIEW v_items AS SELECT 1" },
+    ])
+    let tbl_cell = make_schema_cell(2, "table", "items", "items", 2, "CREATE TABLE items (id INT)")
+    write_leaf_page(mut null_rp_bytes, 1, ps, 0, [make_leaf_cell(1, view_rec), tbl_cell])
+    let null_rp_db = app.sqlite.parse_database(null_rp_bytes.view_of())?
+    let schema_entries = app.sqlite.read_schema(null_rp_db)?
+    assert schema_entries.len() == 2
+    assert schema_entries[0].rootpage == 0
+    assert app.sqlite.list_tables(null_rp_db)?.len() == 1
+}
+
+test "table_columns_from_sql extracts ordered columns across real DDL shapes" {
+    let ddl1 = "CREATE TABLE IF NOT EXISTS \"main\".\"items\" (\n  id INTEGER PRIMARY KEY,\n  -- inline comment\n  \"display\"\"name\" VARCHAR(255) NOT NULL DEFAULT '',\n  [group code] TEXT DEFAULT ('a, b(c)'),\n  `rank` DECIMAL(10, 2) DEFAULT (0),\n  /* block comment */\n  \"primary\" INTEGER,\n  [check] TEXT,\n  CONSTRAINT uq_items UNIQUE (\"display\"\"name\", [group code]),\n  FOREIGN KEY (id) REFERENCES parents(id),\n  PRIMARY KEY (id),\n  CHECK (\"primary\" >= 0)\n) STRICT"
+    let cols1 = app.sqlite.table_columns_from_sql(ddl1)?
+    assert cols1.len() == 6
+    assert cols1[0] == "id"
+    assert cols1[1] == "display\"name"
+    assert cols1[2] == "group code"
+    assert cols1[3] == "rank"
+    assert cols1[4] == "primary"
+    assert cols1[5] == "check"
+
+    let ddl2 = "CREATE TABLE records(created_at INTEGER NOT NULL,owner_key TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,payload BLOB NOT NULL,updated_at INTEGER NOT NULL,flag INTEGER DEFAULT 0)"
+    let cols2 = app.sqlite.table_columns_from_sql(ddl2)?
+    assert cols2.len() == 7
+    assert cols2[0] == "created_at"
+    assert cols2[4] == "payload"
+    assert cols2[6] == "flag"
+
+    let ddl3 = "CREATE TABLE localized (id INT, café TEXT, 名前 TEXT)"
+    let cols3 = app.sqlite.table_columns_from_sql(ddl3)?
+    assert cols3.len() == 3
+    assert cols3[1] == "café"
+    assert cols3[2] == "名前"
+
+    assert sql_error("CREATE TABLE broken").kind == .InvalidSql
+    assert sql_error("CREATE TABLE broken (id INT").kind == .InvalidSql
+    assert sql_error("CREATE TABLE broken (\"unterminated INT)").kind == .InvalidSql
+}
+
+test "open_file reads database via Fs capability" {
+    provide { std.sys.MemFs } {
+        let ps: u64 = 512
+        let db_bytes = init_db_bytes(ps, 2, 0, 1)
+        let schema_cell = make_schema_cell(1, "table", "notes", "notes", 2, "CREATE TABLE notes (k TEXT)")
+        write_leaf_page(mut db_bytes, 1, ps, 0, [schema_cell])
+        write_leaf_page(mut db_bytes, 2, ps, 0, [make_leaf_cell(1, encode_record([.Text { s: "ok" }]))])
+        std.sys.Fs.write("/sample.db", std.bytes.Bytes.into_vec(db_bytes))?
+
+        let db = app.sqlite.open_file("/sample.db")?
+        let rows = app.sqlite.scan_table(db, "notes")?
+        assert rows.len() == 1
+        match rows[0].values[0] { .Text { value } => assert value == "ok", _ => assert false }
+    }
+}
