@@ -42,7 +42,6 @@ with `ffprobe` / `ffmpeg -v error`.
 
 ## Pull requests
 
-Use `.github/PULL_REQUEST_TEMPLATE.md`: state the problem, the fix, and a
-`Verification:` line with the exact commands run. Standalone binaries are built
+State the problem, the fix, and a `Verification:` line with the exact commands run. Standalone binaries are built
 automatically on every PR and published to the rolling `nightly` release on
 every push to `main`.
