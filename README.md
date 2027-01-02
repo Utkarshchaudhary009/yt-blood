@@ -159,10 +159,15 @@ yt-blood transcript --no-fallback URL_OR_ID   # or --fallback none
     providers, Microlink, Jina Reader, watch HTML meta, channel RSS
     `youtube-rss` for `UC...` channel IDs only — video IDs are rejected,
     ReturnYouTubeDislike, DeArrow, Wayback, and OpenGraph.ninja).
-  - **Media (2 default / 5 hosts across 3 platforms):** `invidious-chocolatemoo`
+  - **Media (2 default / 6 hosts across 3 platforms):** `invidious-chocolatemoo`
     (`local=true` proxy/DASH) and `cobalt-liubquanti` (tunnel; relay may 429 on
-    bursts), plus `dQw`-only `invidious-ducks`, `piped-private`, and
-    `piped-ducks`.
+    bursts), plus `dQw`-only `invidious-ducks`, `piped-private`, `piped-ducks`,
+    and experimental `cobalt-rue-xenon` (Cobalt v11.7.1 tunnel MP4; ignores
+    `Range`, and Cloudflare may challenge bare `curl` User-Agents). Across 236
+    public hosts probed from a datacenter IP on 2027-01-02 (Invidious, Piped,
+    Codeberg `cobalt.directory`, alt frontends, and HF Spaces), only these 6
+    keyless endpoints served verified media bytes (2 on bot-gated
+    `9bZkp7q19f0`).
 - **Privacy & security:** When a fallback runs, the target video ID, URL, or
   text being translated is sent to the selected third-party host. **User**
   cookies (`--cookies`, `--cookies-from-browser`), `Cookie`, `Authorization`,

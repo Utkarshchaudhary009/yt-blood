@@ -917,6 +917,22 @@ pub fn all_providers() -> Vec<FallbackProvider> {
         experimental: false,
         notes: "returns tunnel URL; bot-resilient",
     })
+    out.push(FallbackProvider {
+        id: "cobalt-rue-xenon",
+        name: "Cobalt (rue-cobalt.xenon.zone)",
+        capabilities: [.Media],
+        protocol: .CobaltV1,
+        base_url: "https://rue-cobalt.xenon.zone",
+        endpoint: "/",
+        method: .Post,
+        default_enabled: false,
+        priority: 250,
+        supports_lang: false,
+        bot_resilient: false,
+        quota_note: "dQw-only (youtube.login on 9bZ/jNQ); CF may challenge bare curl UA",
+        experimental: true,
+        notes: "Cobalt v11.7.1 tunnel MP4 (360p h264); ignores Range",
+    })
 
     out.push(make_google_tr_provider(
         "google-gtx-t",
