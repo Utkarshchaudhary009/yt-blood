@@ -2283,6 +2283,93 @@ priv fn vimeo_matches(target: app.targets.Target) -> bool {
     host == "vimeo.com" || host == "www.vimeo.com" || host == "m.vimeo.com" || host == "player.vimeo.com"
 }
 
+priv fn is_vimeo_player_config_url(url: str) -> bool {
+    let host = host_of(url)
+    let segs = path_segments(path_of(url))
+    host == "player.vimeo.com"
+        && segs.len() == 3
+        && segs[0] == "video"
+        && all_digits(segs[1])
+        && segs[2] == "config"
+}
+
+priv fn is_cloudflare_turnstile_page(body: str) -> bool {
+    let lower = ascii_lower(body)
+    lower.contains("turnstile-wrapper")
+        || lower.contains("turnstile.render")
+        || (lower.contains("challenge-running") && lower.contains("__cf$$cv$$params"))
+}
+
+priv fn is_twitter_ssr_disabled_shell(body: str) -> bool {
+    body.contains("window.__INITIAL_DATA__") && body.contains("\"isSsrDisabled\":true")
+}
+
+priv fn is_safe_query_token(value: str) -> bool {
+    if value.is_empty() || value.len() > 256 {
+        return false
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn url_has_query_param(url: str, key: str) -> bool {
+    let frag_pos = match find_byte_from(url, 0, '#') {
+        .Some(found) => found,
+        .None => url.len(),
+    }
+    let q_pos = match find_byte_from(url[..frag_pos], 0, '?') {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let query = url[q_pos + 1..frag_pos]
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= query.len() {
+        if i == query.len() || query.byte(i) == '&' {
+            let pair = query[start..i]
+            if pair == key {
+                return true
+            }
+            if pair.len() > key.len() && pair[..key.len()] == key && pair.byte(key.len()) == '=' {
+                return true
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn append_query_param(url: str, key: str, value: str) -> str {
+    let frag_pos = match find_byte_from(url, 0, '#') {
+        .Some(found) => found,
+        .None => url.len(),
+    }
+    let base = url[..frag_pos]
+    let frag = url[frag_pos..]
+    let sep = match find_byte_from(base, 0, '?') {
+        .Some(_) => {
+            let last = base.byte(base.len() - 1)
+            if last == '?' || last == '&' { "" } else { "&" }
+        },
+        .None => "?",
+    }
+    "${base}${sep}${key}=${value}${frag}"
+}
+
 priv fn vimeo_url_id(url: str) -> str fails { ExtractError } {
     let host = host_of(url)
     let segs = path_segments(path_of(url))
@@ -2290,7 +2377,10 @@ priv fn vimeo_url_id(url: str) -> str fails { ExtractError } {
         if segs.len() == 2 && segs[0] == "video" && all_digits(segs[1]) {
             return segs[1].clone()
         }
-        fail extract_error(.UnsupportedUrl, "Vimeo player URLs must be https://player.vimeo.com/video/<numeric-id>")
+        if segs.len() == 3 && segs[0] == "video" && all_digits(segs[1]) && segs[2] == "config" {
+            return segs[1].clone()
+        }
+        fail extract_error(.UnsupportedUrl, "Vimeo player URLs must be https://player.vimeo.com/video/<numeric-id> or /video/<numeric-id>/config")
     }
     if (host == "vimeo.com" || host == "www.vimeo.com" || host == "m.vimeo.com")
         && segs.len() >= 1 && segs.len() <= 2 && all_digits(segs[0]) {
@@ -2300,11 +2390,33 @@ priv fn vimeo_url_id(url: str) -> str fails { ExtractError } {
 }
 
 priv fn parse_vimeo(input: ExtractionInput) -> ExtractedMedia fails { ExtractError } {
-    require_html_input(input, "Vimeo")?
+    let is_config = is_vimeo_player_config_url(input.url)
+    if is_config {
+        require_json_input(input, "Vimeo player config")?
+    } else {
+        require_html_input(input, "Vimeo")?
+    }
     let url_id = vimeo_url_id(input.url)?
-    let raw = match embedded_json(input.body, "window.playerConfig = ", "Vimeo player config")? {
-        .Some(found) => found,
-        .None => fail extract_error(.NoMedia, "Vimeo page did not contain player config"),
+    let raw = if is_config {
+        input.body.clone()
+    } else {
+        match embedded_json(input.body, "window.playerConfig = ", "Vimeo player config")? {
+            .Some(found) => found,
+            .None => {
+                if is_cloudflare_turnstile_page(input.body) {
+                    let hint = if host_of(input.url) == "player.vimeo.com" {
+                        "try the config URL https://player.vimeo.com/video/${url_id}/config"
+                    } else {
+                        "try the embed URL https://player.vimeo.com/video/${url_id}"
+                    }
+                    fail extract_error(
+                        .NoMedia,
+                        "Vimeo page returned a Cloudflare Turnstile challenge; ${hint}",
+                    )
+                }
+                fail extract_error(.NoMedia, "Vimeo page did not contain player config")
+            },
+        }
     }
     let root = parse_json_payload(raw, "Vimeo player config")?
     if !root.is_object() {
@@ -2523,18 +2635,36 @@ priv fn parse_soundcloud(input: ExtractionInput) -> ExtractedMedia fails { Extra
         _ => fail extract_error(.InvalidMetadata, "SoundCloud hydration payload must be a JSON list"),
     }
     let found_track: Option<std.json.Value> = .None
+    let api_client_id: Option<str> = .None
     let i: u64 = 0
     while i < items.len() {
         let item = items[i].clone()
-        if item.is_object() && json_string(item, "hydratable") == .Some("sound") {
-            let data = match json_field(item, "data") {
-                .Some(found) => found,
-                .None => fail extract_error(.InvalidMetadata, "SoundCloud sound hydration entry is missing data"),
+        if item.is_object() {
+            let kind = json_string(item, "hydratable")
+            if kind == .Some("sound") {
+                if found_track is .None {
+                    let data = match json_field(item, "data") {
+                        .Some(found) => found,
+                        .None => fail extract_error(.InvalidMetadata, "SoundCloud sound hydration entry is missing data"),
+                    }
+                    if !data.is_object() {
+                        fail extract_error(.InvalidMetadata, "SoundCloud track data must be a JSON object")
+                    }
+                    found_track = .Some(data)
+                }
+            } else if kind == .Some("apiClient") && api_client_id is .None {
+                match json_field2(item, "data", "id") {
+                    .Some(.Str { value }) => {
+                        let trimmed = value.trim().clone()
+                        if is_safe_query_token(trimmed) {
+                            api_client_id = .Some(trimmed)
+                        }
+                    },
+                    _ => {},
+                }
             }
-            if !data.is_object() {
-                fail extract_error(.InvalidMetadata, "SoundCloud track data must be a JSON object")
-            }
-            found_track = .Some(data)
+        }
+        if found_track is .Some(_) && api_client_id is .Some(_) {
             break
         }
         i += 1
@@ -2612,6 +2742,19 @@ priv fn parse_soundcloud(input: ExtractionInput) -> ExtractedMedia fails { Extra
         let url = match choose_url(input.url, .Some(raw_url.trim().clone()), "SoundCloud transcoding URL")? {
             .Some(found) => found,
             .None => fail extract_error(.InvalidMetadata, "SoundCloud transcoding URL is invalid"),
+        }
+        let url = match api_client_id.clone() {
+            .Some(cid) => {
+                if ci_equal_at(url, 0, "https://")
+                    && host_of(url) == "api-v2.soundcloud.com"
+                    && path_of(url).starts_with("/media/")
+                    && !url_has_query_param(url, "client_id") {
+                    append_query_param(url, "client_id", cid)
+                } else {
+                    url
+                }
+            },
+            .None => url,
         }
         let format_node = match json_field(item, "format") {
             .Some(found) => found,
@@ -2717,7 +2860,15 @@ priv fn parse_twitter(input: ExtractionInput) -> ExtractedMedia fails { ExtractE
     let url_id = twitter_status_id(input.url)?
     let raw = match embedded_json(input.body, "window.__INITIAL_STATE__ = ", "Twitter/X initial state")? {
         .Some(found) => found,
-        .None => fail extract_error(.NoMedia, "Twitter/X page did not contain tweet state"),
+        .None => {
+            if is_twitter_ssr_disabled_shell(input.body) {
+                fail extract_error(
+                    .NoMedia,
+                    "Twitter/X page is a client-side shell (isSsrDisabled) and did not contain tweet state",
+                )
+            }
+            fail extract_error(.NoMedia, "Twitter/X page did not contain tweet state")
+        },
     }
     let root = parse_json_payload(raw, "Twitter/X initial state")?
     if !root.is_object() {
