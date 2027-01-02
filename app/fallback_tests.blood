@@ -86,8 +86,12 @@ test "fallback registry integrity and verified inventory counts" {
     assert count_distinct_hosts(metadata) >= 24
 
     let media = app.fallback.providers_for_capability(.Media)
-    assert media.len() == 5
-    assert count_distinct_hosts(media) == 5
+    assert media.len() == 6
+    assert count_distinct_hosts(media) == 6
+    let rx = app.fallback.find_provider("cobalt-rue-xenon") ?? all[0].clone()
+    assert !rx.default_enabled
+    assert !rx.bot_resilient
+    assert rx.experimental
 
     assert app.fallback.find_provider("getyoutubetranscript").is_some()
     let gyt = app.fallback.find_provider("getyoutubetranscript") ?? all[0].clone()
@@ -178,7 +182,7 @@ test "fallbacks command and --list-fallbacks support text, json, and capability 
         assert lcode == app.EXIT_SUCCESS
         let lout = std.sys.Stdio.Capture.stdout_text()?
         let lenv = std.json.decode<app.output.ResultEnvelope<app.fallback.FallbackListData>>(lout)?
-        assert lenv.data.count == 5
+        assert lenv.data.count == 6
         assert lenv.data.policy == "cobalt-liubquanti"
         let active_count: u64 = 0
         let i: u64 = 0
@@ -544,6 +548,13 @@ test "registry contract check: defaults, no unresolved placeholders, and cobalt 
     let cobalt_video = app.fallback.build_cobalt_request(cobalt, "9bZkp7q19f0", "360", false, net, 5000)
     assert (cobalt_video.body ?? "").contains("\"videoQuality\":\"360\"")
     assert !(cobalt_video.body ?? "").contains("\"downloadMode\":\"audio\"")
+
+    let rue = app.fallback.find_provider("cobalt-rue-xenon") ?? all[0].clone()
+    let rue_video = app.fallback.build_cobalt_request(rue, "dQw4w9WgXcQ", "360", false, net, 5000)
+    assert rue_video.url == "https://rue-cobalt.xenon.zone/"
+    assert rue_video.method == "POST"
+    assert rue_video.cookies_file.is_none()
+    assert (rue_video.body ?? "").contains("\"videoQuality\":\"360\"")
 }
 
 test "translate chunking, multi-line flattening, underflow guard, and session redirect lock" {
