@@ -314,6 +314,15 @@ test "version comparison and release metadata parsing" {
     assert !app.update.is_update_available("0.1.0", "v0.1.0")
     assert !app.update.is_update_available("0.2.0", "v0.1.9")
     assert app.update.is_update_available("0.1.0", "nightly-89cc9d3")
+    assert !app.update.is_update_available("nightly-89cc9d3", "nightly-89cc9d3")
+    assert !app.update.is_update_available("nightly-89CC9D3", "nightly-89cc9d3")
+    assert !app.update.is_update_available("  NIGHTLY-89cc9d3  ", "nightly-89cc9d3")
+    assert !app.update.is_update_available("nightly-89cc9d3", "nightly-89cc9d3abcdef")
+    assert !app.update.is_update_available("nightly-89cc9d3abcdef", "nightly-89cc9d3")
+    assert app.update.is_update_available("nightly-c51e39f", "nightly-89cc9d3")
+    assert app.update.is_update_available("nightly-89cc9d", "nightly-89cc9d3")
+    assert app.update.is_update_available("nightly-89cc9d3", "nightly")
+    assert app.update.is_update_available("nightly-89cc9d3", "v0.2.0")
     assert app.update.parse_nightly_label("<h1>yt-blood nightly (89cc9d3)</h1>") == .Some("nightly-89cc9d3")
     assert app.update.parse_nightly_label("no marker here").is_none()
     assert app.update.parse_latest_tag_from_url("https://github.com/Utkarshchaudhary009/yt-blood/releases/tag/v0.2.0") == .Some("v0.2.0")
@@ -347,6 +356,52 @@ test "check-only and pinned update flows with offline mocks" {
         assert json.contains("\"update_available\":true")
         assert json.contains("\"channel\":\"nightly\"")
         assert json.contains("\"asset\":\"yt-blood-linux-x86_64.tar.gz\"")
+
+        let current_nightly_plan = app.update.resolve_plan("nightly-89cc9d3", .None, .None, true, 30)?
+        let current_nightly_report = app.update.run_update_with(
+            current_nightly_plan,
+            linux,
+            mock_fetch_nightly,
+            mock_download_corrupt,
+            mock_extract_ok,
+            mock_smoke_fail,
+            mock_unused_exe,
+            105,
+        )?
+        assert current_nightly_report.check_only
+        assert !current_nightly_report.updated
+        assert !current_nightly_report.update_available
+        assert current_nightly_report.latest_version == .Some("nightly-89cc9d3")
+        assert current_nightly_report.message.contains("already up to date")
+
+        let current_nightly_apply_plan = app.update.resolve_plan("nightly-89cc9d3", .None, .None, false, 30)?
+        let current_nightly_apply = app.update.run_update_with(
+            current_nightly_apply_plan,
+            linux,
+            mock_fetch_nightly,
+            mock_download_corrupt,
+            mock_extract_ok,
+            mock_smoke_fail,
+            mock_unused_exe,
+            106,
+        )?
+        assert !current_nightly_apply.updated
+        assert !current_nightly_apply.update_available
+
+        let stale_nightly_plan = app.update.resolve_plan("nightly-c51e39f", .None, .None, true, 30)?
+        let stale_nightly_report = app.update.run_update_with(
+            stale_nightly_plan,
+            linux,
+            mock_fetch_nightly,
+            mock_download_corrupt,
+            mock_extract_ok,
+            mock_smoke_fail,
+            mock_unused_exe,
+            107,
+        )?
+        assert stale_nightly_report.update_available
+        assert stale_nightly_report.current_version == "nightly-c51e39f"
+        assert stale_nightly_report.latest_version == .Some("nightly-89cc9d3")
 
         let stable_none_plan = app.update.resolve_plan("0.1.0", .Some("stable"), .None, true, 30)?
         let stable_none = app.update.run_update_with(

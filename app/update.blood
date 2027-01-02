@@ -532,11 +532,37 @@ priv fn parse_semver(raw: str) -> Option<(u64, u64, u64)> {
     .Some((maj, min, pat))
 }
 
+priv fn parse_nightly_sha(raw: str) -> Option<str> {
+    let lower = ascii_lower(raw.trim())
+    let prefix = "nightly-"
+    if !lower.starts_with(prefix) {
+        return .None
+    }
+    let sha = lower[prefix.len()..]
+    if sha.len() < 7 || sha.len() > 40 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < sha.len() {
+        if !is_hex_byte(sha.byte(i)) {
+            return .None
+        }
+        i += 1
+    }
+    .Some(sha.clone())
+}
+
 pub fn is_update_available(current: str, latest: str) -> bool {
     let cur = strip_v_prefix(current)
     let lat = strip_v_prefix(latest)
     if cur == lat {
         return false
+    }
+    match (parse_nightly_sha(cur), parse_nightly_sha(lat)) {
+        (.Some(csha), .Some(lsha)) => {
+            return !(csha.starts_with(lsha) || lsha.starts_with(csha))
+        },
+        _ => {},
     }
     match (parse_semver(cur), parse_semver(lat)) {
         (.Some((cmaj, cmin, cpat)), .Some((lmaj, lmin, lpat))) => {
